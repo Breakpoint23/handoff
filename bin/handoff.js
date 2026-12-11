@@ -46,7 +46,7 @@ Usage:
   handoff projects [--json]
   handoff proposals [--json]
   handoff sync
-  handoff dispatch <ID> [--action plan|work|merge|message] [--message "<msg>"] [--branch "<branch>"] [--code-pr "<url>"] [--chat-id "<id>"] [--clear]
+  handoff dispatch <ID> [--action plan|work|orchestrate|merge|message] [--message "<msg>"] [--branch "<branch>"] [--code-pr "<url>"] [--chat-id "<id>"] [--clear]
   handoff map-project [<slug> <local-path>]
   handoff status [--json]
   handoff watch [--once] [--dry-run] [--interval 30] [--concurrency 2] [--mode auto] [--model <m>] [--timeout 0]
@@ -163,7 +163,7 @@ async function main() {
 
     case 'dispatch': {
       const id = args[0];
-      if (!id) throw new Error('Usage: handoff dispatch <ID> [--action plan|work|merge|message] [--message "..."] [--clear]');
+      if (!id) throw new Error('Usage: handoff dispatch <ID> [--action plan|work|orchestrate|merge|message] [--message "..."] [--clear]');
       const updated = await store.dispatchItem(id, {
         action: flags.action || 'plan',
         message: flags.message || '',

@@ -28,13 +28,15 @@ const state = {
 
 const DISPATCH_PLACEHOLDERS = {
   plan: 'Optional guidance — agent will research and propose an implementation plan first without editing code...',
-  work: 'Approved to implement! Optional notes (e.g. follow the plan and run tests)...',
+  work: 'Approved to implement (single agent)! Optional notes (e.g. follow the plan and run tests)...',
+  orchestrate: 'Multi-agent pipeline: Explore (flash) → Implement → Independent Code Review (flash). Best for larger features...',
   merge: 'Optional merge note (e.g. merge branch into main, push, and mark done)...',
   message: 'Reply to an agent question or send follow-up instructions (resumes same chat session)...',
 };
 
 function dispatchActionLabel(action) {
   if (action === 'plan') return 'Plan First';
+  if (action === 'orchestrate') return 'Orchestrate';
   if (action === 'merge') return 'Approve & Merge';
   if (action === 'message') return 'Message';
   return 'Start Work';

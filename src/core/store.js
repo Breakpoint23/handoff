@@ -92,9 +92,9 @@ Context, reproduction steps, or acceptance criteria.
      - \`handoff propose-create --project <slug> --type bug --title "..." --body "..." --push --pr\`
      - \`handoff propose-update BUG-001 --status done --branch feat/fix --code-pr "https://..." --chat-id "\${ANTIGRAVITY_CONVERSATION_ID:-}" --clear-dispatch --append-note "Fixed in commit abc123" --push --pr\`
 4. **User Dispatches & Mid-Run Approvals**:
-   - Items may contain \`dispatch_action\` (\`plan\`, \`work\`, \`merge\`, \`message\`), \`dispatch_message\`, and \`chat_id\` set from the Handoff UI.
+   - Items may contain \`dispatch_action\` (\`plan\`, \`work\`, \`orchestrate\`, \`merge\`, \`message\`), \`dispatch_message\`, and \`chat_id\` set from the Handoff UI.
    - **\`plan\` (default):** Research read-only and propose a concise implementation plan before modifying code.
-   - **\`work\` / \`merge\` / \`message\`:** Execute the approved instruction, run verification, and pass \`--chat-id\` + \`--clear-dispatch\` in your \`propose-update\`.
+   - **\`work\` / \`orchestrate\` / \`merge\` / \`message\`:** Execute the approved instruction (for \`orchestrate\`, run optional \`flash\` explorer -> branch implementation -> independent \`flash\` diff review), run verification, and pass \`--chat-id\` + \`--clear-dispatch\` in your \`propose-update\`.
    - If blocked on an ambiguity or risky decision, stop cleanly and submit \`propose-update <ID> --status in_progress --chat-id "\${ANTIGRAVITY_CONVERSATION_ID:-}" --clear-dispatch --append-note "NEEDS APPROVAL: <question & options>" --push --pr\`.
 5. The user reviews your proposal in the Handoff Web UI and approves/merges or rejects it with feedback.
 `;

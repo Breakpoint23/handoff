@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process';
 import { TOOL_ROOT, expandHome } from './config.js';
 import { slugify } from './markdown.js';
 import { getGitStatus, syncWithRemote } from './git.js';
+import { buildOrchestratorPrompt } from './orchestrator.js';
 
 export function getDefaultWatcherStatePath() {
   return path.join(TOOL_ROOT, '.handoff-watcher-state.json');
@@ -274,7 +275,22 @@ export function findPendingDispatches(items, watcherState, inFlightIds = null) {
     });
 }
 
-export function buildDispatchPrompt({ item, project, cliPath }) {
+export function buildDispatchPrompt({
+  item,
+  project,
+  cliPath,
+  researchModel = 'flash',
+  reviewModel = 'flash',
+}) {
+  if (item.dispatch_action === 'orchestrate') {
+    return buildOrchestratorPrompt({
+      item,
+      project,
+      cliPath,
+      researchModel,
+      reviewModel,
+    });
+  }
   const resolvedCli = cliPath || path.join(TOOL_ROOT, 'bin/handoff.js');
   const branchInfo = item.code_branch ? `\n- Code branch: ${item.code_branch}` : '';
   const prInfo = item.code_pr ? `\n- Code PR: ${item.code_pr}` : '';
@@ -487,6 +503,7 @@ export async function executeSingleDispatch({
   runtime,
 }) {
   const isPlan = item.dispatch_action === 'plan';
+  const isOrchestrate = item.dispatch_action === 'orchestrate';
   const actionMode = mode;
   const useSandbox = isPlan;
   const logFile = path.join(logsDir, `${item.dispatch_id}.log`);
@@ -500,6 +517,8 @@ export async function executeSingleDispatch({
     item,
     project: projectMeta,
     cliPath: path.join(TOOL_ROOT, 'bin/handoff.js'),
+    researchModel: config.watcher?.researchModel || 'flash',
+    reviewModel: config.watcher?.reviewModel || 'flash',
   });
   const args = buildAgyArgs({
     prompt,
@@ -582,6 +601,7 @@ export async function executeSingleDispatch({
         const deniedList = Array.isArray(runRes.deniedActions) ? runRes.deniedActions : [];
         const noteParts = [];
         if (isPlan) noteParts.push('#### Proposed Plan');
+        else if (isOrchestrate) noteParts.push('#### Orchestrated Run Summary');
         if (runRes.response) {
           noteParts.push(runRes.response);
         } else if (!runRes.ok) {
@@ -614,7 +634,7 @@ export async function executeSingleDispatch({
           chatId: finalChatId || undefined,
           clearDispatch: true,
           appendNote: noteParts.join('\n\n'),
-          author: 'agent:agy',
+          author: isOrchestrate ? 'agent:agy-orchestrator' : 'agent:agy',
           push: canPush,
           openPr: canOpenPr,
         });
@@ -631,6 +651,7 @@ export async function executeSingleDispatch({
     itemId: item.id,
     project: item.project,
     action: item.dispatch_action,
+    orchestrated: isOrchestrate,
     mode: actionMode,
     sandbox: useSandbox,
     chatId: finalChatId,
@@ -734,6 +755,8 @@ export async function runWatchCycle({
         item,
         project: projectMeta,
         cliPath: path.join(TOOL_ROOT, 'bin/handoff.js'),
+        researchModel: config.watcher?.researchModel || 'flash',
+        reviewModel: config.watcher?.reviewModel || 'flash',
       });
       logger.log(
         `[watcher][dry-run] Would dispatch ${item.id} (${item.project} · ${item.dispatch_action}, mode=${effectiveMode}${isPlan ? ', sandbox' : ''}${resumeChatId ? `, resume=${resumeChatId}` : ''}) in ${resolved.path} [${resolved.source}]`

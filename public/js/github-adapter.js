@@ -861,7 +861,8 @@ node "<path-to-handoff>/bin/handoff.js" <command> [options]
 
 ## Handling User Dispatches & Mid-Run Approvals
 - **\`plan\` (default — DO NOT edit code yet):** Explore read-only and propose a concise implementation plan + open questions for user approval before touching files.
-- **\`work\`:** Approved to implement! Code the solution on a branch, run tests, and submit \`propose-update\` with \`--branch\`, \`--chat-id\`, and \`--clear-dispatch\`.
+- **\`work\`:** Approved to implement (single agent)! Code the solution on a branch, run tests, and submit \`propose-update\` with \`--branch\`, \`--chat-id\`, and \`--clear-dispatch\`.
+- **\`orchestrate\`:** Opt-in multi-agent pipeline: optional \`flash\` explorer (skip if plan exists) -> implement on feature branch -> independent \`flash\` reviewer over \`git diff\` (max 1 fix loop) -> submit summary via \`propose-update\`.
 - **\`merge\`:** Approved to merge \`code_branch\` in the local project repo — verify tests/status, merge & push (never force-push \`main\`), and report completion via \`propose-update\`.
 - **\`message\`:** Carry out the user's instruction or answer their question and report back via \`propose-update\`.
 - **When blocked / needing approval mid-run:** Do not guess on risky or ambiguous choices. Stop cleanly and call:

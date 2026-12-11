@@ -671,11 +671,13 @@ kbd {
   word-break: break-word;
 }
 .dispatch-actions {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
+  display: flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 .dispatch-tab {
+  flex: 1 1 calc(33.33% - 6px);
+  min-width: 118px;
   border: 1px solid var(--border);
   background: var(--bg-elev);
   color: var(--text-muted);
@@ -685,6 +687,11 @@ kbd {
   font-weight: 600;
   cursor: pointer;
   transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.dispatch-tab-orchestrate.active {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.6);
+  color: var(--text);
 }
 .dispatch-tab:hover {
   color: var(--text);

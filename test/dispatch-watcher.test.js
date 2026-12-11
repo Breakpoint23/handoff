@@ -24,6 +24,7 @@ import {
   loadWatcherState,
   saveWatcherState,
 } from '../src/core/watcher.js';
+import { buildOrchestratorPrompt, hasExistingPlan } from '../src/core/orchestrator.js';
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-dispatch-test-'));
@@ -592,6 +593,130 @@ test('Watcher runs different projects in parallel, serializes same-project runs,
     assert.equal(status.totals.totalTokens, 36000);
     assert.equal(status.totals.cacheReadTokens, 150000);
     assert.equal(status.recent.length, 3);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test('Orchestrator builds quota-aware sub-agent prompts and watcher runs orchestrate dispatches end-to-end', async () => {
+  const rootDir = makeTempDir();
+  const dataDir = path.join(rootDir, 'data');
+  const repoDir = path.join(rootDir, 'inventoryAssistant');
+  fs.mkdirSync(repoDir, { recursive: true });
+  const statePath = path.join(rootDir, 'watcher-state.json');
+  const logsDir = path.join(rootDir, 'logs');
+
+  try {
+    // 1. Without existing plan: includes Stage 1 flash explorer + Stage 3 flash reviewer
+    assert.equal(hasExistingPlan('Just a bug report'), false);
+    const freshPrompt = buildOrchestratorPrompt({
+      item: {
+        id: 'FEAT-010',
+        project: 'inventoryassistant',
+        type: 'feature',
+        title: 'Multi-module export',
+        status: 'todo',
+        priority: 'high',
+        dispatch_id: 'dsp-orch-1',
+        dispatch_action: 'orchestrate',
+        dispatch_message: 'Build CSV and PDF export',
+        body: 'Export pantry inventory to CSV and PDF.',
+      },
+      project: { slug: 'inventoryassistant', name: 'inventoryAssistant' },
+      researchModel: 'flash_lite',
+      reviewModel: 'flash',
+    });
+    assert.match(freshPrompt, /Handoff Orchestrator/);
+    assert.match(freshPrompt, /Model: "flash_lite"/);
+    assert.match(freshPrompt, /Independent Code Reviewer/);
+    assert.match(freshPrompt, /Model: "flash"/);
+    assert.match(freshPrompt, /maximum \*\*1 review-fix cycle\*\*/);
+    assert.match(freshPrompt, /NEEDS APPROVAL/);
+
+    // 2. With existing approved plan: skips redundant Stage 1 exploration
+    const plannedBody = 'Initial idea\n\n#### Proposed Plan\n1. Add exporter\n2. Add tests';
+    assert.equal(hasExistingPlan(plannedBody), true);
+    const plannedPrompt = buildOrchestratorPrompt({
+      item: {
+        id: 'FEAT-011',
+        project: 'inventoryassistant',
+        type: 'feature',
+        title: 'Already planned feature',
+        status: 'todo',
+        priority: 'medium',
+        dispatch_id: 'dsp-orch-2',
+        dispatch_action: 'orchestrate',
+        body: plannedBody,
+      },
+      project: { slug: 'inventoryassistant', name: 'inventoryAssistant' },
+    });
+    assert.match(plannedPrompt, /SKIP REDUNDANT EXPLORATION/);
+
+    // 3. End-to-end watcher cycle for `orchestrate` dispatch
+    const store = new TrackerStore({ dataDir, defaultBranch: 'main', autoCommit: true });
+    await store.ensureInitialized();
+    await store.createProject({ name: 'inventoryAssistant', slug: 'inventoryassistant' });
+    const item = await store.createItem({
+      project: 'inventoryassistant',
+      type: 'feature',
+      title: 'Orchestrated feature',
+      body: 'Details here',
+    });
+    await store.dispatchItem(item.id, {
+      action: 'orchestrate',
+      message: 'Implement with independent review',
+      dispatchId: 'dsp-orch-e2e',
+    });
+
+    const cfg = {
+      dataDir,
+      defaultBranch: 'main',
+      projectPaths: { inventoryassistant: repoDir },
+      watcher: { maxConcurrency: 2, researchModel: 'flash', reviewModel: 'flash' },
+    };
+    const silentLogger = { log: () => {}, warn: () => {}, error: () => {} };
+
+    let capturedPrompt = '';
+    let capturedArgs = [];
+    const res = await runWatchCycle({
+      config: cfg,
+      store,
+      statePath,
+      logsDir,
+      skipSync: true,
+      spawnFn: async ({ args, prompt }) => {
+        capturedPrompt = prompt;
+        capturedArgs = args;
+        return {
+          ok: true,
+          code: 0,
+          chatId: 'chat-orch-777',
+          response: 'Implemented and reviewed cleanly (APPROVE).',
+          usage: {
+            input_tokens: 45000,
+            output_tokens: 9000,
+            cache_read_tokens: 120000,
+            total_tokens: 54000,
+          },
+          numTurns: 3,
+          durationMs: 92000,
+        };
+      },
+      logger: silentLogger,
+    });
+
+    assert.match(capturedPrompt, /Handoff Orchestrator/);
+    assert.ok(!capturedArgs.includes('--sandbox'), 'orchestrate runs unsandboxed in --mode auto');
+    assert.equal(res.executed[0].orchestrated, true);
+    assert.equal(res.executed[0].chatId, 'chat-orch-777');
+
+    const proposals = await store.listProposals();
+    assert.equal(proposals.length, 1);
+    const propItem = proposals[0].itemDiffs[0].item;
+    assert.match(propItem.body, /Orchestrated Run Summary/);
+    assert.match(propItem.body, /54k tokens/);
+    assert.equal(propItem.chat_id, 'chat-orch-777');
+    assert.equal(propItem.dispatch_id, '');
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
   }

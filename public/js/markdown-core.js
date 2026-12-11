@@ -1,7 +1,7 @@
 export const VALID_TYPES = ['bug', 'feature'];
 export const VALID_STATUSES = ['backlog', 'todo', 'in_progress', 'done', 'wont_fix'];
 export const VALID_PRIORITIES = ['low', 'medium', 'high', 'critical'];
-export const VALID_DISPATCH_ACTIONS = ['plan', 'work', 'merge', 'message'];
+export const VALID_DISPATCH_ACTIONS = ['plan', 'work', 'orchestrate', 'merge', 'message'];
 
 export function slugify(input) {
   return (
@@ -247,16 +247,19 @@ export function buildDispatchItemUpdate(existing, options = {}) {
     const actionLabel =
       action === 'plan'
         ? 'Plan First'
-        : action === 'merge'
-          ? 'Approve & Merge'
-          : action === 'message'
-            ? 'Message'
-            : 'Start Work';
+        : action === 'orchestrate'
+          ? 'Orchestrate'
+          : action === 'merge'
+            ? 'Approve & Merge'
+            : action === 'message'
+              ? 'Message'
+              : 'Start Work';
     const noteLines = [`### User Dispatch (${actionLabel} · ${stampHuman})`];
     if (nextCodeBranch) noteLines.push(`- Branch: \`${nextCodeBranch}\``);
     if (nextCodePr) noteLines.push(`- PR: ${nextCodePr}`);
     if (message) noteLines.push(message);
     else if (action === 'plan') noteLines.push('Please investigate and propose an implementation plan before editing code.');
+    else if (action === 'orchestrate') noteLines.push('Approved for orchestrated multi-agent execution (explore -> implement -> independent review).');
     else if (action === 'merge') noteLines.push('Approved — please merge and push this work.');
     else if (action === 'work') noteLines.push('Approved to start implementation.');
     nextBody = `${nextBody}${nextBody ? '\n\n' : ''}${noteLines.join('\n')}`.trim();

@@ -30,6 +30,8 @@ export function getDefaultConfig() {
       maxConcurrency: 2,
       mode: 'auto',
       model: '',
+      researchModel: 'flash',
+      reviewModel: 'flash',
       timeoutSeconds: 0,
     },
   };
@@ -127,6 +129,8 @@ export function sanitizeConfigForClient(cfg) {
       maxConcurrency: 2,
       mode: 'auto',
       model: '',
+      researchModel: 'flash',
+      reviewModel: 'flash',
       timeoutSeconds: 0,
     },
   };
