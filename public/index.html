@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#6366f1" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>Handoff — Feature &amp; Bug Tracker</title>
+  <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- Hosted Private Unlock Screen (shown only in static/GitHub mode when not yet connected) -->
+  <div class="unlock-screen hidden" id="unlockScreen">
+    <div class="unlock-card">
+      <div class="brand" style="padding:0;margin-bottom:4px;">
+        <div class="brand-mark">H</div>
+        <div>
+          <div class="brand-title">Handoff</div>
+          <div class="brand-sub">Private Browser-Direct GitHub Mode</div>
+        </div>
+      </div>
+      <p class="muted small" style="margin:0;">
+        This static app stores <strong>zero data</strong> on any server. Connect your <strong>private GitHub data repository</strong> using a Fine-Grained PAT — your browser talks directly to <code>api.github.com</code> and keeps the token only in local browser storage.
+      </p>
+      <form id="unlockForm" class="unlock-form">
+        <label class="field">
+          <span>Private GitHub Data Repo (owner/repo)</span>
+          <input type="text" id="unlockRepo" placeholder="username/trackr-data" required autocomplete="off" />
+        </label>
+        <label class="field">
+          <span>Default Branch</span>
+          <input type="text" id="unlockBranch" value="main" placeholder="main" required />
+        </label>
+        <label class="field">
+          <span>Fine-Grained Personal Access Token</span>
+          <input type="password" id="unlockToken" placeholder="github_pat_..." required autocomplete="off" />
+        </label>
+        <div class="info-banner small">
+          Scope the token <strong>only</strong> to your private data repo with:<br />
+          <code>Contents: Read and write</code> &amp; <code>Pull requests: Read and write</code>
+        </div>
+        <div class="small" id="unlockError" style="color:var(--danger);"></div>
+        <button type="submit" class="btn btn-primary" id="btnUnlockSubmit" style="justify-content:center;padding:10px;">
+          Unlock &amp; Connect Private Repo
+        </button>
+      </form>
+    </div>
+  </div>
+
+  <div class="sidebar-backdrop hidden" id="sidebarBackdrop"></div>
+  <div class="app-shell" id="appShell">
+    <!-- Sidebar -->
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark">H</div>
+        <div>
+          <div class="brand-title">Handoff</div>
+          <div class="brand-sub" id="repoIndicator">Local Git Repo</div>
+        </div>
+      </div>
+
+      <nav class="nav-section">
+        <div class="nav-label">Workspace</div>
+        <button class="nav-item active" data-view="board" id="navBoard">
+          <span class="nav-icon">▦</span>
+          <span>Board</span>
+        </button>
+        <button class="nav-item" data-view="list" id="navList">
+          <span class="nav-icon">☰</span>
+          <span>List</span>
+        </button>
+        <button class="nav-item" data-view="proposals" id="navProposals">
+          <span class="nav-icon">⎇</span>
+          <span>Agent Proposals</span>
+          <span class="badge badge-accent hidden" id="proposalsBadge">0</span>
+        </button>
+      </nav>
+
+      <div class="nav-section projects-section">
+        <div class="nav-label-row">
+          <span class="nav-label">Projects</span>
+          <button class="icon-btn" id="btnNewProject" title="Add project">+</button>
+        </div>
+        <div id="projectList" class="project-list"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="git-pill" id="gitStatusPill" title="Git repository status">
+          <span class="dot" id="gitStatusDot"></span>
+          <span id="gitStatusText">main</span>
+        </div>
+        <div class="footer-actions">
+          <button class="btn btn-ghost btn-sm" id="btnSync" title="Pull &amp; push with GitHub">↻ Sync</button>
+          <button class="btn btn-ghost btn-sm" id="btnAgentPrompt" title="Copy AI Agent instructions">✦ Agent</button>
+          <button class="btn btn-ghost btn-sm" id="btnSettings" title="Settings">⚙</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="icon-btn mobile-menu-btn" id="btnMobileMenu" title="Menu">☰</button>
+          <h1 class="page-title" id="pageTitle">All Projects</h1>
+          <span class="count-pill" id="itemCountPill">0 items</span>
+        </div>
+        <div class="topbar-right">
+          <div class="search-wrap" id="searchWrap">
+            <input type="search" id="searchInput" placeholder="Search bugs &amp; features… (/)" />
+          </div>
+          <select id="filterType" class="select-sm" title="Filter by type">
+            <option value="all">All Types</option>
+            <option value="bug">Bugs</option>
+            <option value="feature">Features</option>
+          </select>
+          <select id="filterPriority" class="select-sm" title="Filter by priority">
+            <option value="all">All Priorities</option>
+            <option value="critical">Critical</option>
+            <option value="high">High</option>
+            <option value="medium">Medium</option>
+            <option value="low">Low</option>
+          </select>
+          <button class="icon-btn" id="btnTheme" title="Toggle theme">◐</button>
+          <button class="btn btn-primary" id="btnNewItem">+ New Item <kbd>N</kbd></button>
+        </div>
+      </header>
+
+      <section class="content" id="mainContent"></section>
+    </main>
+  </div>
+
+  <!-- Slide-over Detail Drawer -->
+  <div class="drawer-backdrop hidden" id="drawerBackdrop"></div>
+  <aside class="drawer hidden" id="itemDrawer" aria-hidden="true">
+    <div class="drawer-header">
+      <div class="drawer-id-row">
+        <span class="item-id-chip" id="drawerItemId"></span>
+        <span class="muted small" id="drawerAuthorMeta"></span>
+      </div>
+      <div class="drawer-actions">
+        <button class="btn btn-danger-ghost btn-sm" id="btnDeleteItem">Delete</button>
+        <button class="icon-btn" id="btnCloseDrawer" title="Close (Esc)">✕</button>
+      </div>
+    </div>
+    <form class="drawer-body" id="drawerForm">
+      <input type="text" id="drawerTitle" class="title-input" placeholder="Item title" required />
+
+      <div class="meta-grid">
+        <label>
+          <span>Project</span>
+          <select id="drawerProject"></select>
+        </label>
+        <label>
+          <span>Type</span>
+          <select id="drawerType">
+            <option value="bug">Bug</option>
+            <option value="feature">Feature</option>
+          </select>
+        </label>
+        <label>
+          <span>Status</span>
+          <select id="drawerStatus">
+            <option value="backlog">Backlog</option>
+            <option value="todo">Todo</option>
+            <option value="in_progress">In Progress</option>
+            <option value="done">Done</option>
+            <option value="wont_fix">Won't Fix</option>
+          </select>
+        </label>
+        <label>
+          <span>Priority</span>
+          <select id="drawerPriority">
+            <option value="low">Low</option>
+            <option value="medium">Medium</option>
+            <option value="high">High</option>
+            <option value="critical">Critical</option>
+          </select>
+        </label>
+      </div>
+
+      <label class="field">
+        <span>Labels (comma-separated)</span>
+        <input type="text" id="drawerLabels" placeholder="ui, backend, auth" />
+      </label>
+
+      <div class="field">
+        <div class="field-header">
+          <span>Description (Markdown)</span>
+          <button type="button" class="btn btn-ghost btn-xs" id="btnTogglePreview">Preview</button>
+        </div>
+        <textarea id="drawerBody" rows="12" placeholder="Describe reproduction steps, context, or acceptance criteria..."></textarea>
+        <div id="drawerBodyPreview" class="md-preview hidden"></div>
+      </div>
+
+      <div class="drawer-footer">
+        <span class="muted small" id="drawerFilePath"></span>
+        <button type="submit" class="btn btn-primary">Save Changes</button>
+      </div>
+    </form>
+  </aside>
+
+  <!-- Create Item Modal -->
+  <div class="modal-backdrop hidden" id="itemModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>Log Feature Request or Bug</h2>
+        <button class="icon-btn" data-close-modal="itemModal">✕</button>
+      </div>
+      <form id="createItemForm" class="modal-body">
+        <div class="segmented" id="createTypeSegment">
+          <button type="button" class="seg-btn active" data-type="bug">🐞 Bug</button>
+          <button type="button" class="seg-btn" data-type="feature">✦ Feature Request</button>
+        </div>
+        <input type="hidden" id="createType" value="bug" />
+
+        <label class="field">
+          <span>Title</span>
+          <input type="text" id="createTitle" placeholder="Short, clear summary..." required />
+        </label>
+
+        <div class="meta-grid-3">
+          <label>
+            <span>Project</span>
+            <select id="createProject"></select>
+          </label>
+          <label>
+            <span>Priority</span>
+            <select id="createPriority">
+              <option value="low">Low</option>
+              <option value="medium" selected>Medium</option>
+              <option value="high">High</option>
+              <option value="critical">Critical</option>
+            </select>
+          </label>
+          <label>
+            <span>Status</span>
+            <select id="createStatus">
+              <option value="backlog">Backlog</option>
+              <option value="todo" selected>Todo</option>
+              <option value="in_progress">In Progress</option>
+            </select>
+          </label>
+        </div>
+
+        <label class="field">
+          <span>Labels (comma-separated)</span>
+          <input type="text" id="createLabels" placeholder="e.g. api, ux, urgent" />
+        </label>
+
+        <label class="field">
+          <span>Description / Notes (Markdown)</span>
+          <textarea id="createBody" rows="5" placeholder="Steps to reproduce, expected behavior, or idea details..."></textarea>
+        </label>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" data-close-modal="itemModal">Cancel</button>
+          <button type="submit" class="btn btn-primary">Create Item</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Project Modal -->
+  <div class="modal-backdrop hidden" id="projectModal">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <h2 id="projectModalTitle">New Project</h2>
+        <button class="icon-btn" data-close-modal="projectModal">✕</button>
+      </div>
+      <form id="projectForm" class="modal-body">
+        <input type="hidden" id="projectEditSlug" value="" />
+        <label class="field">
+          <span>Project Name</span>
+          <input type="text" id="projectName" placeholder="e.g. My SaaS App" required />
+        </label>
+        <label class="field">
+          <span>Description</span>
+          <input type="text" id="projectDesc" placeholder="Optional short description" />
+        </label>
+        <label class="field">
+          <span>Code Repository (URL or local path)</span>
+          <input type="text" id="projectRepo" placeholder="https://github.com/you/my-app" />
+        </label>
+        <label class="field">
+          <span>Accent Color</span>
+          <div class="color-row">
+            <input type="color" id="projectColor" value="#6366f1" />
+            <span class="muted small">Used as the project indicator dot</span>
+          </div>
+        </label>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-danger-ghost hidden" id="btnDeleteProject">Delete</button>
+          <div class="spacer"></div>
+          <button type="button" class="btn btn-ghost" data-close-modal="projectModal">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Project</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="modal-backdrop hidden" id="settingsModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>Handoff &amp; Private GitHub Settings</h2>
+        <button class="icon-btn" data-close-modal="settingsModal">✕</button>
+      </div>
+      <form id="settingsForm" class="modal-body">
+        <div class="info-banner" id="settingsInfoBanner">
+          Point <strong>Data Repo Path</strong> to a local clone of your <strong>private GitHub repo</strong> to keep all logged bugs &amp; features private and synced.
+        </div>
+
+        <label class="field" id="cfgDataDirField">
+          <span>Data Repo Path (local directory)</span>
+          <input type="text" id="cfgDataDir" placeholder="/home/you/Documents/Github/trackr-data" required />
+        </label>
+
+        <div class="meta-grid-2">
+          <label class="field">
+            <span>GitHub Repo (owner/repo)</span>
+            <input type="text" id="cfgGithubRepo" placeholder="username/trackr-data" />
+          </label>
+          <label class="field">
+            <span>Default Branch</span>
+            <input type="text" id="cfgDefaultBranch" placeholder="main" />
+          </label>
+        </div>
+
+        <label class="field">
+          <span>GitHub Fine-Grained PAT <span class="muted small" id="cfgTokenStatus"></span></span>
+          <input type="password" id="cfgGithubToken" placeholder="Leave blank to keep existing token (needs Contents + Pull Requests R/W)" autocomplete="off" />
+        </label>
+
+        <div class="checkbox-row" id="cfgAutoCommitRow">
+          <label class="checkbox-label">
+            <input type="checkbox" id="cfgAutoCommit" checked />
+            <span>Auto-commit changes locally in the data repo</span>
+          </label>
+        </div>
+
+        <div class="settings-test-row">
+          <button type="button" class="btn btn-ghost btn-sm" id="btnTestGithub">Test GitHub Connection</button>
+          <span class="small muted" id="githubTestResult"></span>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" class="btn btn-danger-ghost hidden" id="btnDisconnectGithub">Lock / Forget Token</button>
+          <div class="spacer"></div>
+          <button type="button" class="btn btn-ghost" data-close-modal="settingsModal">Cancel</button>
+          <button type="submit" class="btn btn-primary">Save Settings</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Agent Prompt Modal -->
+  <div class="modal-backdrop hidden" id="agentModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>AI Agent / Harness Instructions</h2>
+        <button class="icon-btn" data-close-modal="agentModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted small">
+          Paste this into your AI coding harness (or reference the <code>AGENTS.md</code> inside your data repo) so agents can read open issues and submit proposals for your approval.
+        </p>
+        <pre class="code-block" id="agentPromptText">Loading...</pre>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" id="btnSimulateProposal">Simulate Test Proposal</button>
+          <div class="spacer"></div>
+          <button type="button" class="btn btn-ghost" data-close-modal="agentModal">Close</button>
+          <button type="button" class="btn btn-primary" id="btnCopyPrompt">Copy Instructions</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

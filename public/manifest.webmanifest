@@ -1,0 +1,17 @@
+{
+  "name": "Handoff — Feature & Bug Tracker",
+  "short_name": "Handoff",
+  "description": "Lightweight Git-backed feature request, bug tracker, and AI agent approval hub",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0c0e14",
+  "theme_color": "#6366f1",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

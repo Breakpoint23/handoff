@@ -1,0 +1,90 @@
+# Handoff
+
+A lightweight, zero-dependency Web UI + CLI for logging feature requests and bugs across all your projects — backed by plain Markdown files in a **separate private Git repository**, with **PR / branch-based AI agent proposals** and one-click Approve/Reject in the UI.
+
+Runs in **two modes automatically**:
+1. **Local Mode (`npm start`)** — Talks to the local Node server & local Git clone of your private data repo.
+2. **Hosted Static / Mobile Mode (GitHub Pages or Cloudflare Pages)** — Pure static app with **zero server data**. Unlock on any device (phone, tablet, laptop) with a Fine-Grained GitHub PAT stored only in browser `localStorage`; the browser talks directly to `api.github.com`.
+
+---
+
+## Quick Start (Local)
+
+```bash
+npm start
+```
+
+Open `http://127.0.0.1:3456` in your browser. Default local data is initialized in `./data` (gitignored so private items are never committed to this repo).
+
+---
+
+## Hosting Privately for Phone & Multi-Device Access ($0)
+
+Keep your **app repo** and your **private data repo** separate:
+- **App repo** (`handoff`): public (or private on Cloudflare Pages) — contains only empty UI code, zero personal data.
+- **Data repo** (e.g. `yourname/trackr-data`): **private GitHub repo** holding `projects.json` and `items/<project>/<ID>.md`.
+
+### Option A: Deploy to GitHub Pages (Included Workflow)
+1. Push this repo to GitHub on branch `main`.
+2. In your GitHub repo: **Settings → Pages → Build and deployment → Source: GitHub Actions**.
+3. The included [.github/workflows/deploy-pages.yml](.github/workflows/deploy-pages.yml) deploys `public/` automatically.
+4. Open `https://<username>.github.io/handoff/` on your phone or laptop.
+
+### Option B: Deploy to Cloudflare Pages
+1. Connect this repo in Cloudflare Pages (works with public **or** private app repos).
+2. **Build command:** *(leave empty)* · **Build output directory:** `public`.
+3. *(Optional)* Add **Cloudflare Access** in front of the domain for login gating even before the Unlock screen.
+
+### Unlocking on Any Device (and Installing as a Mobile App)
+1. Create a **Fine-Grained Personal Access Token** on GitHub:
+   - **Repository access:** Only select repositories → pick your private **`trackr-data`** repo
+   - **Permissions:** `Contents: Read and write`, `Pull requests: Read and write`
+2. Open your hosted URL and enter `yourname/trackr-data`, branch (`main`), and your token.
+3. On iOS Safari / Android Chrome, tap **Share → Add to Home Screen** (PWA manifest & icon included).
+4. On shared computers, click **⚙ Settings → Lock / Forget Token** to wipe the PAT from browser storage.
+
+> **Tip:** Preview Hosted/Cloud Mode locally anytime by opening `http://127.0.0.1:3456/?mode=github`.
+
+---
+
+## Connecting Local Mode to `trackr-data`
+
+1. Clone your private `trackr-data` repo locally (e.g. `~/Documents/Github/trackr-data`).
+2. Open **⚙ Settings** in the local Web UI and set:
+   - **Data Repo Path:** `/home/you/Documents/Github/trackr-data`
+   - **GitHub Repo:** `yourname/trackr-data`
+   - **Fine-Grained PAT** *(for GitHub PR discovery & merging)*
+3. Click **Save** and **↻ Sync**. Local config is stored in `.handoff-config.json` (gitignored, `0600` permissions).
+
+---
+
+## AI Agent Workflow (Pull + Propose + Approve)
+
+Any AI agent or harness can read your tracker and propose changes without touching `main`:
+
+```bash
+# 1. Sync latest items
+node bin/handoff.js sync
+
+# 2. List open items for a project
+node bin/handoff.js list --project my-app --json
+
+# 3. Propose a new bug or feature (creates a proposal/* branch & optional GitHub PR)
+node bin/handoff.js propose-create \
+  --project my-app \
+  --type bug \
+  --title "Fix crash on empty input" \
+  --priority high \
+  --body "Reproduced when submitting blank search." \
+  --author "agent" \
+  --push --pr
+
+# 4. Propose an update to an existing item
+node bin/handoff.js propose-update BUG-001 \
+  --status done \
+  --append-note "Fixed in commit abc1234" \
+  --author "agent" \
+  --push --pr
+```
+
+Pending GitHub Pull Requests (and local `proposal/*` branches in local mode) appear in Handoff's **Agent Proposals** tab with visual field-by-field diffs and one-click **Approve & Merge** or **Reject** buttons.
