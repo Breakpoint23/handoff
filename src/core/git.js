@@ -143,7 +143,35 @@ export async function syncWithRemote(dir, branch = 'main') {
     return { ok: false, error: `Push failed: ${pushRes.stderr}` };
   }
 
+  // Clean up local proposal/* branches whose remote tracking ref was deleted or that have no diff left
+  await pruneStaleProposalBranches(dir, targetBranch);
+
   return { ok: true, status: await getGitStatus(dir) };
+}
+
+export async function pruneStaleProposalBranches(dir, baseBranch = 'main') {
+  if (!isGitRepo(dir)) return [];
+  const refsRes = await runGit(dir, [
+    'for-each-ref',
+    '--format=%(refname:short)|%(upstream:track)',
+    'refs/heads/proposal/*',
+  ]);
+  if (!refsRes.ok || !refsRes.stdout.trim()) return [];
+
+  const pruned = [];
+  for (const line of refsRes.stdout.split('\n')) {
+    if (!line.trim()) continue;
+    const [branchName, track] = line.split('|');
+    if (!branchName) continue;
+    const diffRes = await runGit(dir, ['diff', '--name-status', `${baseBranch}...${branchName}`]);
+    const hasNoDiff = diffRes.ok && !diffRes.stdout.trim();
+    const upstreamGone = track && track.includes('gone');
+    if (hasNoDiff || upstreamGone) {
+      const del = await runGit(dir, ['branch', '-D', branchName]);
+      if (del.ok) pruned.push(branchName);
+    }
+  }
+  return pruned;
 }
 
 export async function listProposalBranches(dir, baseBranch = 'main') {

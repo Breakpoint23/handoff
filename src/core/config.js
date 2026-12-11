@@ -24,6 +24,13 @@ export function getDefaultConfig() {
     defaultBranch: process.env.HANDOFF_DEFAULT_BRANCH || 'main',
     autoCommit: true,
     autoPush: false,
+    projectPaths: {},
+    watcher: {
+      intervalSeconds: 30,
+      mode: 'auto',
+      model: '',
+      timeoutSeconds: 0,
+    },
   };
 }
 
@@ -48,6 +55,14 @@ export function loadConfig() {
   const merged = {
     ...defaults,
     ...fileCfg,
+    projectPaths: {
+      ...(defaults.projectPaths || {}),
+      ...(fileCfg.projectPaths || {}),
+    },
+    watcher: {
+      ...(defaults.watcher || {}),
+      ...(fileCfg.watcher || {}),
+    },
   };
   // Environment overrides take precedence when explicitly provided
   if (process.env.HANDOFF_DATA_DIR) merged.dataDir = path.resolve(expandHome(process.env.HANDOFF_DATA_DIR));
@@ -66,9 +81,26 @@ export function saveConfig(partial) {
   const next = {
     ...current,
     ...partial,
+    projectPaths:
+      partial.projectPaths !== undefined
+        ? { ...(partial.projectPaths || {}) }
+        : { ...(current.projectPaths || {}) },
+    watcher:
+      partial.watcher !== undefined
+        ? { ...(current.watcher || {}), ...(partial.watcher || {}) }
+        : { ...(current.watcher || {}) },
   };
   if (partial.dataDir !== undefined) {
     next.dataDir = path.resolve(TOOL_ROOT, expandHome(partial.dataDir));
+  }
+  if (next.projectPaths && typeof next.projectPaths === 'object') {
+    const normalizedPaths = {};
+    for (const [slug, dirPath] of Object.entries(next.projectPaths)) {
+      if (dirPath && String(dirPath).trim()) {
+        normalizedPaths[slug] = path.resolve(expandHome(String(dirPath).trim()));
+      }
+    }
+    next.projectPaths = normalizedPaths;
   }
   const cfgPath = getConfigPath();
   fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
@@ -88,5 +120,12 @@ export function sanitizeConfigForClient(cfg) {
     defaultBranch: cfg.defaultBranch || 'main',
     autoCommit: Boolean(cfg.autoCommit),
     autoPush: Boolean(cfg.autoPush),
+    projectPaths: cfg.projectPaths || {},
+    watcher: cfg.watcher || {
+      intervalSeconds: 30,
+      mode: 'auto',
+      model: '',
+      timeoutSeconds: 0,
+    },
   };
 }

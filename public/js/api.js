@@ -33,6 +33,8 @@ const localAdapter = {
   createItem: (data) => localRequest('./api/items', { method: 'POST', body: data }),
   updateItem: (id, data) =>
     localRequest(`./api/items/${encodeURIComponent(id)}`, { method: 'PATCH', body: data }),
+  dispatchItem: (id, data) =>
+    localRequest(`./api/items/${encodeURIComponent(id)}/dispatch`, { method: 'POST', body: data }),
   deleteItem: (id) => localRequest(`./api/items/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   listProposals: () => localRequest('./api/proposals'),
   createProposal: (data) => localRequest('./api/proposals/create', { method: 'POST', body: data }),
@@ -93,6 +95,7 @@ export const api = {
   listItems: () => activeAdapter.listItems(),
   createItem: (data) => activeAdapter.createItem(data),
   updateItem: (id, data) => activeAdapter.updateItem(id, data),
+  dispatchItem: (id, data) => activeAdapter.dispatchItem(id, data),
   deleteItem: (id) => activeAdapter.deleteItem(id),
   listProposals: () => activeAdapter.listProposals(),
   createProposal: (data) => activeAdapter.createProposal(data),

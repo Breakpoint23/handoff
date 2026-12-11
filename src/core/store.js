@@ -3,10 +3,12 @@ import path from 'node:path';
 import {
   normalizeItemFromMarkdown,
   serializeItemMarkdown,
+  buildDispatchItemUpdate,
   diffItems,
   VALID_TYPES,
   VALID_STATUSES,
   VALID_PRIORITIES,
+  VALID_DISPATCH_ACTIONS,
 } from './markdown.js';
 import {
   ensureGitRepo,
@@ -87,9 +89,10 @@ Context, reproduction steps, or acceptance criteria.
    - Commit and push the branch, then open a Pull Request against \`${defaultBranch}\`
    - Or use the CLI helper:
      - \`handoff list --project <slug> --status todo\`
-     - \`handoff propose-create --project <slug> --type bug --title "..." --body "..." --push\`
-     - \`handoff propose-update BUG-001 --status done --append-note "Fixed in commit abc123" --push\`
-4. The user reviews your proposal in the Handoff Web UI and approves/merges or rejects it with feedback.
+     - \`handoff propose-create --project <slug> --type bug --title "..." --body "..." --push --pr\`
+     - \`handoff propose-update BUG-001 --status done --branch feat/fix --code-pr "https://..." --clear-dispatch --append-note "Fixed in commit abc123" --push --pr\`
+4. **User Dispatches**: Items may contain \`dispatch_action\` (\`work\`, \`merge\`, \`message\`) and \`dispatch_message\` set by the user from the Handoff UI. Include \`--clear-dispatch\` when proposing your completion update so approving your PR clears the active dispatch badge.
+5. The user reviews your proposal in the Handoff Web UI and approves/merges or rejects it with feedback.
 `;
 }
 
@@ -345,6 +348,14 @@ export class TrackerStore {
       author: input.author || 'user',
       created_at: now,
       updated_at: now,
+      code_branch: String(input.code_branch || input.codeBranch || '').trim(),
+      code_pr: String(input.code_pr || input.codePr || '').trim(),
+      dispatch_id: String(input.dispatch_id || '').trim(),
+      dispatch_action: VALID_DISPATCH_ACTIONS.includes(input.dispatch_action)
+        ? input.dispatch_action
+        : '',
+      dispatch_message: String(input.dispatch_message || '').trim(),
+      dispatch_requested_at: String(input.dispatch_requested_at || '').trim(),
       body: String(input.body || '').trim(),
     };
 
@@ -376,6 +387,19 @@ export class TrackerStore {
               .map((l) => l.trim())
               .filter(Boolean);
 
+    const nextCodeBranch =
+      updates.code_branch !== undefined
+        ? String(updates.code_branch || '').trim()
+        : updates.codeBranch !== undefined
+          ? String(updates.codeBranch || '').trim()
+          : existing.code_branch || '';
+    const nextCodePr =
+      updates.code_pr !== undefined
+        ? String(updates.code_pr || '').trim()
+        : updates.codePr !== undefined
+          ? String(updates.codePr || '').trim()
+          : existing.code_pr || '';
+
     const updated = {
       ...existing,
       project: nextProject,
@@ -384,6 +408,34 @@ export class TrackerStore {
       status: VALID_STATUSES.includes(updates.status) ? updates.status : existing.status,
       priority: VALID_PRIORITIES.includes(updates.priority) ? updates.priority : existing.priority,
       labels: nextLabels,
+      code_branch: nextCodeBranch,
+      code_pr: nextCodePr,
+      dispatch_id:
+        updates.clearDispatch
+          ? ''
+          : updates.dispatch_id !== undefined
+            ? String(updates.dispatch_id || '').trim()
+            : existing.dispatch_id || '',
+      dispatch_action:
+        updates.clearDispatch
+          ? ''
+          : updates.dispatch_action !== undefined
+            ? VALID_DISPATCH_ACTIONS.includes(updates.dispatch_action)
+              ? updates.dispatch_action
+              : ''
+            : existing.dispatch_action || '',
+      dispatch_message:
+        updates.clearDispatch
+          ? ''
+          : updates.dispatch_message !== undefined
+            ? String(updates.dispatch_message || '').trim()
+            : existing.dispatch_message || '',
+      dispatch_requested_at:
+        updates.clearDispatch
+          ? ''
+          : updates.dispatch_requested_at !== undefined
+            ? String(updates.dispatch_requested_at || '').trim()
+            : existing.dispatch_requested_at || '',
       body: updates.body !== undefined ? String(updates.body).trim() : existing.body,
       updated_at: new Date().toISOString(),
     };
@@ -418,6 +470,27 @@ export class TrackerStore {
       await commitAll(this.dataDir, `delete: ${existing.id} - ${existing.title}`);
     }
     return { deleted: existing.id };
+  }
+
+  async dispatchItem(id, options = {}) {
+    const existing = this.getItem(id);
+    if (!existing) throw new Error(`Item "${id}" not found.`);
+    if (!options.clear && options.action && !VALID_DISPATCH_ACTIONS.includes(options.action)) {
+      throw new Error(`Invalid dispatch action "${options.action}". Use: ${VALID_DISPATCH_ACTIONS.join(', ')}`);
+    }
+
+    const updated = buildDispatchItemUpdate(existing, options);
+    const fullPath = path.join(this.dataDir, existing.filePath);
+    fs.writeFileSync(fullPath, serializeItemMarkdown(updated));
+    updated.filePath = existing.filePath;
+
+    if (this.config.autoCommit) {
+      const msg = options.clear
+        ? `dispatch: clear ${existing.id}`
+        : `dispatch: ${existing.id} (${updated.dispatch_action})`;
+      await commitAll(this.dataDir, msg);
+    }
+    return updated;
   }
 
   /**
@@ -609,6 +682,9 @@ export class TrackerStore {
     labels,
     body,
     appendNote,
+    codeBranch,
+    codePr,
+    clearDispatch = false,
     author = 'agent',
     push = false,
     openPr = false,
@@ -655,6 +731,8 @@ export class TrackerStore {
             status: status || 'todo',
             priority: priority || 'medium',
             labels: labels || [],
+            codeBranch,
+            codePr,
             body: body || '',
             author,
           });
@@ -673,6 +751,9 @@ export class TrackerStore {
             status,
             priority,
             labels,
+            codeBranch,
+            codePr,
+            clearDispatch,
             body: nextBody,
           });
         }

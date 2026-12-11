@@ -1,6 +1,7 @@
 export const VALID_TYPES = ['bug', 'feature'];
 export const VALID_STATUSES = ['backlog', 'todo', 'in_progress', 'done', 'wont_fix'];
 export const VALID_PRIORITIES = ['low', 'medium', 'high', 'critical'];
+export const VALID_DISPATCH_ACTIONS = ['work', 'merge', 'message'];
 
 export function slugify(input) {
   return (
@@ -143,6 +144,21 @@ export function serializeItemMarkdown(item) {
     ['updated_at', item.updated_at || new Date().toISOString()],
   ];
 
+  // Optional code reference & agent dispatch metadata (omitted when empty to keep Markdown clean)
+  const optionalScalarFields = [
+    ['code_branch', item.code_branch],
+    ['code_pr', item.code_pr],
+    ['dispatch_id', item.dispatch_id],
+    ['dispatch_action', item.dispatch_action],
+    ['dispatch_message', item.dispatch_message],
+    ['dispatch_requested_at', item.dispatch_requested_at],
+  ];
+  for (const [k, v] of optionalScalarFields) {
+    if (v !== undefined && v !== null && String(v).trim() !== '') {
+      fields.push([k, String(v).trim()]);
+    }
+  }
+
   const lines = ['---'];
   for (const [k, v] of fields) {
     if (Array.isArray(v)) {
@@ -163,6 +179,9 @@ export function serializeItemMarkdown(item) {
 
 export function normalizeItemFromMarkdown(content, fallback = {}) {
   const { meta, body } = parseItemMarkdown(content);
+  const dispatchAction = VALID_DISPATCH_ACTIONS.includes(meta.dispatch_action)
+    ? meta.dispatch_action
+    : '';
   return {
     id: meta.id || fallback.id || '',
     project: meta.project || fallback.project || 'general',
@@ -174,7 +193,77 @@ export function normalizeItemFromMarkdown(content, fallback = {}) {
     author: meta.author || 'user',
     created_at: meta.created_at || fallback.created_at || new Date().toISOString(),
     updated_at: meta.updated_at || fallback.updated_at || new Date().toISOString(),
+    code_branch: typeof meta.code_branch === 'string' ? meta.code_branch.trim() : '',
+    code_pr: typeof meta.code_pr === 'string' ? meta.code_pr.trim() : '',
+    dispatch_id: typeof meta.dispatch_id === 'string' ? meta.dispatch_id.trim() : '',
+    dispatch_action: dispatchAction,
+    dispatch_message: typeof meta.dispatch_message === 'string' ? meta.dispatch_message.trim() : '',
+    dispatch_requested_at:
+      typeof meta.dispatch_requested_at === 'string' ? meta.dispatch_requested_at.trim() : '',
     body: body || '',
+  };
+}
+
+/**
+ * Compute updated item fields for an Agent Dispatch (or clearing an existing dispatch).
+ * Shared between local Node store and browser-direct GitHub adapter.
+ */
+export function buildDispatchItemUpdate(existing, options = {}) {
+  const now = new Date().toISOString();
+  const nextCodeBranch =
+    options.codeBranch !== undefined
+      ? String(options.codeBranch || '').trim()
+      : existing.code_branch || '';
+  const nextCodePr =
+    options.codePr !== undefined ? String(options.codePr || '').trim() : existing.code_pr || '';
+
+  if (options.clear) {
+    return {
+      ...existing,
+      code_branch: nextCodeBranch,
+      code_pr: nextCodePr,
+      dispatch_id: '',
+      dispatch_action: '',
+      dispatch_message: '',
+      dispatch_requested_at: '',
+      updated_at: now,
+    };
+  }
+
+  const action = VALID_DISPATCH_ACTIONS.includes(options.action) ? options.action : 'work';
+  const message = String(options.message || '').trim();
+  const stampCompact = now.replace(/[-:T.Z]/g, '').slice(0, 14);
+  const rand = Math.random().toString(36).slice(2, 6);
+  const dispatchId = options.dispatchId || `dsp-${stampCompact}-${rand}`;
+
+  let nextBody = (existing.body || '').trimEnd();
+  if (options.appendHistory !== false) {
+    const stampHuman = now.slice(0, 16).replace('T', ' ');
+    const actionLabel =
+      action === 'merge'
+        ? 'Approve & Merge'
+        : action === 'message'
+          ? 'Message'
+          : 'Start Work';
+    const noteLines = [`### User Dispatch (${actionLabel} · ${stampHuman})`];
+    if (nextCodeBranch) noteLines.push(`- Branch: \`${nextCodeBranch}\``);
+    if (nextCodePr) noteLines.push(`- PR: ${nextCodePr}`);
+    if (message) noteLines.push(message);
+    else if (action === 'merge') noteLines.push('Approved — please merge and push this work.');
+    else if (action === 'work') noteLines.push('Dispatched to agent to start work.');
+    nextBody = `${nextBody}${nextBody ? '\n\n' : ''}${noteLines.join('\n')}`.trim();
+  }
+
+  return {
+    ...existing,
+    code_branch: nextCodeBranch,
+    code_pr: nextCodePr,
+    dispatch_id: dispatchId,
+    dispatch_action: action,
+    dispatch_message: message,
+    dispatch_requested_at: now,
+    body: nextBody,
+    updated_at: now,
   };
 }
 
@@ -204,7 +293,19 @@ export function diffItems(before, after) {
     };
   }
 
-  const tracked = ['title', 'project', 'type', 'status', 'priority', 'labels', 'body'];
+  const tracked = [
+    'title',
+    'project',
+    'type',
+    'status',
+    'priority',
+    'labels',
+    'code_branch',
+    'code_pr',
+    'dispatch_action',
+    'dispatch_message',
+    'body',
+  ];
   const changes = [];
   for (const field of tracked) {
     const a = before[field];

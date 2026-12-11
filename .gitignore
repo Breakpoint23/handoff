@@ -1,5 +1,7 @@
 # Local runtime & private config (never commit secrets or local data)
 .handoff-config.json
+.handoff-watcher-state.json
+.handoff-logs/
 .fbt-config.json
 SESSION_HANDOFF.md
 .env

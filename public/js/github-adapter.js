@@ -7,9 +7,11 @@ import {
   VALID_TYPES,
   VALID_STATUSES,
   VALID_PRIORITIES,
+  VALID_DISPATCH_ACTIONS,
   slugify,
   normalizeItemFromMarkdown,
   serializeItemMarkdown,
+  buildDispatchItemUpdate,
   diffItems,
 } from './markdown-core.js';
 
@@ -478,6 +480,12 @@ export function createGitHubAdapter({ storage, fetchImpl } = {}) {
         author: input.author || 'user',
         created_at: now,
         updated_at: now,
+        code_branch: String(input.code_branch || input.codeBranch || '').trim(),
+        code_pr: String(input.code_pr || input.codePr || '').trim(),
+        dispatch_id: '',
+        dispatch_action: '',
+        dispatch_message: '',
+        dispatch_requested_at: '',
         body: String(input.body || '').trim(),
       };
 
@@ -511,6 +519,19 @@ export function createGitHubAdapter({ storage, fetchImpl } = {}) {
                 .map((l) => l.trim())
                 .filter(Boolean);
 
+      const nextCodeBranch =
+        updates.code_branch !== undefined
+          ? String(updates.code_branch || '').trim()
+          : updates.codeBranch !== undefined
+            ? String(updates.codeBranch || '').trim()
+            : existing.code_branch || '';
+      const nextCodePr =
+        updates.code_pr !== undefined
+          ? String(updates.code_pr || '').trim()
+          : updates.codePr !== undefined
+            ? String(updates.codePr || '').trim()
+            : existing.code_pr || '';
+
       const updated = {
         ...existing,
         project: nextProject,
@@ -519,6 +540,8 @@ export function createGitHubAdapter({ storage, fetchImpl } = {}) {
         status: VALID_STATUSES.includes(updates.status) ? updates.status : existing.status,
         priority: VALID_PRIORITIES.includes(updates.priority) ? updates.priority : existing.priority,
         labels: nextLabels,
+        code_branch: nextCodeBranch,
+        code_pr: nextCodePr,
         body: updates.body !== undefined ? String(updates.body).trim() : existing.body,
         updated_at: new Date().toISOString(),
       };
@@ -571,6 +594,25 @@ export function createGitHubAdapter({ storage, fetchImpl } = {}) {
         existing._sha
       );
       return { deleted: existing.id };
+    },
+
+    async dispatchItem(id, options = {}) {
+      const conn = loadConnection();
+      const { items } = await fetchProjectsAndItems(conn);
+      const existing = items.find((i) => i.id.toLowerCase() === String(id).toLowerCase());
+      if (!existing) throw new Error(`Item "${id}" not found.`);
+      if (!options.clear && options.action && !VALID_DISPATCH_ACTIONS.includes(options.action)) {
+        throw new Error(`Invalid dispatch action "${options.action}".`);
+      }
+
+      const updated = buildDispatchItemUpdate(existing, options);
+      const md = serializeItemMarkdown(updated);
+      const commitMsg = options.clear
+        ? `dispatch: clear ${existing.id}`
+        : `dispatch: ${existing.id} (${updated.dispatch_action})`;
+      await putFile(conn.repo, existing.filePath, md, commitMsg, conn.branch, existing._sha);
+      updated.filePath = existing.filePath;
+      return { item: updated };
     },
 
     async listProposals() {

@@ -79,12 +79,34 @@ node bin/handoff.js propose-create \
   --author "agent" \
   --push --pr
 
-# 4. Propose an update to an existing item
+# 4. Propose an update to an existing item (optionally linking a code branch/PR and clearing any user dispatch)
 node bin/handoff.js propose-update BUG-001 \
   --status done \
+  --branch feat/fix-empty-input \
+  --clear-dispatch \
   --append-note "Fixed in commit abc1234" \
   --author "agent" \
   --push --pr
 ```
 
 Pending GitHub Pull Requests (and local `proposal/*` branches in local mode) appear in Handoff's **Agent Proposals** tab with visual field-by-field diffs and one-click **Approve & Merge** or **Reject** buttons.
+
+---
+
+## Centralized Agent Dispatch & Local Watcher
+
+You can send work directives, follow-up messages, or **Approve & Merge** signals to your coding agents from any device (including the hosted GitHub Pages UI) **without** giving Handoff PAT access to your source-code repositories:
+
+1. Open any item in Handoff and use the **✦ Agent Dispatch** panel (**Start Work**, **Approve & Merge**, or **Send Message**). Handoff writes a unique `dispatch_id` and directive into your private `trackr-data` repo.
+2. On your development machine, optionally map project slugs to local repo paths (sibling repos are also auto-detected):
+   ```bash
+   node bin/handoff.js map-project my-app ~/Documents/Github/my-app
+   ```
+3. Run the local watcher (uses your machine's existing SSH keys to act on project repos):
+   ```bash
+   # Preview pending dispatches without running agents
+   node bin/handoff.js watch --once --dry-run
+
+   # Run continuously (polls every 30s, logs saved to .handoff-logs/)
+   npm run watch
+   ```

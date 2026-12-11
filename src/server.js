@@ -186,6 +186,14 @@ export function createAppServer(customConfig = null) {
           const item = await store.createItem(body);
           return sendJson(res, 201, { item });
         }
+        const dispatchMatch = pathname.match(/^\/api\/items\/([^/]+)\/dispatch$/);
+        if (dispatchMatch && method === 'POST') {
+          const id = dispatchMatch[1];
+          const body = await readJsonBody(req);
+          const item = await store.dispatchItem(id, body);
+          return sendJson(res, 200, { item });
+        }
+
         const itemMatch = pathname.match(/^\/api\/items\/([^/]+)$/);
         if (itemMatch) {
           const id = itemMatch[1];
@@ -255,6 +263,12 @@ export function createAppServer(customConfig = null) {
           }
           if (body.autoCommit !== undefined) allowed.autoCommit = Boolean(body.autoCommit);
           if (body.autoPush !== undefined) allowed.autoPush = Boolean(body.autoPush);
+          if (body.projectPaths !== undefined && typeof body.projectPaths === 'object') {
+            allowed.projectPaths = body.projectPaths;
+          }
+          if (body.watcher !== undefined && typeof body.watcher === 'object') {
+            allowed.watcher = body.watcher;
+          }
 
           const updated = saveConfig(allowed);
           const nextStore = new TrackerStore(updated);

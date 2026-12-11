@@ -188,6 +188,45 @@
         <input type="text" id="drawerLabels" placeholder="ui, backend, auth" />
       </label>
 
+      <div class="meta-grid-2">
+        <label class="field">
+          <span>Code Branch</span>
+          <input type="text" id="drawerCodeBranch" placeholder="e.g. feat/fix-chat" />
+        </label>
+        <label class="field">
+          <div class="field-header">
+            <span>Code PR / Link</span>
+            <a id="drawerCodePrLink" class="small hidden" href="#" target="_blank" rel="noopener noreferrer">Open ↗</a>
+          </div>
+          <input type="text" id="drawerCodePr" placeholder="https://github.com/.../pull/12" />
+        </label>
+      </div>
+
+      <section class="dispatch-card" id="drawerDispatchCard">
+        <div class="dispatch-header">
+          <span class="dispatch-title">✦ Agent Dispatch</span>
+          <span class="dispatch-badge hidden" id="drawerDispatchBadge"></span>
+        </div>
+
+        <div class="dispatch-active hidden" id="drawerActiveDispatch">
+          <div class="dispatch-active-text" id="drawerActiveDispatchText"></div>
+          <button type="button" class="btn btn-ghost btn-xs" id="btnClearDispatch">Clear</button>
+        </div>
+
+        <div class="dispatch-actions" id="dispatchActionGroup">
+          <button type="button" class="dispatch-tab active" data-dispatch-action="work">▶ Start Work</button>
+          <button type="button" class="dispatch-tab" data-dispatch-action="merge">✓ Approve &amp; Merge</button>
+          <button type="button" class="dispatch-tab" data-dispatch-action="message">✉ Send Message</button>
+        </div>
+
+        <textarea id="drawerDispatchMessage" rows="2" placeholder="Optional instructions for the agent (e.g. focus on backend tests first)..."></textarea>
+
+        <div class="dispatch-footer">
+          <span class="muted small">Writes directive to <code>trackr-data</code> for <code>handoff watch</code></span>
+          <button type="button" class="btn btn-primary btn-sm" id="btnSendDispatch">Send to Agent</button>
+        </div>
+      </section>
+
       <div class="field">
         <div class="field-header">
           <span>Description (Markdown)</span>

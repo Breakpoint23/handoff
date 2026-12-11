@@ -1,7 +1,9 @@
 #!/usr/bin/env node
-import { loadConfig } from '../src/core/config.js';
-import { TrackerStore } from '../src/core/store.js';
+import path from 'node:path';
+import { loadConfig, saveConfig, expandHome } from '../src/core/config.js';
+import { TrackerStore, slugify } from '../src/core/store.js';
 import { syncWithRemote } from '../src/core/git.js';
+import { startWatcherLoop, resolveProjectPath } from '../src/core/watcher.js';
 
 function parseArgs(argv) {
   const positionals = [];
@@ -38,10 +40,13 @@ Usage:
   handoff projects [--json]
   handoff proposals [--json]
   handoff sync
+  handoff dispatch <ID> [--action work|merge|message] [--message "<msg>"] [--branch "<branch>"] [--code-pr "<url>"] [--clear]
+  handoff map-project [<slug> <local-path>]
+  handoff watch [--once] [--dry-run] [--interval 30] [--mode auto] [--model <m>] [--timeout 0]
 
 Propose changes for user approval (creates a proposal/* branch and optionally pushes + opens a GitHub PR):
-  handoff propose-create --project <slug> --type <bug|feature> --title "<title>" [--priority medium] [--status todo] [--labels a,b] [--body "<md>"] [--author agent] [--push] [--pr]
-  handoff propose-update <ID> [--status <status>] [--priority <p>] [--title "<title>"] [--labels a,b] [--body "<md>"] [--append-note "<note>"] [--author agent] [--push] [--pr]
+  handoff propose-create --project <slug> --type <bug|feature> --title "<title>" [--priority medium] [--status todo] [--labels a,b] [--branch "<branch>"] [--code-pr "<url>"] [--body "<md>"] [--author agent] [--push] [--pr]
+  handoff propose-update <ID> [--status <status>] [--priority <p>] [--title "<title>"] [--labels a,b] [--branch "<branch>"] [--code-pr "<url>"] [--clear-dispatch] [--body "<md>"] [--append-note "<note>"] [--author agent] [--push] [--pr]
 
 Environment overrides:
   HANDOFF_DATA_DIR      Path to private tracker git repo
@@ -106,6 +111,12 @@ async function main() {
         console.log(`${item.id} — ${item.title}`);
         console.log(`Project: ${item.project} | Type: ${item.type} | Status: ${item.status} | Priority: ${item.priority}`);
         if (item.labels.length) console.log(`Labels: ${item.labels.join(', ')}`);
+        if (item.code_branch || item.code_pr) {
+          console.log(`Code: ${[item.code_branch && `branch=${item.code_branch}`, item.code_pr && `pr=${item.code_pr}`].filter(Boolean).join(' | ')}`);
+        }
+        if (item.dispatch_id) {
+          console.log(`Dispatch: ${item.dispatch_action} (${item.dispatch_id}) — ${item.dispatch_message || '(no message)'}`);
+        }
         console.log(`Author: ${item.author} | Updated: ${item.updated_at}`);
         console.log('---');
         console.log(item.body || '(no description)');
@@ -121,7 +132,12 @@ async function main() {
         console.log('No pending proposals.');
       } else {
         for (const p of proposals) {
-          const tag = p.source === 'github_pr' ? `PR #${p.prNumber}` : p.branchName;
+          const tag =
+            p.source === 'github_pr'
+              ? `PR #${p.prNumber}`
+              : p.source === 'error'
+                ? 'error'
+                : p.branchName;
           console.log(`[${tag}] ${p.title} (${p.itemDiffs.length} item change(s))`);
         }
       }
@@ -135,6 +151,62 @@ async function main() {
       return;
     }
 
+    case 'dispatch': {
+      const id = args[0];
+      if (!id) throw new Error('Usage: handoff dispatch <ID> [--action work|merge|message] [--message "..."] [--clear]');
+      const updated = await store.dispatchItem(id, {
+        action: flags.action || 'work',
+        message: flags.message || '',
+        codeBranch: flags.branch,
+        codePr: flags['code-pr'],
+        clear: Boolean(flags.clear),
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(updated, null, 2));
+      } else if (flags.clear) {
+        console.log(`Cleared dispatch on ${updated.id}.`);
+      } else {
+        console.log(`Dispatched ${updated.id} (${updated.dispatch_action}, id=${updated.dispatch_id}).`);
+      }
+      return;
+    }
+
+    case 'map-project': {
+      const slugArg = args[0];
+      const pathArg = args[1];
+      if (!slugArg) {
+        const projects = store.getProjects();
+        for (const p of projects) {
+          const resolved = resolveProjectPath(p.slug, p, cfg);
+          const display = resolved ? `${resolved.path} (${resolved.source})` : '(unmapped)';
+          console.log(`${p.slug.padEnd(18)} ${display}`);
+        }
+        return;
+      }
+      if (!pathArg) throw new Error('Usage: handoff map-project <slug> <local-path>');
+      const slug = slugify(slugArg);
+      const resolvedPath = path.resolve(expandHome(pathArg));
+      const nextPaths = { ...(cfg.projectPaths || {}), [slug]: resolvedPath };
+      saveConfig({ projectPaths: nextPaths });
+      console.log(`Mapped project "${slug}" -> ${resolvedPath}`);
+      return;
+    }
+
+    case 'watch': {
+      await startWatcherLoop({
+        config: cfg,
+        store,
+        once: Boolean(flags.once),
+        dryRun: Boolean(flags['dry-run']),
+        skipSync: Boolean(flags['no-sync']),
+        intervalSeconds: flags.interval ? Number(flags.interval) : cfg.watcher?.intervalSeconds || 30,
+        mode: flags.mode || cfg.watcher?.mode || 'auto',
+        model: flags.model !== undefined ? String(flags.model) : cfg.watcher?.model || '',
+        timeoutSeconds: flags.timeout !== undefined ? Number(flags.timeout) : cfg.watcher?.timeoutSeconds || 0,
+      });
+      return;
+    }
+
     case 'propose-create': {
       if (!flags.title) throw new Error('--title is required for propose-create.');
       const result = await store.createProposal({
@@ -145,6 +217,8 @@ async function main() {
         status: flags.status || 'todo',
         priority: flags.priority || 'medium',
         labels: flags.labels || '',
+        codeBranch: flags.branch,
+        codePr: flags['code-pr'],
         body: flags.body || '',
         author: flags.author || 'agent',
         push: Boolean(flags.push || flags.pr),
@@ -174,6 +248,9 @@ async function main() {
         status: flags.status,
         priority: flags.priority,
         labels: flags.labels,
+        codeBranch: flags.branch,
+        codePr: flags['code-pr'],
+        clearDispatch: Boolean(flags['clear-dispatch']),
         body: flags.body,
         appendNote: flags['append-note'],
         author: flags.author || 'agent',

@@ -21,9 +21,22 @@ const state = {
   proposals: [],
   proposalsCount: 0,
   activeItemId: null,
+  dispatchAction: 'work',
   previewMode: false,
   dragItemId: null,
 };
+
+const DISPATCH_PLACEHOLDERS = {
+  work: 'Optional instructions for the agent (e.g. implement on a new branch and run tests)...',
+  merge: 'Optional merge note (e.g. merge branch into main, push, and mark done)...',
+  message: 'Write a message or follow-up instruction for the agent...',
+};
+
+function dispatchActionLabel(action) {
+  if (action === 'merge') return 'Approve & Merge';
+  if (action === 'message') return 'Message';
+  return 'Start Work';
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -171,6 +184,12 @@ function renderBoardView() {
           .slice(0, 3)
           .map((l) => `<span class="label-chip">${escapeHtml(l)}</span>`)
           .join('');
+        const dispatchHtml = item.dispatch_id
+          ? `<span class="dispatch-pill" title="${escapeHtml(item.dispatch_message || dispatchActionLabel(item.dispatch_action))}">⚡ ${escapeHtml(item.dispatch_action || 'work')}</span>`
+          : '';
+        const branchHtml = item.code_branch
+          ? `<span class="branch-chip" title="Branch: ${escapeHtml(item.code_branch)}">⎇ ${escapeHtml(item.code_branch)}</span>`
+          : '';
         return `
           <article class="card" draggable="true" data-item-id="${escapeHtml(item.id)}">
             <div class="card-top">
@@ -180,11 +199,13 @@ function renderBoardView() {
             <div class="card-title">${escapeHtml(item.title)}</div>
             <div class="card-meta">
               <span class="priority-pill priority-${escapeHtml(item.priority)}">${escapeHtml(item.priority)}</span>
+              ${dispatchHtml}
               ${
                 state.project === 'all'
                   ? `<span class="project-tag"><span class="project-dot" style="background:${escapeHtml(proj?.color || '#6366f1')}"></span>${escapeHtml(proj?.name || item.project)}</span>`
                   : ''
               }
+              ${branchHtml}
               ${labelsHtml}
             </div>
           </article>
@@ -228,7 +249,14 @@ function renderListView() {
         <tr class="list-row" data-item-id="${escapeHtml(item.id)}">
           <td><span class="item-id-chip">${escapeHtml(item.id)}</span></td>
           <td><span class="type-pill type-${escapeHtml(item.type)}">${escapeHtml(item.type)}</span></td>
-          <td><strong>${escapeHtml(item.title)}</strong></td>
+          <td>
+            <strong>${escapeHtml(item.title)}</strong>
+            ${
+              item.dispatch_id
+                ? ` <span class="dispatch-pill">⚡ ${escapeHtml(item.dispatch_action || 'work')}</span>`
+                : ''
+            }
+          </td>
           <td>
             <span class="project-tag">
               <span class="project-dot" style="background:${escapeHtml(proj?.color || '#6366f1')}"></span>
@@ -483,6 +511,48 @@ function populateProjectSelect(selectEl, selectedSlug) {
     .join('');
 }
 
+function setDispatchActionUI(action) {
+  state.dispatchAction = action || 'work';
+  document.querySelectorAll('#dispatchActionGroup .dispatch-tab').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.dispatchAction === state.dispatchAction);
+  });
+  $('drawerDispatchMessage').placeholder =
+    DISPATCH_PLACEHOLDERS[state.dispatchAction] || DISPATCH_PLACEHOLDERS.work;
+}
+
+function updateCodePrLink(val) {
+  const link = $('drawerCodePrLink');
+  const trimmed = String(val || '').trim();
+  if (/^https?:\/\//i.test(trimmed)) {
+    link.href = trimmed;
+    link.classList.remove('hidden');
+  } else {
+    link.href = '#';
+    link.classList.add('hidden');
+  }
+}
+
+function renderDrawerDispatchState(item) {
+  const badge = $('drawerDispatchBadge');
+  const activeBox = $('drawerActiveDispatch');
+  const activeText = $('drawerActiveDispatchText');
+
+  if (item.dispatch_id) {
+    const label = dispatchActionLabel(item.dispatch_action);
+    const ago = item.dispatch_requested_at ? ` · ${formatRelative(item.dispatch_requested_at)}` : '';
+    badge.textContent = `Queued: ${label}`;
+    badge.classList.remove('hidden');
+    activeBox.classList.remove('hidden');
+    activeText.innerHTML = `<strong>${escapeHtml(label)}</strong>${escapeHtml(ago)}<br /><span class="muted">${escapeHtml(
+      item.dispatch_message || 'Waiting for local handoff watcher…'
+    )}</span>`;
+  } else {
+    badge.classList.add('hidden');
+    activeBox.classList.add('hidden');
+    activeText.textContent = '';
+  }
+}
+
 /* Drawer */
 function openDrawer(itemId) {
   const item = state.items.find((i) => i.id === itemId);
@@ -498,6 +568,12 @@ function openDrawer(itemId) {
   $('drawerStatus').value = item.status;
   $('drawerPriority').value = item.priority;
   $('drawerLabels').value = (item.labels || []).join(', ');
+  $('drawerCodeBranch').value = item.code_branch || '';
+  $('drawerCodePr').value = item.code_pr || '';
+  updateCodePrLink(item.code_pr || '');
+  $('drawerDispatchMessage').value = '';
+  setDispatchActionUI(item.code_branch && item.status === 'done' ? 'merge' : 'work');
+  renderDrawerDispatchState(item);
   $('drawerBody').value = item.body || '';
   $('drawerBody').classList.remove('hidden');
   $('drawerBodyPreview').classList.add('hidden');
@@ -856,6 +932,64 @@ function bindEvents() {
     }
   });
 
+  $('drawerCodePr').addEventListener('input', (e) => {
+    updateCodePrLink(e.target.value);
+  });
+
+  document.querySelectorAll('#dispatchActionGroup .dispatch-tab').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      setDispatchActionUI(btn.dataset.dispatchAction);
+    });
+  });
+
+  $('btnSendDispatch').addEventListener('click', async () => {
+    if (!state.activeItemId) return;
+    const btn = $('btnSendDispatch');
+    const action = state.dispatchAction || 'work';
+    const message = $('drawerDispatchMessage').value.trim();
+    const codeBranch = $('drawerCodeBranch').value.trim();
+    const codePr = $('drawerCodePr').value.trim();
+
+    if (action === 'message' && !message) {
+      showToast('Enter a message for the agent first.', 'error');
+      $('drawerDispatchMessage').focus();
+      return;
+    }
+
+    btn.disabled = true;
+    btn.textContent = 'Sending…';
+    try {
+      const { item } = await api.dispatchItem(state.activeItemId, {
+        action,
+        message,
+        codeBranch,
+        codePr,
+      });
+      $('drawerDispatchMessage').value = '';
+      $('drawerBody').value = item.body || '';
+      renderDrawerDispatchState(item);
+      showToast(`Dispatched ${item.id} (${dispatchActionLabel(action)}) to agent!`, 'success');
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Send to Agent';
+    }
+  });
+
+  $('btnClearDispatch').addEventListener('click', async () => {
+    if (!state.activeItemId) return;
+    try {
+      const { item } = await api.dispatchItem(state.activeItemId, { clear: true });
+      renderDrawerDispatchState(item);
+      showToast(`Cleared agent dispatch on ${item.id}`, 'info');
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
   $('drawerForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     if (!state.activeItemId) return;
@@ -867,6 +1001,8 @@ function bindEvents() {
         status: $('drawerStatus').value,
         priority: $('drawerPriority').value,
         labels: $('drawerLabels').value,
+        code_branch: $('drawerCodeBranch').value,
+        code_pr: $('drawerCodePr').value,
         body: $('drawerBody').value,
       });
       showToast(`Saved ${state.activeItemId}`, 'success');
