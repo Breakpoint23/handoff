@@ -350,6 +350,7 @@ export class TrackerStore {
       updated_at: now,
       code_branch: String(input.code_branch || input.codeBranch || '').trim(),
       code_pr: String(input.code_pr || input.codePr || '').trim(),
+      chat_id: String(input.chat_id || input.chatId || '').trim(),
       dispatch_id: String(input.dispatch_id || '').trim(),
       dispatch_action: VALID_DISPATCH_ACTIONS.includes(input.dispatch_action)
         ? input.dispatch_action
@@ -399,6 +400,12 @@ export class TrackerStore {
         : updates.codePr !== undefined
           ? String(updates.codePr || '').trim()
           : existing.code_pr || '';
+    const nextChatId =
+      updates.chat_id !== undefined
+        ? String(updates.chat_id || '').trim()
+        : updates.chatId !== undefined
+          ? String(updates.chatId || '').trim()
+          : existing.chat_id || '';
 
     const updated = {
       ...existing,
@@ -410,6 +417,7 @@ export class TrackerStore {
       labels: nextLabels,
       code_branch: nextCodeBranch,
       code_pr: nextCodePr,
+      chat_id: nextChatId,
       dispatch_id:
         updates.clearDispatch
           ? ''
@@ -684,6 +692,7 @@ export class TrackerStore {
     appendNote,
     codeBranch,
     codePr,
+    chatId,
     clearDispatch = false,
     author = 'agent',
     push = false,
@@ -733,6 +742,7 @@ export class TrackerStore {
             labels: labels || [],
             codeBranch,
             codePr,
+            chatId,
             body: body || '',
             author,
           });
@@ -753,6 +763,7 @@ export class TrackerStore {
             labels,
             codeBranch,
             codePr,
+            chatId,
             clearDispatch,
             body: nextBody,
           });

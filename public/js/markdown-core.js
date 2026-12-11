@@ -1,7 +1,7 @@
 export const VALID_TYPES = ['bug', 'feature'];
 export const VALID_STATUSES = ['backlog', 'todo', 'in_progress', 'done', 'wont_fix'];
 export const VALID_PRIORITIES = ['low', 'medium', 'high', 'critical'];
-export const VALID_DISPATCH_ACTIONS = ['work', 'merge', 'message'];
+export const VALID_DISPATCH_ACTIONS = ['plan', 'work', 'merge', 'message'];
 
 export function slugify(input) {
   return (
@@ -144,10 +144,11 @@ export function serializeItemMarkdown(item) {
     ['updated_at', item.updated_at || new Date().toISOString()],
   ];
 
-  // Optional code reference & agent dispatch metadata (omitted when empty to keep Markdown clean)
+  // Optional code reference, chat session & agent dispatch metadata (omitted when empty)
   const optionalScalarFields = [
     ['code_branch', item.code_branch],
     ['code_pr', item.code_pr],
+    ['chat_id', item.chat_id],
     ['dispatch_id', item.dispatch_id],
     ['dispatch_action', item.dispatch_action],
     ['dispatch_message', item.dispatch_message],
@@ -195,6 +196,7 @@ export function normalizeItemFromMarkdown(content, fallback = {}) {
     updated_at: meta.updated_at || fallback.updated_at || new Date().toISOString(),
     code_branch: typeof meta.code_branch === 'string' ? meta.code_branch.trim() : '',
     code_pr: typeof meta.code_pr === 'string' ? meta.code_pr.trim() : '',
+    chat_id: typeof meta.chat_id === 'string' ? meta.chat_id.trim() : '',
     dispatch_id: typeof meta.dispatch_id === 'string' ? meta.dispatch_id.trim() : '',
     dispatch_action: dispatchAction,
     dispatch_message: typeof meta.dispatch_message === 'string' ? meta.dispatch_message.trim() : '',
@@ -216,12 +218,15 @@ export function buildDispatchItemUpdate(existing, options = {}) {
       : existing.code_branch || '';
   const nextCodePr =
     options.codePr !== undefined ? String(options.codePr || '').trim() : existing.code_pr || '';
+  const nextChatId =
+    options.chatId !== undefined ? String(options.chatId || '').trim() : existing.chat_id || '';
 
   if (options.clear) {
     return {
       ...existing,
       code_branch: nextCodeBranch,
       code_pr: nextCodePr,
+      chat_id: nextChatId,
       dispatch_id: '',
       dispatch_action: '',
       dispatch_message: '',
@@ -230,7 +235,7 @@ export function buildDispatchItemUpdate(existing, options = {}) {
     };
   }
 
-  const action = VALID_DISPATCH_ACTIONS.includes(options.action) ? options.action : 'work';
+  const action = VALID_DISPATCH_ACTIONS.includes(options.action) ? options.action : 'plan';
   const message = String(options.message || '').trim();
   const stampCompact = now.replace(/[-:T.Z]/g, '').slice(0, 14);
   const rand = Math.random().toString(36).slice(2, 6);
@@ -240,17 +245,20 @@ export function buildDispatchItemUpdate(existing, options = {}) {
   if (options.appendHistory !== false) {
     const stampHuman = now.slice(0, 16).replace('T', ' ');
     const actionLabel =
-      action === 'merge'
-        ? 'Approve & Merge'
-        : action === 'message'
-          ? 'Message'
-          : 'Start Work';
+      action === 'plan'
+        ? 'Plan First'
+        : action === 'merge'
+          ? 'Approve & Merge'
+          : action === 'message'
+            ? 'Message'
+            : 'Start Work';
     const noteLines = [`### User Dispatch (${actionLabel} · ${stampHuman})`];
     if (nextCodeBranch) noteLines.push(`- Branch: \`${nextCodeBranch}\``);
     if (nextCodePr) noteLines.push(`- PR: ${nextCodePr}`);
     if (message) noteLines.push(message);
+    else if (action === 'plan') noteLines.push('Please investigate and propose an implementation plan before editing code.');
     else if (action === 'merge') noteLines.push('Approved — please merge and push this work.');
-    else if (action === 'work') noteLines.push('Dispatched to agent to start work.');
+    else if (action === 'work') noteLines.push('Approved to start implementation.');
     nextBody = `${nextBody}${nextBody ? '\n\n' : ''}${noteLines.join('\n')}`.trim();
   }
 
@@ -258,6 +266,7 @@ export function buildDispatchItemUpdate(existing, options = {}) {
     ...existing,
     code_branch: nextCodeBranch,
     code_pr: nextCodePr,
+    chat_id: nextChatId,
     dispatch_id: dispatchId,
     dispatch_action: action,
     dispatch_message: message,
@@ -302,6 +311,7 @@ export function diffItems(before, after) {
     'labels',
     'code_branch',
     'code_pr',
+    'chat_id',
     'dispatch_action',
     'dispatch_message',
     'body',

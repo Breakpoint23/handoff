@@ -482,6 +482,7 @@ export function createGitHubAdapter({ storage, fetchImpl } = {}) {
         updated_at: now,
         code_branch: String(input.code_branch || input.codeBranch || '').trim(),
         code_pr: String(input.code_pr || input.codePr || '').trim(),
+        chat_id: String(input.chat_id || input.chatId || '').trim(),
         dispatch_id: '',
         dispatch_action: '',
         dispatch_message: '',
@@ -531,6 +532,12 @@ export function createGitHubAdapter({ storage, fetchImpl } = {}) {
           : updates.codePr !== undefined
             ? String(updates.codePr || '').trim()
             : existing.code_pr || '';
+      const nextChatId =
+        updates.chat_id !== undefined
+          ? String(updates.chat_id || '').trim()
+          : updates.chatId !== undefined
+            ? String(updates.chatId || '').trim()
+            : existing.chat_id || '';
 
       const updated = {
         ...existing,
@@ -542,6 +549,7 @@ export function createGitHubAdapter({ storage, fetchImpl } = {}) {
         labels: nextLabels,
         code_branch: nextCodeBranch,
         code_pr: nextCodePr,
+        chat_id: nextChatId,
         body: updates.body !== undefined ? String(updates.body).trim() : existing.body,
         updated_at: new Date().toISOString(),
       };

@@ -21,18 +21,20 @@ const state = {
   proposals: [],
   proposalsCount: 0,
   activeItemId: null,
-  dispatchAction: 'work',
+  dispatchAction: 'plan',
   previewMode: false,
   dragItemId: null,
 };
 
 const DISPATCH_PLACEHOLDERS = {
-  work: 'Optional instructions for the agent (e.g. implement on a new branch and run tests)...',
+  plan: 'Optional guidance — agent will research and propose an implementation plan first without editing code...',
+  work: 'Approved to implement! Optional notes (e.g. follow the plan and run tests)...',
   merge: 'Optional merge note (e.g. merge branch into main, push, and mark done)...',
-  message: 'Write a message or follow-up instruction for the agent...',
+  message: 'Reply to an agent question or send follow-up instructions (resumes same chat session)...',
 };
 
 function dispatchActionLabel(action) {
+  if (action === 'plan') return 'Plan First';
   if (action === 'merge') return 'Approve & Merge';
   if (action === 'message') return 'Message';
   return 'Start Work';
@@ -512,12 +514,17 @@ function populateProjectSelect(selectEl, selectedSlug) {
 }
 
 function setDispatchActionUI(action) {
-  state.dispatchAction = action || 'work';
+  state.dispatchAction = action || 'plan';
   document.querySelectorAll('#dispatchActionGroup .dispatch-tab').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.dispatchAction === state.dispatchAction);
   });
   $('drawerDispatchMessage').placeholder =
-    DISPATCH_PLACEHOLDERS[state.dispatchAction] || DISPATCH_PLACEHOLDERS.work;
+    DISPATCH_PLACEHOLDERS[state.dispatchAction] || DISPATCH_PLACEHOLDERS.plan;
+}
+
+function updateChatIdCopyBtn(val) {
+  const btn = $('btnCopyChatId');
+  btn.classList.toggle('hidden', !String(val || '').trim());
 }
 
 function updateCodePrLink(val) {
@@ -571,8 +578,10 @@ function openDrawer(itemId) {
   $('drawerCodeBranch').value = item.code_branch || '';
   $('drawerCodePr').value = item.code_pr || '';
   updateCodePrLink(item.code_pr || '');
+  $('drawerChatId').value = item.chat_id || '';
+  updateChatIdCopyBtn(item.chat_id || '');
   $('drawerDispatchMessage').value = '';
-  setDispatchActionUI(item.code_branch && item.status === 'done' ? 'merge' : 'work');
+  setDispatchActionUI(item.code_branch && item.status === 'done' ? 'merge' : 'plan');
   renderDrawerDispatchState(item);
   $('drawerBody').value = item.body || '';
   $('drawerBody').classList.remove('hidden');
@@ -936,6 +945,21 @@ function bindEvents() {
     updateCodePrLink(e.target.value);
   });
 
+  $('drawerChatId').addEventListener('input', (e) => {
+    updateChatIdCopyBtn(e.target.value);
+  });
+
+  $('btnCopyChatId').addEventListener('click', async () => {
+    const cid = $('drawerChatId').value.trim();
+    if (!cid) return;
+    try {
+      await navigator.clipboard.writeText(`agy --resume ${cid}`);
+      showToast('Copied agy --resume command!', 'success');
+    } catch {
+      showToast(`agy --resume ${cid}`, 'info');
+    }
+  });
+
   document.querySelectorAll('#dispatchActionGroup .dispatch-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
       setDispatchActionUI(btn.dataset.dispatchAction);
@@ -945,10 +969,11 @@ function bindEvents() {
   $('btnSendDispatch').addEventListener('click', async () => {
     if (!state.activeItemId) return;
     const btn = $('btnSendDispatch');
-    const action = state.dispatchAction || 'work';
+    const action = state.dispatchAction || 'plan';
     const message = $('drawerDispatchMessage').value.trim();
     const codeBranch = $('drawerCodeBranch').value.trim();
     const codePr = $('drawerCodePr').value.trim();
+    const chatId = $('drawerChatId').value.trim();
 
     if (action === 'message' && !message) {
       showToast('Enter a message for the agent first.', 'error');
@@ -964,6 +989,7 @@ function bindEvents() {
         message,
         codeBranch,
         codePr,
+        chatId,
       });
       $('drawerDispatchMessage').value = '';
       $('drawerBody').value = item.body || '';
@@ -1003,6 +1029,7 @@ function bindEvents() {
         labels: $('drawerLabels').value,
         code_branch: $('drawerCodeBranch').value,
         code_pr: $('drawerCodePr').value,
+        chat_id: $('drawerChatId').value,
         body: $('drawerBody').value,
       });
       showToast(`Saved ${state.activeItemId}`, 'success');

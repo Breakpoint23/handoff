@@ -202,6 +202,14 @@
         </label>
       </div>
 
+      <label class="field">
+        <div class="field-header">
+          <span>Agent Chat ID (<code>agy --resume</code>)</span>
+          <button type="button" class="btn btn-ghost btn-xs hidden" id="btnCopyChatId">Copy Resume Cmd</button>
+        </div>
+        <input type="text" id="drawerChatId" placeholder="Auto-filled by agent to keep multi-turn session memory" />
+      </label>
+
       <section class="dispatch-card" id="drawerDispatchCard">
         <div class="dispatch-header">
           <span class="dispatch-title">✦ Agent Dispatch</span>
@@ -214,9 +222,10 @@
         </div>
 
         <div class="dispatch-actions" id="dispatchActionGroup">
-          <button type="button" class="dispatch-tab active" data-dispatch-action="work">▶ Start Work</button>
+          <button type="button" class="dispatch-tab active" data-dispatch-action="plan">📋 Plan First</button>
+          <button type="button" class="dispatch-tab" data-dispatch-action="work">▶ Start Work</button>
           <button type="button" class="dispatch-tab" data-dispatch-action="merge">✓ Approve &amp; Merge</button>
-          <button type="button" class="dispatch-tab" data-dispatch-action="message">✉ Send Message</button>
+          <button type="button" class="dispatch-tab" data-dispatch-action="message">✉ Message</button>
         </div>
 
         <textarea id="drawerDispatchMessage" rows="2" placeholder="Optional instructions for the agent (e.g. focus on backend tests first)..."></textarea>

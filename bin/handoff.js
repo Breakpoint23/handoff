@@ -40,13 +40,13 @@ Usage:
   handoff projects [--json]
   handoff proposals [--json]
   handoff sync
-  handoff dispatch <ID> [--action work|merge|message] [--message "<msg>"] [--branch "<branch>"] [--code-pr "<url>"] [--clear]
+  handoff dispatch <ID> [--action plan|work|merge|message] [--message "<msg>"] [--branch "<branch>"] [--code-pr "<url>"] [--chat-id "<id>"] [--clear]
   handoff map-project [<slug> <local-path>]
   handoff watch [--once] [--dry-run] [--interval 30] [--mode auto] [--model <m>] [--timeout 0]
 
 Propose changes for user approval (creates a proposal/* branch and optionally pushes + opens a GitHub PR):
-  handoff propose-create --project <slug> --type <bug|feature> --title "<title>" [--priority medium] [--status todo] [--labels a,b] [--branch "<branch>"] [--code-pr "<url>"] [--body "<md>"] [--author agent] [--push] [--pr]
-  handoff propose-update <ID> [--status <status>] [--priority <p>] [--title "<title>"] [--labels a,b] [--branch "<branch>"] [--code-pr "<url>"] [--clear-dispatch] [--body "<md>"] [--append-note "<note>"] [--author agent] [--push] [--pr]
+  handoff propose-create --project <slug> --type <bug|feature> --title "<title>" [--priority medium] [--status todo] [--labels a,b] [--branch "<branch>"] [--code-pr "<url>"] [--chat-id "<id>"] [--body "<md>"] [--author agent] [--push] [--pr]
+  handoff propose-update <ID> [--status <status>] [--priority <p>] [--title "<title>"] [--labels a,b] [--branch "<branch>"] [--code-pr "<url>"] [--chat-id "<id>"] [--clear-dispatch] [--body "<md>"] [--append-note "<note>"] [--author agent] [--push] [--pr]
 
 Environment overrides:
   HANDOFF_DATA_DIR      Path to private tracker git repo
@@ -114,6 +114,9 @@ async function main() {
         if (item.code_branch || item.code_pr) {
           console.log(`Code: ${[item.code_branch && `branch=${item.code_branch}`, item.code_pr && `pr=${item.code_pr}`].filter(Boolean).join(' | ')}`);
         }
+        if (item.chat_id) {
+          console.log(`Chat ID: ${item.chat_id}  (agy --resume ${item.chat_id})`);
+        }
         if (item.dispatch_id) {
           console.log(`Dispatch: ${item.dispatch_action} (${item.dispatch_id}) — ${item.dispatch_message || '(no message)'}`);
         }
@@ -153,12 +156,13 @@ async function main() {
 
     case 'dispatch': {
       const id = args[0];
-      if (!id) throw new Error('Usage: handoff dispatch <ID> [--action work|merge|message] [--message "..."] [--clear]');
+      if (!id) throw new Error('Usage: handoff dispatch <ID> [--action plan|work|merge|message] [--message "..."] [--clear]');
       const updated = await store.dispatchItem(id, {
-        action: flags.action || 'work',
+        action: flags.action || 'plan',
         message: flags.message || '',
         codeBranch: flags.branch,
         codePr: flags['code-pr'],
+        chatId: flags['chat-id'],
         clear: Boolean(flags.clear),
       });
       if (flags.json) {
@@ -219,6 +223,7 @@ async function main() {
         labels: flags.labels || '',
         codeBranch: flags.branch,
         codePr: flags['code-pr'],
+        chatId: flags['chat-id'],
         body: flags.body || '',
         author: flags.author || 'agent',
         push: Boolean(flags.push || flags.pr),
@@ -250,6 +255,7 @@ async function main() {
         labels: flags.labels,
         codeBranch: flags.branch,
         codePr: flags['code-pr'],
+        chatId: flags['chat-id'],
         clearDispatch: Boolean(flags['clear-dispatch']),
         body: flags.body,
         appendNote: flags['append-note'],

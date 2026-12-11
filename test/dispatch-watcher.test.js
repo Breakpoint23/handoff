@@ -15,6 +15,7 @@ import { createGitHubAdapter, encodeBase64Utf8 } from '../public/js/github-adapt
 import {
   resolveProjectPath,
   buildDispatchPrompt,
+  extractChatIdFromOutput,
   runWatchCycle,
   loadWatcherState,
 } from '../src/core/watcher.js';
@@ -310,6 +311,80 @@ test('Watcher resolves project paths, supports dry-run, and deduplicates process
     });
     assert.equal(secondRes.pending, 0);
     assert.equal(spawnCount, 1);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test('Watcher enforces plan mode for plan dispatches and persists/resumes chat_id across turns', async () => {
+  const rootDir = makeTempDir();
+  const dataDir = path.join(rootDir, 'data');
+  const repoDir = path.join(rootDir, 'inventoryAssistant');
+  fs.mkdirSync(repoDir, { recursive: true });
+  const statePath = path.join(rootDir, 'watcher-state.json');
+  const logsDir = path.join(rootDir, 'logs');
+
+  try {
+    assert.equal(
+      extractChatIdFromOutput('{"conversation_id":"conv-abc-123","result":"ok"}'),
+      'conv-abc-123'
+    );
+
+    const store = new TrackerStore({ dataDir, defaultBranch: 'main', autoCommit: true });
+    await store.ensureInitialized();
+    await store.createProject({ name: 'inventoryAssistant', slug: 'inventoryassistant' });
+    const item = await store.createItem({
+      project: 'inventoryassistant',
+      type: 'feature',
+      title: 'Add pantry expiry alerts',
+      body: 'Notify when items expire in 2 days',
+    });
+
+    // 1. Plan-first dispatch runs agy in --mode plan and captures chat_id
+    await store.dispatchItem(item.id, { action: 'plan', message: 'Check DB schema first' });
+    const cfg = { dataDir, defaultBranch: 'main', projectPaths: { inventoryassistant: repoDir } };
+    const silentLogger = { log: () => {}, warn: () => {}, error: () => {} };
+
+    const seenRuns = [];
+    await runWatchCycle({
+      config: cfg,
+      store,
+      statePath,
+      logsDir,
+      skipSync: true,
+      spawnFn: async ({ args, prompt }) => {
+        seenRuns.push({ args, prompt });
+        return { ok: true, code: 0, chatId: 'chat-session-999', durationMs: 15 };
+      },
+      logger: silentLogger,
+    });
+
+    assert.equal(seenRuns.length, 1);
+    assert.ok(seenRuns[0].args.includes('--mode'));
+    assert.equal(seenRuns[0].args[seenRuns[0].args.indexOf('--mode') + 1], 'plan');
+    assert.match(seenRuns[0].prompt, /PLAN FIRST \(DO NOT EDIT CODE YET\)/);
+    assert.equal(loadWatcherState(statePath).itemChats[item.id], 'chat-session-999');
+
+    // 2. Follow-up Start Work dispatch resumes the exact saved chat_id in --mode auto
+    await store.dispatchItem(item.id, { action: 'work', message: 'Plan approved, go ahead!' });
+    await runWatchCycle({
+      config: cfg,
+      store,
+      statePath,
+      logsDir,
+      skipSync: true,
+      spawnFn: async ({ args, resumeChatId }) => {
+        seenRuns.push({ args, resumeChatId });
+        return { ok: true, code: 0, chatId: 'chat-session-999', durationMs: 25 };
+      },
+      logger: silentLogger,
+    });
+
+    assert.equal(seenRuns.length, 2);
+    assert.equal(seenRuns[1].resumeChatId, 'chat-session-999');
+    assert.ok(seenRuns[1].args.includes('--resume'));
+    assert.equal(seenRuns[1].args[seenRuns[1].args.indexOf('--resume') + 1], 'chat-session-999');
+    assert.equal(seenRuns[1].args[seenRuns[1].args.indexOf('--mode') + 1], 'auto');
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
