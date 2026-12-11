@@ -2,7 +2,7 @@
 # Ubuntu 24.04 LTS / Linux VPS installer for Handoff Watcher (systemd) + Global agy Skill.
 #
 # Usage:
-#   ./scripts/install-vps-service.sh [install | status | logs | uninstall]
+#   ./scripts/install-vps-service.sh [install | update | status | logs | uninstall]
 #
 # Optional env vars:
 #   HANDOFF_INSTANCE_NAME=hostinger-vps   (name shown in agy Remote Control)
@@ -178,12 +178,14 @@ EOF
   fi
 
   systemctl_cmd daemon-reload
-  systemctl_cmd enable --now "$SERVICE_NAME"
-  echo "[handoff-vps] Enabled and started $SERVICE_NAME (concurrency=$WATCH_CONCURRENCY, interval=${WATCH_INTERVAL}s)"
+  systemctl_cmd enable "$SERVICE_NAME"
+  systemctl_cmd restart "$SERVICE_NAME"
+  echo "[handoff-vps] Enabled and restarted $SERVICE_NAME (concurrency=$WATCH_CONCURRENCY, interval=${WATCH_INTERVAL}s)"
 
   if [[ "$ENABLE_SERVER" -eq 1 ]]; then
-    systemctl_cmd enable --now "$SERVER_SERVICE_NAME"
-    echo "[handoff-vps] Enabled and started $SERVER_SERVICE_NAME on http://$SERVER_HOST:$SERVER_PORT"
+    systemctl_cmd enable "$SERVER_SERVICE_NAME"
+    systemctl_cmd restart "$SERVER_SERVICE_NAME"
+    echo "[handoff-vps] Enabled and restarted $SERVER_SERVICE_NAME on http://$SERVER_HOST:$SERVER_PORT"
     echo "[handoff-vps] Tip: protect it with a login password via: node $REPO_ROOT/bin/handoff.js set-password"
   fi
 
@@ -238,13 +240,26 @@ do_uninstall() {
   echo "[handoff-vps] Removed $SERVICE_NAME and $SERVER_SERVICE_NAME"
 }
 
+do_update() {
+  echo "[handoff-vps] Pulling latest Handoff code in $REPO_ROOT..."
+  git -C "$REPO_ROOT" pull --ff-only origin main
+  install_global_skill
+  systemctl_cmd restart "$SERVICE_NAME" 2>/dev/null || true
+  if [[ -f "$SERVER_UNIT_PATH" ]]; then
+    systemctl_cmd restart "$SERVER_SERVICE_NAME" 2>/dev/null || true
+  fi
+  echo "[handoff-vps] Updated code, refreshed global agy skill, and restarted services."
+  do_status
+}
+
 case "$ACTION" in
   install)   do_install ;;
+  update)    do_update ;;
   status)    do_status ;;
   logs)      do_logs ;;
   uninstall) do_uninstall ;;
   *)
-    echo "Usage: $0 [install | status | logs | uninstall]"
+    echo "Usage: $0 [install | update | status | logs | uninstall]"
     exit 1
     ;;
 esac
