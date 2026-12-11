@@ -110,3 +110,25 @@ You can send work directives, follow-up messages, or **Approve & Merge** signals
    # Run continuously (polls every 30s, logs saved to .handoff-logs/)
    npm run watch
    ```
+
+---
+
+## Always-On Linux VPS Setup (Ubuntu 24.04 LTS)
+
+To run `handoff watch` and `agy remote-control` 24/7 on a VPS (no open inbound firewall ports needed):
+
+1. **Install Node.js 22+, Git, and `agy` CLI**, then run `agy login`.
+2. **Add a VPS SSH key to GitHub** (`ssh-keygen -t ed25519`) with access to `trackr-data` and your project repos.
+3. **Clone `handoff`, your private `trackr-data` into `handoff/data`, and separate dev clones** of your apps (e.g. `~/workspaces/my-app` — keep agent clones separate from live production folders!):
+   ```bash
+   git clone git@github.com:Breakpoint23/handoff.git ~/handoff
+   git clone git@github.com:<you>/trackr-data.git ~/handoff/data
+   node ~/handoff/bin/handoff.js map-project my-app ~/workspaces/my-app
+   ```
+4. **Configure `~/handoff/.handoff-config.json`** (`githubRepo` + Fine-Grained PAT scoped to `trackr-data`) and your scoped `~/.gemini/antigravity-cli/settings.json` allowlist.
+5. **Install the auto-restarting `systemd` service + global `agy` skill + boot-persistent Remote Control:**
+   ```bash
+   ~/handoff/scripts/install-vps-service.sh install
+   ~/handoff/scripts/install-vps-service.sh status
+   ```
+   *(Remember to stop any watcher on your desktop PC so only the VPS executes dispatches!)*
