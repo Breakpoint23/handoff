@@ -822,24 +822,50 @@ export function createGitHubAdapter({ storage, fetchImpl } = {}) {
 
     async getAgentPrompt() {
       const conn = loadConnection();
-      const repo = conn.repo || '<your-username>/trackr-data';
+      const repo = conn.repo || '<owner>/<trackr-data>';
       const branch = conn.branch || 'main';
       return {
-        prompt: `You have access to my Handoff tracker stored in a private GitHub repository.
+        prompt: `---
+name: handoff
+description: >-
+  Use this skill to read, log, or update bugs, feature requests, and project tasks
+  in the user's centralized Handoff tracker (${repo}). Activate when the user asks
+  to check open issues/tasks/backlog, report a bug or feature idea, sync with Handoff,
+  or propose plans, status updates, and completion notes for review.
+---
 
-- Private GitHub tracker repo: ${repo} (branch: ${branch})
-- Schema: projects.json + items/<project-slug>/<ID>.md (Markdown with YAML frontmatter)
+# Handoff Tracker Skill
 
-Workflow:
-1. Pull latest before reading:
-   git pull origin ${branch}
-2. Inspect items under items/<project-slug>/*.md (or use the Handoff CLI: node bin/handoff.js list --project <slug> --json).
-3. NEVER push directly to ${branch} for updates needing approval. Always propose changes on a proposal/* branch and open a Pull Request against ${branch}:
-   - Propose a new bug/feature:
-     node bin/handoff.js propose-create --project <slug> --type bug --title "..." --priority high --body "..." --author "agent" --push --pr
-   - Propose an update to an existing item:
-     node bin/handoff.js propose-update <ITEM-ID> --status done --append-note "Fixed in PR #..." --author "agent" --push --pr
-4. I review and approve/reject your Pull Requests from my hosted Handoff Web UI.`,
+Handoff stores bugs and feature requests across all projects as Markdown files in \`${repo}\` (branch \`${branch}\`, layout: \`projects.json\` + \`items/<project-slug>/<ID>.md\`).
+Agents **read** approved items from \`${branch}\` and **propose** all creations or updates via \`proposal/*\` branches + GitHub Pull Requests so the user can review and approve them in the Handoff UI.
+
+## CLI Command
+Run Handoff via Node using your local clone of Handoff (replace \`<path-to-handoff>\` with your local path):
+\`\`\`bash
+node "<path-to-handoff>/bin/handoff.js" <command> [options]
+\`\`\`
+
+## Standard Workflow
+1. **Sync latest tracker state first:**
+   \`node "<path-to-handoff>/bin/handoff.js" sync\`
+2. **Identify current project slug** (match by repo URL or folder name; fall back to \`general\`):
+   \`node "<path-to-handoff>/bin/handoff.js" projects --json\`
+3. **Read open items, details, and pending proposals** (to avoid duplicates):
+   - \`node "<path-to-handoff>/bin/handoff.js" list --project <slug> --json\`
+   - \`node "<path-to-handoff>/bin/handoff.js" show <ITEM-ID>\`
+   - \`node "<path-to-handoff>/bin/handoff.js" proposals --json\`
+4. **Propose a new bug or feature** (NEVER push directly to \`${branch}\`):
+   \`node "<path-to-handoff>/bin/handoff.js" propose-create --project <slug> --type bug --title "..." --priority medium --status todo --labels "area,tag" --body "..." --author "agent" --push --pr\`
+5. **Propose an update to an existing item** (always attach \`--branch\`, \`--chat-id\`, and \`--clear-dispatch\` when completing a dispatch):
+   \`node "<path-to-handoff>/bin/handoff.js" propose-update <ITEM-ID> --status done --branch "<git-branch>" --chat-id "\${ANTIGRAVITY_CONVERSATION_ID:-}" --clear-dispatch --append-note "Fixed in commit <sha>. Verified with <tests>." --author "agent" --push --pr\`
+
+## Handling User Dispatches & Mid-Run Approvals
+- **\`plan\` (default — DO NOT edit code yet):** Explore read-only and propose a concise implementation plan + open questions for user approval before touching files.
+- **\`work\`:** Approved to implement! Code the solution on a branch, run tests, and submit \`propose-update\` with \`--branch\`, \`--chat-id\`, and \`--clear-dispatch\`.
+- **\`merge\`:** Approved to merge \`code_branch\` in the local project repo — verify tests/status, merge & push (never force-push \`main\`), and report completion via \`propose-update\`.
+- **\`message\`:** Carry out the user's instruction or answer their question and report back via \`propose-update\`.
+- **When blocked / needing approval mid-run:** Do not guess on risky or ambiguous choices. Stop cleanly and call:
+  \`node "<path-to-handoff>/bin/handoff.js" propose-update <ITEM-ID> --status in_progress --chat-id "\${ANTIGRAVITY_CONVERSATION_ID:-}" --clear-dispatch --append-note "NEEDS APPROVAL: <exact question & options>" --author "agent" --push --pr\``,
       };
     },
   };

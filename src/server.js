@@ -89,25 +89,48 @@ function serveStatic(res, reqPath) {
 
 function buildAgentPrompt(config, gitStatus) {
   const cliPath = path.join(TOOL_ROOT, 'bin/handoff.js');
-  const ghRepo = config.githubRepo || gitStatus.githubRepoDetected || '<your-username>/trackr-data';
-  return `You have access to my Handoff tracker stored in a private Git repository.
+  const ghRepo = config.githubRepo || gitStatus.githubRepoDetected || '<owner>/<trackr-data>';
+  const branch = config.defaultBranch || 'main';
+  return `---
+name: handoff
+description: >-
+  Use this skill to read, log, or update bugs, feature requests, and project tasks
+  in the user's centralized Handoff tracker (${ghRepo}). Activate when the user asks
+  to check open issues/tasks/backlog, report a bug or feature idea, sync with Handoff,
+  or propose plans, status updates, and completion notes for review.
+---
 
-- Local tracker data repo: ${config.dataDir}
-- GitHub tracker repo: ${ghRepo}
-- CLI helper: node "${cliPath}"
+# Handoff Tracker Skill
 
-Workflow:
-1. Pull latest before reading:
-   node "${cliPath}" sync
-2. Inspect open bugs & feature requests (filter by project slug):
-   node "${cliPath}" list --project <project-slug> --json
-   node "${cliPath}" show <ITEM-ID>
-3. NEVER push directly to ${config.defaultBranch || 'main'}. Always propose new bugs/features or status updates for my approval:
-   - Propose a new bug/feature:
-     node "${cliPath}" propose-create --project <slug> --type bug --title "..." --priority high --body "..." --author "agent" --push --pr
-   - Propose an update to an existing item:
-     node "${cliPath}" propose-update <ITEM-ID> --status done --append-note "Fixed in PR #..." --author "agent" --push --pr
-   (Omit --push --pr if working locally offline; a proposal/* branch will still appear in my Handoff Approvals inbox.)`;
+Handoff stores bugs and feature requests across all projects as Markdown files in \`${ghRepo}\` (branch \`${branch}\`, local clone: \`${config.dataDir}\`).
+Agents **read** approved items from \`${branch}\` and **propose** all creations or updates via \`proposal/*\` branches + GitHub Pull Requests so the user can review and approve them in the Handoff UI.
+
+## CLI Command
+\`\`\`bash
+node "${cliPath}" <command> [options]
+\`\`\`
+
+## Standard Workflow
+1. **Sync latest tracker state first:**
+   \`node "${cliPath}" sync\`
+2. **Identify current project slug** (match by repo URL or folder name; fall back to \`general\`):
+   \`node "${cliPath}" projects --json\`
+3. **Read open items, details, and pending proposals** (to avoid duplicates):
+   - \`node "${cliPath}" list --project <slug> --json\`
+   - \`node "${cliPath}" show <ITEM-ID>\`
+   - \`node "${cliPath}" proposals --json\`
+4. **Propose a new bug or feature** (NEVER push directly to \`${branch}\`):
+   \`node "${cliPath}" propose-create --project <slug> --type bug --title "..." --priority medium --status todo --labels "area,tag" --body "..." --author "agent" --push --pr\`
+5. **Propose an update to an existing item** (always attach \`--branch\`, \`--chat-id\`, and \`--clear-dispatch\` when completing a dispatch):
+   \`node "${cliPath}" propose-update <ITEM-ID> --status done --branch "<git-branch>" --chat-id "\${ANTIGRAVITY_CONVERSATION_ID:-}" --clear-dispatch --append-note "Fixed in commit <sha>. Verified with <tests>." --author "agent" --push --pr\`
+
+## Handling User Dispatches & Mid-Run Approvals
+- **\`plan\` (default — DO NOT edit code yet):** Explore read-only and propose a concise implementation plan + open questions for user approval before touching files.
+- **\`work\`:** Approved to implement! Code the solution on a branch, run tests, and submit \`propose-update\` with \`--branch\`, \`--chat-id\`, and \`--clear-dispatch\`.
+- **\`merge\`:** Approved to merge \`code_branch\` in the local project repo — verify tests/status, merge & push (never force-push \`main\`), and report completion via \`propose-update\`.
+- **\`message\`:** Carry out the user's instruction or answer their question and report back via \`propose-update\`.
+- **When blocked / needing approval mid-run:** Do not guess on risky or ambiguous choices. Stop cleanly and call:
+  \`node "${cliPath}" propose-update <ITEM-ID> --status in_progress --chat-id "\${ANTIGRAVITY_CONVERSATION_ID:-}" --clear-dispatch --append-note "NEEDS APPROVAL: <exact question & options>" --author "agent" --push --pr\``;
 }
 
 export function createAppServer(customConfig = null) {
