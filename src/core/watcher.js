@@ -13,19 +13,132 @@ export function getDefaultWatcherLogsDir() {
   return path.join(TOOL_ROOT, '.handoff-logs');
 }
 
+export function getDefaultWatcherPidPath() {
+  return path.join(TOOL_ROOT, '.handoff-watcher.pid');
+}
+
+export function isProcessAlive(pid) {
+  if (!pid || !Number.isInteger(Number(pid)) || Number(pid) <= 0) return false;
+  try {
+    process.kill(Number(pid), 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+export function createAsyncMutex() {
+  let chain = Promise.resolve();
+  return function runExclusive(fn) {
+    const next = chain.then(fn, fn);
+    chain = next.catch(() => {});
+    return next;
+  };
+}
+
 export function loadWatcherState(statePath = getDefaultWatcherStatePath()) {
   if (!fs.existsSync(statePath)) {
-    return { processed: {}, itemChats: {} };
+    return { processed: {}, itemChats: {}, active: {} };
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
     return {
       processed: parsed && typeof parsed.processed === 'object' ? parsed.processed : {},
       itemChats: parsed && typeof parsed.itemChats === 'object' ? parsed.itemChats : {},
+      active: parsed && typeof parsed.active === 'object' ? parsed.active : {},
     };
   } catch {
-    return { processed: {}, itemChats: {} };
+    return { processed: {}, itemChats: {}, active: {} };
   }
+}
+
+export function saveWatcherState(statePath, state) {
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  const normalized = {
+    processed: state.processed || {},
+    itemChats: state.itemChats || {},
+    active: state.active || {},
+  };
+  fs.writeFileSync(statePath, JSON.stringify(normalized, null, 2) + '\n', { mode: 0o600 });
+}
+
+/**
+ * Remove stale entries from state.active whose watcher/agent PID is no longer alive.
+ */
+export function cleanupStaleActiveRuns(statePath = getDefaultWatcherStatePath(), pidCheckFn = isProcessAlive) {
+  const state = loadWatcherState(statePath);
+  const activeEntries = Object.entries(state.active || {});
+  if (activeEntries.length === 0) return [];
+
+  const cleaned = [];
+  let changed = false;
+  for (const [dispatchId, info] of activeEntries) {
+    const ownerPid = info?.watcherPid || info?.pid;
+    if (!ownerPid || !pidCheckFn(ownerPid)) {
+      delete state.active[dispatchId];
+      cleaned.push(dispatchId);
+      changed = true;
+    }
+  }
+  if (changed) saveWatcherState(statePath, state);
+  return cleaned;
+}
+
+export function normalizeUsage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const inputTokens = Number(raw.input_tokens ?? raw.inputTokens ?? 0) || 0;
+  const outputTokens = Number(raw.output_tokens ?? raw.outputTokens ?? 0) || 0;
+  const thinkingTokens = Number(raw.thinking_tokens ?? raw.thinkingTokens ?? 0) || 0;
+  const cacheReadTokens = Number(raw.cache_read_tokens ?? raw.cacheReadTokens ?? 0) || 0;
+  const totalTokens =
+    Number(raw.total_tokens ?? raw.totalTokens ?? 0) || inputTokens + outputTokens;
+
+  if (!inputTokens && !outputTokens && !cacheReadTokens && !totalTokens) return null;
+  return {
+    input_tokens: inputTokens,
+    output_tokens: outputTokens,
+    thinking_tokens: thinkingTokens,
+    cache_read_tokens: cacheReadTokens,
+    total_tokens: totalTokens,
+  };
+}
+
+export function formatCompactNumber(num) {
+  const n = Number(num || 0);
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
+  return String(Math.round(n));
+}
+
+export function formatDuration(ms) {
+  const totalSec = Math.max(0, Math.round(Number(ms || 0) / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+export function formatRunStatsLine({ usage, durationMs, numTurns }) {
+  const parts = [];
+  if (usage && usage.total_tokens > 0) {
+    const breakdown = [];
+    if (usage.input_tokens) breakdown.push(`${formatCompactNumber(usage.input_tokens)} in`);
+    if (usage.output_tokens) breakdown.push(`${formatCompactNumber(usage.output_tokens)} out`);
+    if (usage.cache_read_tokens) {
+      breakdown.push(`${formatCompactNumber(usage.cache_read_tokens)} cached`);
+    }
+    parts.push(
+      `${formatCompactNumber(usage.total_tokens)} tokens${breakdown.length ? ` (${breakdown.join(' · ')})` : ''}`
+    );
+  }
+  if (durationMs && durationMs > 0) {
+    parts.push(formatDuration(durationMs));
+  }
+  if (numTurns && numTurns > 0) {
+    parts.push(`${numTurns} ${numTurns === 1 ? 'turn' : 'turns'}`);
+  }
+  if (parts.length === 0) return '';
+  return `> _Run stats: ${parts.join(' · ')}_`;
 }
 
 export function parseAgyJsonOutput(outputText) {
@@ -35,11 +148,16 @@ export function parseAgyJsonOutput(outputText) {
     status: '',
     deniedActions: [],
     numTurns: 0,
+    durationSeconds: 0,
+    usage: null,
   };
   if (!outputText) return empty;
   const trimmed = String(outputText).trim();
   const candidates = [trimmed];
-  const lines = trimmed.split('\n').map((l) => l.trim()).filter(Boolean);
+  const lines = trimmed
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
   for (let i = lines.length - 1; i >= 0; i--) {
     if (lines[i].startsWith('{') && lines[i].endsWith('}')) {
       candidates.push(lines[i]);
@@ -63,13 +181,16 @@ export function parseAgyJsonOutput(outputText) {
             ? obj.result
             : '';
       const deniedActions = Array.isArray(obj.denied_actions) ? obj.denied_actions : [];
-      if (chatId || response || deniedActions.length > 0 || obj.status) {
+      const usage = normalizeUsage(obj.usage);
+      if (chatId || response || deniedActions.length > 0 || obj.status || usage) {
         return {
           chatId: typeof chatId === 'string' ? chatId.trim() : '',
           response: response.trim(),
           status: typeof obj.status === 'string' ? obj.status : '',
           deniedActions,
           numTurns: Number(obj.num_turns || 0),
+          durationSeconds: Number(obj.duration_seconds || 0),
+          usage,
         };
       }
     } catch {
@@ -81,11 +202,6 @@ export function parseAgyJsonOutput(outputText) {
 
 export function extractChatIdFromOutput(outputText) {
   return parseAgyJsonOutput(outputText).chatId;
-}
-
-export function saveWatcherState(statePath, state) {
-  fs.mkdirSync(path.dirname(statePath), { recursive: true });
-  fs.writeFileSync(statePath, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
 }
 
 function extractRepoDirName(repoUrl) {
@@ -141,10 +257,16 @@ export function resolveProjectPath(projectSlug, projectMeta, config = {}, search
   return null;
 }
 
-export function findPendingDispatches(items, watcherState) {
+export function findPendingDispatches(items, watcherState, inFlightIds = null) {
   const processed = (watcherState && watcherState.processed) || {};
   return items
-    .filter((item) => item.dispatch_id && item.dispatch_action && !processed[item.dispatch_id])
+    .filter(
+      (item) =>
+        item.dispatch_id &&
+        item.dispatch_action &&
+        !processed[item.dispatch_id] &&
+        !(inFlightIds && inFlightIds.has(item.dispatch_id))
+    )
     .sort((a, b) => {
       const ta = new Date(a.dispatch_requested_at || a.updated_at || 0).getTime();
       const tb = new Date(b.dispatch_requested_at || b.updated_at || 0).getTime();
@@ -252,18 +374,28 @@ export function buildAgyArgs({
   return args;
 }
 
-export function spawnAgentRun({ command = 'agy', args, cwd, logFile }) {
+export function spawnAgentRun({ command = 'agy', args, cwd, logFile, onSpawn }) {
   return new Promise((resolve) => {
     const startedAt = Date.now();
     fs.mkdirSync(path.dirname(logFile), { recursive: true });
     const stream = fs.createWriteStream(logFile, { flags: 'a' });
-    stream.write(`# Handoff Watcher Run\n# Time: ${new Date(startedAt).toISOString()}\n# CWD: ${cwd}\n# Command: ${command}\n\n`);
+    stream.write(
+      `# Handoff Watcher Run\n# Time: ${new Date(startedAt).toISOString()}\n# CWD: ${cwd}\n# Command: ${command}\n\n`
+    );
 
     const child = spawn(command, args, {
       cwd,
       env: process.env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
+
+    if (onSpawn && child.pid) {
+      try {
+        onSpawn(child.pid);
+      } catch {
+        // Ignore callback errors
+      }
+    }
 
     let stdoutBuf = '';
     child.stdout.on('data', (chunk) => {
@@ -282,6 +414,8 @@ export function spawnAgentRun({ command = 'agy', args, cwd, logFile }) {
         chatId: '',
         response: '',
         deniedActions: [],
+        usage: null,
+        numTurns: 0,
         logFile,
         durationMs: Date.now() - startedAt,
       });
@@ -290,8 +424,13 @@ export function spawnAgentRun({ command = 'agy', args, cwd, logFile }) {
     child.on('close', (code) => {
       const durationMs = Date.now() - startedAt;
       const parsed = parseAgyJsonOutput(stdoutBuf);
+      const stats = formatRunStatsLine({
+        usage: parsed.usage,
+        durationMs,
+        numTurns: parsed.numTurns,
+      });
       stream.write(
-        `\n# Exit code: ${code} (${durationMs}ms)${parsed.chatId ? ` | chat_id: ${parsed.chatId}` : ''}\n`
+        `\n# Exit code: ${code} (${durationMs}ms)${parsed.chatId ? ` | chat_id: ${parsed.chatId}` : ''}${stats ? ` | ${stats}` : ''}\n`
       );
       stream.end();
       resolve({
@@ -300,6 +439,8 @@ export function spawnAgentRun({ command = 'agy', args, cwd, logFile }) {
         chatId: parsed.chatId,
         response: parsed.response,
         deniedActions: parsed.deniedActions,
+        usage: parsed.usage,
+        numTurns: parsed.numTurns,
         logFile,
         durationMs,
       });
@@ -307,138 +448,128 @@ export function spawnAgentRun({ command = 'agy', args, cwd, logFile }) {
   });
 }
 
-export async function runWatchCycle({
+/**
+ * Parallel per-project dispatcher:
+ * - Different projects run concurrently up to `maxConcurrency`.
+ * - Two dispatches targeting the same project are serialized so they never corrupt the same git checkout.
+ * - All mutations on Handoff's `trackr-data` repo and `.handoff-watcher-state.json` are serialized via mutexes.
+ */
+export function createDispatchRuntime({
+  maxConcurrency = 2,
+  dataRepoMutex = createAsyncMutex(),
+  stateMutex = createAsyncMutex(),
+} = {}) {
+  return {
+    maxConcurrency: Math.max(1, Number(maxConcurrency) || 2),
+    activeProjects: new Set(),
+    inFlightDispatches: new Set(),
+    inFlightPromises: new Set(),
+    dataRepoMutex,
+    stateMutex,
+  };
+}
+
+export async function executeSingleDispatch({
+  item,
+  projectMeta,
+  resolved,
   config,
   store,
-  statePath = getDefaultWatcherStatePath(),
-  logsDir = getDefaultWatcherLogsDir(),
-  dryRun = false,
-  skipSync = false,
+  statePath,
+  logsDir,
+  skipSync,
   mode,
   model,
   timeoutSeconds,
-  agentCommand = 'agy',
-  searchRoot = null,
-  syncFn = syncWithRemote,
-  spawnFn = spawnAgentRun,
-  logger = console,
+  agentCommand,
+  spawnFn,
+  logger,
+  runtime,
 }) {
-  if (!skipSync) {
-    const gitStatus = await getGitStatus(config.dataDir);
-    if (gitStatus.remoteUrl) {
-      const syncRes = await syncFn(config.dataDir, config.defaultBranch || 'main');
-      if (!syncRes.ok) {
-        logger.error(`[watcher] Sync warning: ${syncRes.error}`);
-      }
-    }
-  }
+  const isPlan = item.dispatch_action === 'plan';
+  const actionMode = mode;
+  const useSandbox = isPlan;
+  const logFile = path.join(logsDir, `${item.dispatch_id}.log`);
 
-  const projects = store.getProjects();
-  const projectMap = new Map(projects.map((p) => [p.slug, p]));
-  const items = store.listItems();
-  const watcherState = loadWatcherState(statePath);
-  const pending = findPendingDispatches(items, watcherState);
+  const resumeChatId = await runtime.stateMutex(async () => {
+    const st = loadWatcherState(statePath);
+    return item.chat_id || st.itemChats?.[item.id] || '';
+  });
 
-  if (pending.length === 0) {
-    return { checked: items.length, pending: 0, executed: [] };
-  }
+  const prompt = buildDispatchPrompt({
+    item,
+    project: projectMeta,
+    cliPath: path.join(TOOL_ROOT, 'bin/handoff.js'),
+  });
+  const args = buildAgyArgs({
+    prompt,
+    mode: actionMode,
+    model,
+    timeoutSeconds,
+    addDir: isPlan ? '' : TOOL_ROOT,
+    resumeChatId,
+    sandbox: useSandbox,
+  });
 
-  const effectiveMode = mode || config.watcher?.mode || 'auto';
-  const effectiveModel = model !== undefined ? model : config.watcher?.model || '';
-  const effectiveTimeout =
-    timeoutSeconds !== undefined ? timeoutSeconds : config.watcher?.timeoutSeconds || 0;
+  const startedAt = new Date().toISOString();
+  logger.log(
+    `[watcher] Executing ${item.id} (${item.project} · ${item.dispatch_action}, mode=${actionMode}${useSandbox ? ', sandbox' : ''}${resumeChatId ? `, resume=${resumeChatId}` : ''}) in ${resolved.path} -> log: ${logFile}`
+  );
 
-  const executed = [];
-  for (const item of pending) {
-    const projectMeta = projectMap.get(item.project) || { slug: item.project, name: item.project };
-    const resolved = resolveProjectPath(item.project, projectMeta, config, searchRoot);
-
-    if (!resolved) {
-      logger.warn(
-        `[watcher] Skipping ${item.id} (${item.dispatch_id}): no local directory mapped for project "${item.project}". Run: node bin/handoff.js map-project ${item.project} /path/to/repo`
-      );
-      executed.push({
-        itemId: item.id,
-        dispatchId: item.dispatch_id,
-        status: 'unmapped',
-      });
-      continue;
-    }
-
-    const resumeChatId = item.chat_id || watcherState.itemChats?.[item.id] || '';
-    const isPlan = item.dispatch_action === 'plan';
-    // Use --mode auto --sandbox for plan runs so agy can run read-only shell inspection (ls/rg/git)
-    // without hitting plan-mode's hard Bash denial, while staying isolated from network/external writes.
-    const actionMode = effectiveMode;
-    const useSandbox = isPlan;
-    const prompt = buildDispatchPrompt({
-      item,
-      project: projectMeta,
-      cliPath: path.join(TOOL_ROOT, 'bin/handoff.js'),
-    });
-    const args = buildAgyArgs({
-      prompt,
+  // Record active in-flight run for `handoff status`
+  await runtime.stateMutex(async () => {
+    const st = loadWatcherState(statePath);
+    st.active[item.dispatch_id] = {
+      itemId: item.id,
+      project: item.project,
+      action: item.dispatch_action,
       mode: actionMode,
-      model: effectiveModel,
-      timeoutSeconds: effectiveTimeout,
-      addDir: isPlan ? '' : TOOL_ROOT,
-      resumeChatId,
-      sandbox: useSandbox,
-    });
-    const logFile = path.join(logsDir, `${item.dispatch_id}.log`);
-
-    if (dryRun) {
-      logger.log(
-        `[watcher][dry-run] Would dispatch ${item.id} (${item.dispatch_action}, mode=${actionMode}${useSandbox ? ', sandbox' : ''}${resumeChatId ? `, resume=${resumeChatId}` : ''}) in ${resolved.path} [${resolved.source}]`
-      );
-      logger.log(`[watcher][dry-run] Command: ${agentCommand} -p <prompt:${prompt.length} chars> --mode ${actionMode}`);
-      executed.push({
-        itemId: item.id,
-        dispatchId: item.dispatch_id,
-        action: item.dispatch_action,
-        mode: actionMode,
-        sandbox: useSandbox,
-        resumeChatId,
-        cwd: resolved.path,
-        status: 'dry_run',
-        prompt,
-      });
-      continue;
-    }
-
-    const startedAt = new Date().toISOString();
-    logger.log(
-      `[watcher] Executing ${item.id} (${item.dispatch_action}, mode=${actionMode}${useSandbox ? ', sandbox' : ''}${resumeChatId ? `, resume=${resumeChatId}` : ''}) in ${resolved.path} -> log: ${logFile}`
-    );
-
-    // Snapshot existing proposals for this item before the run so we know if agy opened one itself
-    const proposalsBefore = new Set(
-      (await store.listProposals().catch(() => []))
-        .filter((p) => p.source !== 'error')
-        .map((p) => p.id)
-    );
-
-    const runRes = await spawnFn({
-      command: agentCommand,
-      args,
       cwd: resolved.path,
       logFile,
-      item,
-      prompt,
-      resumeChatId,
-    });
+      startedAt,
+      watcherPid: process.pid,
+      agentPid: null,
+    };
+    saveWatcherState(statePath, st);
+  });
 
-    const finalChatId = runRes.chatId || resumeChatId || '';
-    if (finalChatId) {
-      if (!watcherState.itemChats) watcherState.itemChats = {};
-      watcherState.itemChats[item.id] = finalChatId;
-    }
+  // Snapshot existing proposals before the run (serialized on dataRepoMutex)
+  const proposalsBefore = await runtime.dataRepoMutex(async () => {
+    const list = await store.listProposals().catch(() => []);
+    return new Set(list.filter((p) => p.source !== 'error').map((p) => p.id));
+  });
 
-    // Automatically post the agent's plan/reply back to Handoff as a PR whenever:
-    // - action is 'plan' (agy stays strictly read-only and never touches trackr-data), OR
-    // - agy did not open a new proposal PR itself (e.g. answered a message, hit denied_actions, or errored).
-    let autoProposal = null;
-    try {
+  const runRes = await spawnFn({
+    command: agentCommand,
+    args,
+    cwd: resolved.path,
+    logFile,
+    item,
+    prompt,
+    resumeChatId,
+    onSpawn: (agentPid) => {
+      runtime.stateMutex(async () => {
+        const st = loadWatcherState(statePath);
+        if (st.active[item.dispatch_id]) {
+          st.active[item.dispatch_id].agentPid = agentPid;
+          saveWatcherState(statePath, st);
+        }
+      });
+    },
+  });
+
+  const finalChatId = runRes.chatId || resumeChatId || '';
+  const usage = normalizeUsage(runRes.usage);
+  const statsLine = formatRunStatsLine({
+    usage,
+    durationMs: runRes.durationMs,
+    numTurns: runRes.numTurns,
+  });
+
+  // Auto-submit proposal PR (serialized on dataRepoMutex so parallel repos never clash on data/.git)
+  let autoProposal = null;
+  try {
+    await runtime.dataRepoMutex(async () => {
       const proposalsAfter = await store.listProposals().catch(() => []);
       const agentOpenedProposal = proposalsAfter.some(
         (p) =>
@@ -454,18 +585,28 @@ export async function runWatchCycle({
         if (runRes.response) {
           noteParts.push(runRes.response);
         } else if (!runRes.ok) {
-          noteParts.push(`Agent exited with code ${runRes.code}${runRes.error ? `: ${runRes.error}` : ''}.`);
+          noteParts.push(
+            `Agent exited with code ${runRes.code}${runRes.error ? `: ${runRes.error}` : ''}.`
+          );
         } else {
           noteParts.push('(Agent completed with no text response — inspect local watcher log.)');
         }
         if (deniedList.length > 0) {
           const names = deniedList.map((d) => d.display_name || d.action || 'action').join(', ');
-          noteParts.push(`> **NEEDS APPROVAL / Blocked Actions:** \`${names}\` was denied during headless execution.`);
+          noteParts.push(
+            `> **NEEDS APPROVAL / Blocked Actions:** \`${names}\` was denied during headless execution.`
+          );
+        }
+        if (statsLine) {
+          noteParts.push(statsLine);
         }
 
         const gitStatus = await getGitStatus(config.dataDir);
         const canPush = !skipSync && Boolean(gitStatus.remoteUrl);
-        const canOpenPr = canPush && Boolean(config.githubRepo || gitStatus.githubRepoDetected) && Boolean(config.githubToken);
+        const canOpenPr =
+          canPush &&
+          Boolean(config.githubRepo || gitStatus.githubRepoDetected) &&
+          Boolean(config.githubToken);
 
         autoProposal = await store.createProposal({
           mode: 'update',
@@ -481,36 +622,219 @@ export async function runWatchCycle({
           `[watcher] Submitted Handoff proposal for ${item.id}: ${autoProposal.prUrl || autoProposal.branchName}`
         );
       }
-    } catch (propErr) {
-      logger.error(`[watcher] Could not auto-submit proposal for ${item.id}: ${propErr.message}`);
+    });
+  } catch (propErr) {
+    logger.error(`[watcher] Could not auto-submit proposal for ${item.id}: ${propErr.message}`);
+  }
+
+  const record = {
+    itemId: item.id,
+    project: item.project,
+    action: item.dispatch_action,
+    mode: actionMode,
+    sandbox: useSandbox,
+    chatId: finalChatId,
+    prUrl: autoProposal?.prUrl || null,
+    branchName: autoProposal?.branchName || null,
+    cwd: resolved.path,
+    status: runRes.ok ? 'completed' : 'failed',
+    exitCode: runRes.code,
+    deniedActions: runRes.deniedActions || [],
+    usage,
+    numTurns: Number(runRes.numTurns || 0),
+    logFile: runRes.logFile || logFile,
+    startedAt,
+    finishedAt: new Date().toISOString(),
+    durationMs: runRes.durationMs || 0,
+  };
+
+  await runtime.stateMutex(async () => {
+    const st = loadWatcherState(statePath);
+    delete st.active[item.dispatch_id];
+    if (finalChatId) st.itemChats[item.id] = finalChatId;
+    st.processed[item.dispatch_id] = record;
+    saveWatcherState(statePath, st);
+  });
+
+  const tokenSummary = usage ? `, ${formatCompactNumber(usage.total_tokens)} tokens` : '';
+  logger.log(
+    `[watcher] Finished ${item.id} (${item.dispatch_id}): ${record.status} (exit ${record.exitCode}, ${formatDuration(record.durationMs)}${tokenSummary}${finalChatId ? `, chat_id=${finalChatId}` : ''})`
+  );
+  return { ...record, dispatchId: item.dispatch_id };
+}
+
+export async function runWatchCycle({
+  config,
+  store,
+  statePath = getDefaultWatcherStatePath(),
+  logsDir = getDefaultWatcherLogsDir(),
+  dryRun = false,
+  skipSync = false,
+  mode,
+  model,
+  timeoutSeconds,
+  maxConcurrency,
+  waitForCompletion = true,
+  runtime = null,
+  agentCommand = 'agy',
+  searchRoot = null,
+  syncFn = syncWithRemote,
+  spawnFn = spawnAgentRun,
+  logger = console,
+}) {
+  const effectiveConcurrency = Math.max(
+    1,
+    Number(maxConcurrency || config.watcher?.maxConcurrency || 2)
+  );
+  const rt = runtime || createDispatchRuntime({ maxConcurrency: effectiveConcurrency });
+  rt.maxConcurrency = effectiveConcurrency;
+
+  if (!skipSync) {
+    await rt.dataRepoMutex(async () => {
+      const gitStatus = await getGitStatus(config.dataDir);
+      if (gitStatus.remoteUrl) {
+        const syncRes = await syncFn(config.dataDir, config.defaultBranch || 'main');
+        if (!syncRes.ok) {
+          logger.error(`[watcher] Sync warning: ${syncRes.error}`);
+        }
+      }
+    });
+  }
+
+  const projects = store.getProjects();
+  const projectMap = new Map(projects.map((p) => [p.slug, p]));
+  const items = store.listItems();
+  const watcherState = loadWatcherState(statePath);
+  const pending = findPendingDispatches(items, watcherState, rt.inFlightDispatches);
+
+  if (pending.length === 0) {
+    return { checked: items.length, pending: 0, executed: [] };
+  }
+
+  const effectiveMode = mode || config.watcher?.mode || 'auto';
+  const effectiveModel = model !== undefined ? model : config.watcher?.model || '';
+  const effectiveTimeout =
+    timeoutSeconds !== undefined ? timeoutSeconds : config.watcher?.timeoutSeconds || 0;
+
+  if (dryRun) {
+    const executed = [];
+    for (const item of pending) {
+      const projectMeta = projectMap.get(item.project) || { slug: item.project, name: item.project };
+      const resolved = resolveProjectPath(item.project, projectMeta, config, searchRoot);
+      if (!resolved) {
+        logger.warn(
+          `[watcher] Skipping ${item.id} (${item.dispatch_id}): no local directory mapped for project "${item.project}". Run: node bin/handoff.js map-project ${item.project} /path/to/repo`
+        );
+        executed.push({ itemId: item.id, dispatchId: item.dispatch_id, status: 'unmapped' });
+        continue;
+      }
+      const isPlan = item.dispatch_action === 'plan';
+      const resumeChatId = item.chat_id || watcherState.itemChats?.[item.id] || '';
+      const prompt = buildDispatchPrompt({
+        item,
+        project: projectMeta,
+        cliPath: path.join(TOOL_ROOT, 'bin/handoff.js'),
+      });
+      logger.log(
+        `[watcher][dry-run] Would dispatch ${item.id} (${item.project} · ${item.dispatch_action}, mode=${effectiveMode}${isPlan ? ', sandbox' : ''}${resumeChatId ? `, resume=${resumeChatId}` : ''}) in ${resolved.path} [${resolved.source}]`
+      );
+      executed.push({
+        itemId: item.id,
+        dispatchId: item.dispatch_id,
+        action: item.dispatch_action,
+        mode: effectiveMode,
+        sandbox: isPlan,
+        resumeChatId,
+        cwd: resolved.path,
+        status: 'dry_run',
+        prompt,
+      });
     }
+    return { checked: items.length, pending: pending.length, executed };
+  }
 
-    const record = {
-      itemId: item.id,
-      project: item.project,
-      action: item.dispatch_action,
-      mode: actionMode,
-      sandbox: useSandbox,
-      chatId: finalChatId,
-      prUrl: autoProposal?.prUrl || null,
-      branchName: autoProposal?.branchName || null,
-      cwd: resolved.path,
-      status: runRes.ok ? 'completed' : 'failed',
-      exitCode: runRes.code,
-      deniedActions: runRes.deniedActions || [],
-      logFile: runRes.logFile || logFile,
-      startedAt,
-      finishedAt: new Date().toISOString(),
-      durationMs: runRes.durationMs || 0,
-    };
+  // Schedule pending dispatches:
+  // - In waitForCompletion=true mode (CLI `--once` / tests): drain all runnable dispatches
+  //   with per-project serialization & up to `maxConcurrency` parallel projects.
+  // - In waitForCompletion=false mode (continuous daemon ticks): launch up to available slots
+  //   immediately without blocking the poll loop for other repos!
+  const remaining = [...pending];
+  const executed = [];
+  const skippedUnmapped = new Set();
 
-    watcherState.processed[item.dispatch_id] = record;
-    saveWatcherState(statePath, watcherState);
+  const tryLaunchNext = () => {
+    let launchedAny = false;
+    for (let i = 0; i < remaining.length; ) {
+      if (rt.inFlightDispatches.size >= rt.maxConcurrency) break;
+      const item = remaining[i];
+      if (rt.activeProjects.has(item.project)) {
+        i++;
+        continue;
+      }
 
-    logger.log(
-      `[watcher] Finished ${item.id} (${item.dispatch_id}): ${record.status} (exit ${record.exitCode}, ${record.durationMs}ms${finalChatId ? `, chat_id=${finalChatId}` : ''})`
-    );
-    executed.push({ ...record, dispatchId: item.dispatch_id });
+      const projectMeta = projectMap.get(item.project) || { slug: item.project, name: item.project };
+      const resolved = resolveProjectPath(item.project, projectMeta, config, searchRoot);
+      if (!resolved) {
+        remaining.splice(i, 1);
+        if (!skippedUnmapped.has(item.dispatch_id)) {
+          skippedUnmapped.add(item.dispatch_id);
+          logger.warn(
+            `[watcher] Skipping ${item.id} (${item.dispatch_id}): no local directory mapped for project "${item.project}". Run: node bin/handoff.js map-project ${item.project} /path/to/repo`
+          );
+          executed.push({ itemId: item.id, dispatchId: item.dispatch_id, status: 'unmapped' });
+        }
+        continue;
+      }
+
+      remaining.splice(i, 1);
+      rt.activeProjects.add(item.project);
+      rt.inFlightDispatches.add(item.dispatch_id);
+      launchedAny = true;
+
+      const taskPromise = executeSingleDispatch({
+        item,
+        projectMeta,
+        resolved,
+        config,
+        store,
+        statePath,
+        logsDir,
+        skipSync,
+        mode: effectiveMode,
+        model: effectiveModel,
+        timeoutSeconds: effectiveTimeout,
+        agentCommand,
+        spawnFn,
+        logger,
+        runtime: rt,
+      })
+        .then((res) => {
+          executed.push(res);
+          return res;
+        })
+        .finally(() => {
+          rt.activeProjects.delete(item.project);
+          rt.inFlightDispatches.delete(item.dispatch_id);
+          rt.inFlightPromises.delete(taskPromise);
+        });
+
+      rt.inFlightPromises.add(taskPromise);
+    }
+    return launchedAny;
+  };
+
+  tryLaunchNext();
+
+  if (waitForCompletion) {
+    while (rt.inFlightPromises.size > 0 || remaining.length > 0) {
+      if (rt.inFlightPromises.size > 0) {
+        await Promise.race(rt.inFlightPromises);
+      }
+      const startedMore = tryLaunchNext();
+      if (!startedMore && rt.inFlightPromises.size === 0) {
+        break;
+      }
+    }
   }
 
   return {
@@ -520,25 +844,114 @@ export async function runWatchCycle({
   };
 }
 
+export function getWatcherStatus({
+  config,
+  store,
+  statePath = getDefaultWatcherStatePath(),
+  pidPath = getDefaultWatcherPidPath(),
+  pidCheckFn = isProcessAlive,
+}) {
+  let daemonPid = null;
+  let daemonRunning = false;
+  if (fs.existsSync(pidPath)) {
+    const rawPid = Number(fs.readFileSync(pidPath, 'utf8').trim());
+    if (Number.isInteger(rawPid) && rawPid > 0) {
+      daemonPid = rawPid;
+      daemonRunning = pidCheckFn(rawPid);
+    }
+  }
+
+  cleanupStaleActiveRuns(statePath, pidCheckFn);
+  const state = loadWatcherState(statePath);
+  const items = store.listItems();
+  const active = Object.entries(state.active || {}).map(([dispatchId, info]) => ({
+    dispatchId,
+    ...info,
+    elapsedMs: info.startedAt ? Math.max(0, Date.now() - new Date(info.startedAt).getTime()) : 0,
+  }));
+  const activeIds = new Set(active.map((a) => a.dispatchId));
+  const pending = findPendingDispatches(items, state, activeIds).map((i) => ({
+    itemId: i.id,
+    project: i.project,
+    action: i.dispatch_action,
+    dispatchId: i.dispatch_id,
+    requestedAt: i.dispatch_requested_at,
+    message: i.dispatch_message,
+  }));
+
+  const processedList = Object.entries(state.processed || {})
+    .map(([dispatchId, rec]) => ({ dispatchId, ...rec }))
+    .sort((a, b) => new Date(b.finishedAt || 0).getTime() - new Date(a.finishedAt || 0).getTime());
+
+  const todayPrefix = new Date().toISOString().slice(0, 10);
+  const totals = {
+    runs: processedList.length,
+    todayRuns: 0,
+    totalTokens: 0,
+    todayTokens: 0,
+    cacheReadTokens: 0,
+  };
+  for (const rec of processedList) {
+    const tok = rec.usage?.total_tokens || 0;
+    const cache = rec.usage?.cache_read_tokens || 0;
+    totals.totalTokens += tok;
+    totals.cacheReadTokens += cache;
+    if ((rec.finishedAt || rec.startedAt || '').startsWith(todayPrefix)) {
+      totals.todayRuns += 1;
+      totals.todayTokens += tok;
+    }
+  }
+
+  return {
+    daemon: { running: daemonRunning, pid: daemonPid },
+    maxConcurrency: Number(config.watcher?.maxConcurrency || 2),
+    active,
+    pending,
+    recent: processedList.slice(0, 8),
+    totals,
+  };
+}
+
 export async function startWatcherLoop(options) {
-  const intervalSec = Math.max(5, Number(options.intervalSeconds || options.config?.watcher?.intervalSeconds || 30));
+  const intervalSec = Math.max(
+    5,
+    Number(options.intervalSeconds || options.config?.watcher?.intervalSeconds || 30)
+  );
+  const maxConcurrency = Math.max(
+    1,
+    Number(options.maxConcurrency || options.config?.watcher?.maxConcurrency || 2)
+  );
+  const statePath = options.statePath || getDefaultWatcherStatePath();
   const logger = options.logger || console;
 
+  const cleaned = cleanupStaleActiveRuns(statePath);
+  if (cleaned.length > 0) {
+    logger.log(`[watcher] Cleared ${cleaned.length} stale in-flight entry/entries from previous run.`);
+  }
+
   logger.log(
-    `[watcher] Starting Handoff watcher (interval: ${intervalSec}s, mode: ${options.mode || options.config?.watcher?.mode || 'auto'}${options.dryRun ? ', DRY-RUN' : ''})`
+    `[watcher] Starting Handoff watcher (interval: ${intervalSec}s, maxConcurrency: ${maxConcurrency}, mode: ${options.mode || options.config?.watcher?.mode || 'auto'}${options.dryRun ? ', DRY-RUN' : ''})`
   );
   logger.log(`[watcher] Data repo: ${options.config.dataDir}`);
 
-  let busy = false;
+  const runtime = createDispatchRuntime({ maxConcurrency });
+  let polling = false;
+
   const tick = async () => {
-    if (busy) return;
-    busy = true;
+    if (polling) return;
+    polling = true;
     try {
-      await runWatchCycle(options);
+      await runWatchCycle({
+        ...options,
+        statePath,
+        maxConcurrency,
+        runtime,
+        waitForCompletion: Boolean(options.once),
+      });
     } catch (err) {
       logger.error(`[watcher] Cycle error: ${err.message}`);
     } finally {
-      busy = false;
+      polling = false;
     }
   };
 
@@ -547,9 +960,14 @@ export async function startWatcherLoop(options) {
 
   const timer = setInterval(tick, intervalSec * 1000);
   await new Promise((resolve) => {
-    const shutdown = () => {
+    const shutdown = async () => {
       clearInterval(timer);
-      logger.log('\n[watcher] Stopped.');
+      logger.log('\n[watcher] Stopping…');
+      if (runtime.inFlightPromises.size > 0) {
+        logger.log(`[watcher] Waiting for ${runtime.inFlightPromises.size} active run(s) to finish…`);
+        await Promise.allSettled(Array.from(runtime.inFlightPromises));
+      }
+      logger.log('[watcher] Stopped.');
       resolve();
     };
     process.once('SIGINT', shutdown);

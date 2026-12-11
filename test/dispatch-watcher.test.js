@@ -18,8 +18,11 @@ import {
   buildDispatchPrompt,
   parseAgyJsonOutput,
   extractChatIdFromOutput,
+  formatRunStatsLine,
+  getWatcherStatus,
   runWatchCycle,
   loadWatcherState,
+  saveWatcherState,
 } from '../src/core/watcher.js';
 
 function makeTempDir() {
@@ -436,4 +439,160 @@ test('renderMarkdown supports headings, tables, ordered/unordered lists, blockqu
   assert.match(html, /<blockquote>\n<p>Important note<\/p>\n<\/blockquote>/);
   assert.doesNotMatch(html, /<script>/);
   assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+});
+
+test('Watcher runs different projects in parallel, serializes same-project runs, and tracks token telemetry', async () => {
+  const rootDir = makeTempDir();
+  const dataDir = path.join(rootDir, 'data');
+  const repoA = path.join(rootDir, 'inventoryAssistant');
+  const repoB = path.join(rootDir, 'handoff');
+  fs.mkdirSync(repoA, { recursive: true });
+  fs.mkdirSync(repoB, { recursive: true });
+  const statePath = path.join(rootDir, 'watcher-state.json');
+  const logsDir = path.join(rootDir, 'logs');
+  const pidPath = path.join(rootDir, 'watcher.pid');
+
+  try {
+    // Verify usage parsing & compact formatting
+    const parsedUsage = parseAgyJsonOutput(
+      JSON.stringify({
+        conversation_id: 'conv-usage-1',
+        response: 'Plan details here',
+        num_turns: 2,
+        duration_seconds: 75.4,
+        usage: {
+          input_tokens: 57250,
+          output_tokens: 6875,
+          thinking_tokens: 3343,
+          cache_read_tokens: 200338,
+          total_tokens: 64125,
+        },
+      })
+    );
+    assert.equal(parsedUsage.usage.total_tokens, 64125);
+    assert.equal(parsedUsage.numTurns, 2);
+    const statsLine = formatRunStatsLine({
+      usage: parsedUsage.usage,
+      durationMs: 75000,
+      numTurns: 2,
+    });
+    assert.match(statsLine, /64\.1k tokens/);
+    assert.match(statsLine, /200\.3k cached/);
+    assert.match(statsLine, /1m 15s/);
+    assert.match(statsLine, /2 turns/);
+
+    const store = new TrackerStore({ dataDir, defaultBranch: 'main', autoCommit: true });
+    await store.ensureInitialized();
+    await store.createProject({ name: 'inventoryAssistant', slug: 'inventoryassistant' });
+    await store.createProject({ name: 'Handoff', slug: 'handoff' });
+
+    const itemA1 = await store.createItem({
+      project: 'inventoryassistant',
+      type: 'bug',
+      title: 'Project A task 1',
+    });
+    const itemA2 = await store.createItem({
+      project: 'inventoryassistant',
+      type: 'bug',
+      title: 'Project A task 2',
+    });
+    const itemB1 = await store.createItem({
+      project: 'handoff',
+      type: 'feature',
+      title: 'Project B task 1',
+    });
+
+    await store.dispatchItem(itemA1.id, { action: 'plan', dispatchId: 'dsp-a1' });
+    await store.dispatchItem(itemB1.id, { action: 'plan', dispatchId: 'dsp-b1' });
+    await store.dispatchItem(itemA2.id, { action: 'plan', dispatchId: 'dsp-a2' });
+
+    const cfg = {
+      dataDir,
+      defaultBranch: 'main',
+      projectPaths: { inventoryassistant: repoA, handoff: repoB },
+      watcher: { maxConcurrency: 2 },
+    };
+    const silentLogger = { log: () => {}, warn: () => {}, error: () => {} };
+
+    let currentTotal = 0;
+    let peakTotal = 0;
+    const perProjectActive = new Map();
+    let peakSameProject = 0;
+
+    const cycleRes = await runWatchCycle({
+      config: cfg,
+      store,
+      statePath,
+      logsDir,
+      skipSync: true,
+      maxConcurrency: 2,
+      spawnFn: async ({ item }) => {
+        currentTotal += 1;
+        peakTotal = Math.max(peakTotal, currentTotal);
+        const projCount = (perProjectActive.get(item.project) || 0) + 1;
+        perProjectActive.set(item.project, projCount);
+        peakSameProject = Math.max(peakSameProject, projCount);
+
+        await new Promise((r) => setTimeout(r, 40));
+
+        perProjectActive.set(item.project, perProjectActive.get(item.project) - 1);
+        currentTotal -= 1;
+
+        return {
+          ok: true,
+          code: 0,
+          chatId: `chat-${item.id}`,
+          response: `Plan for ${item.id}`,
+          usage: {
+            input_tokens: 10000,
+            output_tokens: 2000,
+            cache_read_tokens: 50000,
+            total_tokens: 12000,
+          },
+          numTurns: 1,
+          durationMs: 40000,
+        };
+      },
+      logger: silentLogger,
+    });
+
+    assert.equal(cycleRes.executed.length, 3);
+    assert.equal(peakTotal, 2, 'Different projects should run in parallel up to maxConcurrency');
+    assert.equal(peakSameProject, 1, 'Same project dispatches must serialize');
+
+    // Verify stats footer was attached to auto-submitted proposals
+    const proposals = await store.listProposals();
+    assert.equal(proposals.length, 3);
+    for (const prop of proposals) {
+      assert.match(prop.itemDiffs[0].item.body, /Run stats: 12k tokens/);
+    }
+
+    // Seed a stale active entry and verify getWatcherStatus cleans it and summarizes totals
+    const st = loadWatcherState(statePath);
+    st.active['dsp-stale-dead'] = {
+      itemId: 'BUG-999',
+      project: 'handoff',
+      action: 'plan',
+      watcherPid: 999999,
+      startedAt: new Date().toISOString(),
+    };
+    saveWatcherState(statePath, st);
+    fs.writeFileSync(pidPath, `${process.pid}\n`);
+
+    const status = getWatcherStatus({
+      config: cfg,
+      store,
+      statePath,
+      pidPath,
+      pidCheckFn: (pid) => pid === process.pid,
+    });
+    assert.equal(status.daemon.running, true);
+    assert.equal(status.active.length, 0);
+    assert.equal(status.totals.runs, 3);
+    assert.equal(status.totals.totalTokens, 36000);
+    assert.equal(status.totals.cacheReadTokens, 150000);
+    assert.equal(status.recent.length, 3);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
 });

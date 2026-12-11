@@ -27,6 +27,7 @@ export function getDefaultConfig() {
     projectPaths: {},
     watcher: {
       intervalSeconds: 30,
+      maxConcurrency: 2,
       mode: 'auto',
       model: '',
       timeoutSeconds: 0,
@@ -123,6 +124,7 @@ export function sanitizeConfigForClient(cfg) {
     projectPaths: cfg.projectPaths || {},
     watcher: cfg.watcher || {
       intervalSeconds: 30,
+      maxConcurrency: 2,
       mode: 'auto',
       model: '',
       timeoutSeconds: 0,

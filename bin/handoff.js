@@ -3,7 +3,13 @@ import path from 'node:path';
 import { loadConfig, saveConfig, expandHome } from '../src/core/config.js';
 import { TrackerStore, slugify } from '../src/core/store.js';
 import { syncWithRemote } from '../src/core/git.js';
-import { startWatcherLoop, resolveProjectPath } from '../src/core/watcher.js';
+import {
+  startWatcherLoop,
+  resolveProjectPath,
+  getWatcherStatus,
+  formatCompactNumber,
+  formatDuration,
+} from '../src/core/watcher.js';
 
 function parseArgs(argv) {
   const positionals = [];
@@ -42,7 +48,8 @@ Usage:
   handoff sync
   handoff dispatch <ID> [--action plan|work|merge|message] [--message "<msg>"] [--branch "<branch>"] [--code-pr "<url>"] [--chat-id "<id>"] [--clear]
   handoff map-project [<slug> <local-path>]
-  handoff watch [--once] [--dry-run] [--interval 30] [--mode auto] [--model <m>] [--timeout 0]
+  handoff status [--json]
+  handoff watch [--once] [--dry-run] [--interval 30] [--concurrency 2] [--mode auto] [--model <m>] [--timeout 0]
 
 Propose changes for user approval (creates a proposal/* branch and optionally pushes + opens a GitHub PR):
   handoff propose-create --project <slug> --type <bug|feature> --title "<title>" [--priority medium] [--status todo] [--labels a,b] [--branch "<branch>"] [--code-pr "<url>"] [--chat-id "<id>"] [--body "<md>"] [--author agent] [--push] [--pr]
@@ -196,6 +203,49 @@ async function main() {
       return;
     }
 
+    case 'status': {
+      const st = getWatcherStatus({ config: cfg, store });
+      if (flags.json) {
+        console.log(JSON.stringify(st, null, 2));
+        return;
+      }
+      const daemonStr = st.daemon.running
+        ? `RUNNING (PID ${st.daemon.pid})`
+        : st.daemon.pid
+          ? `STOPPED (stale PID ${st.daemon.pid})`
+          : 'STOPPED';
+      console.log(`Watcher Daemon: ${daemonStr} | Max Concurrency: ${st.maxConcurrency}`);
+      console.log(
+        `Token Usage:    Today ${formatCompactNumber(st.totals.todayTokens)} (${st.totals.todayRuns} runs) | All-time ${formatCompactNumber(st.totals.totalTokens)} (${st.totals.runs} runs, ${formatCompactNumber(st.totals.cacheReadTokens)} cached)`
+      );
+      if (st.active.length > 0) {
+        console.log(`\nActive Runs (${st.active.length}):`);
+        for (const a of st.active) {
+          console.log(
+            `  • ${a.itemId} (${a.project}) [${a.action}] elapsed ${formatDuration(a.elapsedMs)}${a.agentPid ? ` (PID ${a.agentPid})` : ''} -> ${a.logFile}`
+          );
+        }
+      } else {
+        console.log('\nActive Runs: none');
+      }
+      if (st.pending.length > 0) {
+        console.log(`\nPending Dispatches (${st.pending.length}):`);
+        for (const p of st.pending) {
+          console.log(`  • ${p.itemId} (${p.project}) [${p.action}] ${p.message || ''}`);
+        }
+      }
+      if (st.recent.length > 0) {
+        console.log(`\nRecent Runs (last ${Math.min(5, st.recent.length)}):`);
+        for (const r of st.recent.slice(0, 5)) {
+          const tok = r.usage?.total_tokens ? `${formatCompactNumber(r.usage.total_tokens)} tok` : 'n/a';
+          console.log(
+            `  • ${r.itemId} (${r.project}) [${r.action}] ${r.status} · ${formatDuration(r.durationMs)} · ${tok}${r.chatId ? ` · chat=${r.chatId.slice(0, 8)}` : ''}`
+          );
+        }
+      }
+      return;
+    }
+
     case 'watch': {
       await startWatcherLoop({
         config: cfg,
@@ -204,6 +254,7 @@ async function main() {
         dryRun: Boolean(flags['dry-run']),
         skipSync: Boolean(flags['no-sync']),
         intervalSeconds: flags.interval ? Number(flags.interval) : cfg.watcher?.intervalSeconds || 30,
+        maxConcurrency: flags.concurrency ? Number(flags.concurrency) : cfg.watcher?.maxConcurrency || 2,
         mode: flags.mode || cfg.watcher?.mode || 'auto',
         model: flags.model !== undefined ? String(flags.model) : cfg.watcher?.model || '',
         timeoutSeconds: flags.timeout !== undefined ? Number(flags.timeout) : cfg.watcher?.timeoutSeconds || 0,

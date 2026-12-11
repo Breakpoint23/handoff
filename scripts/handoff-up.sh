@@ -16,6 +16,7 @@ WATCHER_LOG="$LOG_DIR/watcher.log"
 
 INSTANCE_NAME="${HANDOFF_INSTANCE_NAME:-fedora}"
 WATCH_INTERVAL="${HANDOFF_WATCH_INTERVAL:-30}"
+WATCH_CONCURRENCY="${HANDOFF_CONCURRENCY:-2}"
 
 ACTION="${1:-start}"
 QUIET=0
@@ -63,10 +64,10 @@ start_all() {
   if watcher_running; then
     say "[handoff-up] Handoff watcher already running (PID $(cat "$PID_FILE"))."
   else
-    nohup node "$REPO_ROOT/bin/handoff.js" watch --interval "$WATCH_INTERVAL" >> "$WATCHER_LOG" 2>&1 < /dev/null &
+    nohup node "$REPO_ROOT/bin/handoff.js" watch --interval "$WATCH_INTERVAL" --concurrency "$WATCH_CONCURRENCY" >> "$WATCHER_LOG" 2>&1 < /dev/null &
     local pid=$!
     echo "$pid" > "$PID_FILE"
-    say "[handoff-up] Started Handoff watcher (PID $pid, interval ${WATCH_INTERVAL}s)."
+    say "[handoff-up] Started Handoff watcher (PID $pid, interval ${WATCH_INTERVAL}s, maxConcurrency ${WATCH_CONCURRENCY})."
     say "[handoff-up] Logs: $WATCHER_LOG"
   fi
 }
@@ -90,12 +91,8 @@ stop_all() {
 }
 
 show_status() {
-  if watcher_running; then
-    echo "[handoff-up] Handoff watcher: RUNNING (PID $(cat "$PID_FILE"))"
-  else
-    echo "[handoff-up] Handoff watcher: STOPPED"
-  fi
-
+  node "$REPO_ROOT/bin/handoff.js" status || true
+  echo ""
   if command -v agy >/dev/null 2>&1; then
     echo "[handoff-up] agy remote-control:"
     agy remote-control status || true
