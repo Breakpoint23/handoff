@@ -125,10 +125,16 @@ To run `handoff watch` and `agy remote-control` 24/7 on a VPS (no open inbound f
    git clone git@github.com:<you>/trackr-data.git ~/handoff/data
    node ~/handoff/bin/handoff.js map-project my-app ~/workspaces/my-app
    ```
-4. **Configure `~/handoff/.handoff-config.json`** (`githubRepo` + Fine-Grained PAT scoped to `trackr-data`) and your scoped `~/.gemini/antigravity-cli/settings.json` allowlist.
-5. **Install the auto-restarting `systemd` service + global `agy` skill + boot-persistent Remote Control:**
+4. **Set a login password (recommended when exposing via HTTPS)**, configure `~/handoff/.handoff-config.json` (`githubRepo`, Fine-Grained PAT scoped to `trackr-data`, and `"autoPush": true`), and add your scoped `~/.gemini/antigravity-cli/settings.json` allowlist:
+   ```bash
+   node ~/handoff/bin/handoff.js set-password --user admin
+   ```
+5. **Install the auto-restarting `systemd` services (`handoff-server` + `handoff-watcher`) + global `agy` skill + boot-persistent Remote Control:**
    ```bash
    ~/handoff/scripts/install-vps-service.sh install
    ~/handoff/scripts/install-vps-service.sh status
    ```
+   - Point Coolify/Traefik (or Caddy/Nginx) HTTPS reverse proxy at `http://127.0.0.1:3456` (or set `HANDOFF_HOST=0.0.0.0` if proxying from a Dockerized Traefik container with UFW blocking external port 3456).
+   - Set `HANDOFF_ENABLE_SERVER=0` if you only want the watcher on the VPS while keeping the GitHub Pages UI.
+   - **GitHub Pages fallback keeps working identically** whenever you aren't using the VPS!
    *(Remember to stop any watcher on your desktop PC so only the VPS executes dispatches!)*

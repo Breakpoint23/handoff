@@ -24,6 +24,11 @@ export function getDefaultConfig() {
     defaultBranch: process.env.HANDOFF_DEFAULT_BRANCH || 'main',
     autoCommit: true,
     autoPush: false,
+    auth: {
+      username: process.env.HANDOFF_AUTH_USER || 'admin',
+      passwordHash: process.env.HANDOFF_AUTH_PASSWORD_HASH || '',
+      sessionSecret: process.env.HANDOFF_SESSION_SECRET || '',
+    },
     projectPaths: {},
     watcher: {
       intervalSeconds: 30,
@@ -58,6 +63,10 @@ export function loadConfig() {
   const merged = {
     ...defaults,
     ...fileCfg,
+    auth: {
+      ...(defaults.auth || {}),
+      ...(fileCfg.auth || {}),
+    },
     projectPaths: {
       ...(defaults.projectPaths || {}),
       ...(fileCfg.projectPaths || {}),
@@ -76,6 +85,13 @@ export function loadConfig() {
     merged.githubToken = process.env.HANDOFF_GITHUB_TOKEN || process.env.GITHUB_TOKEN;
   }
   if (process.env.HANDOFF_PORT) merged.port = Number(process.env.HANDOFF_PORT);
+  if (process.env.HANDOFF_AUTH_USER) merged.auth.username = process.env.HANDOFF_AUTH_USER;
+  if (process.env.HANDOFF_AUTH_PASSWORD_HASH) {
+    merged.auth.passwordHash = process.env.HANDOFF_AUTH_PASSWORD_HASH;
+  }
+  if (process.env.HANDOFF_SESSION_SECRET) {
+    merged.auth.sessionSecret = process.env.HANDOFF_SESSION_SECRET;
+  }
   return merged;
 }
 
@@ -84,6 +100,10 @@ export function saveConfig(partial) {
   const next = {
     ...current,
     ...partial,
+    auth:
+      partial.auth !== undefined
+        ? { ...(current.auth || {}), ...(partial.auth || {}) }
+        : { ...(current.auth || {}) },
     projectPaths:
       partial.projectPaths !== undefined
         ? { ...(partial.projectPaths || {}) }
@@ -123,6 +143,8 @@ export function sanitizeConfigForClient(cfg) {
     defaultBranch: cfg.defaultBranch || 'main',
     autoCommit: Boolean(cfg.autoCommit),
     autoPush: Boolean(cfg.autoPush),
+    authEnabled: Boolean(cfg.auth && cfg.auth.passwordHash),
+    authUsername: (cfg.auth && cfg.auth.username) || 'admin',
     projectPaths: cfg.projectPaths || {},
     watcher: cfg.watcher || {
       intervalSeconds: 30,

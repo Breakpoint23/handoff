@@ -152,8 +152,22 @@ export class TrackerStore {
     fs.writeFileSync(projectsPath, JSON.stringify({ projects }, null, 2) + '\n');
     if (this.config.autoCommit) {
       await commitAll(this.dataDir, commitMsg);
+      if (this.config.autoPush) {
+        await this.tryAutoPush();
+      }
     }
     return projects;
+  }
+
+  async tryAutoPush() {
+    try {
+      const status = await getGitStatus(this.dataDir);
+      if (!status.remoteUrl) return;
+      const targetBranch = status.branch || this.config.defaultBranch || 'main';
+      await runGit(this.dataDir, ['push', '-u', 'origin', targetBranch]);
+    } catch {
+      // Best-effort background sync; explicit Sync surfaces any errors
+    }
   }
 
   async createProject({ name, slug, description = '', repo = '', color = '#6366f1' }) {
@@ -372,6 +386,7 @@ export class TrackerStore {
 
     if (this.config.autoCommit) {
       await commitAll(this.dataDir, `${type}: add ${id} - ${title}`);
+      if (this.config.autoPush) await this.tryAutoPush();
     }
     return item;
   }
@@ -467,6 +482,7 @@ export class TrackerStore {
 
     if (this.config.autoCommit) {
       await commitAll(this.dataDir, `update: ${existing.id} (${updated.status})`);
+      if (this.config.autoPush) await this.tryAutoPush();
     }
     return updated;
   }
@@ -480,6 +496,7 @@ export class TrackerStore {
     }
     if (this.config.autoCommit) {
       await commitAll(this.dataDir, `delete: ${existing.id} - ${existing.title}`);
+      if (this.config.autoPush) await this.tryAutoPush();
     }
     return { deleted: existing.id };
   }
@@ -501,6 +518,7 @@ export class TrackerStore {
         ? `dispatch: clear ${existing.id}`
         : `dispatch: ${existing.id} (${updated.dispatch_action})`;
       await commitAll(this.dataDir, msg);
+      if (this.config.autoPush) await this.tryAutoPush();
     }
     return updated;
   }

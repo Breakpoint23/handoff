@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import path from 'node:path';
+import readline from 'node:readline';
 import { loadConfig, saveConfig, expandHome } from '../src/core/config.js';
+import { hashPassword, generateSessionSecret } from '../src/core/auth.js';
 import { TrackerStore, slugify } from '../src/core/store.js';
 import { syncWithRemote } from '../src/core/git.js';
 import {
@@ -49,6 +51,7 @@ Usage:
   handoff dispatch <ID> [--action plan|work|orchestrate|merge|message] [--message "<msg>"] [--branch "<branch>"] [--code-pr "<url>"] [--chat-id "<id>"] [--clear]
   handoff map-project [<slug> <local-path>]
   handoff status [--json]
+  handoff set-password [--user admin] [--password "<pw>"] [--disable]
   handoff watch [--once] [--dry-run] [--interval 30] [--concurrency 2] [--mode auto] [--model <m>] [--timeout 0]
 
 Propose changes for user approval (creates a proposal/* branch and optionally pushes + opens a GitHub PR):
@@ -200,6 +203,39 @@ async function main() {
       const nextPaths = { ...(cfg.projectPaths || {}), [slug]: resolvedPath };
       saveConfig({ projectPaths: nextPaths });
       console.log(`Mapped project "${slug}" -> ${resolvedPath}`);
+      return;
+    }
+
+    case 'set-password': {
+      if (flags.disable) {
+        saveConfig({ auth: { passwordHash: '' } });
+        console.log('Disabled server login authentication.');
+        return;
+      }
+      const username = String(flags.user || cfg.auth?.username || 'admin').trim() || 'admin';
+      let password = typeof flags.password === 'string' ? flags.password : '';
+      if (!password) {
+        password = await new Promise((resolve) => {
+          const rl = readline.createInterface({
+            input: process.stdin,
+            output: process.stdout,
+          });
+          rl.question(`Enter password for Handoff server user "${username}" (min 8 chars): `, (ans) => {
+            rl.close();
+            resolve(ans.trim());
+          });
+        });
+      }
+      const passwordHash = hashPassword(password);
+      const sessionSecret = cfg.auth?.sessionSecret || generateSessionSecret();
+      saveConfig({
+        auth: {
+          username,
+          passwordHash,
+          sessionSecret,
+        },
+      });
+      console.log(`Enabled Handoff server login auth for user "${username}".`);
       return;
     }
 

@@ -935,6 +935,67 @@ export function getWatcherStatus({
   };
 }
 
+/**
+ * Safely read the tail of a watcher or dispatch log file (strictly sanitized against path traversal).
+ */
+export function readWatcherLog(
+  logId,
+  logsDir = getDefaultWatcherLogsDir(),
+  maxBytes = 64 * 1024
+) {
+  const safeId = String(logId || '').trim();
+  if (!safeId || !/^[A-Za-z0-9_-]+$/.test(safeId)) {
+    const err = new Error('Invalid log identifier.');
+    err.status = 400;
+    throw err;
+  }
+  const fileName = `${safeId}.log`;
+  const resolvedDir = path.resolve(logsDir);
+  const fullPath = path.resolve(resolvedDir, fileName);
+  if (!fullPath.startsWith(resolvedDir + path.sep)) {
+    const err = new Error('Invalid log path.');
+    err.status = 400;
+    throw err;
+  }
+  if (!fs.existsSync(fullPath)) {
+    const err = new Error(`Log "${safeId}" not found.`);
+    err.status = 404;
+    throw err;
+  }
+  const stat = fs.statSync(fullPath);
+  const start = Math.max(0, stat.size - maxBytes);
+  const length = stat.size - start;
+  const fd = fs.openSync(fullPath, 'r');
+  try {
+    const buf = Buffer.alloc(length);
+    if (length > 0) fs.readSync(fd, buf, 0, length, start);
+    return {
+      id: safeId,
+      size: stat.size,
+      truncated: start > 0,
+      updatedAt: stat.mtime.toISOString(),
+      content: buf.toString('utf8'),
+    };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/**
+ * Send SIGUSR1 to a co-located handoff watch daemon so it wakes up immediately on new dispatch.
+ */
+export function signalWatcherWakeup(pidPath = getDefaultWatcherPidPath()) {
+  if (!fs.existsSync(pidPath)) return false;
+  const rawPid = Number(fs.readFileSync(pidPath, 'utf8').trim());
+  if (!Number.isInteger(rawPid) || rawPid <= 0 || !isProcessAlive(rawPid)) return false;
+  try {
+    process.kill(rawPid, 'SIGUSR1');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function startWatcherLoop(options) {
   const intervalSec = Math.max(
     5,
@@ -945,6 +1006,7 @@ export async function startWatcherLoop(options) {
     Number(options.maxConcurrency || options.config?.watcher?.maxConcurrency || 2)
   );
   const statePath = options.statePath || getDefaultWatcherStatePath();
+  const pidPath = options.pidPath || getDefaultWatcherPidPath();
   const logger = options.logger || console;
 
   const cleaned = cleanupStaleActiveRuns(statePath);
@@ -957,11 +1019,23 @@ export async function startWatcherLoop(options) {
   );
   logger.log(`[watcher] Data repo: ${options.config.dataDir}`);
 
+  if (!options.once) {
+    try {
+      fs.writeFileSync(pidPath, `${process.pid}\n`);
+    } catch {
+      // Ignore pid write failures in read-only contexts
+    }
+  }
+
   const runtime = createDispatchRuntime({ maxConcurrency });
   let polling = false;
+  let queuedWakeup = false;
 
   const tick = async () => {
-    if (polling) return;
+    if (polling) {
+      queuedWakeup = true;
+      return;
+    }
     polling = true;
     try {
       await runWatchCycle({
@@ -975,6 +1049,10 @@ export async function startWatcherLoop(options) {
       logger.error(`[watcher] Cycle error: ${err.message}`);
     } finally {
       polling = false;
+      if (queuedWakeup && !options.once) {
+        queuedWakeup = false;
+        setImmediate(tick);
+      }
     }
   };
 
@@ -982,13 +1060,27 @@ export async function startWatcherLoop(options) {
   if (options.once) return;
 
   const timer = setInterval(tick, intervalSec * 1000);
+  const onWakeup = () => {
+    logger.log('[watcher] Received instant wakeup signal — checking for dispatches now.');
+    tick();
+  };
+  process.on('SIGUSR1', onWakeup);
+
   await new Promise((resolve) => {
     const shutdown = async () => {
       clearInterval(timer);
+      process.off('SIGUSR1', onWakeup);
       logger.log('\n[watcher] Stopping…');
       if (runtime.inFlightPromises.size > 0) {
         logger.log(`[watcher] Waiting for ${runtime.inFlightPromises.size} active run(s) to finish…`);
         await Promise.allSettled(Array.from(runtime.inFlightPromises));
+      }
+      try {
+        if (fs.existsSync(pidPath) && Number(fs.readFileSync(pidPath, 'utf8').trim()) === process.pid) {
+          fs.unlinkSync(pidPath);
+        }
+      } catch {
+        // Ignore cleanup errors
       }
       logger.log('[watcher] Stopped.');
       resolve();

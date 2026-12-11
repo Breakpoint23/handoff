@@ -13,6 +13,36 @@
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
+  <!-- VPS / Server Login Screen (shown only in server mode when password auth is enabled) -->
+  <div class="unlock-screen hidden" id="loginScreen">
+    <div class="unlock-card">
+      <div class="brand" style="padding:0;margin-bottom:4px;">
+        <div class="brand-mark">H</div>
+        <div>
+          <div class="brand-title">Handoff</div>
+          <div class="brand-sub">Private Server Login</div>
+        </div>
+      </div>
+      <p class="muted small" style="margin:0;">
+        Sign in to access your private Handoff server, live agent watcher, and logs. Credentials are verified server-side with an <code>HttpOnly</code> session cookie — no GitHub tokens are stored in this browser.
+      </p>
+      <form id="loginForm" class="unlock-form">
+        <label class="field">
+          <span>Username</span>
+          <input type="text" id="loginUsername" value="admin" autocomplete="username" required />
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input type="password" id="loginPassword" placeholder="Enter server password" autocomplete="current-password" required />
+        </label>
+        <div class="small" id="loginError" style="color:var(--danger);"></div>
+        <button type="submit" class="btn btn-primary" id="btnLoginSubmit" style="justify-content:center;padding:10px;">
+          Sign In
+        </button>
+      </form>
+    </div>
+  </div>
+
   <!-- Hosted Private Unlock Screen (shown only in static/GitHub mode when not yet connected) -->
   <div class="unlock-screen hidden" id="unlockScreen">
     <div class="unlock-card">
@@ -77,6 +107,11 @@
           <span class="nav-icon">⎇</span>
           <span>Agent Proposals</span>
           <span class="badge badge-accent hidden" id="proposalsBadge">0</span>
+        </button>
+        <button class="nav-item hidden" data-view="watcher" id="navWatcher">
+          <span class="nav-icon">⚡</span>
+          <span>Watcher &amp; Logs</span>
+          <span class="badge badge-accent hidden" id="watcherActiveBadge">0</span>
         </button>
       </nav>
 
@@ -390,6 +425,10 @@
             <input type="checkbox" id="cfgAutoCommit" checked />
             <span>Auto-commit changes locally in the data repo</span>
           </label>
+          <label class="checkbox-label">
+            <input type="checkbox" id="cfgAutoPush" />
+            <span>Auto-push changes to GitHub <code>trackr-data</code> (recommended on VPS)</span>
+          </label>
         </div>
 
         <div class="settings-test-row">
@@ -399,6 +438,7 @@
 
         <div class="modal-footer">
           <button type="button" class="btn btn-danger-ghost hidden" id="btnDisconnectGithub">Lock / Forget Token</button>
+          <button type="button" class="btn btn-danger-ghost hidden" id="btnLogoutServer">Sign Out</button>
           <div class="spacer"></div>
           <button type="button" class="btn btn-ghost" data-close-modal="settingsModal">Cancel</button>
           <button type="submit" class="btn btn-primary">Save Settings</button>
@@ -424,6 +464,24 @@
           <div class="spacer"></div>
           <button type="button" class="btn btn-ghost" data-close-modal="agentModal">Close</button>
           <button type="button" class="btn btn-primary" id="btnCopyPrompt">Copy Instructions</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Watcher Log Viewer Modal -->
+  <div class="modal-backdrop hidden" id="logViewerModal">
+    <div class="modal modal-lg">
+      <div class="modal-header">
+        <h2 id="logViewerTitle">Run Log</h2>
+        <button class="icon-btn" data-close-modal="logViewerModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="muted small" id="logViewerMeta"></div>
+        <pre class="code-block log-viewer-pre" id="logViewerContent">Loading…</pre>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" id="btnRefreshLog">↻ Refresh Log</button>
+          <button type="button" class="btn btn-primary" data-close-modal="logViewerModal">Close</button>
         </div>
       </div>
     </div>

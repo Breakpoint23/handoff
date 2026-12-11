@@ -11,6 +11,24 @@ import {
 import { TrackerStore } from './core/store.js';
 import { getGitStatus, syncWithRemote } from './core/git.js';
 import { verifyGithubConnection } from './core/github.js';
+import {
+  getWatcherStatus,
+  readWatcherLog,
+  signalWatcherWakeup,
+} from './core/watcher.js';
+import {
+  SESSION_COOKIE_NAME,
+  verifyPassword,
+  signSessionToken,
+  verifySessionToken,
+  parseCookies,
+  buildSessionCookie,
+  buildClearSessionCookie,
+  isRequestHttps,
+  getClientIp,
+  createLoginRateLimiter,
+  generateSessionSecret,
+} from './core/auth.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -26,11 +44,12 @@ const MIME_TYPES = {
   '.ico': 'image/x-icon',
 };
 
-function sendJson(res, status, payload) {
+function sendJson(res, status, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    ...extraHeaders,
   });
   res.end(body);
 }
@@ -135,11 +154,41 @@ node "${cliPath}" <command> [options]
 }
 
 export function createAppServer(customConfig = null) {
-  const getStore = async () => {
-    const cfg = customConfig ? { ...loadConfig(), ...customConfig } : loadConfig();
+  const loginLimiter = createLoginRateLimiter();
+  const ephemeralSecret = generateSessionSecret();
+
+  const resolveConfig = () => {
+    if (!customConfig) return loadConfig();
+    const base = loadConfig();
+    return {
+      ...base,
+      ...customConfig,
+      auth: { ...(base.auth || {}), ...(customConfig.auth || {}) },
+      watcher: { ...(base.watcher || {}), ...(customConfig.watcher || {}) },
+    };
+  };
+
+  const getAuthState = (req, cfg) => {
+    const authEnabled = Boolean(cfg.auth && cfg.auth.passwordHash);
+    if (!authEnabled) {
+      return { authEnabled: false, authenticated: true, username: cfg.auth?.username || 'admin' };
+    }
+    const secret = cfg.auth.sessionSecret || ephemeralSecret;
+    const cookies = parseCookies(req.headers.cookie);
+    const token = cookies[SESSION_COOKIE_NAME];
+    const session = verifySessionToken(token, secret);
+    return {
+      authEnabled: true,
+      authenticated: Boolean(session),
+      username: session?.u || cfg.auth.username || 'admin',
+      secret,
+    };
+  };
+
+  const getStore = async (cfg) => {
     const store = new TrackerStore(cfg);
     await store.ensureInitialized();
-    return { cfg, store };
+    return store;
   };
 
   const server = http.createServer(async (req, res) => {
@@ -149,11 +198,81 @@ export function createAppServer(customConfig = null) {
 
     // Handle API routes
     if (pathname.startsWith('/api/')) {
+      const cfg = resolveConfig();
+      const authState = getAuthState(req, cfg);
+
       if (method === 'GET' && pathname === '/api/health') {
-        return sendJson(res, 200, { ok: true, mode: 'local' });
+        return sendJson(res, 200, {
+          ok: true,
+          mode: 'local',
+          authEnabled: authState.authEnabled,
+          authenticated: authState.authenticated,
+          username: authState.authEnabled ? cfg.auth?.username || 'admin' : undefined,
+        });
       }
+
+      if (method === 'GET' && pathname === '/api/auth/me') {
+        return sendJson(res, 200, {
+          authEnabled: authState.authEnabled,
+          authenticated: authState.authenticated,
+          username: authState.authenticated ? authState.username : null,
+        });
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/login') {
+        if (!authState.authEnabled) {
+          return sendJson(res, 200, { ok: true, authEnabled: false, authenticated: true });
+        }
+        const ip = getClientIp(req);
+        const rate = loginLimiter.check(ip);
+        if (!rate.allowed) {
+          return sendJson(
+            res,
+            429,
+            { error: `Too many login attempts. Try again in ${rate.retryAfterSeconds}s.` },
+            { 'Retry-After': String(rate.retryAfterSeconds) }
+          );
+        }
+        try {
+          const body = await readJsonBody(req);
+          const expectedUser = cfg.auth?.username || 'admin';
+          const providedUser = String(body.username || expectedUser).trim();
+          const providedPass = String(body.password || '');
+          const userOk = providedUser === expectedUser;
+          const passOk = verifyPassword(providedPass, cfg.auth.passwordHash);
+          if (!userOk || !passOk) {
+            loginLimiter.recordFailure(ip);
+            return sendJson(res, 401, { error: 'Invalid username or password.' });
+          }
+          loginLimiter.reset(ip);
+          const token = signSessionToken(authState.secret, { username: expectedUser });
+          const cookie = buildSessionCookie(token, { secure: isRequestHttps(req) });
+          return sendJson(
+            res,
+            200,
+            { ok: true, authenticated: true, username: expectedUser },
+            { 'Set-Cookie': cookie }
+          );
+        } catch (err) {
+          return sendJson(res, 400, { error: err.message || 'Invalid login request.' });
+        }
+      }
+
+      if (method === 'POST' && pathname === '/api/auth/logout') {
+        const cookie = buildClearSessionCookie({ secure: isRequestHttps(req) });
+        return sendJson(res, 200, { ok: true, authenticated: false }, { 'Set-Cookie': cookie });
+      }
+
+      // Enforce session auth on all remaining /api/* endpoints when enabled
+      if (authState.authEnabled && !authState.authenticated) {
+        return sendJson(res, 401, {
+          error: 'Authentication required.',
+          code: 'AUTH_REQUIRED',
+        });
+      }
+
       try {
-        const { cfg, store } = await getStore();
+        const store = await getStore(cfg);
 
         if (method === 'GET' && pathname === '/api/bootstrap') {
           const [git, proposals] = await Promise.all([
@@ -215,7 +334,25 @@ export function createAppServer(customConfig = null) {
           const id = dispatchMatch[1];
           const body = await readJsonBody(req);
           const item = await store.dispatchItem(id, body);
-          return sendJson(res, 200, { item });
+          const woken = !body.clear ? signalWatcherWakeup(cfg.watcherPidPath) : false;
+          return sendJson(res, 200, { item, watcherWoken: woken });
+        }
+
+        // Live Watcher Status & Logs (co-located VPS / local mode)
+        if (method === 'GET' && pathname === '/api/watcher/status') {
+          const status = getWatcherStatus({
+            config: cfg,
+            store,
+            statePath: cfg.watcherStatePath,
+            pidPath: cfg.watcherPidPath,
+          });
+          return sendJson(res, 200, { watcher: status });
+        }
+        const logMatch = pathname.match(/^\/api\/watcher\/logs\/([^/]+)$/);
+        if (logMatch && method === 'GET') {
+          const logId = logMatch[1];
+          const log = readWatcherLog(logId, cfg.watcherLogsDir);
+          return sendJson(res, 200, { log });
         }
 
         const itemMatch = pathname.match(/^\/api\/items\/([^/]+)$/);

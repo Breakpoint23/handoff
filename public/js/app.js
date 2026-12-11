@@ -1,4 +1,4 @@
-import { api, initApiMode, getApiMode } from './api.js';
+import { api, initApiMode, getApiMode, getServerHealth } from './api.js';
 import { escapeHtml, renderMarkdown } from './markdown-preview.js';
 
 const STATUS_COLUMNS = [
@@ -9,7 +9,7 @@ const STATUS_COLUMNS = [
 ];
 
 const state = {
-  view: 'board', // board | list | proposals
+  view: 'board', // board | list | proposals | watcher
   project: 'all',
   type: 'all',
   priority: 'all',
@@ -20,6 +20,8 @@ const state = {
   items: [],
   proposals: [],
   proposalsCount: 0,
+  watcher: null,
+  activeLogId: null,
   activeItemId: null,
   dispatchAction: 'plan',
   previewMode: false,
@@ -111,13 +113,24 @@ function renderSidebar() {
 
   projectList.innerHTML = allHtml + projectsHtml;
 
-  // Proposals badge
+  // Proposals badge & Watcher nav visibility (server mode only)
   const badge = $('proposalsBadge');
   if (state.proposalsCount > 0) {
     badge.textContent = String(state.proposalsCount);
     badge.classList.remove('hidden');
   } else {
     badge.classList.add('hidden');
+  }
+
+  const isServerMode = getApiMode() === 'local';
+  $('navWatcher').classList.toggle('hidden', !isServerMode);
+  const activeRunsCount = state.watcher?.active?.length || 0;
+  const watcherBadge = $('watcherActiveBadge');
+  if (isServerMode && activeRunsCount > 0) {
+    watcherBadge.textContent = String(activeRunsCount);
+    watcherBadge.classList.remove('hidden');
+  } else {
+    watcherBadge.classList.add('hidden');
   }
 
   // Nav active state
@@ -161,6 +174,13 @@ function renderTopbar() {
   if (state.view === 'proposals') {
     titleEl.textContent = 'Agent Proposals & Approvals';
     countEl.textContent = `${state.proposalsCount} pending`;
+    searchWrap.classList.add('hidden');
+    filterType.classList.add('hidden');
+    filterPriority.classList.add('hidden');
+  } else if (state.view === 'watcher') {
+    titleEl.textContent = 'Watcher, Runs & Token Usage';
+    const running = state.watcher?.daemon?.running;
+    countEl.textContent = running ? `Daemon PID ${state.watcher.daemon.pid}` : 'Daemon stopped';
     searchWrap.classList.add('hidden');
     filterType.classList.add('hidden');
     filterPriority.classList.add('hidden');
@@ -512,11 +532,176 @@ function bindBoardInteractions() {
   });
 }
 
+function formatCompactTokens(num) {
+  const n = Number(num || 0);
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
+  return String(Math.round(n));
+}
+
+function formatMsShort(ms) {
+  const sec = Math.max(0, Math.round(Number(ms || 0) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s > 0 ? `${m}m ${s}s` : `${m}m`;
+}
+
+function renderWatcherView() {
+  const w = state.watcher;
+  const headerBar = `
+    <div class="proposals-header-bar">
+      <div class="muted small">
+        Live status of <code>handoff watch</code> on this server, recent agent runs, and AI Pro token telemetry.
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn btn-ghost btn-sm" id="btnViewWatcherDaemonLog">📄 Daemon Log</button>
+        <button class="btn btn-ghost btn-sm" id="btnRefreshWatcher">↻ Refresh</button>
+      </div>
+    </div>
+  `;
+
+  if (!w) {
+    $('mainContent').innerHTML = `${headerBar}<div class="empty-state"><h3>Loading watcher status…</h3></div>`;
+    return;
+  }
+
+  const daemonLabel = w.daemon?.running ? `Running (PID ${w.daemon.pid})` : 'Stopped';
+  const daemonTone = w.daemon?.running ? 'var(--ok, #10b981)' : 'var(--danger)';
+
+  const activeHtml =
+    (w.active || []).length === 0
+      ? '<div class="muted small">No active agent runs right now.</div>'
+      : w.active
+          .map(
+            (a) => `
+          <div class="watcher-run-row">
+            <div>
+              <strong>${escapeHtml(a.itemId)}</strong>
+              <span class="label-chip">${escapeHtml(a.project)}</span>
+              <span class="dispatch-pill">⚡ ${escapeHtml(a.action)}</span>
+              <span class="muted small">elapsed ${escapeHtml(formatMsShort(a.elapsedMs))}</span>
+            </div>
+            <button class="btn btn-ghost btn-xs" data-view-log="${escapeHtml(a.dispatchId)}">View Log</button>
+          </div>`
+          )
+          .join('');
+
+  const pendingHtml =
+    (w.pending || []).length === 0
+      ? '<div class="muted small">Queue is empty.</div>'
+      : w.pending
+          .map(
+            (p) => `
+          <div class="watcher-run-row">
+            <div>
+              <strong>${escapeHtml(p.itemId)}</strong>
+              <span class="label-chip">${escapeHtml(p.project)}</span>
+              <span class="dispatch-pill">⚡ ${escapeHtml(p.action)}</span>
+              <span class="muted small">${escapeHtml(p.message || '')}</span>
+            </div>
+            <span class="muted small">${escapeHtml(formatRelative(p.requestedAt))}</span>
+          </div>`
+          )
+          .join('');
+
+  const recentHtml =
+    (w.recent || []).length === 0
+      ? '<div class="muted small">No completed runs recorded yet.</div>'
+      : w.recent
+          .map((r) => {
+            const tok = r.usage?.total_tokens ? `${formatCompactTokens(r.usage.total_tokens)} tok` : '—';
+            return `
+            <div class="watcher-run-row">
+              <div>
+                <strong>${escapeHtml(r.itemId)}</strong>
+                <span class="label-chip">${escapeHtml(r.project)}</span>
+                <span class="label-chip">${escapeHtml(r.action)}</span>
+                <span class="action-pill ${r.status === 'completed' ? 'action-create' : 'action-delete'}">${escapeHtml(r.status)}</span>
+                <span class="muted small">${escapeHtml(formatMsShort(r.durationMs))} · ${escapeHtml(tok)} · ${escapeHtml(formatRelative(r.finishedAt))}</span>
+              </div>
+              <button class="btn btn-ghost btn-xs" data-view-log="${escapeHtml(r.dispatchId)}">View Log</button>
+            </div>`;
+          })
+          .join('');
+
+  $('mainContent').innerHTML = `
+    ${headerBar}
+    <div class="watcher-stats-grid">
+      <div class="watcher-stat-card">
+        <div class="muted small">Watcher Daemon</div>
+        <div class="watcher-stat-val" style="color:${daemonTone};">${escapeHtml(daemonLabel)}</div>
+        <div class="muted small">Max concurrency: ${escapeHtml(String(w.maxConcurrency || 2))}</div>
+      </div>
+      <div class="watcher-stat-card">
+        <div class="muted small">Active / Queued</div>
+        <div class="watcher-stat-val">${(w.active || []).length} / ${(w.pending || []).length}</div>
+        <div class="muted small">Per-repo parallel queue</div>
+      </div>
+      <div class="watcher-stat-card">
+        <div class="muted small">Today's Token Burn</div>
+        <div class="watcher-stat-val">${escapeHtml(formatCompactTokens(w.totals?.todayTokens || 0))}</div>
+        <div class="muted small">${escapeHtml(String(w.totals?.todayRuns || 0))} run(s) today</div>
+      </div>
+      <div class="watcher-stat-card">
+        <div class="muted small">All-Time Tokens</div>
+        <div class="watcher-stat-val">${escapeHtml(formatCompactTokens(w.totals?.totalTokens || 0))}</div>
+        <div class="muted small">${escapeHtml(formatCompactTokens(w.totals?.cacheReadTokens || 0))} cached · ${escapeHtml(String(w.totals?.runs || 0))} runs</div>
+      </div>
+    </div>
+    <div class="watcher-section">
+      <h3>Active Runs</h3>
+      ${activeHtml}
+    </div>
+    <div class="watcher-section">
+      <h3>Pending Queue</h3>
+      ${pendingHtml}
+    </div>
+    <div class="watcher-section">
+      <h3>Recent Runs</h3>
+      ${recentHtml}
+    </div>
+  `;
+
+  $('btnRefreshWatcher').addEventListener('click', loadWatcher);
+  $('btnViewWatcherDaemonLog').addEventListener('click', () => openLogViewer('watcher'));
+  document.querySelectorAll('[data-view-log]').forEach((btn) => {
+    btn.addEventListener('click', () => openLogViewer(btn.dataset.viewLog));
+  });
+}
+
+async function loadWatcher() {
+  try {
+    const { watcher } = await api.getWatcherStatus();
+    state.watcher = watcher;
+    render();
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function openLogViewer(logId) {
+  state.activeLogId = logId;
+  $('logViewerTitle').textContent = logId === 'watcher' ? 'Watcher Daemon Log' : `Run Log: ${logId}`;
+  $('logViewerMeta').textContent = 'Loading…';
+  $('logViewerContent').textContent = 'Loading…';
+  openModal('logViewerModal');
+  try {
+    const { log } = await api.getWatcherLog(logId);
+    $('logViewerMeta').textContent = `${log.id}.log · ${formatCompactTokens(log.size)} bytes${log.truncated ? ' (showing tail)' : ''} · updated ${formatRelative(log.updatedAt)}`;
+    $('logViewerContent').textContent = log.content || '(empty log)';
+  } catch (err) {
+    $('logViewerMeta').textContent = '';
+    $('logViewerContent').textContent = `Error: ${err.message}`;
+  }
+}
+
 function render() {
   renderSidebar();
   renderTopbar();
   if (state.view === 'board') renderBoardView();
   else if (state.view === 'list') renderListView();
+  else if (state.view === 'watcher') renderWatcherView();
   else renderProposalsView();
 }
 
@@ -632,7 +817,7 @@ function closeModal(id) {
 }
 
 function closeAllModals() {
-  ['itemModal', 'projectModal', 'settingsModal', 'agentModal'].forEach(closeModal);
+  ['itemModal', 'projectModal', 'settingsModal', 'agentModal', 'logViewerModal'].forEach(closeModal);
   closeDrawer();
 }
 
@@ -667,6 +852,7 @@ function openSettingsModal() {
   $('cfgDataDir').required = !isCloud;
   $('cfgAutoCommitRow').classList.toggle('hidden', isCloud);
   $('btnDisconnectGithub').classList.toggle('hidden', !isCloud);
+  $('btnLogoutServer').classList.toggle('hidden', isCloud || !state.config.authEnabled);
   $('settingsInfoBanner').innerHTML = isCloud
     ? 'Running in <strong>Cloud Direct Mode</strong> — your browser commits directly to your private GitHub repository using your locally stored PAT.'
     : 'Point <strong>Data Repo Path</strong> to a local clone of your <strong>private GitHub repo</strong> to keep all logged bugs &amp; features private and synced.';
@@ -679,8 +865,24 @@ function openSettingsModal() {
     ? `(saved: ${state.config.githubTokenPreview})`
     : '(not configured)';
   $('cfgAutoCommit').checked = state.config.autoCommit !== false;
+  $('cfgAutoPush').checked = Boolean(state.config.autoPush);
   $('githubTestResult').textContent = '';
   openModal('settingsModal');
+}
+
+function showLoginScreen(username = 'admin') {
+  $('loginScreen').classList.remove('hidden');
+  $('unlockScreen').classList.add('hidden');
+  $('appShell').classList.add('hidden');
+  $('loginUsername').value = username || 'admin';
+  $('loginPassword').value = '';
+  $('loginError').textContent = '';
+  setTimeout(() => $('loginPassword').focus(), 20);
+}
+
+function hideLoginScreen() {
+  $('loginScreen').classList.add('hidden');
+  $('appShell').classList.remove('hidden');
 }
 
 function showUnlockScreen() {
@@ -760,9 +962,17 @@ async function refreshAll(includeProposals = false) {
     showUnlockScreen();
     return;
   }
+  if (getApiMode() === 'local') {
+    const h = getServerHealth();
+    if (h.authEnabled && !h.authenticated) {
+      showLoginScreen(h.username);
+      return;
+    }
+  }
   try {
     const data = await api.bootstrap();
     hideUnlockScreen();
+    hideLoginScreen();
     state.config = data.config;
     state.git = data.git;
     state.projects = data.projects;
@@ -773,8 +983,22 @@ async function refreshAll(includeProposals = false) {
       state.proposals = proposals;
       state.proposalsCount = proposals.filter((p) => p.source !== 'error').length;
     }
+    if (getApiMode() === 'local') {
+      api
+        .getWatcherStatus()
+        .then(({ watcher }) => {
+          state.watcher = watcher;
+          if (state.view === 'watcher') render();
+          else renderSidebar();
+        })
+        .catch(() => {});
+    }
     render();
   } catch (err) {
+    if (err.code === 'AUTH_REQUIRED' || (getApiMode() === 'local' && err.status === 401)) {
+      showLoginScreen(getServerHealth().username);
+      return;
+    }
     if (err.code === 'UNAUTHENTICATED' || err.status === 401) {
       showUnlockScreen();
       $('unlockError').textContent = err.message;
@@ -793,6 +1017,8 @@ function bindEvents() {
       closeMobileSidebar();
       if (state.view === 'proposals') {
         await loadProposals();
+      } else if (state.view === 'watcher') {
+        await loadWatcher();
       } else {
         render();
       }
@@ -805,6 +1031,48 @@ function bindEvents() {
     $('sidebarBackdrop').classList.toggle('hidden', !$('sidebar').classList.contains('open'));
   });
   $('sidebarBackdrop').addEventListener('click', closeMobileSidebar);
+
+  // Server Login screen (VPS / local auth mode)
+  $('loginForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = $('loginError');
+    const btn = $('btnLoginSubmit');
+    errEl.textContent = '';
+    btn.disabled = true;
+    btn.textContent = 'Signing in…';
+    try {
+      await api.login({
+        username: $('loginUsername').value.trim(),
+        password: $('loginPassword').value,
+      });
+      $('loginPassword').value = '';
+      await initApiMode();
+      hideLoginScreen();
+      showToast('Signed in to Handoff server', 'success');
+      await refreshAll();
+    } catch (err) {
+      errEl.textContent = err.message;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Sign In';
+    }
+  });
+
+  $('btnLogoutServer').addEventListener('click', async () => {
+    try {
+      await api.logout();
+      await initApiMode();
+      closeModal('settingsModal');
+      showLoginScreen(state.config.authUsername || 'admin');
+      showToast('Signed out.', 'info');
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  $('btnRefreshLog').addEventListener('click', () => {
+    if (state.activeLogId) openLogViewer(state.activeLogId);
+  });
 
   // Unlock screen (Hosted GitHub Direct mode)
   $('unlockForm').addEventListener('submit', async (e) => {
@@ -1011,20 +1279,24 @@ function bindEvents() {
     btn.disabled = true;
     btn.textContent = 'Sending…';
     try {
-      const { item } = await api.dispatchItem(state.activeItemId, {
+      const res = await api.dispatchItem(state.activeItemId, {
         action,
         message,
         codeBranch,
         codePr,
         chatId,
       });
+      const { item, watcherWoken } = res;
       $('drawerDispatchMessage').value = '';
       $('drawerBody').value = item.body || '';
       if (state.previewMode) {
         $('drawerBodyPreview').innerHTML = renderMarkdown(item.body || '');
       }
       renderDrawerDispatchState(item);
-      showToast(`Dispatched ${item.id} (${dispatchActionLabel(action)}) to agent!`, 'success');
+      showToast(
+        `Dispatched ${item.id} (${dispatchActionLabel(action)})${watcherWoken ? ' — watcher woken instantly!' : ' to agent!'}`,
+        'success'
+      );
       await refreshAll();
     } catch (err) {
       showToast(err.message, 'error');
@@ -1131,6 +1403,7 @@ function bindEvents() {
       githubRepo: $('cfgGithubRepo').value,
       defaultBranch: $('cfgDefaultBranch').value,
       autoCommit: $('cfgAutoCommit').checked,
+      autoPush: $('cfgAutoPush').checked,
     };
     const tokenVal = $('cfgGithubToken').value.trim();
     if (tokenVal) payload.githubToken = tokenVal;

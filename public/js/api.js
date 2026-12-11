@@ -9,12 +9,16 @@ import { createGitHubAdapter } from './github-adapter.js';
 async function localRequest(path, options = {}) {
   const res = await fetch(path, {
     method: options.method || 'GET',
+    credentials: 'same-origin',
     headers: options.body ? { 'Content-Type': 'application/json' } : undefined,
     body: options.body ? JSON.stringify(options.body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    const err = new Error(data.error || `Request failed (${res.status})`);
+    err.status = res.status;
+    err.code = data.code || '';
+    throw err;
   }
   return data;
 }
@@ -23,6 +27,10 @@ const localAdapter = {
   mode: 'local',
   isConnected: () => true,
   disconnect: () => {},
+  login: (data) => localRequest('./api/auth/login', { method: 'POST', body: data }),
+  logout: () => localRequest('./api/auth/logout', { method: 'POST' }),
+  getWatcherStatus: () => localRequest('./api/watcher/status'),
+  getWatcherLog: (id) => localRequest(`./api/watcher/logs/${encodeURIComponent(id)}`),
   bootstrap: () => localRequest('./api/bootstrap'),
   createProject: (data) => localRequest('./api/projects', { method: 'POST', body: data }),
   updateProject: (slug, data) =>
@@ -48,6 +56,11 @@ const localAdapter = {
 
 const githubAdapter = createGitHubAdapter();
 let activeAdapter = localAdapter;
+let serverHealth = { authEnabled: false, authenticated: true, username: 'admin' };
+
+export function getServerHealth() {
+  return serverHealth;
+}
 
 export async function initApiMode() {
   const params = new URLSearchParams(window.location.search);
@@ -58,18 +71,42 @@ export async function initApiMode() {
   }
   if (forced === 'local') {
     activeAdapter = localAdapter;
+    try {
+      const res = await fetch('./api/health', { cache: 'no-store', credentials: 'same-origin' });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        if (data) {
+          serverHealth = {
+            authEnabled: Boolean(data.authEnabled),
+            authenticated: data.authenticated !== false,
+            username: data.username || 'admin',
+          };
+        }
+      }
+    } catch {
+      // Ignore
+    }
     return 'local';
   }
 
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 1500);
-    const res = await fetch('./api/health', { cache: 'no-store', signal: controller.signal });
+    const res = await fetch('./api/health', {
+      cache: 'no-store',
+      credentials: 'same-origin',
+      signal: controller.signal,
+    });
     clearTimeout(timer);
     if (res.ok) {
       const data = await res.json().catch(() => null);
       if (data && data.mode === 'local') {
         activeAdapter = localAdapter;
+        serverHealth = {
+          authEnabled: Boolean(data.authEnabled),
+          authenticated: data.authenticated !== false,
+          username: data.username || 'admin',
+        };
         return 'local';
       }
     }
@@ -88,6 +125,16 @@ export function getApiMode() {
 export const api = {
   isConnected: () => activeAdapter.isConnected(),
   disconnect: () => activeAdapter.disconnect(),
+  login: (data) => (activeAdapter.login ? activeAdapter.login(data) : Promise.resolve({ ok: true })),
+  logout: () => (activeAdapter.logout ? activeAdapter.logout() : Promise.resolve({ ok: true })),
+  getWatcherStatus: () =>
+    activeAdapter.getWatcherStatus
+      ? activeAdapter.getWatcherStatus()
+      : Promise.reject(new Error('Watcher dashboard is available in VPS/local server mode.')),
+  getWatcherLog: (id) =>
+    activeAdapter.getWatcherLog
+      ? activeAdapter.getWatcherLog(id)
+      : Promise.reject(new Error('Watcher logs are available in VPS/local server mode.')),
   bootstrap: () => activeAdapter.bootstrap(),
   createProject: (data) => activeAdapter.createProject(data),
   updateProject: (slug, data) => activeAdapter.updateProject(slug, data),

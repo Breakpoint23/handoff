@@ -8,6 +8,9 @@
 #   HANDOFF_INSTANCE_NAME=hostinger-vps   (name shown in agy Remote Control)
 #   HANDOFF_CONCURRENCY=2                 (parallel projects)
 #   HANDOFF_WATCH_INTERVAL=30             (poll interval in seconds)
+#   HANDOFF_ENABLE_SERVER=1               (set 0 to install watcher only)
+#   HANDOFF_HOST=127.0.0.1                (bind address for web server; use 0.0.0.0 if proxied from Docker Traefik with UFW blocking 3456)
+#   HANDOFF_PORT=3456                     (web server port)
 
 set -euo pipefail
 
@@ -18,15 +21,21 @@ ACTION="${1:-install}"
 INSTANCE_NAME="${HANDOFF_INSTANCE_NAME:-hostinger-vps}"
 WATCH_CONCURRENCY="${HANDOFF_CONCURRENCY:-2}"
 WATCH_INTERVAL="${HANDOFF_WATCH_INTERVAL:-30}"
+ENABLE_SERVER="${HANDOFF_ENABLE_SERVER:-1}"
+SERVER_HOST="${HANDOFF_HOST:-127.0.0.1}"
+SERVER_PORT="${HANDOFF_PORT:-3456}"
 
 SERVICE_NAME="handoff-watcher.service"
+SERVER_SERVICE_NAME="handoff-server.service"
 USE_SYSTEM_UNIT=0
 if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
   USE_SYSTEM_UNIT=1
-  UNIT_PATH="/etc/systemd/system/$SERVICE_NAME"
+  UNIT_DIR="/etc/systemd/system"
 else
-  UNIT_PATH="$HOME/.config/systemd/user/$SERVICE_NAME"
+  UNIT_DIR="$HOME/.config/systemd/user"
 fi
+UNIT_PATH="$UNIT_DIR/$SERVICE_NAME"
+SERVER_UNIT_PATH="$UNIT_DIR/$SERVER_SERVICE_NAME"
 
 systemctl_cmd() {
   if [[ "$USE_SYSTEM_UNIT" -eq 1 ]]; then
@@ -138,6 +147,32 @@ EOF
 
   echo "[handoff-vps] Wrote systemd unit: $UNIT_PATH"
 
+  if [[ "$ENABLE_SERVER" -eq 1 ]]; then
+    cat > "$SERVER_UNIT_PATH" <<EOF
+[Unit]
+Description=Handoff Private Web UI & API Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=$REPO_ROOT
+Environment=HOME=$HOME
+Environment=PATH=$joined_path
+Environment=HANDOFF_HOST=$SERVER_HOST
+Environment=HANDOFF_PORT=$SERVER_PORT
+ExecStart=$node_bin $REPO_ROOT/src/server.js
+Restart=always
+RestartSec=5
+StandardOutput=append:$REPO_ROOT/.handoff-logs/server.log
+StandardError=append:$REPO_ROOT/.handoff-logs/server.log
+
+[Install]
+WantedBy=$([[ "$USE_SYSTEM_UNIT" -eq 1 ]] && echo "multi-user.target" || echo "default.target")
+EOF
+    echo "[handoff-vps] Wrote systemd unit: $SERVER_UNIT_PATH (http://$SERVER_HOST:$SERVER_PORT)"
+  fi
+
   if [[ "$USE_SYSTEM_UNIT" -eq 0 ]] && command -v loginctl >/dev/null 2>&1; then
     loginctl enable-linger "$USER" 2>/dev/null || echo "[handoff-vps] Note: run 'sudo loginctl enable-linger $USER' so the service starts at boot without an active SSH session."
   fi
@@ -145,6 +180,12 @@ EOF
   systemctl_cmd daemon-reload
   systemctl_cmd enable --now "$SERVICE_NAME"
   echo "[handoff-vps] Enabled and started $SERVICE_NAME (concurrency=$WATCH_CONCURRENCY, interval=${WATCH_INTERVAL}s)"
+
+  if [[ "$ENABLE_SERVER" -eq 1 ]]; then
+    systemctl_cmd enable --now "$SERVER_SERVICE_NAME"
+    echo "[handoff-vps] Enabled and started $SERVER_SERVICE_NAME on http://$SERVER_HOST:$SERVER_PORT"
+    echo "[handoff-vps] Tip: protect it with a login password via: node $REPO_ROOT/bin/handoff.js set-password"
+  fi
 
   install_global_skill
 
@@ -166,6 +207,11 @@ EOF
 do_status() {
   echo "=== systemd ($SERVICE_NAME) ==="
   systemctl_cmd status "$SERVICE_NAME" --no-pager || true
+  if [[ -f "$SERVER_UNIT_PATH" ]]; then
+    echo ""
+    echo "=== systemd ($SERVER_SERVICE_NAME) ==="
+    systemctl_cmd status "$SERVER_SERVICE_NAME" --no-pager || true
+  fi
   echo ""
   echo "=== Handoff Watcher Status ==="
   node "$REPO_ROOT/bin/handoff.js" status || true
@@ -186,9 +232,10 @@ do_logs() {
 
 do_uninstall() {
   systemctl_cmd disable --now "$SERVICE_NAME" 2>/dev/null || true
-  rm -f "$UNIT_PATH"
+  systemctl_cmd disable --now "$SERVER_SERVICE_NAME" 2>/dev/null || true
+  rm -f "$UNIT_PATH" "$SERVER_UNIT_PATH"
   systemctl_cmd daemon-reload
-  echo "[handoff-vps] Removed $SERVICE_NAME"
+  echo "[handoff-vps] Removed $SERVICE_NAME and $SERVER_SERVICE_NAME"
 }
 
 case "$ACTION" in
