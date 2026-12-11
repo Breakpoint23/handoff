@@ -28,8 +28,15 @@ export function loadWatcherState(statePath = getDefaultWatcherStatePath()) {
   }
 }
 
-export function extractChatIdFromOutput(outputText) {
-  if (!outputText) return '';
+export function parseAgyJsonOutput(outputText) {
+  const empty = {
+    chatId: '',
+    response: '',
+    status: '',
+    deniedActions: [],
+    numTurns: 0,
+  };
+  if (!outputText) return empty;
   const trimmed = String(outputText).trim();
   const candidates = [trimmed];
   const lines = trimmed.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -41,20 +48,39 @@ export function extractChatIdFromOutput(outputText) {
   for (const raw of candidates) {
     try {
       const obj = JSON.parse(raw);
-      const found =
-        obj?.conversation_id ||
-        obj?.conversationId ||
-        obj?.session_id ||
-        obj?.sessionId ||
-        obj?.conversation?.id;
-      if (typeof found === 'string' && found.trim()) {
-        return found.trim();
+      if (!obj || typeof obj !== 'object') continue;
+      const chatId =
+        obj.conversation_id ||
+        obj.conversationId ||
+        obj.session_id ||
+        obj.sessionId ||
+        obj.conversation?.id ||
+        '';
+      const response =
+        typeof obj.response === 'string'
+          ? obj.response
+          : typeof obj.result === 'string'
+            ? obj.result
+            : '';
+      const deniedActions = Array.isArray(obj.denied_actions) ? obj.denied_actions : [];
+      if (chatId || response || deniedActions.length > 0 || obj.status) {
+        return {
+          chatId: typeof chatId === 'string' ? chatId.trim() : '',
+          response: response.trim(),
+          status: typeof obj.status === 'string' ? obj.status : '',
+          deniedActions,
+          numTurns: Number(obj.num_turns || 0),
+        };
       }
     } catch {
       // Not valid JSON
     }
   }
-  return '';
+  return { ...empty, response: trimmed };
+}
+
+export function extractChatIdFromOutput(outputText) {
+  return parseAgyJsonOutput(outputText).chatId;
 }
 
 export function saveWatcherState(statePath, state) {
@@ -148,13 +174,16 @@ export function buildDispatchPrompt({ item, project, cliPath }) {
 
   let actionInstructions = '';
   if (item.dispatch_action === 'plan') {
-    actionInstructions = `Action requested: PLAN FIRST (DO NOT EDIT CODE YET)
-The user wants a clear plan for approval before you modify the codebase:
-1. Explore the relevant files, architecture, and tests (read-only).
-2. Write a concise, concrete implementation plan (files to change, approach, edge cases, verification steps, and any open questions needing user approval).
-3. Do NOT edit project code or commit changes to this repo yet.
-4. Submit your plan back to Handoff for user approval by running:
-   node "${resolvedCli}" propose-update ${item.id} --status todo ${chatIdFlag} --clear-dispatch --append-note "## Proposed Plan\\n<your concise plan and any questions for approval>" --author "agent:agy" --push --pr`;
+    actionInstructions = `Action requested: PLAN FIRST (READ-ONLY — DO NOT EDIT FILES)
+The user wants a clear plan and options for approval before you modify any code:
+1. Explore the relevant files, components, and architecture using read-only commands and file reads.
+2. Do NOT call write_file or edit_file, and do NOT modify or commit anything in this repository.
+3. Do NOT run the handoff CLI yourself — the Handoff watcher will automatically submit your final response as a Handoff proposal PR for the user to review on their phone.
+4. Output a clear, well-structured Markdown response with:
+   - What you found in the codebase (citing exact file paths)
+   - 2-3 concrete options with pros/cons and your recommendation
+   - A concise step-by-step implementation plan
+   - Any open questions needing the user's approval before starting work.`;
   } else if (item.dispatch_action === 'merge') {
     actionInstructions = `Action requested: APPROVE & MERGE CODE
 The user approved this work from Handoff and wants you to finalize/merge it in this local repository:
@@ -208,10 +237,12 @@ export function buildAgyArgs({
   addDir = TOOL_ROOT,
   resumeChatId = '',
   outputFormat = 'json',
+  sandbox = false,
 }) {
   const args = ['-p', prompt];
   if (resumeChatId) args.push('--resume', resumeChatId);
   if (mode) args.push('--mode', mode);
+  if (sandbox) args.push('--sandbox');
   if (model) args.push('--model', model);
   if (outputFormat) args.push('--output-format', outputFormat);
   if (timeoutSeconds && Number(timeoutSeconds) > 0) {
@@ -237,7 +268,7 @@ export function spawnAgentRun({ command = 'agy', args, cwd, logFile }) {
     let stdoutBuf = '';
     child.stdout.on('data', (chunk) => {
       stream.write(chunk);
-      if (stdoutBuf.length < 256 * 1024) stdoutBuf += chunk.toString('utf8');
+      if (stdoutBuf.length < 512 * 1024) stdoutBuf += chunk.toString('utf8');
     });
     child.stderr.on('data', (chunk) => stream.write(chunk));
 
@@ -249,6 +280,8 @@ export function spawnAgentRun({ command = 'agy', args, cwd, logFile }) {
         code: -1,
         error: err.message,
         chatId: '',
+        response: '',
+        deniedActions: [],
         logFile,
         durationMs: Date.now() - startedAt,
       });
@@ -256,13 +289,17 @@ export function spawnAgentRun({ command = 'agy', args, cwd, logFile }) {
 
     child.on('close', (code) => {
       const durationMs = Date.now() - startedAt;
-      const chatId = extractChatIdFromOutput(stdoutBuf);
-      stream.write(`\n# Exit code: ${code} (${durationMs}ms)${chatId ? ` | chat_id: ${chatId}` : ''}\n`);
+      const parsed = parseAgyJsonOutput(stdoutBuf);
+      stream.write(
+        `\n# Exit code: ${code} (${durationMs}ms)${parsed.chatId ? ` | chat_id: ${parsed.chatId}` : ''}\n`
+      );
       stream.end();
       resolve({
         ok: code === 0,
         code: code ?? -1,
-        chatId,
+        chatId: parsed.chatId,
+        response: parsed.response,
+        deniedActions: parsed.deniedActions,
         logFile,
         durationMs,
       });
@@ -329,7 +366,11 @@ export async function runWatchCycle({
     }
 
     const resumeChatId = item.chat_id || watcherState.itemChats?.[item.id] || '';
-    const actionMode = item.dispatch_action === 'plan' ? 'plan' : effectiveMode;
+    const isPlan = item.dispatch_action === 'plan';
+    // Use --mode auto --sandbox for plan runs so agy can run read-only shell inspection (ls/rg/git)
+    // without hitting plan-mode's hard Bash denial, while staying isolated from network/external writes.
+    const actionMode = effectiveMode;
+    const useSandbox = isPlan;
     const prompt = buildDispatchPrompt({
       item,
       project: projectMeta,
@@ -340,14 +381,15 @@ export async function runWatchCycle({
       mode: actionMode,
       model: effectiveModel,
       timeoutSeconds: effectiveTimeout,
-      addDir: TOOL_ROOT,
+      addDir: isPlan ? '' : TOOL_ROOT,
       resumeChatId,
+      sandbox: useSandbox,
     });
     const logFile = path.join(logsDir, `${item.dispatch_id}.log`);
 
     if (dryRun) {
       logger.log(
-        `[watcher][dry-run] Would dispatch ${item.id} (${item.dispatch_action}, mode=${actionMode}${resumeChatId ? `, resume=${resumeChatId}` : ''}) in ${resolved.path} [${resolved.source}]`
+        `[watcher][dry-run] Would dispatch ${item.id} (${item.dispatch_action}, mode=${actionMode}${useSandbox ? ', sandbox' : ''}${resumeChatId ? `, resume=${resumeChatId}` : ''}) in ${resolved.path} [${resolved.source}]`
       );
       logger.log(`[watcher][dry-run] Command: ${agentCommand} -p <prompt:${prompt.length} chars> --mode ${actionMode}`);
       executed.push({
@@ -355,6 +397,7 @@ export async function runWatchCycle({
         dispatchId: item.dispatch_id,
         action: item.dispatch_action,
         mode: actionMode,
+        sandbox: useSandbox,
         resumeChatId,
         cwd: resolved.path,
         status: 'dry_run',
@@ -365,7 +408,14 @@ export async function runWatchCycle({
 
     const startedAt = new Date().toISOString();
     logger.log(
-      `[watcher] Executing ${item.id} (${item.dispatch_action}, mode=${actionMode}${resumeChatId ? `, resume=${resumeChatId}` : ''}) in ${resolved.path} -> log: ${logFile}`
+      `[watcher] Executing ${item.id} (${item.dispatch_action}, mode=${actionMode}${useSandbox ? ', sandbox' : ''}${resumeChatId ? `, resume=${resumeChatId}` : ''}) in ${resolved.path} -> log: ${logFile}`
+    );
+
+    // Snapshot existing proposals for this item before the run so we know if agy opened one itself
+    const proposalsBefore = new Set(
+      (await store.listProposals().catch(() => []))
+        .filter((p) => p.source !== 'error')
+        .map((p) => p.id)
     );
 
     const runRes = await spawnFn({
@@ -384,15 +434,70 @@ export async function runWatchCycle({
       watcherState.itemChats[item.id] = finalChatId;
     }
 
+    // Automatically post the agent's plan/reply back to Handoff as a PR whenever:
+    // - action is 'plan' (agy stays strictly read-only and never touches trackr-data), OR
+    // - agy did not open a new proposal PR itself (e.g. answered a message, hit denied_actions, or errored).
+    let autoProposal = null;
+    try {
+      const proposalsAfter = await store.listProposals().catch(() => []);
+      const agentOpenedProposal = proposalsAfter.some(
+        (p) =>
+          p.source !== 'error' &&
+          !proposalsBefore.has(p.id) &&
+          (p.itemDiffs || []).some((d) => d.item?.id === item.id)
+      );
+
+      if (isPlan || !agentOpenedProposal) {
+        const deniedList = Array.isArray(runRes.deniedActions) ? runRes.deniedActions : [];
+        const noteParts = [];
+        if (isPlan) noteParts.push('#### Proposed Plan');
+        if (runRes.response) {
+          noteParts.push(runRes.response);
+        } else if (!runRes.ok) {
+          noteParts.push(`Agent exited with code ${runRes.code}${runRes.error ? `: ${runRes.error}` : ''}.`);
+        } else {
+          noteParts.push('(Agent completed with no text response — inspect local watcher log.)');
+        }
+        if (deniedList.length > 0) {
+          const names = deniedList.map((d) => d.display_name || d.action || 'action').join(', ');
+          noteParts.push(`> **NEEDS APPROVAL / Blocked Actions:** \`${names}\` was denied during headless execution.`);
+        }
+
+        const gitStatus = await getGitStatus(config.dataDir);
+        const canPush = !skipSync && Boolean(gitStatus.remoteUrl);
+        const canOpenPr = canPush && Boolean(config.githubRepo || gitStatus.githubRepoDetected) && Boolean(config.githubToken);
+
+        autoProposal = await store.createProposal({
+          mode: 'update',
+          itemId: item.id,
+          chatId: finalChatId || undefined,
+          clearDispatch: true,
+          appendNote: noteParts.join('\n\n'),
+          author: 'agent:agy',
+          push: canPush,
+          openPr: canOpenPr,
+        });
+        logger.log(
+          `[watcher] Submitted Handoff proposal for ${item.id}: ${autoProposal.prUrl || autoProposal.branchName}`
+        );
+      }
+    } catch (propErr) {
+      logger.error(`[watcher] Could not auto-submit proposal for ${item.id}: ${propErr.message}`);
+    }
+
     const record = {
       itemId: item.id,
       project: item.project,
       action: item.dispatch_action,
       mode: actionMode,
+      sandbox: useSandbox,
       chatId: finalChatId,
+      prUrl: autoProposal?.prUrl || null,
+      branchName: autoProposal?.branchName || null,
       cwd: resolved.path,
       status: runRes.ok ? 'completed' : 'failed',
       exitCode: runRes.code,
+      deniedActions: runRes.deniedActions || [],
       logFile: runRes.logFile || logFile,
       startedAt,
       finishedAt: new Date().toISOString(),

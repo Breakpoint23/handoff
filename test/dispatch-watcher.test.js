@@ -15,6 +15,7 @@ import { createGitHubAdapter, encodeBase64Utf8 } from '../public/js/github-adapt
 import {
   resolveProjectPath,
   buildDispatchPrompt,
+  parseAgyJsonOutput,
   extractChatIdFromOutput,
   runWatchCycle,
   loadWatcherState,
@@ -316,7 +317,7 @@ test('Watcher resolves project paths, supports dry-run, and deduplicates process
   }
 });
 
-test('Watcher enforces plan mode for plan dispatches and persists/resumes chat_id across turns', async () => {
+test('Watcher runs plan dispatches sandboxed, auto-submits proposal with chat_id, and resumes across turns', async () => {
   const rootDir = makeTempDir();
   const dataDir = path.join(rootDir, 'data');
   const repoDir = path.join(rootDir, 'inventoryAssistant');
@@ -325,6 +326,12 @@ test('Watcher enforces plan mode for plan dispatches and persists/resumes chat_i
   const logsDir = path.join(rootDir, 'logs');
 
   try {
+    const parsedOut = parseAgyJsonOutput(
+      '{"conversation_id":"conv-abc-123","response":"Option 1: Drawer\\nOption 2: Modal","denied_actions":[{"action":"command","display_name":"Bash"}]}'
+    );
+    assert.equal(parsedOut.chatId, 'conv-abc-123');
+    assert.match(parsedOut.response, /Option 1: Drawer/);
+    assert.equal(parsedOut.deniedActions.length, 1);
     assert.equal(
       extractChatIdFromOutput('{"conversation_id":"conv-abc-123","result":"ok"}'),
       'conv-abc-123'
@@ -340,13 +347,13 @@ test('Watcher enforces plan mode for plan dispatches and persists/resumes chat_i
       body: 'Notify when items expire in 2 days',
     });
 
-    // 1. Plan-first dispatch runs agy in --mode plan and captures chat_id
+    // 1. Plan-first dispatch runs sandboxed, captures chat_id, and auto-creates a Handoff proposal
     await store.dispatchItem(item.id, { action: 'plan', message: 'Check DB schema first' });
     const cfg = { dataDir, defaultBranch: 'main', projectPaths: { inventoryassistant: repoDir } };
     const silentLogger = { log: () => {}, warn: () => {}, error: () => {} };
 
     const seenRuns = [];
-    await runWatchCycle({
+    const planCycle = await runWatchCycle({
       config: cfg,
       store,
       statePath,
@@ -354,18 +361,33 @@ test('Watcher enforces plan mode for plan dispatches and persists/resumes chat_i
       skipSync: true,
       spawnFn: async ({ args, prompt }) => {
         seenRuns.push({ args, prompt });
-        return { ok: true, code: 0, chatId: 'chat-session-999', durationMs: 15 };
+        return {
+          ok: true,
+          code: 0,
+          chatId: 'chat-session-999',
+          response: 'Option A: Cron banner\nOption B: Push notification',
+          deniedActions: [],
+          durationMs: 15,
+        };
       },
       logger: silentLogger,
     });
 
     assert.equal(seenRuns.length, 1);
-    assert.ok(seenRuns[0].args.includes('--mode'));
-    assert.equal(seenRuns[0].args[seenRuns[0].args.indexOf('--mode') + 1], 'plan');
-    assert.match(seenRuns[0].prompt, /PLAN FIRST \(DO NOT EDIT CODE YET\)/);
+    assert.ok(seenRuns[0].args.includes('--sandbox'));
+    assert.equal(seenRuns[0].args[seenRuns[0].args.indexOf('--mode') + 1], 'auto');
+    assert.match(seenRuns[0].prompt, /PLAN FIRST \(READ-ONLY/);
     assert.equal(loadWatcherState(statePath).itemChats[item.id], 'chat-session-999');
+    assert.ok(planCycle.executed[0].branchName);
 
-    // 2. Follow-up Start Work dispatch resumes the exact saved chat_id in --mode auto
+    const proposals = await store.listProposals();
+    assert.equal(proposals.length, 1);
+    const propItem = proposals[0].itemDiffs[0].item;
+    assert.equal(propItem.chat_id, 'chat-session-999');
+    assert.equal(propItem.dispatch_id, '');
+    assert.match(propItem.body, /Option A: Cron banner/);
+
+    // 2. Follow-up Start Work dispatch resumes the exact saved chat_id in --mode auto (unsandboxed)
     await store.dispatchItem(item.id, { action: 'work', message: 'Plan approved, go ahead!' });
     await runWatchCycle({
       config: cfg,
@@ -375,7 +397,7 @@ test('Watcher enforces plan mode for plan dispatches and persists/resumes chat_i
       skipSync: true,
       spawnFn: async ({ args, resumeChatId }) => {
         seenRuns.push({ args, resumeChatId });
-        return { ok: true, code: 0, chatId: 'chat-session-999', durationMs: 25 };
+        return { ok: true, code: 0, chatId: 'chat-session-999', response: 'Implemented Option A', durationMs: 25 };
       },
       logger: silentLogger,
     });
@@ -384,7 +406,7 @@ test('Watcher enforces plan mode for plan dispatches and persists/resumes chat_i
     assert.equal(seenRuns[1].resumeChatId, 'chat-session-999');
     assert.ok(seenRuns[1].args.includes('--resume'));
     assert.equal(seenRuns[1].args[seenRuns[1].args.indexOf('--resume') + 1], 'chat-session-999');
-    assert.equal(seenRuns[1].args[seenRuns[1].args.indexOf('--mode') + 1], 'auto');
+    assert.ok(!seenRuns[1].args.includes('--sandbox'));
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
