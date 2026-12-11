@@ -7,6 +7,44 @@ export function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+function renderInline(line) {
+  // Protect inline code spans first so formatting inside `...` isn't altered
+  const codeSpans = [];
+  const withCode = line.replace(/`([^`]+)`/g, (_, code) => {
+    const idx = codeSpans.length;
+    codeSpans.push(`<code>${code}</code>`);
+    return `@@INLINECODE_${idx}@@`;
+  });
+
+  const formatted = withCode
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/__([^_]+)__/g, '<strong>$1</strong>')
+    .replace(/~~([^~]+)~~/g, '<del>$1</del>')
+    .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>')
+    .replace(
+      /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+      '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
+    );
+
+  return formatted.replace(/@@INLINECODE_(\d+)@@/g, (_, idx) => codeSpans[Number(idx)] || '');
+}
+
+function isTableSeparator(line) {
+  const trimmed = line.trim();
+  if (!trimmed.includes('|')) return false;
+  const cells = trimmed.replace(/^\|/, '').replace(/\|$/, '').split('|');
+  return cells.length >= 2 && cells.every((c) => /^\s*:?-{3,}:?\s*$/.test(c));
+}
+
+function parseTableCells(line) {
+  return line
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((c) => c.trim());
+}
+
 export function renderMarkdown(md) {
   if (!md || !md.trim()) return '<p class="muted">No description yet.</p>';
 
@@ -14,72 +52,134 @@ export function renderMarkdown(md) {
 
   // Extract fenced code blocks first
   const codeBlocks = [];
-  const withPlaceholders = escaped.replace(/```([\s\S]*?)```/g, (_, code) => {
+  const withPlaceholders = escaped.replace(/```([^\n]*)\n([\s\S]*?)```/g, (_, _lang, code) => {
     const idx = codeBlocks.length;
-    codeBlocks.push(`<pre><code>${code.replace(/^\w*\n/, '')}</code></pre>`);
+    codeBlocks.push(`<pre><code>${code.replace(/\n$/, '')}</code></pre>`);
     return `@@CODEBLOCK_${idx}@@`;
   });
 
   const lines = withPlaceholders.split('\n');
   const out = [];
-  let inList = false;
+  let listType = null; // 'ul' | 'ol' | null
+  let inBlockquote = false;
 
-  const inline = (line) =>
-    line
-      .replace(/`([^`]+)`/g, '<code>$1</code>')
-      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-      .replace(/\*([^*]+)\*/g, '<em>$1</em>')
-      .replace(
-        /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-        '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
-      );
+  const closeList = () => {
+    if (listType) {
+      out.push(`</${listType}>`);
+      listType = null;
+    }
+  };
+  const closeBlockquote = () => {
+    if (inBlockquote) {
+      out.push('</blockquote>');
+      inBlockquote = false;
+    }
+  };
 
-  for (const line of lines) {
-    if (line.startsWith('@@CODEBLOCK_')) {
-      if (inList) {
-        out.push('</ul>');
-        inList = false;
-      }
-      out.push(line);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (trimmed.startsWith('@@CODEBLOCK_')) {
+      closeList();
+      closeBlockquote();
+      out.push(trimmed);
       continue;
     }
 
-    const h3 = line.match(/^###\s+(.*)$/);
-    const h2 = line.match(/^##\s+(.*)$/);
-    const h1 = line.match(/^#\s+(.*)$/);
-    const li = line.match(/^[-*]\s+(.*)$/);
-
-    if (h1 || h2 || h3) {
-      if (inList) {
-        out.push('</ul>');
-        inList = false;
-      }
-      if (h3) out.push(`<h3>${inline(h3[1])}</h3>`);
-      else if (h2) out.push(`<h2>${inline(h2[1])}</h2>`);
-      else out.push(`<h1>${inline(h1[1])}</h1>`);
-    } else if (li) {
-      if (!inList) {
-        out.push('<ul>');
-        inList = true;
-      }
-      const text = li[1]
-        .replace(/^\[x\]\s*/i, '☑ ')
-        .replace(/^\[\s\]\s*/, '☐ ');
-      out.push(`<li>${inline(text)}</li>`);
-    } else if (!line.trim()) {
-      if (inList) {
-        out.push('</ul>');
-        inList = false;
-      }
-    } else {
-      if (inList) {
-        out.push('</ul>');
-        inList = false;
-      }
-      out.push(`<p>${inline(line)}</p>`);
+    // Blank line
+    if (!trimmed) {
+      closeList();
+      closeBlockquote();
+      continue;
     }
+
+    // Horizontal rule
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      closeList();
+      closeBlockquote();
+      out.push('<hr />');
+      continue;
+    }
+
+    // Markdown table (header row + separator row)
+    if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      closeList();
+      closeBlockquote();
+      const headers = parseTableCells(line);
+      i += 1; // skip separator
+      const bodyRows = [];
+      while (i + 1 < lines.length && lines[i + 1].trim() && lines[i + 1].includes('|')) {
+        i += 1;
+        bodyRows.push(parseTableCells(lines[i]));
+      }
+      const thead = `<thead><tr>${headers.map((h) => `<th>${renderInline(h)}</th>`).join('')}</tr></thead>`;
+      const tbody = bodyRows.length
+        ? `<tbody>${bodyRows
+            .map(
+              (row) =>
+                `<tr>${headers.map((_, idx) => `<td>${renderInline(row[idx] || '')}</td>`).join('')}</tr>`
+            )
+            .join('')}</tbody>`
+        : '';
+      out.push(`<div class="md-table-wrap"><table>${thead}${tbody}</table></div>`);
+      continue;
+    }
+
+    // Headings h1..h6
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
+    if (heading) {
+      closeList();
+      closeBlockquote();
+      const level = heading[1].length;
+      out.push(`<h${level}>${renderInline(heading[2])}</h${level}>`);
+      continue;
+    }
+
+    // Blockquote (escaped '>' becomes '&gt;')
+    const bq = line.match(/^\s*&gt;\s?(.*)$/);
+    if (bq) {
+      closeList();
+      if (!inBlockquote) {
+        out.push('<blockquote>');
+        inBlockquote = true;
+      }
+      out.push(`<p>${renderInline(bq[1])}</p>`);
+      continue;
+    }
+    closeBlockquote();
+
+    // Unordered list item
+    const ul = line.match(/^\s*[-*+]\s+(.*)$/);
+    if (ul) {
+      if (listType !== 'ul') {
+        closeList();
+        out.push('<ul>');
+        listType = 'ul';
+      }
+      const text = ul[1].replace(/^\[x\]\s*/i, '☑ ').replace(/^\[\s\]\s*/, '☐ ');
+      out.push(`<li>${renderInline(text)}</li>`);
+      continue;
+    }
+
+    // Ordered list item
+    const ol = line.match(/^\s*\d+\.\s+(.*)$/);
+    if (ol) {
+      if (listType !== 'ol') {
+        closeList();
+        out.push('<ol>');
+        listType = 'ol';
+      }
+      out.push(`<li>${renderInline(ol[1])}</li>`);
+      continue;
+    }
+
+    closeList();
+    out.push(`<p>${renderInline(line)}</p>`);
   }
-  if (inList) out.push('</ul>');
+
+  closeList();
+  closeBlockquote();
 
   return out.join('\n').replace(/@@CODEBLOCK_(\d+)@@/g, (_, idx) => codeBlocks[Number(idx)] || '');
 }

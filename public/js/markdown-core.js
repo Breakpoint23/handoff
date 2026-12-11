@@ -281,16 +281,20 @@ export function buildDispatchItemUpdate(existing, options = {}) {
  */
 export function diffItems(before, after) {
   if (!before && after) {
+    const changes = [
+      { field: 'title', before: null, after: after.title },
+      { field: 'type', before: null, after: after.type },
+      { field: 'project', before: null, after: after.project },
+      { field: 'status', before: null, after: after.status },
+      { field: 'priority', before: null, after: after.priority },
+    ];
+    if (after.body) {
+      changes.push({ field: 'body', before: null, after: after.body });
+    }
     return {
       action: 'create',
       item: after,
-      changes: [
-        { field: 'title', before: null, after: after.title },
-        { field: 'type', before: null, after: after.type },
-        { field: 'project', before: null, after: after.project },
-        { field: 'status', before: null, after: after.status },
-        { field: 'priority', before: null, after: after.priority },
-      ],
+      changes,
     };
   }
 

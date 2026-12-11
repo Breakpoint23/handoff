@@ -295,11 +295,25 @@ function renderListView() {
   });
 }
 
-function renderChangeValue(field, val) {
+function renderChangeValue(field, val, beforeVal = null) {
   if (val === null || val === undefined || val === '') return '<em>empty</em>';
   if (Array.isArray(val)) return escapeHtml(val.join(', ') || 'none');
   if (field === 'body') {
-    return `<div class="diff-body-box">${escapeHtml(val)}</div>`;
+    const nextText = String(val);
+    const prevText = typeof beforeVal === 'string' ? beforeVal.trim() : '';
+    if (prevText && nextText.startsWith(prevText) && nextText.length > prevText.length) {
+      const addedPart = nextText.slice(prevText.length).trim();
+      if (addedPart) {
+        return `
+          <div class="diff-body-box md-preview">${renderMarkdown(addedPart)}</div>
+          <details class="raw-diff-details" style="margin-top:6px;">
+            <summary>Show previous description</summary>
+            <div class="diff-body-box md-preview" style="margin-top:6px;opacity:0.85;">${renderMarkdown(prevText)}</div>
+          </details>
+        `;
+      }
+    }
+    return `<div class="diff-body-box md-preview">${renderMarkdown(nextText)}</div>`;
   }
   return escapeHtml(String(val));
 }
@@ -350,11 +364,11 @@ function renderProposalsView() {
           const rows = (d.changes || [])
             .map(
               (c) => `
-              <div class="diff-row">
+              <div class="diff-row ${c.field === 'body' ? 'diff-row-body' : ''}">
                 <span class="diff-field">${escapeHtml(c.field)}</span>
                 <div>
                   ${c.before !== null && c.field !== 'body' ? `<span class="diff-before">${renderChangeValue(c.field, c.before)}</span>→ ` : ''}
-                  <span class="diff-after">${renderChangeValue(c.field, c.after)}</span>
+                  <span class="${c.field === 'body' ? 'diff-after-body' : 'diff-after'}">${renderChangeValue(c.field, c.after, c.before)}</span>
                 </div>
               </div>
             `
@@ -391,7 +405,7 @@ function renderProposalsView() {
               <button class="btn btn-success btn-sm" data-approve-idx="${idx}">✓ Approve &amp; Merge</button>
             </div>
           </div>
-          ${p.description ? `<div class="small muted">${escapeHtml(p.description)}</div>` : ''}
+          ${p.description ? `<div class="proposal-desc md-preview">${renderMarkdown(p.description)}</div>` : ''}
           ${diffsHtml || '<div class="muted small">Non-item repository changes (see raw diff below).</div>'}
           ${
             p.rawDiff
@@ -583,10 +597,15 @@ function openDrawer(itemId) {
   $('drawerDispatchMessage').value = '';
   setDispatchActionUI(item.code_branch && item.status === 'done' ? 'merge' : 'plan');
   renderDrawerDispatchState(item);
+  const hasBody = Boolean((item.body || '').trim());
+  state.previewMode = hasBody;
   $('drawerBody').value = item.body || '';
-  $('drawerBody').classList.remove('hidden');
-  $('drawerBodyPreview').classList.add('hidden');
-  $('btnTogglePreview').textContent = 'Preview';
+  $('drawerBody').classList.toggle('hidden', state.previewMode);
+  $('drawerBodyPreview').classList.toggle('hidden', !state.previewMode);
+  $('btnTogglePreview').textContent = state.previewMode ? 'Edit' : 'Preview';
+  if (state.previewMode) {
+    $('drawerBodyPreview').innerHTML = renderMarkdown(item.body || '');
+  }
   $('drawerFilePath').textContent = item.filePath || '';
 
   $('drawerBackdrop').classList.remove('hidden');
@@ -966,6 +985,12 @@ function bindEvents() {
     });
   });
 
+  $('drawerBodyPreview').addEventListener('dblclick', () => {
+    if (!state.previewMode) return;
+    $('btnTogglePreview').click();
+    $('drawerBody').focus();
+  });
+
   $('btnSendDispatch').addEventListener('click', async () => {
     if (!state.activeItemId) return;
     const btn = $('btnSendDispatch');
@@ -993,6 +1018,9 @@ function bindEvents() {
       });
       $('drawerDispatchMessage').value = '';
       $('drawerBody').value = item.body || '';
+      if (state.previewMode) {
+        $('drawerBodyPreview').innerHTML = renderMarkdown(item.body || '');
+      }
       renderDrawerDispatchState(item);
       showToast(`Dispatched ${item.id} (${dispatchActionLabel(action)}) to agent!`, 'success');
       await refreshAll();

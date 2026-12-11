@@ -12,6 +12,7 @@ import {
 import { TrackerStore } from '../src/core/store.js';
 import { createAppServer } from '../src/server.js';
 import { createGitHubAdapter, encodeBase64Utf8 } from '../public/js/github-adapter.js';
+import { renderMarkdown } from '../public/js/markdown-preview.js';
 import {
   resolveProjectPath,
   buildDispatchPrompt,
@@ -410,4 +411,29 @@ test('Watcher runs plan dispatches sandboxed, auto-submits proposal with chat_id
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
+});
+
+test('renderMarkdown supports headings, tables, ordered/unordered lists, blockquotes, and escapes HTML', () => {
+  const sample = [
+    '#### Proposed Plan',
+    '',
+    '1. First step with **bold** and `code_val`',
+    '2. Second step with *italic*',
+    '',
+    '| Option | Pros |',
+    '| --- | --- |',
+    '| Drawer | Clean |',
+    '',
+    '> Important note',
+    '',
+    '<script>alert(1)</script>',
+  ].join('\n');
+
+  const html = renderMarkdown(sample);
+  assert.match(html, /<h4>Proposed Plan<\/h4>/);
+  assert.match(html, /<ol>\n<li>First step with <strong>bold<\/strong> and <code>code_val<\/code><\/li>/);
+  assert.match(html, /<table><thead><tr><th>Option<\/th><th>Pros<\/th><\/tr><\/thead><tbody><tr><td>Drawer<\/td><td>Clean<\/td><\/tr><\/tbody><\/table>/);
+  assert.match(html, /<blockquote>\n<p>Important note<\/p>\n<\/blockquote>/);
+  assert.doesNotMatch(html, /<script>/);
+  assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
 });
