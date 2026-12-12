@@ -2,7 +2,7 @@
 <html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
   <meta name="theme-color" content="#6366f1" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -57,6 +57,11 @@
 
       <nav class="nav-section">
         <div class="nav-label">Workspace</div>
+        <button class="nav-item" data-view="inbox" id="navInbox">
+          <span class="nav-icon">💬</span>
+          <span>Inbox</span>
+          <span class="badge badge-accent hidden" id="inboxBadge">0</span>
+        </button>
         <button class="nav-item active" data-view="board" id="navBoard">
           <span class="nav-icon">▦</span>
           <span>Board</span>
@@ -101,33 +106,89 @@
     <!-- Main Content -->
     <main class="main">
       <header class="topbar">
-        <div class="topbar-left">
-          <button class="icon-btn mobile-menu-btn" id="btnMobileMenu" title="Menu">☰</button>
-          <h1 class="page-title" id="pageTitle">All Projects</h1>
-          <span class="count-pill" id="itemCountPill">0 items</span>
-        </div>
-        <div class="topbar-right">
-          <div class="search-wrap" id="searchWrap">
-            <input type="search" id="searchInput" placeholder="Search bugs &amp; features… (/)" />
+        <div class="topbar-main-row">
+          <div class="topbar-left">
+            <button class="icon-btn mobile-menu-btn" id="btnMobileMenu" title="Menu">☰</button>
+            <button type="button" class="mobile-project-pill" id="btnMobileProjectSheet" title="Switch project">
+              <span class="project-dot" id="mobileProjectDot" style="background: var(--accent)"></span>
+              <span class="mobile-project-pill-label" id="mobileProjectLabel">All Projects</span>
+              <span class="mobile-project-caret">▾</span>
+            </button>
+            <h1 class="page-title" id="pageTitle">All Projects</h1>
+            <span class="count-pill" id="itemCountPill">0 items</span>
           </div>
-          <select id="filterType" class="select-sm" title="Filter by type">
-            <option value="all">All Types</option>
-            <option value="bug">Bugs</option>
-            <option value="feature">Features</option>
-          </select>
-          <select id="filterPriority" class="select-sm" title="Filter by priority">
-            <option value="all">All Priorities</option>
-            <option value="critical">Critical</option>
-            <option value="high">High</option>
-            <option value="medium">Medium</option>
-            <option value="low">Low</option>
-          </select>
-          <button class="icon-btn" id="btnTheme" title="Toggle theme">◐</button>
-          <button class="btn btn-primary" id="btnNewItem">+ New Item <kbd>N</kbd></button>
+          <div class="topbar-right">
+            <div class="topbar-filters" id="topbarFilters">
+              <div class="search-wrap" id="searchWrap">
+                <input type="search" id="searchInput" placeholder="Search bugs &amp; features… (/)" />
+              </div>
+              <select id="filterType" class="select-sm" title="Filter by type">
+                <option value="all">All Types</option>
+                <option value="bug">Bugs</option>
+                <option value="feature">Features</option>
+              </select>
+              <select id="filterPriority" class="select-sm" title="Filter by priority">
+                <option value="all">All Priorities</option>
+                <option value="critical">Critical</option>
+                <option value="high">High</option>
+                <option value="medium">Medium</option>
+                <option value="low">Low</option>
+              </select>
+            </div>
+            <div class="topbar-actions">
+              <button type="button" class="icon-btn mobile-filter-btn" id="btnMobileFilters" title="Search &amp; filters" aria-expanded="false">
+                <span>🔍</span>
+                <span class="filter-active-dot hidden" id="mobileFilterActiveDot"></span>
+              </button>
+              <button class="icon-btn" id="btnTheme" title="Toggle theme">◐</button>
+              <button class="btn btn-primary" id="btnNewItem">
+                <span class="new-item-full">+ New Item</span>
+                <span class="new-item-short">+</span>
+                <kbd>N</kbd>
+              </button>
+            </div>
+          </div>
         </div>
       </header>
 
       <section class="content" id="mainContent"></section>
+
+      <!-- Mobile Bottom Navigation Bar -->
+      <nav class="mobile-bottom-nav" id="mobileBottomNav" aria-label="Mobile navigation">
+        <button type="button" class="bottom-nav-item" data-view="inbox" id="bottomNavInbox">
+          <span class="bottom-nav-icon-wrap">
+            <span class="bottom-nav-icon">💬</span>
+            <span class="bottom-nav-badge hidden" id="mobileInboxBadge">0</span>
+          </span>
+          <span class="bottom-nav-label">Inbox</span>
+        </button>
+        <button type="button" class="bottom-nav-item" data-view="board" id="bottomNavBoard">
+          <span class="bottom-nav-icon-wrap">
+            <span class="bottom-nav-icon">▦</span>
+          </span>
+          <span class="bottom-nav-label">Board</span>
+        </button>
+        <button type="button" class="bottom-nav-item" data-view="proposals" id="bottomNavProposals">
+          <span class="bottom-nav-icon-wrap">
+            <span class="bottom-nav-icon">✋</span>
+            <span class="bottom-nav-badge hidden" id="mobileProposalsBadge">0</span>
+          </span>
+          <span class="bottom-nav-label">Approvals</span>
+        </button>
+        <button type="button" class="bottom-nav-item" data-view="runners" id="bottomNavRunners">
+          <span class="bottom-nav-icon-wrap">
+            <span class="bottom-nav-icon">⚡</span>
+            <span class="bottom-nav-badge hidden" id="mobileRunnerBadge">0</span>
+          </span>
+          <span class="bottom-nav-label">Runners</span>
+        </button>
+        <button type="button" class="bottom-nav-item" id="btnMobileMore">
+          <span class="bottom-nav-icon-wrap">
+            <span class="bottom-nav-icon">☰</span>
+          </span>
+          <span class="bottom-nav-label">More</span>
+        </button>
+      </nav>
     </main>
   </div>
 
@@ -136,17 +197,23 @@
   <aside class="drawer drawer-workbench hidden" id="itemDrawer" aria-hidden="true">
     <div class="drawer-header">
       <div class="drawer-id-row">
-        <span class="item-id-chip" id="drawerItemId"></span>
-        <span class="session-live-pill hidden" id="drawerSessionPill"></span>
-        <span class="muted small" id="drawerAuthorMeta"></span>
+        <button type="button" class="icon-btn drawer-back-btn" id="btnDrawerBack" title="Back">←</button>
+        <div class="drawer-title-group">
+          <div class="drawer-id-line">
+            <span class="item-id-chip" id="drawerItemId"></span>
+            <span class="session-live-pill hidden" id="drawerSessionPill"></span>
+            <span class="muted small drawer-author-meta" id="drawerAuthorMeta"></span>
+          </div>
+          <div class="drawer-header-title" id="drawerHeaderTitle"></div>
+        </div>
       </div>
       <div class="drawer-actions">
         <div class="drawer-mobile-tabs" id="drawerMobileTabs">
           <button type="button" class="btn btn-ghost btn-xs active" data-pane="chat">💬 Chat</button>
           <button type="button" class="btn btn-ghost btn-xs" data-pane="details">📝 Details</button>
         </div>
-        <button class="btn btn-danger-ghost btn-sm" id="btnDeleteItem">Delete</button>
-        <button class="icon-btn" id="btnCloseDrawer" title="Close (Esc)">✕</button>
+        <button class="btn btn-danger-ghost btn-sm drawer-delete-desktop" id="btnDeleteItem">Delete</button>
+        <button class="icon-btn drawer-close-desktop" id="btnCloseDrawer" title="Close (Esc)">✕</button>
       </div>
     </div>
 
@@ -226,7 +293,10 @@
 
         <div class="drawer-footer">
           <span class="muted small" id="drawerUpdatedMeta"></span>
-          <button type="submit" class="btn btn-primary btn-sm">Save Details</button>
+          <div class="drawer-footer-actions">
+            <button type="button" class="btn btn-danger-ghost btn-sm drawer-delete-mobile" id="btnDeleteItemMobile">Delete</button>
+            <button type="submit" class="btn btn-primary btn-sm">Save Details</button>
+          </div>
         </div>
       </form>
 
@@ -240,7 +310,10 @@
           <div class="chat-subagents-list" id="chatSubagentsList"></div>
         </div>
 
-        <div class="chat-timeline" id="chatTimeline"></div>
+        <div class="chat-timeline-wrap">
+          <div class="chat-timeline" id="chatTimeline"></div>
+          <button type="button" class="chat-scroll-bottom-btn hidden" id="btnChatScrollBottom" title="Jump to latest">↓ Latest</button>
+        </div>
 
         <div class="chat-streaming-bubble hidden" id="chatStreamingBubble">
           <div class="chat-msg-header">
@@ -250,7 +323,44 @@
           <div class="chat-msg-body md-preview" id="chatStreamingContent"></div>
         </div>
 
-        <div class="chat-composer">
+        <div class="chat-composer" id="chatComposer">
+          <div class="chat-mode-popover hidden" id="chatModePopover" role="menu" aria-label="Select agent mode">
+            <button type="button" class="chat-mode-option active" data-chat-action="message" role="menuitem">
+              <span class="chat-mode-opt-icon">✉</span>
+              <span class="chat-mode-opt-text">
+                <strong>Chat</strong>
+                <span class="muted small">Follow-up message in linked thread</span>
+              </span>
+            </button>
+            <button type="button" class="chat-mode-option" data-chat-action="plan" role="menuitem">
+              <span class="chat-mode-opt-icon">📋</span>
+              <span class="chat-mode-opt-text">
+                <strong>Plan First</strong>
+                <span class="muted small">Explore read-only &amp; propose a plan</span>
+              </span>
+            </button>
+            <button type="button" class="chat-mode-option" data-chat-action="work" role="menuitem">
+              <span class="chat-mode-opt-icon">▶</span>
+              <span class="chat-mode-opt-text">
+                <strong>Start Work</strong>
+                <span class="muted small">Implement on a feature branch</span>
+              </span>
+            </button>
+            <button type="button" class="chat-mode-option chat-mode-option-orchestrate" data-chat-action="orchestrate" role="menuitem">
+              <span class="chat-mode-opt-icon">⚡</span>
+              <span class="chat-mode-opt-text">
+                <strong>Orchestrate</strong>
+                <span class="muted small">Explore, implement &amp; independent review</span>
+              </span>
+            </button>
+            <button type="button" class="chat-mode-option" data-chat-action="merge" role="menuitem">
+              <span class="chat-mode-opt-icon">✓</span>
+              <span class="chat-mode-opt-text">
+                <strong>Merge</strong>
+                <span class="muted small">Verify tests, merge branch &amp; push</span>
+              </span>
+            </button>
+          </div>
           <div class="dispatch-actions" id="chatActionGroup">
             <button type="button" class="dispatch-tab active" data-chat-action="message">✉ Chat</button>
             <button type="button" class="dispatch-tab" data-chat-action="plan">📋 Plan First</button>
@@ -259,6 +369,11 @@
             <button type="button" class="dispatch-tab" data-chat-action="merge">✓ Merge</button>
           </div>
           <div class="chat-input-row">
+            <button type="button" class="chat-mode-pill" id="btnChatModePill" aria-haspopup="menu" aria-expanded="false" title="Switch agent mode">
+              <span id="chatModePillIcon">✉</span>
+              <span id="chatModePillLabel">Chat</span>
+              <span class="chat-mode-pill-caret">▾</span>
+            </button>
             <textarea id="chatInput" rows="2" placeholder="Message the agent or give instructions… (Ctrl/⌘+Enter to send)"></textarea>
             <div class="chat-input-btns">
               <button type="button" class="btn btn-danger-ghost btn-sm hidden" id="btnStopSession" title="Stop active agent run">■ Stop</button>
@@ -386,6 +501,34 @@
           <button type="button" class="btn btn-ghost" data-close-modal="agentModal">Close</button>
           <button type="button" class="btn btn-primary" id="btnCopyPrompt">Copy Instructions</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Mobile Project & Workspace Sheet -->
+  <div class="modal-backdrop sheet-backdrop hidden" id="projectSheetModal">
+    <div class="bottom-sheet" role="dialog" aria-modal="true" aria-labelledby="projectSheetTitle">
+      <div class="sheet-handle"></div>
+      <div class="modal-header">
+        <h2 id="projectSheetTitle">Projects &amp; Workspace</h2>
+        <button type="button" class="icon-btn" data-close-modal="projectSheetModal">✕</button>
+      </div>
+      <div class="modal-body sheet-body">
+        <div class="git-pill" id="mobileRunnerStatusPill">
+          <span class="dot" id="mobileRunnerStatusDot"></span>
+          <span id="mobileRunnerStatusText">Checking runners…</span>
+        </div>
+        <div class="sheet-quick-actions">
+          <button type="button" class="btn btn-ghost btn-sm" id="btnSheetListView">☰ List View</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btnSheetRefresh">↻ Refresh</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btnSheetAgentPrompt">✦ Agent</button>
+          <button type="button" class="btn btn-danger-ghost btn-sm hidden" id="btnSheetLogout">⏻ Sign Out</button>
+        </div>
+        <div class="sheet-section-header">
+          <span class="nav-label">Projects</span>
+          <button type="button" class="btn btn-ghost btn-xs" id="btnSheetNewProject">+ New Project</button>
+        </div>
+        <div id="mobileProjectList" class="project-list"></div>
       </div>
     </div>
   </div>
