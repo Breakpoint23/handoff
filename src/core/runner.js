@@ -6,6 +6,9 @@ import { TOOL_ROOT, expandHome } from './config.js';
 import { slugify } from './markdown.js';
 import { buildOrchestratorPrompt } from './orchestrator.js';
 import { AgyStreamParser, formatCompactNumber, formatDuration } from './stream-parser.js';
+import { spawnAcpAgent, buildAgyAcpArgs } from './acp-client.js';
+
+export { buildAgyAcpArgs, spawnAcpAgent };
 
 export function getDefaultRunnerLogsDir() {
   return path.join(TOOL_ROOT, '.handoff-logs');
@@ -194,7 +197,7 @@ export class HandoffApiClient {
     this.fetch = fetchImpl;
   }
 
-  async request(apiPath, { method = 'GET', body = null } = {}) {
+  async request(apiPath, { method = 'GET', body = null, signal = undefined } = {}) {
     const headers = {};
     if (this.runnerToken) headers.Authorization = `Bearer ${this.runnerToken}`;
     if (body !== null) headers['Content-Type'] = 'application/json';
@@ -203,6 +206,7 @@ export class HandoffApiClient {
       method,
       headers,
       body: body !== null ? JSON.stringify(body) : undefined,
+      signal,
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -305,13 +309,16 @@ export async function startRunnerLoop({
   dryRun = false,
   maxConcurrency,
   pollIntervalMs,
+  transport,
   mode,
   model,
   timeoutSeconds,
+  permissionWaitMs = 20000,
   agentCommand = 'agy',
   logsDir = getDefaultRunnerLogsDir(),
   searchRoot = null,
-  spawnFn = spawnStreamingAgent,
+  spawnFn,
+  acpSpawnFn = spawnAcpAgent,
   fetchImpl = fetch,
   logger = console,
 }) {
@@ -326,13 +333,33 @@ export async function startRunnerLoop({
   const concurrency = Math.max(1, Number(maxConcurrency || config.runner?.maxConcurrency || 2));
   const pollMs = Math.max(1000, Number(pollIntervalMs || config.runner?.pollIntervalMs || 2500));
   const heartbeatMs = Math.max(5000, Number(config.runner?.heartbeatIntervalMs || 20000));
+  const configuredTransport = String(transport || config.runner?.transport || 'acp').toLowerCase();
+  const effectiveTransport =
+    spawnFn && !transport ? 'stream-json' : configuredTransport === 'stream-json' ? 'stream-json' : 'acp';
+  const effectiveSpawnFn = spawnFn || spawnStreamingAgent;
   const effectiveMode = mode || config.runner?.mode || 'auto';
   const effectiveModel = model !== undefined ? model : config.runner?.model || '';
   const effectiveTimeout =
     timeoutSeconds !== undefined ? timeoutSeconds : config.runner?.timeoutSeconds || 0;
 
-  const activeChildren = new Map(); // sessionId -> { child, cancelled }
+  const activeChildren = new Map(); // sessionId -> { child, cancelled, cancel }
   const inFlightPromises = new Set();
+
+  const cancelActiveEntry = (sessionId) => {
+    const entry = activeChildren.get(sessionId);
+    if (entry && !entry.cancelled) {
+      entry.cancelled = true;
+      try {
+        if (typeof entry.cancel === 'function') {
+          entry.cancel();
+        } else {
+          entry.child?.kill?.('SIGTERM');
+        }
+      } catch {
+        // Ignore
+      }
+    }
+  };
 
   async function discoverMappedProjects() {
     const { projects } = await client.request('/api/projects');
@@ -357,6 +384,8 @@ export async function startRunnerLoop({
           capabilities: {
             projects: Object.keys(cwdByProject),
             agent: agentCommand,
+            transport: effectiveTransport,
+            interactivePermissions: effectiveTransport === 'acp',
           },
         },
       });
@@ -364,13 +393,8 @@ export async function startRunnerLoop({
       for (const sid of res.cancelSessionIds || []) {
         const entry = activeChildren.get(sid);
         if (entry && !entry.cancelled) {
-          entry.cancelled = true;
           logger.log(`[runner] Cancelling active session ${sid} as requested by user.`);
-          try {
-            entry.child.kill('SIGTERM');
-          } catch {
-            // Ignore
-          }
+          cancelActiveEntry(sid);
         }
       }
     } catch (err) {
@@ -396,19 +420,31 @@ export async function startRunnerLoop({
       reviewModel: config.runner?.reviewModel || 'flash',
     });
 
-    const args = buildAgyStreamArgs({
-      prompt,
-      mode: session.mode || effectiveMode,
-      model: session.model || effectiveModel,
-      timeoutSeconds: effectiveTimeout,
-      addDir: isPlan ? '' : TOOL_ROOT,
-      resumeChatId: session.agy_conversation_id || item.chat_id || '',
-      sandbox: isPlan || Boolean(session.sandbox),
-    });
+    const sessionMode = session.mode || effectiveMode;
+    const sessionModel = session.model || effectiveModel;
+    const sessionAddDir = isPlan ? '' : TOOL_ROOT;
+    const resumeChatId = session.agy_conversation_id || item.chat_id || '';
+    const sessionSandbox = isPlan || Boolean(session.sandbox);
+    const useAcp = effectiveTransport === 'acp';
+
+    const args = useAcp
+      ? buildAgyAcpArgs({
+          addDir: sessionAddDir,
+          sandbox: sessionSandbox,
+        })
+      : buildAgyStreamArgs({
+          prompt,
+          mode: sessionMode,
+          model: sessionModel,
+          timeoutSeconds: effectiveTimeout,
+          addDir: sessionAddDir,
+          resumeChatId,
+          sandbox: sessionSandbox,
+        });
 
     const logFile = path.join(logsDir, `${session.id}.log`);
     logger.log(
-      `[runner] Executing ${item.id} (${item.project} · ${session.action}${isPlan ? ', sandbox' : ''}) in ${cwd}`
+      `[runner] Executing ${item.id} (${item.project} · ${session.action} · ${effectiveTransport}${isPlan ? ', sandbox' : ''}) in ${cwd}`
     );
 
     if (dryRun) {
@@ -418,74 +454,161 @@ export async function startRunnerLoop({
 
     // Batch streaming events so deltas flow smoothly (~250ms) without hammering Postgres
     let pendingEvents = [];
-    let flushing = false;
-    const flushEvents = async () => {
-      if (flushing || pendingEvents.length === 0) return;
-      flushing = true;
-      const batch = pendingEvents;
-      pendingEvents = [];
-      // Coalesce consecutive deltas in the same batch
-      const coalesced = [];
-      for (const ev of batch) {
-        const prev = coalesced[coalesced.length - 1];
-        if (ev.type === 'delta' && prev && prev.type === 'delta' && !ev.subagentKey && !prev.subagentKey) {
-          prev.text += ev.text;
-        } else {
-          coalesced.push(ev);
-        }
-      }
-      try {
-        const res = await client.request(`/api/runner/sessions/${session.id}/events`, {
-          method: 'POST',
-          body: { events: coalesced },
-        });
-        if (res.cancel_requested) {
-          const entry = activeChildren.get(session.id);
-          if (entry && !entry.cancelled) {
-            entry.cancelled = true;
-            try {
-              entry.child.kill('SIGTERM');
-            } catch {
-              // Ignore
-            }
+    let flushInFlight = null;
+    const drainEvents = async () => {
+      while (pendingEvents.length > 0) {
+        const batch = pendingEvents;
+        pendingEvents = [];
+        // Coalesce consecutive deltas in the same batch
+        const coalesced = [];
+        for (const ev of batch) {
+          const prev = coalesced[coalesced.length - 1];
+          if (ev.type === 'delta' && prev && prev.type === 'delta' && !ev.subagentKey && !prev.subagentKey) {
+            prev.text += ev.text;
+          } else {
+            coalesced.push(ev);
           }
         }
-      } catch (err) {
-        logger.error(`[runner] Event push error (${session.id}): ${err.message}`);
-      } finally {
-        flushing = false;
+        try {
+          const res = await client.request(`/api/runner/sessions/${session.id}/events`, {
+            method: 'POST',
+            body: { events: coalesced },
+          });
+          if (res.cancel_requested) {
+            cancelActiveEntry(session.id);
+          }
+        } catch (err) {
+          logger.error(`[runner] Event push error (${session.id}): ${err.message}`);
+        }
       }
+    };
+    const flushEvents = async () => {
+      if (flushInFlight) {
+        await flushInFlight;
+        if (pendingEvents.length === 0) return;
+      }
+      if (pendingEvents.length === 0) return;
+      flushInFlight = drainEvents().finally(() => {
+        flushInFlight = null;
+      });
+      await flushInFlight;
     };
 
     const flushTimer = setInterval(flushEvents, 250);
     if (flushTimer.unref) flushTimer.unref();
 
-    const runRes = await spawnFn({
-      command: agentCommand,
-      args,
-      cwd,
-      logFile,
-      env: {
-        HANDOFF_SERVER_URL: config.serverUrl,
-        HANDOFF_RUNNER_TOKEN: config.runnerToken || '',
-        HANDOFF_SESSION_ID: session.id,
-      },
-      onSpawn: (child) => {
-        activeChildren.set(session.id, { child, cancelled: false });
-        client
-          .request(`/api/runner/sessions/${session.id}/runtime`, {
-            method: 'POST',
-            body: { pid: child.pid, cwd },
-          })
-          .catch(() => {});
-      },
-      onEvents: (events) => {
-        pendingEvents.push(...events);
-        if (events.some((e) => e.type !== 'delta')) {
-          flushEvents();
+    const runEnv = {
+      HANDOFF_SERVER_URL: config.serverUrl,
+      HANDOFF_RUNNER_TOKEN: config.runnerToken || '',
+      HANDOFF_SESSION_ID: session.id,
+    };
+
+    const handleSpawn = (child, controller = null) => {
+      activeChildren.set(session.id, {
+        child,
+        cancelled: false,
+        cancel: controller?.cancel || null,
+      });
+      client
+        .request(`/api/runner/sessions/${session.id}/runtime`, {
+          method: 'POST',
+          body: { pid: child?.pid ?? null, cwd },
+        })
+        .catch(() => {});
+    };
+
+    const handleEvents = (events) => {
+      pendingEvents.push(...events);
+      if (events.some((e) => e.type !== 'delta')) {
+        flushEvents();
+      }
+    };
+
+    const handlePermissionRequest = async (reqInfo, { signal } = {}) => {
+      await flushEvents();
+      const permAuthor =
+        session.action === 'orchestrate' ? 'agent:agy-orchestrator' : 'agent:agy';
+      const created = await client.request(
+        `/api/runner/sessions/${session.id}/permission-request`,
+        {
+          method: 'POST',
+          body: {
+            ...reqInfo,
+            author: permAuthor,
+          },
+          signal,
         }
-      },
-    });
+      );
+      const proposalId = created?.proposal?.id;
+      if (!proposalId) {
+        return { outcome: 'cancelled' };
+      }
+
+      logger.log(
+        `[runner] Waiting for Handoff approval on ${item.id} (${reqInfo.title || reqInfo.toolName}, proposal ${proposalId.slice(0, 8)})`
+      );
+
+      while (!signal?.aborted && !activeChildren.get(session.id)?.cancelled) {
+        try {
+          const poll = await client.request(
+            `/api/runner/sessions/${session.id}/permissions/${encodeURIComponent(proposalId)}?waitMs=${Math.max(100, Number(permissionWaitMs || 20000))}`,
+            { signal }
+          );
+          if (poll.cancel_requested) {
+            cancelActiveEntry(session.id);
+            return { outcome: 'cancelled' };
+          }
+          if (poll.status === 'approved' || poll.status === 'rejected') {
+            logger.log(
+              `[runner] Permission ${poll.status} on ${item.id}: ${poll.resolution?.optionName || poll.resolution?.outcome || poll.status}`
+            );
+            return poll.resolution || { outcome: 'cancelled' };
+          }
+        } catch (err) {
+          if (signal?.aborted || activeChildren.get(session.id)?.cancelled) {
+            return { outcome: 'cancelled' };
+          }
+          logger.error(`[runner] Permission poll error (${session.id}): ${err.message}`);
+          await new Promise((r) => {
+            const t = setTimeout(r, 1500);
+            if (t.unref) t.unref();
+            signal?.addEventListener?.('abort', () => {
+              clearTimeout(t);
+              r();
+            }, { once: true });
+          });
+        }
+      }
+      return { outcome: 'cancelled' };
+    };
+
+    const runRes = useAcp
+      ? await acpSpawnFn({
+          command: agentCommand,
+          args,
+          cwd,
+          logFile,
+          env: runEnv,
+          prompt,
+          mode: sessionMode,
+          model: sessionModel,
+          resumeChatId,
+          addDir: sessionAddDir,
+          sandbox: sessionSandbox,
+          timeoutSeconds: effectiveTimeout,
+          onSpawn: handleSpawn,
+          onEvents: handleEvents,
+          onPermissionRequest: handlePermissionRequest,
+        })
+      : await effectiveSpawnFn({
+          command: agentCommand,
+          args,
+          cwd,
+          logFile,
+          env: runEnv,
+          onSpawn: handleSpawn,
+          onEvents: handleEvents,
+        });
 
     clearInterval(flushTimer);
     await flushEvents();
@@ -622,7 +745,7 @@ export async function startRunnerLoop({
   }
 
   logger.log(
-    `[runner] Starting Handoff v2 runner "${runnerName}" -> ${config.serverUrl} (concurrency=${concurrency}, poll=${pollMs}ms)`
+    `[runner] Starting Handoff v2 runner "${runnerName}" -> ${config.serverUrl} (transport=${effectiveTransport}, concurrency=${concurrency}, poll=${pollMs}ms)`
   );
 
   // Initial heartbeat + poll

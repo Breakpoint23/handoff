@@ -164,7 +164,7 @@ function mapProposalRow(row, currentItem = null) {
       body: payload.body || '',
     };
     itemDiff = diffItems(null, proposed);
-  } else if (currentItem) {
+  } else if (currentItem && payload.kind !== 'acp_permission') {
     const merged = applyPayloadToItem(currentItem, payload);
     itemDiff = diffItems(currentItem, merged);
   }
@@ -225,6 +225,48 @@ export function applyPayloadToItem(existing, payload = {}) {
           ? String(payload.chatId || '').trim()
           : existing.chat_id || '',
     body: nextBody,
+  };
+}
+
+/**
+ * Resolve the chosen ACP permission option for an `acp_permission` proposal payload.
+ */
+export function resolveAcpPermissionOption(
+  payload = {},
+  { decision = 'approved', optionId = '', author = 'user' } = {}
+) {
+  const options = Array.isArray(payload?.options) ? payload.options : [];
+  const requestedId = String(optionId || '').trim();
+  let chosen = requestedId
+    ? options.find((o) => String(o?.optionId || '') === requestedId) || null
+    : null;
+
+  if (!chosen && options.length > 0) {
+    if (decision === 'approved') {
+      chosen =
+        options.find((o) => String(o?.kind || '').toLowerCase() === 'allow_once') ||
+        options.find((o) => String(o?.kind || '').toLowerCase().startsWith('allow')) ||
+        options[0];
+    } else {
+      chosen =
+        options.find((o) => String(o?.kind || '').toLowerCase() === 'reject_once') ||
+        options.find((o) => String(o?.kind || '').toLowerCase().startsWith('reject')) ||
+        null;
+    }
+  }
+
+  const chosenId = chosen ? String(chosen.optionId || '') : requestedId;
+  const isRejectFallback = decision !== 'approved' && !chosenId;
+
+  return {
+    outcome: isRejectFallback ? 'cancelled' : 'selected',
+    optionId: chosenId,
+    optionName:
+      chosen?.name || (decision === 'approved' ? 'Approved' : isRejectFallback ? 'Cancelled' : 'Rejected'),
+    optionKind:
+      chosen?.kind || (decision === 'approved' ? 'allow_once' : isRejectFallback ? 'cancelled' : 'reject_once'),
+    decidedBy: String(author || 'user'),
+    decidedAt: new Date().toISOString(),
   };
 }
 
@@ -752,7 +794,7 @@ export class DbStore {
         return { session: mapSessionRow(upd.rows[0]), message: msg };
       }
 
-      if (row.status === 'running') {
+      if (row.status === 'running' || row.status === 'waiting_approval') {
         const upd = await client.query(
           `UPDATE agent_sessions
            SET cancel_requested = TRUE, updated_at = NOW()
@@ -760,6 +802,44 @@ export class DbStore {
            RETURNING *`,
           [sessionId]
         );
+        // Auto-cancel any pending ACP permission proposals for this session
+        const cancelledProps = await client.query(
+          `UPDATE proposals
+           SET status = 'rejected',
+               payload = jsonb_set(
+                 COALESCE(payload, '{}'::jsonb),
+                 '{resolution}',
+                 $2::jsonb,
+                 TRUE
+               ),
+               decision_note = 'Cancelled by user stop request',
+               resolved_at = NOW()
+           WHERE session_id = $1
+             AND status = 'pending'
+             AND payload->>'kind' = 'acp_permission'
+           RETURNING id, message_id`,
+          [
+            sessionId,
+            JSON.stringify({
+              outcome: 'cancelled',
+              optionId: '',
+              optionName: 'Cancelled',
+              optionKind: 'cancelled',
+              decidedBy: 'user',
+              decidedAt: new Date().toISOString(),
+            }),
+          ]
+        );
+        for (const cp of cancelledProps.rows) {
+          if (cp.message_id) {
+            await client.query(
+              `UPDATE messages
+               SET metadata = jsonb_set(metadata, '{status}', '"rejected"'::jsonb)
+               WHERE id = $1`,
+              [cp.message_id]
+            );
+          }
+        }
         const msg = await this.addMessage(
           {
             itemId: row.item_id,
@@ -772,7 +852,11 @@ export class DbStore {
           },
           client
         );
-        return { session: mapSessionRow(upd.rows[0]), message: msg };
+        return {
+          session: mapSessionRow(upd.rows[0]),
+          message: msg,
+          cancelledProposalIds: cancelledProps.rows.map((r) => r.id),
+        };
       }
 
       return { session: mapSessionRow(row), message: null };
@@ -803,7 +887,7 @@ export class DbStore {
              SELECT 1 FROM agent_sessions active
              WHERE active.project_slug = s.project_slug
                AND active.parent_session_id IS NULL
-               AND active.status = 'running'
+               AND active.status IN ('running', 'waiting_approval')
            )
          ORDER BY s.created_at ASC
          FOR UPDATE SKIP LOCKED
@@ -1047,6 +1131,45 @@ export class DbStore {
         [sessionId, safeStatus === 'completed' ? 'completed' : safeStatus]
       );
 
+      // Clean up any orphaned pending ACP permission prompts if the session ended
+      const orphanedPerms = await client.query(
+        `UPDATE proposals
+         SET status = 'rejected',
+             payload = jsonb_set(
+               COALESCE(payload, '{}'::jsonb),
+               '{resolution}',
+               $2::jsonb,
+               TRUE
+             ),
+             decision_note = 'Session ended before permission decision',
+             resolved_at = NOW()
+         WHERE session_id = $1
+           AND status = 'pending'
+           AND payload->>'kind' = 'acp_permission'
+         RETURNING id, message_id`,
+        [
+          sessionId,
+          JSON.stringify({
+            outcome: 'cancelled',
+            optionId: '',
+            optionName: 'Session ended',
+            optionKind: 'cancelled',
+            decidedBy: 'system',
+            decidedAt: new Date().toISOString(),
+          }),
+        ]
+      );
+      for (const op of orphanedPerms.rows) {
+        if (op.message_id) {
+          await client.query(
+            `UPDATE messages
+             SET metadata = jsonb_set(metadata, '{status}', '"rejected"'::jsonb)
+             WHERE id = $1`,
+            [op.message_id]
+          );
+        }
+      }
+
       if (agyConversationId) {
         await client.query('UPDATE items SET chat_id = $2, updated_at = NOW() WHERE id = $1', [
           prev.item_id,
@@ -1054,7 +1177,11 @@ export class DbStore {
         ]);
       }
 
-      return mapSessionRow(updRes.rows[0]);
+      const mapped = mapSessionRow(updRes.rows[0]);
+      if (orphanedPerms.rows.length > 0) {
+        mapped.cancelledProposalIds = orphanedPerms.rows.map((r) => r.id);
+      }
+      return mapped;
     });
   }
 
@@ -1172,21 +1299,27 @@ export class DbStore {
       );
 
       // If this is a mid-run approval blocker, mark the session waiting_approval
+      let updatedSession = null;
       if (sessionId && safeMode === 'approval') {
-        await client.query(
-          `UPDATE agent_sessions SET status = 'waiting_approval', updated_at = NOW() WHERE id = $1`,
+        const sUpd = await client.query(
+          `UPDATE agent_sessions
+           SET status = 'waiting_approval', updated_at = NOW()
+           WHERE id = $1 AND status IN ('running', 'waiting_approval')
+           RETURNING *`,
           [sessionId]
         );
+        if (sUpd.rows[0]) updatedSession = mapSessionRow(sUpd.rows[0]);
       }
 
       return {
         proposal: mapProposalRow(ins.rows[0], resolvedItem),
         message: chatMsg,
+        session: updatedSession,
       };
     });
   }
 
-  async approveProposal(proposalId, { note = '', author = 'user' } = {}) {
+  async approveProposal(proposalId, { note = '', author = 'user', optionId = '' } = {}) {
     return withTransaction(this.pool, async (client) => {
       const pRes = await client.query('SELECT * FROM proposals WHERE id = $1 FOR UPDATE', [
         proposalId,
@@ -1198,9 +1331,23 @@ export class DbStore {
       }
 
       const payload = prop.payload || {};
+      const isAcpPermission = payload.kind === 'acp_permission';
       let resultItem = null;
+      let nextPayload = payload;
+      let resolution = null;
 
-      if (prop.mode === 'create') {
+      if (isAcpPermission) {
+        resolution = resolveAcpPermissionOption(payload, {
+          decision: 'approved',
+          optionId,
+          author,
+        });
+        nextPayload = { ...payload, resolution };
+        if (prop.item_id) {
+          const iRes = await client.query('SELECT * FROM items WHERE id = $1', [prop.item_id]);
+          resultItem = mapItemRow(iRes.rows[0]);
+        }
+      } else if (prop.mode === 'create') {
         resultItem = await this.createItem(
           {
             ...payload,
@@ -1223,24 +1370,59 @@ export class DbStore {
         `UPDATE proposals
          SET status = 'approved',
              item_id = COALESCE(item_id, $2),
-             decision_note = $3,
+             payload = $3::jsonb,
+             decision_note = $4,
              resolved_at = NOW()
          WHERE id = $1
          RETURNING *`,
-        [proposalId, resultItem ? resultItem.id : null, String(note || '').trim()]
+        [
+          proposalId,
+          resultItem ? resultItem.id : null,
+          JSON.stringify(nextPayload || {}),
+          String(note || '').trim(),
+        ]
       );
 
       if (prop.message_id) {
         await client.query(
           `UPDATE messages
-           SET metadata = jsonb_set(metadata, '{status}', '"approved"'::jsonb)
+           SET metadata = metadata || $2::jsonb
            WHERE id = $1`,
-          [prop.message_id]
+          [
+            prop.message_id,
+            JSON.stringify({
+              status: 'approved',
+              ...(resolution ? { resolution } : {}),
+            }),
+          ]
         );
+      }
+
+      let updatedSession = null;
+      if (isAcpPermission && prop.session_id) {
+        const remaining = await client.query(
+          `SELECT COUNT(*)::int AS cnt
+           FROM proposals
+           WHERE session_id = $1 AND status = 'pending' AND payload->>'kind' = 'acp_permission'`,
+          [prop.session_id]
+        );
+        if (Number(remaining.rows[0]?.cnt || 0) === 0) {
+          const sUpd = await client.query(
+            `UPDATE agent_sessions
+             SET status = 'running', updated_at = NOW()
+             WHERE id = $1 AND status = 'waiting_approval'
+             RETURNING *`,
+            [prop.session_id]
+          );
+          if (sUpd.rows[0]) updatedSession = mapSessionRow(sUpd.rows[0]);
+        }
       }
 
       let sysMsg = null;
       if (resultItem) {
+        const content = isAcpPermission
+          ? `Permission granted (${resolution?.optionName || 'Approved'}): ${prop.title}${note ? `\n\nNote: ${note}` : ''}`
+          : `Approved proposal: ${prop.title}${note ? `\n\nNote: ${note}` : ''}`;
         sysMsg = await this.addMessage(
           {
             itemId: resultItem.id,
@@ -1248,8 +1430,12 @@ export class DbStore {
             senderType: 'system',
             senderName: author || 'user',
             kind: 'status_change',
-            content: `Approved proposal: ${prop.title}${note ? `\n\nNote: ${note}` : ''}`,
-            metadata: { proposal_id: proposalId, decision: 'approved' },
+            content,
+            metadata: {
+              proposal_id: proposalId,
+              decision: 'approved',
+              ...(resolution ? { resolution } : {}),
+            },
           },
           client
         );
@@ -1260,11 +1446,12 @@ export class DbStore {
         proposal: mapProposalRow(upd.rows[0], resultItem),
         item: resultItem,
         message: sysMsg,
+        session: updatedSession,
       };
     });
   }
 
-  async rejectProposal(proposalId, { note = '', author = 'user' } = {}) {
+  async rejectProposal(proposalId, { note = '', author = 'user', optionId = '' } = {}) {
     return withTransaction(this.pool, async (client) => {
       const pRes = await client.query('SELECT * FROM proposals WHERE id = $1 FOR UPDATE', [
         proposalId,
@@ -1275,27 +1462,70 @@ export class DbStore {
         throw new Error(`Proposal is already ${prop.status}.`);
       }
 
+      const payload = prop.payload || {};
+      const isAcpPermission = payload.kind === 'acp_permission';
+      let resolution = null;
+      let nextPayload = payload;
+      if (isAcpPermission) {
+        resolution = resolveAcpPermissionOption(payload, {
+          decision: 'rejected',
+          optionId,
+          author,
+        });
+        nextPayload = { ...payload, resolution };
+      }
+
       const upd = await client.query(
         `UPDATE proposals
          SET status = 'rejected',
-             decision_note = $2,
+             payload = $2::jsonb,
+             decision_note = $3,
              resolved_at = NOW()
          WHERE id = $1
          RETURNING *`,
-        [proposalId, String(note || '').trim()]
+        [proposalId, JSON.stringify(nextPayload || {}), String(note || '').trim()]
       );
 
       if (prop.message_id) {
         await client.query(
           `UPDATE messages
-           SET metadata = jsonb_set(metadata, '{status}', '"rejected"'::jsonb)
+           SET metadata = metadata || $2::jsonb
            WHERE id = $1`,
-          [prop.message_id]
+          [
+            prop.message_id,
+            JSON.stringify({
+              status: 'rejected',
+              ...(resolution ? { resolution } : {}),
+            }),
+          ]
         );
+      }
+
+      let updatedSession = null;
+      if (isAcpPermission && prop.session_id) {
+        const remaining = await client.query(
+          `SELECT COUNT(*)::int AS cnt
+           FROM proposals
+           WHERE session_id = $1 AND status = 'pending' AND payload->>'kind' = 'acp_permission'`,
+          [prop.session_id]
+        );
+        if (Number(remaining.rows[0]?.cnt || 0) === 0) {
+          const sUpd = await client.query(
+            `UPDATE agent_sessions
+             SET status = 'running', updated_at = NOW()
+             WHERE id = $1 AND status = 'waiting_approval'
+             RETURNING *`,
+            [prop.session_id]
+          );
+          if (sUpd.rows[0]) updatedSession = mapSessionRow(sUpd.rows[0]);
+        }
       }
 
       let sysMsg = null;
       if (prop.item_id) {
+        const content = isAcpPermission
+          ? `Permission denied (${resolution?.optionName || 'Rejected'}): ${prop.title}${note ? `\n\nFeedback: ${note}` : ''}`
+          : `Rejected proposal: ${prop.title}${note ? `\n\nFeedback: ${note}` : ''}`;
         sysMsg = await this.addMessage(
           {
             itemId: prop.item_id,
@@ -1303,8 +1533,12 @@ export class DbStore {
             senderType: 'system',
             senderName: author || 'user',
             kind: 'status_change',
-            content: `Rejected proposal: ${prop.title}${note ? `\n\nFeedback: ${note}` : ''}`,
-            metadata: { proposal_id: proposalId, decision: 'rejected' },
+            content,
+            metadata: {
+              proposal_id: proposalId,
+              decision: 'rejected',
+              ...(resolution ? { resolution } : {}),
+            },
           },
           client
         );
@@ -1314,6 +1548,7 @@ export class DbStore {
         ok: true,
         proposal: mapProposalRow(upd.rows[0]),
         message: sysMsg,
+        session: updatedSession,
       };
     });
   }

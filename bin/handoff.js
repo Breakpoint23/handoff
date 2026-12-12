@@ -60,7 +60,7 @@ Propose changes for user review (saved in PostgreSQL & posted inline in chat):
 Host Runner & Setup:
   handoff configure [--url https://handoff.example.com] [--token <runner-token>] [--name <runner-name>]
   handoff map-project [<slug> <local-path>]
-  handoff runner [--once] [--dry-run] [--concurrency 2] [--poll-ms 2500] [--mode auto] [--model <m>] [--timeout 0]
+  handoff runner [--once] [--dry-run] [--transport acp|stream-json] [--concurrency 2] [--poll-ms 2500] [--mode auto] [--model <m>] [--timeout 0]
   handoff migrate                           Run PostgreSQL schema migrations (uses DATABASE_URL)
   handoff import-markdown [./data]          Import legacy Markdown tracker repo into PostgreSQL
   handoff set-password [--user admin] [--password "<pw>"]
@@ -378,6 +378,7 @@ async function main() {
         config: cfg,
         once: Boolean(flags.once),
         dryRun: Boolean(flags['dry-run']),
+        transport: flags.transport || cfg.runner?.transport || 'acp',
         maxConcurrency: flags.concurrency ? Number(flags.concurrency) : cfg.runner?.maxConcurrency,
         pollIntervalMs: flags['poll-ms'] ? Number(flags['poll-ms']) : cfg.runner?.pollIntervalMs,
         mode: flags.mode || cfg.runner?.mode || 'auto',

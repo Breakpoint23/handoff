@@ -405,6 +405,42 @@ function renderItemCardBadges(item, projMap) {
   return `${activeHtml}${propHtml}${projHtml}${branchHtml}${chatHtml}${labelsHtml}`;
 }
 
+function renderProposalActionButtons(prop, { sizeClass = 'btn-xs', openItemId = '' } = {}) {
+  if (!prop?.id) return '';
+  const payload = prop.payload || {};
+  const isAcpPerm = payload.kind === 'acp_permission';
+  const options = Array.isArray(payload.options) ? payload.options : [];
+  const openBtn = openItemId
+    ? `<button type="button" class="btn btn-ghost ${sizeClass}" data-open-item="${escapeHtml(openItemId)}">Open Chat</button>`
+    : '';
+
+  if (isAcpPerm && options.length > 0) {
+    const optBtns = options
+      .map((opt) => {
+        const kind = String(opt.kind || '').toLowerCase();
+        const isReject = kind.startsWith('reject');
+        const btnClass =
+          kind === 'allow_once'
+            ? 'btn-primary'
+            : kind === 'allow_always'
+              ? 'btn-secondary'
+              : isReject
+                ? 'btn-danger-ghost'
+                : 'btn-ghost';
+        const attr = isReject ? 'data-perm-reject' : 'data-perm-approve';
+        return `<button type="button" class="btn ${btnClass} ${sizeClass}" ${attr}="${escapeHtml(prop.id)}" data-option-id="${escapeHtml(opt.optionId)}" data-option-name="${escapeHtml(opt.name)}">${escapeHtml(opt.name)}</button>`;
+      })
+      .join('');
+    return `${optBtns}${openBtn}`;
+  }
+
+  const planBtn =
+    prop.mode === 'plan'
+      ? `<button type="button" class="btn btn-primary ${sizeClass}" data-approve-work="${escapeHtml(prop.id)}">Approve &amp; Work</button>`
+      : '';
+  return `${planBtn}<button type="button" class="btn btn-primary ${sizeClass}" data-approve="${escapeHtml(prop.id)}">Approve</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-reject="${escapeHtml(prop.id)}">Reject</button>${openBtn}`;
+}
+
 function renderInboxCard(item, projMap, proposalsByItem) {
   const proj = projMap.get(item.project);
   const waiting = isItemWaitingApproval(item);
@@ -427,10 +463,7 @@ function renderInboxCard(item, projMap, proposalsByItem) {
   const inlineActions = firstProp
     ? `
       <div class="inbox-card-actions">
-        ${firstProp.mode === 'plan' ? `<button type="button" class="btn btn-primary btn-xs" data-approve-work="${escapeHtml(firstProp.id)}">Approve &amp; Work</button>` : ''}
-        <button type="button" class="btn btn-primary btn-xs" data-approve="${escapeHtml(firstProp.id)}">Approve</button>
-        <button type="button" class="btn btn-danger-ghost btn-xs" data-reject="${escapeHtml(firstProp.id)}">Reject</button>
-        <button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(item.id)}">Open Chat</button>
+        ${renderProposalActionButtons(firstProp, { sizeClass: 'btn-xs', openItemId: item.id })}
       </div>
     `
     : live && item.active_session?.id
@@ -765,10 +798,7 @@ function renderProposalsView() {
               <div class="muted small">by ${escapeHtml(p.author)} · ${formatRelative(p.created_at)}</div>
             </div>
             <div class="proposal-actions">
-              ${p.item_id ? `<button class="btn btn-ghost btn-sm" data-open-item="${escapeHtml(p.item_id)}">Open Chat</button>` : ''}
-              ${p.mode === 'plan' ? `<button class="btn btn-primary btn-sm" data-approve-work="${escapeHtml(p.id)}">Approve &amp; Start Work</button>` : ''}
-              <button class="btn btn-primary btn-sm" data-approve="${escapeHtml(p.id)}">Approve</button>
-              <button class="btn btn-danger-ghost btn-sm" data-reject="${escapeHtml(p.id)}">Reject</button>
+              ${renderProposalActionButtons(p, { sizeClass: 'btn-sm', openItemId: p.item_id || '' })}
             </div>
           </div>
           ${p.summary ? `<div class="md-preview">${renderMarkdown(p.summary)}</div>` : ''}
@@ -798,6 +828,7 @@ function renderRunnersView() {
           <strong>${escapeHtml(r.name)}</strong>
           <span class="muted small">(${escapeHtml(r.hostname)})</span>
           <span class="label-chip">concurrency: ${r.max_concurrency}</span>
+          ${r.capabilities?.transport ? `<span class="label-chip">${escapeHtml(r.capabilities.transport)}</span>` : ''}
           ${(r.capabilities?.projects || []).map((slug) => `<span class="label-chip">${escapeHtml(slug)}</span>`).join('')}
         </div>
         <div class="muted small">${r.is_online ? 'Online' : 'Offline'} · seen ${formatRelative(r.last_heartbeat_at)}</div>
@@ -963,6 +994,50 @@ function bindProposalActionButtons(container) {
       }
     });
   });
+  container.querySelectorAll('[data-perm-approve]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const propId = btn.dataset.permApprove;
+      const optionId = btn.dataset.optionId || '';
+      const optionName = btn.dataset.optionName || 'Approved';
+      const group = btn.closest('.chat-approval-actions, .inbox-card-actions, .proposal-actions');
+      group?.querySelectorAll('button').forEach((b) => {
+        b.disabled = true;
+      });
+      try {
+        await api.approveProposal(propId, { optionId });
+        showToast(`Sent "${optionName}" to agent`, 'success');
+        await refreshData();
+        if (state.activeItemId) await loadItemChat(state.activeItemId);
+      } catch (err) {
+        group?.querySelectorAll('button').forEach((b) => {
+          b.disabled = false;
+        });
+        showToast(err.message, 'error');
+      }
+    });
+  });
+  container.querySelectorAll('[data-perm-reject]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const propId = btn.dataset.permReject;
+      const optionId = btn.dataset.optionId || '';
+      const optionName = btn.dataset.optionName || 'Rejected';
+      const group = btn.closest('.chat-approval-actions, .inbox-card-actions, .proposal-actions');
+      group?.querySelectorAll('button').forEach((b) => {
+        b.disabled = true;
+      });
+      try {
+        await api.rejectProposal(propId, { optionId });
+        showToast(`Sent "${optionName}" to agent`, 'info');
+        await refreshData();
+        if (state.activeItemId) await loadItemChat(state.activeItemId);
+      } catch (err) {
+        group?.querySelectorAll('button').forEach((b) => {
+          b.disabled = false;
+        });
+        showToast(err.message, 'error');
+      }
+    });
+  });
   container.querySelectorAll('[data-reject]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const note = prompt('Optional rejection feedback for the agent:') ?? '';
@@ -1001,7 +1076,9 @@ function renderChatPane({ forceScroll = false } = {}) {
     pill.classList.remove('hidden');
     stopBtn.classList.toggle(
       'hidden',
-      activeCoord.status !== 'running' && activeCoord.status !== 'queued'
+      activeCoord.status !== 'running' &&
+        activeCoord.status !== 'queued' &&
+        activeCoord.status !== 'waiting_approval'
     );
     stopBtn.dataset.sessionId = activeCoord.id;
   } else {
@@ -1063,19 +1140,25 @@ function renderChatPane({ forceScroll = false } = {}) {
           const prop = propId ? proposalMap.get(propId) : null;
           const status = prop?.status || m.metadata?.status || 'pending';
           const mode = prop?.mode || m.metadata?.mode || 'update';
+          const payload = prop?.payload || m.metadata?.payload || {};
+          const isAcpPerm = payload.kind === 'acp_permission';
+          const resolution = payload.resolution || m.metadata?.resolution || null;
+          const statusLabel =
+            status !== 'pending' && resolution?.optionName
+              ? `${status} · ${resolution.optionName}`
+              : status;
+          const effectiveProp = prop || { id: propId, mode, payload };
           return `
-            <div class="chat-approval-card status-${escapeHtml(status)}">
+            <div class="chat-approval-card status-${escapeHtml(status)} ${isAcpPerm ? 'is-acp-permission' : ''}">
               <div class="chat-msg-header">
-                <span class="chat-sender">✋ ${escapeHtml(m.metadata?.title || 'Proposal')}</span>
-                <span class="chat-action-tag">${escapeHtml(status)}</span>
+                <span class="chat-sender">${isAcpPerm ? '🔐' : '✋'} ${escapeHtml(m.metadata?.title || 'Proposal')}</span>
+                <span class="chat-action-tag">${escapeHtml(statusLabel)}</span>
               </div>
               <div class="chat-msg-body md-preview">${renderMarkdown(m.content || '')}</div>
               ${
                 status === 'pending' && propId
                   ? `<div class="chat-approval-actions">
-                      ${mode === 'plan' ? `<button type="button" class="btn btn-primary btn-xs" data-approve-work="${escapeHtml(propId)}">Approve &amp; Start Work</button>` : ''}
-                      <button type="button" class="btn btn-primary btn-xs" data-approve="${escapeHtml(propId)}">Approve</button>
-                      <button type="button" class="btn btn-danger-ghost btn-xs" data-reject="${escapeHtml(propId)}">Reject</button>
+                      ${renderProposalActionButtons(effectiveProp, { sizeClass: 'btn-xs' })}
                     </div>`
                   : ''
               }

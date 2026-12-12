@@ -40,6 +40,7 @@ export function getDefaultConfig() {
       pollIntervalMs: Number(process.env.HANDOFF_POLL_MS || 2500),
       heartbeatIntervalMs: Number(process.env.HANDOFF_HEARTBEAT_MS || 20000),
       maxConcurrency: Number(process.env.HANDOFF_CONCURRENCY || 2),
+      transport: process.env.HANDOFF_RUNNER_TRANSPORT || 'acp',
       mode: process.env.HANDOFF_AGENT_MODE || 'auto',
       model: process.env.HANDOFF_DEFAULT_MODEL || '',
       researchModel: process.env.HANDOFF_RESEARCH_MODEL || 'flash',
@@ -109,6 +110,9 @@ export function loadConfig() {
   if (process.env.HANDOFF_CONCURRENCY) {
     merged.runner.maxConcurrency = Number(process.env.HANDOFF_CONCURRENCY);
   }
+  if (process.env.HANDOFF_RUNNER_TRANSPORT) {
+    merged.runner.transport = process.env.HANDOFF_RUNNER_TRANSPORT;
+  }
 
   merged.serverUrl = String(merged.serverUrl || 'http://127.0.0.1:3456').replace(/\/+$/, '');
   return merged;
@@ -155,6 +159,7 @@ export function sanitizeConfigForClient(cfg) {
     hasRunnerToken: Boolean(cfg.runnerToken),
     runner: {
       maxConcurrency: cfg.runner?.maxConcurrency || 2,
+      transport: cfg.runner?.transport || 'acp',
       mode: cfg.runner?.mode || 'auto',
       model: cfg.runner?.model || '',
       researchModel: cfg.runner?.researchModel || 'flash',

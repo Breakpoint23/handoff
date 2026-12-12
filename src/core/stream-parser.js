@@ -8,8 +8,18 @@ export function normalizeUsage(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const inputTokens = Number(raw.input_tokens ?? raw.inputTokens ?? 0) || 0;
   const outputTokens = Number(raw.output_tokens ?? raw.outputTokens ?? 0) || 0;
-  const thinkingTokens = Number(raw.thinking_tokens ?? raw.thinkingTokens ?? 0) || 0;
-  const cacheReadTokens = Number(raw.cache_read_tokens ?? raw.cacheReadTokens ?? 0) || 0;
+  const thinkingTokens =
+    Number(
+      raw.thinking_tokens ?? raw.thinkingTokens ?? raw.thought_tokens ?? raw.thoughtTokens ?? 0
+    ) || 0;
+  const cacheReadTokens =
+    Number(
+      raw.cache_read_tokens ??
+        raw.cacheReadTokens ??
+        raw.cached_read_tokens ??
+        raw.cachedReadTokens ??
+        0
+    ) || 0;
   const totalTokens =
     Number(raw.total_tokens ?? raw.totalTokens ?? 0) || inputTokens + outputTokens;
 

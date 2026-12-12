@@ -240,6 +240,8 @@ textarea { resize: vertical; line-height: 1.5; }
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .btn-primary { background: var(--accent); color: #fff; }
 .btn-primary:hover:not(:disabled) { background: var(--accent-hover); }
+.btn-secondary { background: rgba(16, 185, 129, 0.14); color: #34d399; border-color: rgba(16, 185, 129, 0.45); }
+.btn-secondary:hover:not(:disabled) { background: rgba(16, 185, 129, 0.24); }
 .btn-success { background: #10b981; color: #fff; }
 .btn-success:hover:not(:disabled) { background: #059669; }
 .btn-danger { background: var(--danger); color: #fff; }
@@ -1268,6 +1270,10 @@ kbd {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+.chat-approval-card.is-acp-permission.status-pending {
+  border-color: rgba(245, 158, 11, 0.7);
+  background: rgba(245, 158, 11, 0.06);
 }
 .chat-approval-card.status-approved {
   border-color: rgba(16, 185, 129, 0.45);

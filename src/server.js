@@ -151,6 +151,90 @@ export function createAppServer({ customConfig = null, store = null, pool = null
   const ephemeralSecret = generateSessionSecret();
   const hub = sseHub || new SseHub();
 
+  // In-memory wakeups for long-polling ACP permission decisions
+  const permissionWaitersByProposal = new Map(); // proposalId -> Set<() => void>
+  const permissionWaitersBySession = new Map(); // sessionId -> Set<() => void>
+
+  const notifyPermissionWaiters = (proposalId, sessionId) => {
+    if (proposalId && permissionWaitersByProposal.has(proposalId)) {
+      for (const wake of permissionWaitersByProposal.get(proposalId)) wake();
+      permissionWaitersByProposal.delete(proposalId);
+    }
+    if (sessionId && permissionWaitersBySession.has(sessionId)) {
+      for (const wake of permissionWaitersBySession.get(sessionId)) wake();
+      permissionWaitersBySession.delete(sessionId);
+    }
+  };
+
+  const createPermissionWaiter = (proposalId, sessionId, waitMs, req) => {
+    const clampedMs = Math.max(0, Math.min(Number(waitMs || 0), 25000));
+    let done = false;
+    let woken = false;
+    let resolvePromise = null;
+    let timer = null;
+
+    const wake = () => {
+      woken = true;
+      cleanup();
+    };
+
+    const cleanup = () => {
+      if (done) return;
+      done = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (proposalId && permissionWaitersByProposal.has(proposalId)) {
+        const set = permissionWaitersByProposal.get(proposalId);
+        set.delete(wake);
+        if (set.size === 0) permissionWaitersByProposal.delete(proposalId);
+      }
+      if (sessionId && permissionWaitersBySession.has(sessionId)) {
+        const set = permissionWaitersBySession.get(sessionId);
+        set.delete(wake);
+        if (set.size === 0) permissionWaitersBySession.delete(sessionId);
+      }
+      req?.off?.('close', wake);
+      if (resolvePromise) {
+        const fn = resolvePromise;
+        resolvePromise = null;
+        fn();
+      }
+    };
+
+    if (clampedMs > 0) {
+      if (proposalId) {
+        if (!permissionWaitersByProposal.has(proposalId)) {
+          permissionWaitersByProposal.set(proposalId, new Set());
+        }
+        permissionWaitersByProposal.get(proposalId).add(wake);
+      }
+      if (sessionId) {
+        if (!permissionWaitersBySession.has(sessionId)) {
+          permissionWaitersBySession.set(sessionId, new Set());
+        }
+        permissionWaitersBySession.get(sessionId).add(wake);
+      }
+      req?.once?.('close', wake);
+    }
+
+    return {
+      wait: () => {
+        if (clampedMs <= 0 || done || woken) {
+          cleanup();
+          return Promise.resolve();
+        }
+        return new Promise((resolve) => {
+          resolvePromise = resolve;
+          timer = setTimeout(cleanup, clampedMs);
+          if (timer.unref) timer.unref();
+        });
+      },
+      cancel: cleanup,
+    };
+  };
+
   // Cache hashed password derived from plaintext HANDOFF_AUTH_PASSWORD so login checks stay fast & timing-safe
   const plainHashCache = new Map();
 
@@ -504,6 +588,15 @@ export function createAppServer({ customConfig = null, store = null, pool = null
         const sessionCancelMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/cancel$/);
         if (sessionCancelMatch && method === 'POST') {
           const result = await store.requestCancelSession(sessionCancelMatch[1]);
+          notifyPermissionWaiters(null, result.session.id);
+          for (const pid of result.cancelledProposalIds || []) {
+            notifyPermissionWaiters(pid, result.session.id);
+            const prop = await store.getProposal(pid);
+            if (prop) {
+              hub.emitItem(result.session.item_id, 'proposal_update', { proposal: prop });
+              hub.emitGlobal('proposal_updated', { proposal: prop });
+            }
+          }
           hub.emitItem(result.session.item_id, 'session_update', { session: result.session });
           if (result.message) {
             hub.emitItem(result.session.item_id, 'message', { message: result.message });
@@ -561,6 +654,9 @@ export function createAppServer({ customConfig = null, store = null, pool = null
             if (result.message) {
               hub.emitItem(result.proposal.item_id, 'message', { message: result.message });
             }
+            if (result.session) {
+              hub.emitItem(result.proposal.item_id, 'session_update', { session: result.session });
+            }
           }
           hub.emitGlobal('proposal_updated', { proposal: result.proposal });
           return sendJson(res, 201, result);
@@ -572,7 +668,9 @@ export function createAppServer({ customConfig = null, store = null, pool = null
           const result = await store.approveProposal(approveMatch[1], {
             note: body.note || '',
             author: authState.username || 'user',
+            optionId: body.optionId ?? body.option_id ?? '',
           });
+          notifyPermissionWaiters(result.proposal.id, result.proposal.session_id);
           let followUp = null;
           if (body.startWork && result.item) {
             followUp = await store.enqueueSession({
@@ -589,7 +687,13 @@ export function createAppServer({ customConfig = null, store = null, pool = null
             if (result.message) {
               hub.emitItem(result.item.id, 'message', { message: result.message });
             }
+            if (result.session) {
+              hub.emitItem(result.item.id, 'session_update', { session: result.session });
+            }
             hub.emitGlobal('item_updated', { item: result.item });
+          }
+          if (result.session) {
+            hub.emitGlobal('runner_updated', { sessionId: result.session.id });
           }
           hub.emitGlobal('proposal_updated', { proposal: result.proposal });
           return sendJson(res, 200, { ...result, followUp });
@@ -601,7 +705,9 @@ export function createAppServer({ customConfig = null, store = null, pool = null
           const result = await store.rejectProposal(rejectMatch[1], {
             note: body.note || body.comment || '',
             author: authState.username || 'user',
+            optionId: body.optionId ?? body.option_id ?? '',
           });
+          notifyPermissionWaiters(result.proposal.id, result.proposal.session_id);
           if (result.proposal.item_id) {
             hub.emitItem(result.proposal.item_id, 'proposal_update', {
               proposal: result.proposal,
@@ -609,6 +715,13 @@ export function createAppServer({ customConfig = null, store = null, pool = null
             if (result.message) {
               hub.emitItem(result.proposal.item_id, 'message', { message: result.message });
             }
+            if (result.session) {
+              hub.emitItem(result.proposal.item_id, 'session_update', { session: result.session });
+            }
+            hub.emitGlobal('item_updated', { itemId: result.proposal.item_id });
+          }
+          if (result.session) {
+            hub.emitGlobal('runner_updated', { sessionId: result.session.id });
           }
           hub.emitGlobal('proposal_updated', { proposal: result.proposal });
           return sendJson(res, 200, result);
@@ -630,8 +743,11 @@ export function createAppServer({ customConfig = null, store = null, pool = null
             maxConcurrency: body.maxConcurrency || 2,
             status: body.status || 'online',
           });
-          const running = await store.listSessions({ status: 'running', limit: 50 });
-          const cancelSessionIds = running
+          const [running, waiting] = await Promise.all([
+            store.listSessions({ status: 'running', limit: 50 }),
+            store.listSessions({ status: 'waiting_approval', limit: 50 }),
+          ]);
+          const cancelSessionIds = [...running, ...waiting]
             .filter((s) => s.runner_id === runner.id && s.cancel_requested)
             .map((s) => s.id);
           hub.emitGlobal('runner_updated', { runnerId: runner.id });
@@ -771,6 +887,100 @@ export function createAppServer({ customConfig = null, store = null, pool = null
           });
         }
 
+        const runnerPermCreateMatch = pathname.match(
+          /^\/api\/runner\/sessions\/([^/]+)\/permission-request$/
+        );
+        if (runnerPermCreateMatch && method === 'POST') {
+          const sessionId = runnerPermCreateMatch[1];
+          const session = await store.getSession(sessionId);
+          if (!session) return sendJson(res, 404, { error: 'Session not found.' });
+
+          const body = await readJsonBody(req);
+          const options = Array.isArray(body.options) ? body.options : [];
+          const title = String(body.title || body.toolName || 'Permission Required').trim();
+          const summary = String(body.summary || body.description || title).trim();
+          const result = await store.createProposal({
+            mode: 'approval',
+            itemId: session.item_id,
+            sessionId: session.id,
+            title: `Permission: ${title}`,
+            summary,
+            author: body.author || (session.action === 'orchestrate' ? 'agent:agy-orchestrator' : 'agent:agy'),
+            payload: {
+              kind: 'acp_permission',
+              toolCallId: String(body.toolCallId || ''),
+              toolName: String(body.toolName || title),
+              toolKind: String(body.kind || ''),
+              command: String(body.command || ''),
+              filePath: String(body.filePath || ''),
+              description: String(body.description || ''),
+              rawInput: body.rawInput && typeof body.rawInput === 'object' ? body.rawInput : {},
+              options,
+            },
+            postChatMessage: true,
+          });
+
+          hub.emitItem(session.item_id, 'proposal_update', { proposal: result.proposal });
+          if (result.message) {
+            hub.emitItem(session.item_id, 'message', { message: result.message });
+          }
+          if (result.session) {
+            hub.emitItem(session.item_id, 'session_update', { session: result.session });
+          }
+          hub.emitGlobal('proposal_updated', { proposal: result.proposal });
+          hub.emitGlobal('item_updated', { itemId: session.item_id });
+          hub.emitGlobal('runner_updated', { sessionId: session.id });
+          return sendJson(res, 201, result);
+        }
+
+        const runnerPermWaitMatch = pathname.match(
+          /^\/api\/runner\/sessions\/([^/]+)\/permissions\/([^/]+)$/
+        );
+        if (runnerPermWaitMatch && method === 'GET') {
+          const sessionId = runnerPermWaitMatch[1];
+          const proposalId = runnerPermWaitMatch[2];
+          const waitMs = Number(urlObj.searchParams.get('waitMs') || 0);
+
+          const loadState = async () => {
+            const [proposal, session] = await Promise.all([
+              store.getProposal(proposalId),
+              store.getSession(sessionId),
+            ]);
+            return { proposal, session };
+          };
+
+          // Register waiter BEFORE loading state to eliminate missed-wakeup TOCTOU races
+          const waiter = createPermissionWaiter(proposalId, sessionId, waitMs, req);
+          let proposal;
+          let session;
+          try {
+            ({ proposal, session } = await loadState());
+            if (!session) return sendJson(res, 404, { error: 'Session not found.' });
+            if (!proposal || proposal.session_id !== sessionId) {
+              return sendJson(res, 404, { error: 'Permission request not found for session.' });
+            }
+
+            if (
+              proposal.status === 'pending' &&
+              !session.cancel_requested &&
+              session.status !== 'cancelled' &&
+              waitMs > 0
+            ) {
+              await waiter.wait();
+              ({ proposal, session } = await loadState());
+            }
+          } finally {
+            waiter.cancel();
+          }
+
+          return sendJson(res, 200, {
+            proposalId: proposal.id,
+            status: proposal.status,
+            cancel_requested: Boolean(session?.cancel_requested || session?.status === 'cancelled'),
+            resolution: proposal.payload?.resolution || null,
+          });
+        }
+
         const runnerCompleteMatch = pathname.match(/^\/api\/runner\/sessions\/([^/]+)\/complete$/);
         if (runnerCompleteMatch && method === 'POST') {
           const sessionId = runnerCompleteMatch[1];
@@ -827,6 +1037,15 @@ export function createAppServer({ customConfig = null, store = null, pool = null
           }
 
           const item = await store.getItem(session.item_id);
+          notifyPermissionWaiters(null, session.id);
+          for (const pid of session.cancelledProposalIds || []) {
+            notifyPermissionWaiters(pid, session.id);
+            const prop = await store.getProposal(pid);
+            if (prop) {
+              hub.emitItem(session.item_id, 'proposal_update', { proposal: prop });
+              hub.emitGlobal('proposal_updated', { proposal: prop });
+            }
+          }
           hub.emitItem(session.item_id, 'session_update', { session });
           hub.emitGlobal('item_updated', { item });
           hub.emitGlobal('runner_updated', { sessionId: session.id });
@@ -857,6 +1076,14 @@ export function createAppServer({ customConfig = null, store = null, pool = null
   });
 
   server.on('close', () => {
+    for (const set of permissionWaitersByProposal.values()) {
+      for (const wake of set) wake();
+    }
+    permissionWaitersByProposal.clear();
+    for (const set of permissionWaitersBySession.values()) {
+      for (const wake of set) wake();
+    }
+    permissionWaitersBySession.clear();
     hub.closeAll();
   });
 
