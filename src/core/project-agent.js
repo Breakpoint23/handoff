@@ -329,7 +329,15 @@ Use single quotes around text flags and avoid backticks or shell expansions insi
    - node ${cliRef} propose-create --project ${isWorkspace ? '<project-slug>' : item.project} --type bug|feature --title '<short title>' --priority low|medium|high|critical --status todo --from-item ${item.id} --body '<clear description>' --author agent:project
    - To propose updates to an existing item:
      node ${cliRef} propose-update <ITEM-ID> --status <status> --priority <priority> --append-note '<note>' --author agent:project
-${dispatchInstructions}
+${dispatchInstructions}${
+    isWorkspace
+      ? `\n4. **Start & map a new project on the VPS (uses \`gh\` CLI, places repo sibling to Handoff, registers in DB, and hot-maps on the runner):**
+   - New project with private GitHub repo: node ${cliRef} init-project --name '<Project Name>' --description '<short description>' --private --json
+   - Clone existing GitHub repo: node ${cliRef} init-project --name '<Project Name>' --repo '<owner/repo>' --json
+   - Local git repo only: node ${cliRef} init-project --name '<Project Name>' --local-only --json
+   - Queue provisioning on the VPS runner remotely: node ${cliRef} init-project --name '<Project Name>' --private --remote --json`
+      : ''
+  }
 
 ---
 

@@ -1,13 +1,15 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { loadConfig, saveConfig, expandHome } from '../src/core/config.js';
+import { loadConfig, saveConfig, expandHome, getDefaultProjectsDir } from '../src/core/config.js';
 import { hashPassword, generateSessionSecret } from '../src/core/auth.js';
 import { slugify } from '../src/core/markdown.js';
 import { createPool } from '../src/db/pool.js';
 import { runMigrations } from '../src/db/migrate.js';
 import { DbStore } from '../src/core/db-store.js';
 import { importMarkdownDataDir } from '../src/core/import-markdown.js';
+import { detectGhCli, provisionLocalProject } from '../src/core/project-provisioner.js';
 import {
   HandoffApiClient,
   startRunnerLoop,
@@ -59,8 +61,10 @@ Propose changes for user review (saved in PostgreSQL & posted inline in chat):
   handoff propose-dispatch <TARGET-ID> [--action plan|work|orchestrate|merge|message] [--message "<msg>"] [--model "<m>"] [--from-item <AGENT-ID>] [--author agent:project]
 
 Host Runner & Setup:
-  handoff configure [--url https://handoff.example.com] [--token <runner-token>] [--name <runner-name>]
-  handoff map-project [<slug> <local-path>]
+  handoff configure [--url https://handoff.example.com] [--token <runner-token>] [--name <runner-name>] [--projects-dir <dir>]
+  handoff init-project [<name>] [--name "<Name>"] [--slug <slug>] [--repo <owner/repo|url>] [--private|--public|--local-only] [--owner <org>] [--path <dir>] [--branch main] [--description "<desc>"] [--color "#6366f1"] [--remote] [--runner <id>] [--existing] [--json]
+  handoff provision-project <slug> [--repo <owner/repo|url>] [--private|--public|--local-only] [--path <dir>] [--branch main] [--runner <id>] [--json]
+  handoff map-project [<slug> <local-path> [--create] | --unmap <slug>]
   handoff runner [--once] [--dry-run] [--transport acp|stream-json] [--concurrency 2] [--poll-ms 2500] [--mode auto] [--model <m>] [--timeout 0]
   handoff migrate                           Run PostgreSQL schema migrations (uses DATABASE_URL)
   handoff import-markdown [./data]          Import legacy Markdown tracker repo into PostgreSQL
@@ -69,6 +73,7 @@ Host Runner & Setup:
 Environment variables:
   HANDOFF_SERVER_URL    Coolify / local Handoff URL (default: http://127.0.0.1:3456)
   HANDOFF_RUNNER_TOKEN  Shared Bearer token authenticating CLI & host runner
+  HANDOFF_PROJECTS_DIR  Default parent directory for new projects (default: sibling to handoff)
   DATABASE_URL          PostgreSQL connection string (for migrate / import-markdown)`);
 }
 
@@ -92,10 +97,12 @@ async function main() {
       if (flags.token !== undefined) updates.runnerToken = String(flags.token).trim();
       if (flags.name) updates.runnerName = String(flags.name).trim();
       if (flags.id) updates.runnerId = String(flags.id).trim();
+      if (flags['projects-dir']) updates.projectsDir = String(flags['projects-dir']).trim();
       const saved = saveConfig(updates);
       console.log(`Configured Handoff CLI/Runner:`);
       console.log(`  Server URL:   ${saved.serverUrl}`);
       console.log(`  Runner Name:  ${saved.runnerName}`);
+      console.log(`  Projects Dir: ${saved.projectsDir}`);
       console.log(`  Runner Token: ${saved.runnerToken ? '(set)' : '(empty)'}`);
       return;
     }
@@ -350,7 +357,244 @@ async function main() {
       return;
     }
 
+    case 'init-project':
+    case 'new-project':
+    case 'create-project':
+    case 'start-project': {
+      const nameArg =
+        (typeof flags.name === 'string' && flags.name.trim()) || args.join(' ').trim();
+      if (!nameArg && !flags.slug) {
+        throw new Error(
+          'Usage: handoff init-project <name> [--slug <slug>] [--repo <owner/repo|url>] [--private|--public|--local-only] [--path <dir>] [--remote] [--json]'
+        );
+      }
+      const slug = slugify(flags.slug || nameArg);
+      if (!slug || slug === 'general') {
+        throw new Error('Project slug cannot be empty or "general".');
+      }
+      const projectName = nameArg || slug;
+      const description = typeof flags.description === 'string' ? flags.description.trim() : '';
+      const color = typeof flags.color === 'string' ? flags.color.trim() : '#6366f1';
+      const defaultBranch = typeof flags.branch === 'string' && flags.branch.trim() ? flags.branch.trim() : 'main';
+      const repoInput = typeof flags.repo === 'string' ? flags.repo.trim() : '';
+      const localPath = typeof flags.path === 'string' ? flags.path.trim() : '';
+      const githubOwner = typeof flags.owner === 'string' ? flags.owner.trim() : '';
+      const skipGit = Boolean(flags['no-git']);
+      const useRemote = Boolean(flags.remote);
+      const allowExisting = Boolean(flags.existing);
+      const targetRunnerId = typeof flags.runner === 'string' ? flags.runner.trim() : '';
+
+      const resolveGithubVisibility = async () => {
+        if (repoInput || flags['local-only'] || flags['no-github'] || skipGit) return 'none';
+        if (flags.public) return 'public';
+        if (flags.internal) return 'internal';
+        if (flags.private) return 'private';
+        if (typeof flags.github === 'string') {
+          const v = flags.github.trim().toLowerCase();
+          if (['none', 'private', 'public', 'internal'].includes(v)) return v;
+          throw new Error(`Invalid --github visibility "${flags.github}". Use: private, public, internal, none`);
+        }
+        if (flags.github === true) return 'private';
+        if (useRemote) return 'private';
+        // Default: use gh CLI to create a private GitHub repo if installed & authenticated
+        const gh = await detectGhCli();
+        return gh.installed && gh.authenticated ? 'private' : 'none';
+      };
+
+      const githubVisibility = await resolveGithubVisibility();
+
+      if (useRemote) {
+        let project;
+        let provision;
+        if (allowExisting) {
+          const { projects } = await api.request('/api/projects');
+          const exists = (projects || []).some((p) => p.slug === slug);
+          if (!exists) {
+            const res = await api.request('/api/projects', {
+              method: 'POST',
+              body: {
+                name: projectName,
+                slug,
+                description,
+                repo: repoInput,
+                default_branch: defaultBranch,
+                color,
+                provision: {
+                  targetRunnerId,
+                  githubVisibility,
+                  repoUrl: repoInput,
+                  localPath,
+                  defaultBranch,
+                  githubOwner,
+                  skipGit,
+                },
+              },
+            });
+            project = res.project;
+            provision = res.provision;
+          } else {
+            const res = await api.request(`/api/projects/${encodeURIComponent(slug)}/provision`, {
+              method: 'POST',
+              body: {
+                targetRunnerId,
+                githubVisibility,
+                repoUrl: repoInput,
+                localPath,
+                defaultBranch,
+                githubOwner,
+                skipGit,
+              },
+            });
+            project = res.project;
+            provision = res.provision;
+          }
+        } else {
+          const res = await api.request('/api/projects', {
+            method: 'POST',
+            body: {
+              name: projectName,
+              slug,
+              description,
+              repo: repoInput,
+              default_branch: defaultBranch,
+              color,
+              provision: {
+                targetRunnerId,
+                githubVisibility,
+                repoUrl: repoInput,
+                localPath,
+                defaultBranch,
+                githubOwner,
+                skipGit,
+              },
+            },
+          });
+          project = res.project;
+          provision = res.provision;
+        }
+
+        if (flags.json) {
+          console.log(JSON.stringify({ mode: 'remote', project, provision }, null, 2));
+        } else {
+          console.log(
+            `Queued VPS provisioning (${provision.id}) for project "${project.slug}" (github=${provision.github_visibility}).`
+          );
+        }
+        return;
+      }
+
+      // Check Handoff server first so we never create an orphaned GitHub repo if slug collides
+      const { projects: existingProjects } = await api.request('/api/projects');
+      const existingProject = (existingProjects || []).find((p) => p.slug === slug) || null;
+      if (existingProject && !allowExisting) {
+        throw new Error(
+          `Project "${slug}" already exists in Handoff. Pass --existing to provision/map it without recreating.`
+        );
+      }
+
+      const provResult = await provisionLocalProject({
+        slug,
+        name: projectName,
+        description,
+        repo: repoInput || existingProject?.repo || '',
+        defaultBranch,
+        localPath,
+        projectsDir: cfg.projectsDir,
+        githubVisibility,
+        githubOwner,
+        skipGit,
+        saveMapping: true,
+        logger: flags.json ? null : console,
+      });
+
+      let project;
+      if (existingProject) {
+        const res = await api.request(`/api/projects/${encodeURIComponent(slug)}`, {
+          method: 'PATCH',
+          body: {
+            ...(provResult.repoUrl ? { repo: provResult.repoUrl } : {}),
+            ...(provResult.defaultBranch ? { default_branch: provResult.defaultBranch } : {}),
+            ...(description ? { description } : {}),
+          },
+        });
+        project = res.project;
+      } else {
+        const res = await api.request('/api/projects', {
+          method: 'POST',
+          body: {
+            name: projectName,
+            slug,
+            description,
+            repo: provResult.repoUrl || repoInput,
+            default_branch: provResult.defaultBranch || defaultBranch,
+            color,
+          },
+        });
+        project = res.project;
+      }
+
+      if (flags.json) {
+        console.log(JSON.stringify({ mode: 'local', project, provision: provResult }, null, 2));
+      } else {
+        console.log(`Project "${project.name}" (${project.slug}) is ready!`);
+        console.log(`  VPS Path:   ${provResult.path}`);
+        console.log(`  Branch:     ${provResult.defaultBranch}`);
+        if (project.repo) console.log(`  Repository: ${project.repo}`);
+        console.log(`  Mapped:     yes (active host runner will hot-reload automatically)`);
+      }
+      return;
+    }
+
+    case 'provision-project': {
+      const slugArg = args[0];
+      if (!slugArg) {
+        throw new Error(
+          'Usage: handoff provision-project <slug> [--repo <owner/repo|url>] [--private|--public|--local-only] [--path <dir>] [--branch main] [--runner <id>] [--json]'
+        );
+      }
+      const slug = slugify(slugArg);
+      const repoUrl = typeof flags.repo === 'string' ? flags.repo.trim() : '';
+      let githubVisibility = 'none';
+      if (!repoUrl && !flags['local-only'] && !flags['no-github']) {
+        if (flags.public) githubVisibility = 'public';
+        else if (flags.internal) githubVisibility = 'internal';
+        else if (flags.private || flags.github === true) githubVisibility = 'private';
+        else if (typeof flags.github === 'string') githubVisibility = flags.github.trim().toLowerCase();
+      }
+      const res = await api.request(`/api/projects/${encodeURIComponent(slug)}/provision`, {
+        method: 'POST',
+        body: {
+          targetRunnerId: typeof flags.runner === 'string' ? flags.runner.trim() : '',
+          action: typeof flags.action === 'string' ? flags.action.trim() : '',
+          githubVisibility,
+          repoUrl,
+          localPath: typeof flags.path === 'string' ? flags.path.trim() : '',
+          defaultBranch: typeof flags.branch === 'string' ? flags.branch.trim() : '',
+          githubOwner: typeof flags.owner === 'string' ? flags.owner.trim() : '',
+          skipGit: Boolean(flags['no-git']),
+        },
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(
+          `${res.reused ? 'Reused active' : 'Queued'} VPS provision ${res.provision.id} for "${slug}" (${res.provision.status}).`
+        );
+      }
+      return;
+    }
+
     case 'map-project': {
+      if (flags.unmap) {
+        const unmapSlug = slugify(typeof flags.unmap === 'string' ? flags.unmap : args[0] || '');
+        if (!unmapSlug) throw new Error('Usage: handoff map-project --unmap <slug>');
+        const nextPaths = { ...(cfg.projectPaths || {}) };
+        delete nextPaths[unmapSlug];
+        saveConfig({ projectPaths: nextPaths });
+        console.log(`Unmapped project "${unmapSlug}" from local config.`);
+        return;
+      }
+
       const slugArg = args[0];
       const pathArg = args[1];
       if (!slugArg) {
@@ -361,16 +605,29 @@ async function main() {
         } catch {
           projects = Object.keys(cfg.projectPaths || {}).map((s) => ({ slug: s, name: s }));
         }
+        console.log(`Projects Root: ${getDefaultProjectsDir(cfg)}`);
         for (const p of projects) {
+          if (p.slug === 'general') continue;
           const resolved = resolveProjectPath(p.slug, p, cfg);
           const display = resolved ? `${resolved.path} (${resolved.source})` : '(unmapped)';
           console.log(`${p.slug.padEnd(18)} ${display}`);
         }
         return;
       }
-      if (!pathArg) throw new Error('Usage: handoff map-project <slug> <local-path>');
+      if (!pathArg) throw new Error('Usage: handoff map-project <slug> <local-path> [--create]');
       const slug = slugify(slugArg);
       const resolvedPath = path.resolve(expandHome(pathArg));
+      if (!fs.existsSync(resolvedPath)) {
+        if (flags.create) {
+          fs.mkdirSync(resolvedPath, { recursive: true });
+        } else {
+          throw new Error(
+            `Directory does not exist: ${resolvedPath}. Pass --create to create it, or use "handoff init-project".`
+          );
+        }
+      } else if (!fs.statSync(resolvedPath).isDirectory()) {
+        throw new Error(`Path is not a directory: ${resolvedPath}`);
+      }
       const nextPaths = { ...(cfg.projectPaths || {}), [slug]: resolvedPath };
       saveConfig({ projectPaths: nextPaths });
       console.log(`Mapped project "${slug}" -> ${resolvedPath}`);
@@ -415,6 +672,7 @@ async function main() {
     case 'watch': {
       await startRunnerLoop({
         config: cfg,
+        reloadConfig: true,
         once: Boolean(flags.once),
         dryRun: Boolean(flags['dry-run']),
         transport: flags.transport || cfg.runner?.transport || 'acp',

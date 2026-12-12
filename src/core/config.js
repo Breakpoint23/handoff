@@ -20,6 +20,14 @@ export function expandHome(p) {
   return p;
 }
 
+export function getDefaultProjectsDir(config = null) {
+  const configured = config?.projectsDir || process.env.HANDOFF_PROJECTS_DIR || '';
+  if (configured && String(configured).trim()) {
+    return path.resolve(expandHome(String(configured).trim()));
+  }
+  return path.dirname(TOOL_ROOT);
+}
+
 export function getDefaultConfig() {
   return {
     port: Number(process.env.HANDOFF_PORT || process.env.PORT || 3456),
@@ -29,6 +37,7 @@ export function getDefaultConfig() {
     runnerToken: process.env.HANDOFF_RUNNER_TOKEN || '',
     runnerId: process.env.HANDOFF_RUNNER_ID || os.hostname(),
     runnerName: process.env.HANDOFF_RUNNER_NAME || os.hostname(),
+    projectsDir: process.env.HANDOFF_PROJECTS_DIR || path.dirname(TOOL_ROOT),
     auth: {
       username: process.env.HANDOFF_AUTH_USER || 'admin',
       password: process.env.HANDOFF_AUTH_PASSWORD || '',
@@ -113,6 +122,10 @@ export function loadConfig() {
   if (process.env.HANDOFF_RUNNER_TRANSPORT) {
     merged.runner.transport = process.env.HANDOFF_RUNNER_TRANSPORT;
   }
+  if (process.env.HANDOFF_PROJECTS_DIR) {
+    merged.projectsDir = process.env.HANDOFF_PROJECTS_DIR;
+  }
+  merged.projectsDir = getDefaultProjectsDir(merged);
 
   merged.serverUrl = String(merged.serverUrl || 'http://127.0.0.1:3456').replace(/\/+$/, '');
   return merged;
@@ -136,6 +149,11 @@ export function saveConfig(partial) {
         ? { ...(current.runner || {}), ...(partial.runner || {}) }
         : { ...(current.runner || {}) },
   };
+  if (next.projectsDir && String(next.projectsDir).trim()) {
+    next.projectsDir = path.resolve(expandHome(String(next.projectsDir).trim()));
+  } else {
+    next.projectsDir = path.dirname(TOOL_ROOT);
+  }
   if (next.projectPaths && typeof next.projectPaths === 'object') {
     const normalizedPaths = {};
     for (const [slug, dirPath] of Object.entries(next.projectPaths)) {

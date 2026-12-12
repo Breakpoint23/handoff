@@ -77,6 +77,11 @@ DATABASE_URL=postgresql://handoff:handoff_change_me@127.0.0.1:5439/handoff \
 
 ```bash
 node bin/handoff.js projects [--json]
+node bin/handoff.js init-project --name 'My App' --private --json
+node bin/handoff.js init-project --name 'Existing Repo' --repo owner/repo --json
+node bin/handoff.js init-project --name 'Local Prototype' --local-only --json
+node bin/handoff.js provision-project <slug> [--private|--public|--local-only] [--repo owner/repo]
+node bin/handoff.js map-project [<slug> <local-path> [--create] | --unmap <slug>]
 node bin/handoff.js list [--project <slug>] [--status todo] [--json]
 node bin/handoff.js show <ID>
 node bin/handoff.js dispatch <ID> --action plan|work|orchestrate|merge|message --message "..."

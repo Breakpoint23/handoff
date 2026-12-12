@@ -169,6 +169,80 @@ function getProjectMap() {
   return map;
 }
 
+function slugifyClient(str) {
+  return String(str || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function getOnlineRunners() {
+  return (state.runners?.runners || []).filter((r) => r.is_online);
+}
+
+function getPreferredRunnerProjectsDir() {
+  const runners = state.runners?.runners || [];
+  const onlineWithDir = runners.find((r) => r.is_online && r.capabilities?.projectsDir);
+  if (onlineWithDir) return onlineWithDir.capabilities.projectsDir;
+  const anyWithDir = runners.find((r) => r.capabilities?.projectsDir);
+  return anyWithDir?.capabilities?.projectsDir || '';
+}
+
+function getProjectVpsStatus(project) {
+  if (!project || project.slug === 'general') {
+    return { state: 'mapped', label: 'Workspace', path: '', runnerName: '', error: '' };
+  }
+  const latest = project.latest_provision || null;
+  if (latest && (latest.status === 'queued' || latest.status === 'running')) {
+    return {
+      state: 'provisioning',
+      label: latest.status === 'running' ? 'Provisioning…' : 'Queued on VPS',
+      path: latest.result_path || '',
+      runnerName: latest.runner_id || '',
+      error: '',
+      provision: latest,
+    };
+  }
+
+  const runners = state.runners?.runners || [];
+  for (const r of runners) {
+    const mappedProjects = r.capabilities?.projects || [];
+    const mappedPaths = r.capabilities?.projectPaths || {};
+    if (mappedProjects.includes(project.slug) || mappedPaths[project.slug]) {
+      return {
+        state: 'mapped',
+        label: r.is_online ? 'Mapped on VPS' : 'Mapped (offline)',
+        path: mappedPaths[project.slug] || latest?.result_path || '',
+        runnerName: r.name || r.id,
+        online: Boolean(r.is_online),
+        error: '',
+        provision: latest,
+      };
+    }
+  }
+
+  if (latest && latest.status === 'failed') {
+    return {
+      state: 'failed',
+      label: 'Provision failed',
+      path: '',
+      runnerName: latest.runner_id || '',
+      error: latest.error || 'Unknown error',
+      provision: latest,
+    };
+  }
+
+  return {
+    state: 'unmapped',
+    label: 'Unmapped on VPS',
+    path: '',
+    runnerName: '',
+    error: '',
+    provision: latest,
+  };
+}
+
 function sanitizeHexColor(color, fallback = '#6366f1') {
   const value = String(color || '').trim();
   return /^#[0-9a-f]{3,8}$/i.test(value) ? value : fallback;
@@ -347,10 +421,22 @@ function renderSidebar() {
     .map((p) => {
       const ag = getAgentForProject(p.slug);
       const agBusy = ag && (isItemWaitingApproval(ag) || isItemLiveSession(ag));
+      const vps = getProjectVpsStatus(p);
+      const vpsBadge =
+        vps.state === 'provisioning'
+          ? `<span class="project-vps-indicator is-provisioning" title="${escapeHtml(vps.label)}">⏳</span>`
+          : vps.state === 'failed'
+            ? `<span class="project-vps-indicator is-failed" title="${escapeHtml(`Provision failed: ${vps.error}`)}">⚠</span>`
+            : '';
+      const tipParts = [p.description || p.name];
+      if (p.slug !== 'general') {
+        tipParts.push(vps.path ? `${vps.label}: ${vps.path}` : vps.label);
+      }
       return `
       <div class="project-item ${state.project === p.slug ? 'active' : ''}" data-project="${escapeHtml(p.slug)}" role="button" tabindex="0">
         <span class="project-dot" style="background: ${sanitizeHexColor(p.color)}"></span>
-        <span class="project-name" title="${escapeHtml(p.description || p.name)}">${escapeHtml(p.name)}</span>
+        <span class="project-name" title="${escapeHtml(tipParts.join(' · '))}">${escapeHtml(p.name)}</span>
+        ${vpsBadge}
         <span class="project-count">${openCount(p.slug)}</span>
         <button type="button" class="project-agent-btn ${agBusy ? 'is-busy' : ''}" data-open-project-agent="${escapeHtml(p.slug)}" title="Chat with ${escapeHtml(p.slug === 'general' ? 'Workspace' : p.name)} Agent">✦</button>
         <button type="button" class="project-edit-btn" data-edit-project="${escapeHtml(p.slug)}" title="Edit project">✎</button>
@@ -1038,12 +1124,42 @@ function renderRunnersView() {
           <span class="muted small">(${escapeHtml(r.hostname)})</span>
           <span class="label-chip">concurrency: ${r.max_concurrency}</span>
           ${r.capabilities?.transport ? `<span class="label-chip">${escapeHtml(r.capabilities.transport)}</span>` : ''}
+          ${r.capabilities?.hasGh ? `<span class="label-chip">gh CLI${r.capabilities.ghAuthenticated ? ' ✓' : ''}</span>` : ''}
+          ${r.capabilities?.projectsDir ? `<span class="label-chip" title="Default projects root">${escapeHtml(r.capabilities.projectsDir)}</span>` : ''}
           ${(r.capabilities?.projects || []).map((slug) => `<span class="label-chip">${escapeHtml(slug)}</span>`).join('')}
         </div>
         <div class="muted small">${r.is_online ? 'Online' : 'Offline'} · seen ${formatRelative(r.last_heartbeat_at)}</div>
       </div>
     `
     )
+    .join('');
+
+  const nonGeneralProjects = state.projects.filter((p) => p.slug !== 'general');
+  const projectMappingsHtml = nonGeneralProjects
+    .map((p) => {
+      const vps = getProjectVpsStatus(p);
+      const canProvision = vps.state === 'unmapped' || vps.state === 'failed';
+      return `
+        <div class="watcher-run-row">
+          <div>
+            <span class="project-dot" style="background:${sanitizeHexColor(p.color)};display:inline-block;"></span>
+            <strong>${escapeHtml(p.name)}</strong>
+            <span class="muted small">(${escapeHtml(p.slug)})</span>
+            <span class="vps-status-chip ${escapeHtml(vps.state)}">${escapeHtml(vps.label)}</span>
+            ${vps.path ? `<span class="muted small"><code>${escapeHtml(vps.path)}</code></span>` : ''}
+            ${vps.error ? `<span class="small" style="color:var(--danger);">${escapeHtml(vps.error)}</span>` : ''}
+          </div>
+          <div>
+            ${
+              canProvision
+                ? `<button type="button" class="btn btn-primary btn-xs" data-provision-project="${escapeHtml(p.slug)}">⚡ ${vps.state === 'failed' ? 'Retry VPS' : 'Provision on VPS'}</button>`
+                : ''
+            }
+            <button type="button" class="btn btn-ghost btn-xs" data-edit-project-row="${escapeHtml(p.slug)}">Settings</button>
+          </div>
+        </div>
+      `;
+    })
     .join('');
 
   const sessionRow = (s, allowCancel = false) => `
@@ -1076,6 +1192,11 @@ function renderRunnersView() {
     </div>
 
     <div class="watcher-section">
+      <h3>Project VPS Mappings (${nonGeneralProjects.length})</h3>
+      ${projectMappingsHtml || '<div class="muted small">No projects created yet. Click <strong>+</strong> in Projects to create and auto-provision one on your VPS.</div>'}
+    </div>
+
+    <div class="watcher-section">
       <h3>Active Sessions (${dash.active.length})</h3>
       ${dash.active.map((s) => sessionRow(s, true)).join('') || '<div class="muted small">No active agent runs.</div>'}
     </div>
@@ -1104,6 +1225,29 @@ function renderRunnersView() {
         showToast(err.message, 'error');
       }
     });
+  });
+  $('mainContent').querySelectorAll('[data-provision-project]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const slug = btn.dataset.provisionProject;
+      const proj = state.projects.find((p) => p.slug === slug);
+      btn.disabled = true;
+      try {
+        const hasRepo = Boolean(proj?.repo && proj.repo.trim());
+        const hasGh = (state.runners?.runners || []).some((r) => r.is_online && r.capabilities?.hasGh);
+        await api.provisionProject(slug, {
+          repoUrl: proj?.repo || '',
+          githubVisibility: hasRepo ? 'none' : hasGh ? 'private' : 'none',
+        });
+        showToast(`Queued VPS provisioning for ${slug}`, 'success');
+        await refreshData();
+      } catch (err) {
+        showToast(err.message, 'error');
+        btn.disabled = false;
+      }
+    });
+  });
+  $('mainContent').querySelectorAll('[data-edit-project-row]').forEach((btn) => {
+    btn.addEventListener('click', () => openProjectModal(btn.dataset.editProjectRow));
   });
 }
 
@@ -1978,6 +2122,37 @@ function openCreateItemModal() {
   $('createTitle').focus();
 }
 
+function updateProjectModalProvisionPreview() {
+  const isEdit = Boolean($('projectEditSlug').value);
+  const repoVal = ($('projectRepo')?.value || '').trim();
+  if (isEdit) {
+    const visSelect = $('projectExistingGithubVisibility');
+    if (visSelect) visSelect.classList.toggle('hidden', Boolean(repoVal));
+    return;
+  }
+  const enabled = $('projectProvisionEnabled')?.checked;
+  const controls = $('projectProvisionControls');
+  const preview = $('projectProvisionPreview');
+  const slug = slugifyClient($('projectName')?.value || '') || '<project-slug>';
+  const rootDir = getPreferredRunnerProjectsDir();
+  const targetPath = rootDir ? `${rootDir.replace(/\/+$/, '')}/${slug}` : `<handoff-sibling>/${slug}`;
+
+  if (controls) controls.classList.toggle('hidden', !enabled);
+  if (preview) {
+    const onlineCount = getOnlineRunners().length;
+    if (!enabled) {
+      preview.textContent = 'Only registers the project in Handoff (you can provision or map it later).';
+    } else if (onlineCount === 0) {
+      preview.textContent = `Will queue for ${targetPath} as soon as a VPS host runner comes online.`;
+    } else {
+      preview.innerHTML = `Target VPS path: <code>${escapeHtml(targetPath)}</code>`;
+    }
+  }
+  const hasRemoteRepo = Boolean(repoVal);
+  $('projectGithubVisField')?.classList.toggle('hidden', hasRemoteRepo);
+  $('projectCloneHint')?.classList.toggle('hidden', !hasRemoteRepo);
+}
+
 function openProjectModal(slug = null) {
   const proj = slug ? state.projects.find((p) => p.slug === slug) : null;
   $('projectEditSlug').value = proj ? proj.slug : '';
@@ -1985,8 +2160,85 @@ function openProjectModal(slug = null) {
   $('projectName').value = proj ? proj.name : '';
   $('projectDesc').value = proj ? proj.description : '';
   $('projectRepo').value = proj ? proj.repo : '';
+  if ($('projectDefaultBranch')) {
+    $('projectDefaultBranch').value = proj ? proj.default_branch || 'main' : 'main';
+  }
   $('projectColor').value = proj ? proj.color || '#6366f1' : '#6366f1';
   $('btnDeleteProject').classList.toggle('hidden', !proj || proj.slug === 'general');
+
+  const createBox = $('projectProvisionCreateBox');
+  const statusBox = $('projectVpsStatusBox');
+  const runners = state.runners?.runners || [];
+  const onlineRunners = getOnlineRunners();
+  const runnerHasGh = onlineRunners.some((r) => r.capabilities?.hasGh);
+
+  if (!proj) {
+    createBox?.classList.remove('hidden');
+    statusBox?.classList.add('hidden');
+    if ($('projectProvisionEnabled')) {
+      $('projectProvisionEnabled').checked = onlineRunners.length > 0;
+    }
+    if ($('projectGithubVisibility')) {
+      $('projectGithubVisibility').value = runnerHasGh ? 'private' : 'none';
+    }
+    const targetSel = $('projectTargetRunner');
+    const targetField = $('projectTargetRunnerField');
+    if (targetSel && targetField) {
+      if (runners.length > 1) {
+        targetSel.innerHTML =
+          `<option value="">Any online runner</option>` +
+          runners
+            .map(
+              (r) =>
+                `<option value="${escapeHtml(r.id)}">${escapeHtml(r.name)} (${r.is_online ? 'online' : 'offline'})</option>`
+            )
+            .join('');
+        targetField.classList.remove('hidden');
+      } else {
+        targetSel.innerHTML = '';
+        targetField.classList.add('hidden');
+      }
+    }
+    updateProjectModalProvisionPreview();
+  } else {
+    createBox?.classList.add('hidden');
+    if (proj.slug === 'general') {
+      statusBox?.classList.add('hidden');
+    } else {
+      statusBox?.classList.remove('hidden');
+      const vps = getProjectVpsStatus(proj);
+      const badge = $('projectVpsStatusBadge');
+      const detail = $('projectVpsStatusDetail');
+      const actions = $('projectExistingProvisionActions');
+      const visSelect = $('projectExistingGithubVisibility');
+      if (badge) {
+        badge.className = `vps-status-chip ${vps.state}`;
+        badge.textContent = vps.label;
+      }
+      if (detail) {
+        if (vps.state === 'mapped') {
+          detail.innerHTML = `Runner <strong>${escapeHtml(vps.runnerName)}</strong>${vps.path ? ` · <code>${escapeHtml(vps.path)}</code>` : ''}`;
+        } else if (vps.state === 'provisioning') {
+          detail.textContent = 'Host runner is setting up the directory & mapping in real time…';
+        } else if (vps.state === 'failed') {
+          detail.textContent = `Last attempt failed: ${vps.error}`;
+        } else {
+          const rootDir = getPreferredRunnerProjectsDir();
+          detail.innerHTML = rootDir
+            ? `Not mapped yet. Provisioning will create/clone into <code>${escapeHtml(rootDir.replace(/\/+$/, '') + '/' + proj.slug)}</code>.`
+            : 'Not mapped on any online runner yet.';
+        }
+      }
+      const canProvision = vps.state === 'unmapped' || vps.state === 'failed';
+      actions?.classList.toggle('hidden', !canProvision);
+      if (visSelect) {
+        const hasRepo = Boolean(proj.repo && proj.repo.trim());
+        visSelect.classList.toggle('hidden', hasRepo);
+        visSelect.value = runnerHasGh ? 'private' : 'none';
+      }
+    }
+  }
+
   openModal('projectModal');
 }
 
@@ -2189,23 +2441,68 @@ function bindEvents() {
   });
 
   // Project Form
+  $('projectName')?.addEventListener('input', updateProjectModalProvisionPreview);
+  $('projectRepo')?.addEventListener('input', updateProjectModalProvisionPreview);
+  $('projectProvisionEnabled')?.addEventListener('change', updateProjectModalProvisionPreview);
+
   $('projectForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const editSlug = $('projectEditSlug').value;
+    const repoVal = $('projectRepo').value.trim();
+    const defaultBranch = ($('projectDefaultBranch')?.value || 'main').trim() || 'main';
     const payload = {
       name: $('projectName').value,
       description: $('projectDesc').value,
-      repo: $('projectRepo').value,
+      repo: repoVal,
+      default_branch: defaultBranch,
       color: $('projectColor').value,
     };
+    if (!editSlug && $('projectProvisionEnabled')?.checked) {
+      payload.provision = {
+        githubVisibility: repoVal ? 'none' : $('projectGithubVisibility')?.value || 'none',
+        targetRunnerId: $('projectTargetRunner')?.value || '',
+        repoUrl: repoVal,
+        defaultBranch,
+      };
+    }
     try {
-      if (editSlug) await api.updateProject(editSlug, payload);
-      else await api.createProject(payload);
+      if (editSlug) {
+        await api.updateProject(editSlug, payload);
+        showToast('Project updated', 'success');
+      } else {
+        const res = await api.createProject(payload);
+        showToast(
+          res.provision ? 'Project created — provisioning on VPS runner…' : 'Project created',
+          'success'
+        );
+      }
       closeModal('projectModal');
-      showToast(editSlug ? 'Project updated' : 'Project created', 'success');
       await refreshData();
     } catch (err) {
       showToast(err.message, 'error');
+    }
+  });
+
+  $('btnProvisionExistingProject')?.addEventListener('click', async () => {
+    const slug = $('projectEditSlug').value;
+    if (!slug) return;
+    const btn = $('btnProvisionExistingProject');
+    const repoVal = $('projectRepo').value.trim();
+    const defaultBranch = ($('projectDefaultBranch')?.value || 'main').trim() || 'main';
+    btn.disabled = true;
+    try {
+      await api.provisionProject(slug, {
+        repoUrl: repoVal,
+        defaultBranch,
+        githubVisibility: repoVal ? 'none' : $('projectExistingGithubVisibility')?.value || 'none',
+      });
+      showToast(`Queued VPS provisioning for ${slug}`, 'success');
+      closeModal('projectModal');
+      await refreshData();
+    } catch (err) {
+      showToast(err.message, 'error');
+    } finally {
+      btn.disabled = false;
     }
   });
 

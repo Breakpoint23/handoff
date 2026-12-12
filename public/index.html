@@ -484,16 +484,68 @@
           <input type="text" id="projectDesc" placeholder="Optional short description" />
         </label>
         <label class="field">
-          <span>Code Repository (URL or local path)</span>
-          <input type="text" id="projectRepo" placeholder="https://github.com/you/my-app" />
+          <span>Code Repository (optional — <code>owner/repo</code>, URL, or leave blank to create)</span>
+          <input type="text" id="projectRepo" placeholder="owner/my-app or https://github.com/you/my-app" />
         </label>
-        <label class="field">
-          <span>Accent Color</span>
-          <div class="color-row">
-            <input type="color" id="projectColor" value="#6366f1" />
-            <span class="muted small">Used as the project indicator dot</span>
+        <div class="meta-grid-2">
+          <label class="field">
+            <span>Default Branch</span>
+            <input type="text" id="projectDefaultBranch" value="main" placeholder="main" />
+          </label>
+          <label class="field">
+            <span>Accent Color</span>
+            <div class="color-row">
+              <input type="color" id="projectColor" value="#6366f1" />
+              <span class="muted small">Indicator dot</span>
+            </div>
+          </label>
+        </div>
+
+        <!-- New Project VPS Auto-Provisioning -->
+        <div class="project-provision-box" id="projectProvisionCreateBox">
+          <label class="checkbox-row">
+            <input type="checkbox" id="projectProvisionEnabled" checked />
+            <span><strong>Provision &amp; map on VPS runner</strong></span>
+          </label>
+          <div class="muted small" id="projectProvisionPreview"></div>
+          <div class="provision-subfields" id="projectProvisionControls">
+            <label class="field" id="projectGithubVisField">
+              <span>Repository Setup (via <code>gh</code> CLI)</span>
+              <select id="projectGithubVisibility">
+                <option value="private">Create private GitHub repo (gh)</option>
+                <option value="public">Create public GitHub repo (gh)</option>
+                <option value="none">Local git repo only (no GitHub)</option>
+              </select>
+            </label>
+            <div class="muted small hidden" id="projectCloneHint">
+              Existing repository URL detected — VPS runner will clone it via <code>gh repo clone</code> and map it automatically.
+            </div>
+            <label class="field hidden" id="projectTargetRunnerField">
+              <span>Target Host Runner</span>
+              <select id="projectTargetRunner"></select>
+            </label>
           </div>
-        </label>
+        </div>
+
+        <!-- Existing Project VPS Mapping Status & On-Demand Provision -->
+        <div class="project-provision-box hidden" id="projectVpsStatusBox">
+          <div class="provision-status-row">
+            <span class="small"><strong>VPS Host Mapping</strong></span>
+            <span id="projectVpsStatusBadge"></span>
+          </div>
+          <div class="muted small" id="projectVpsStatusDetail"></div>
+          <div class="provision-existing-actions hidden" id="projectExistingProvisionActions">
+            <select id="projectExistingGithubVisibility" class="select-sm">
+              <option value="private">Create private GitHub repo (gh)</option>
+              <option value="public">Create public GitHub repo (gh)</option>
+              <option value="none">Local git repo only</option>
+            </select>
+            <button type="button" class="btn btn-primary btn-sm" id="btnProvisionExistingProject">
+              ⚡ Provision on VPS
+            </button>
+          </div>
+        </div>
+
         <div class="modal-footer">
           <button type="button" class="btn btn-danger-ghost hidden" id="btnDeleteProject">Delete</button>
           <div class="spacer"></div>
