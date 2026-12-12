@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { TOOL_ROOT, expandHome } from './config.js';
+import { TOOL_ROOT, expandHome, loadConfig, getDefaultProjectsDir } from './config.js';
 import { slugify, ITEM_AGENT_TYPE } from './markdown.js';
 import { buildOrchestratorPrompt } from './orchestrator.js';
 import {
@@ -11,6 +11,7 @@ import {
   collectWorkspaceGitSnapshots,
   findCommonWorkspaceRoot,
 } from './project-agent.js';
+import { detectGhCli, provisionLocalProject } from './project-provisioner.js';
 import { AgyStreamParser, formatCompactNumber, formatDuration } from './stream-parser.js';
 import { spawnAcpAgent, buildAgyAcpArgs } from './acp-client.js';
 
@@ -46,7 +47,7 @@ export function resolveProjectPath(projectSlug, projectMeta, config = {}, search
     }
   }
 
-  const parentDir = searchRoot || path.dirname(TOOL_ROOT);
+  const parentDir = searchRoot || getDefaultProjectsDir(config);
   if (fs.existsSync(parentDir)) {
     const repoHint = extractRepoDirName(projectMeta?.repo || '');
     const targetSlugs = new Set([slugify(projectSlug)]);
@@ -340,6 +341,7 @@ export function spawnStreamingAgent({
 
 export async function startRunnerLoop({
   config,
+  reloadConfig = false,
   once = false,
   dryRun = false,
   maxConcurrency,
@@ -354,6 +356,9 @@ export async function startRunnerLoop({
   searchRoot = null,
   spawnFn,
   acpSpawnFn = spawnAcpAgent,
+  provisionProjectFn = provisionLocalProject,
+  detectGhFn = detectGhCli,
+  saveProvisionMapping = true,
   fetchImpl = fetch,
   logger = console,
 }) {
@@ -377,6 +382,38 @@ export async function startRunnerLoop({
   const effectiveTimeout =
     timeoutSeconds !== undefined ? timeoutSeconds : config.runner?.timeoutSeconds || 0;
 
+  const liveProjectPaths = { ...(config.projectPaths || {}) };
+  const provisionedPaths = {};
+  let ghStatusCache = { installed: false, authenticated: false, version: '' };
+  let provisioningBusy = false;
+
+  const getLiveConfig = () => {
+    if (!reloadConfig) {
+      return {
+        ...config,
+        projectsDir: searchRoot || getDefaultProjectsDir(config),
+        projectPaths: { ...liveProjectPaths, ...provisionedPaths },
+      };
+    }
+    try {
+      const fresh = loadConfig();
+      return {
+        ...config,
+        projectsDir: searchRoot || getDefaultProjectsDir(fresh),
+        projectPaths: {
+          ...(fresh.projectPaths || {}),
+          ...provisionedPaths,
+        },
+      };
+    } catch {
+      return {
+        ...config,
+        projectsDir: searchRoot || getDefaultProjectsDir(config),
+        projectPaths: { ...liveProjectPaths, ...provisionedPaths },
+      };
+    }
+  };
+
   const activeChildren = new Map(); // sessionId -> { child, cancelled, cancel }
   const inFlightPromises = new Set();
 
@@ -397,20 +434,22 @@ export async function startRunnerLoop({
   };
 
   async function discoverMappedProjects() {
+    const liveCfg = getLiveConfig();
     const { projects } = await client.request('/api/projects');
     const cwdByProject = {};
     for (const p of projects || []) {
-      const resolved = resolveProjectPath(p.slug, p, config, searchRoot);
+      const resolved = resolveProjectPath(p.slug, p, liveCfg, searchRoot);
       if (resolved) cwdByProject[p.slug] = resolved.path;
     }
     // Always register 'general' (Workspace Agent) so cross-project coordination is claimable
     if (!cwdByProject.general) {
       cwdByProject.general = findCommonWorkspaceRoot(cwdByProject, TOOL_ROOT);
     }
-    return { projects: projects || [], cwdByProject };
+    return { projects: projects || [], cwdByProject, liveCfg };
   }
 
-  async function sendHeartbeat(cwdByProject) {
+  async function sendHeartbeat(cwdByProject, liveCfg = null) {
+    const effectiveCfg = liveCfg || getLiveConfig();
     try {
       const res = await client.request('/api/runner/heartbeat', {
         method: 'POST',
@@ -422,9 +461,13 @@ export async function startRunnerLoop({
           status: 'online',
           capabilities: {
             projects: Object.keys(cwdByProject),
+            projectPaths: cwdByProject,
+            projectsDir: effectiveCfg.projectsDir,
             agent: agentCommand,
             transport: effectiveTransport,
             interactivePermissions: effectiveTransport === 'acp',
+            hasGh: Boolean(ghStatusCache.installed),
+            ghAuthenticated: Boolean(ghStatusCache.authenticated),
           },
         },
       });
@@ -441,6 +484,102 @@ export async function startRunnerLoop({
     }
   }
 
+  async function pollProjectProvisions() {
+    if (provisioningBusy || dryRun) return false;
+    let processedAny = false;
+    provisioningBusy = true;
+    try {
+      while (true) {
+        let claimRes;
+        try {
+          claimRes = await client.request('/api/runner/projects/claim', {
+            method: 'POST',
+            body: { runnerId },
+          });
+        } catch (err) {
+          // Gracefully ignore if connected to an older server without this endpoint
+          if (err.status !== 404) {
+            logger.error(`[runner] Project provision claim failed: ${err.message}`);
+          }
+          break;
+        }
+        if (!claimRes?.claimed) break;
+        processedAny = true;
+
+        const { provision, project } = claimRes.claimed;
+        const liveCfg = getLiveConfig();
+        logger.log(
+          `[runner] Provisioning project "${provision.project_slug}" (action=${provision.action}, github=${provision.github_visibility})…`
+        );
+
+        try {
+          const result = await provisionProjectFn({
+            slug: provision.project_slug,
+            name: project?.name || provision.project_slug,
+            description: project?.description || '',
+            repo: provision.repo_url || project?.repo || '',
+            defaultBranch: provision.default_branch || project?.default_branch || 'main',
+            localPath: provision.local_path || '',
+            projectsDir: liveCfg.projectsDir,
+            action: provision.action,
+            githubVisibility: provision.github_visibility || 'none',
+            githubOwner: provision.options?.githubOwner || '',
+            initReadme: provision.options?.initReadme !== false,
+            skipGit: Boolean(provision.options?.skipGit),
+            saveMapping: saveProvisionMapping,
+            logger,
+          });
+
+          if (result?.path) {
+            liveProjectPaths[provision.project_slug] = result.path;
+            if (!saveProvisionMapping) {
+              provisionedPaths[provision.project_slug] = result.path;
+            }
+          }
+
+          await client.request(`/api/runner/projects/${provision.id}/complete`, {
+            method: 'POST',
+            body: {
+              status: 'completed',
+              resultPath: result?.path || '',
+              resultRepoUrl: result?.repoUrl || '',
+              defaultBranch: result?.defaultBranch || '',
+              log: result?.log || '',
+            },
+          });
+
+          logger.log(
+            `[runner] Provisioned "${provision.project_slug}" -> ${result?.path || '(done)'}${result?.repoUrl ? ` (${result.repoUrl})` : ''}`
+          );
+
+          // Immediately advertise the newly mapped project in heartbeat
+          try {
+            const { cwdByProject, liveCfg: refreshedCfg } = await discoverMappedProjects();
+            await sendHeartbeat(cwdByProject, refreshedCfg);
+          } catch {
+            // Best-effort immediate heartbeat
+          }
+        } catch (err) {
+          logger.error(
+            `[runner] Project provision failed for "${provision.project_slug}": ${err.message}`
+          );
+          await client
+            .request(`/api/runner/projects/${provision.id}/complete`, {
+              method: 'POST',
+              body: {
+                status: 'failed',
+                error: err.message || 'Provisioning failed',
+              },
+            })
+            .catch(() => {});
+        }
+      }
+    } finally {
+      provisioningBusy = false;
+    }
+    return processedAny;
+  }
+
   async function executeClaimedSession(claimed, cwdByProject = {}) {
     const {
       session,
@@ -454,10 +593,11 @@ export async function startRunnerLoop({
     const isWorkspaceAgent = isAgent && item.project === 'general';
     const isPlan = session.action === 'plan';
     const isAgentReadOnly = isAgent && (Boolean(session.sandbox) || isPlan);
+    const liveCfg = getLiveConfig();
     const cwd =
       session.cwd ||
       cwdByProject[item.project] ||
-      resolveProjectPath(item.project, project, config, searchRoot)?.path ||
+      resolveProjectPath(item.project, project, liveCfg, searchRoot)?.path ||
       (isWorkspaceAgent ? findCommonWorkspaceRoot(cwdByProject, TOOL_ROOT) : process.cwd());
 
     const gitSnapshot = isAgent && !isWorkspaceAgent ? collectLocalGitSnapshot(cwd) : null;
@@ -776,6 +916,8 @@ export async function startRunnerLoop({
   }
 
   async function pollOnce() {
+    await pollProjectProvisions();
+
     if (inFlightPromises.size >= concurrency) return;
     let cwdByProject;
     try {
@@ -822,13 +964,22 @@ export async function startRunnerLoop({
     `[runner] Starting Handoff v2 runner "${runnerName}" -> ${config.serverUrl} (transport=${effectiveTransport}, concurrency=${concurrency}, poll=${pollMs}ms)`
   );
 
+  try {
+    ghStatusCache = await detectGhFn();
+  } catch {
+    ghStatusCache = { installed: false, authenticated: false, version: '' };
+  }
+
   // Initial heartbeat + poll
   try {
-    const { cwdByProject } = await discoverMappedProjects();
+    const { cwdByProject, liveCfg } = await discoverMappedProjects();
+    logger.log(
+      `[runner] Projects root: ${liveCfg.projectsDir} | gh CLI: ${ghStatusCache.installed ? (ghStatusCache.authenticated ? 'ready' : 'installed (unauthenticated)') : 'not found'}`
+    );
     logger.log(
       `[runner] Mapped local projects (${Object.keys(cwdByProject).length}): ${Object.keys(cwdByProject).join(', ') || '(none — run handoff map-project <slug> <path>)'}`
     );
-    await sendHeartbeat(cwdByProject);
+    await sendHeartbeat(cwdByProject, liveCfg);
   } catch (err) {
     logger.error(`[runner] Initial server connection failed: ${err.message}`);
   }
@@ -845,8 +996,8 @@ export async function startRunnerLoop({
   const pollTimer = setInterval(pollOnce, pollMs);
   const hbTimer = setInterval(async () => {
     try {
-      const { cwdByProject } = await discoverMappedProjects();
-      await sendHeartbeat(cwdByProject);
+      const { cwdByProject, liveCfg } = await discoverMappedProjects();
+      await sendHeartbeat(cwdByProject, liveCfg);
     } catch {
       // Handled in heartbeat
     }

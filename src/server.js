@@ -144,7 +144,12 @@ Requires \`HANDOFF_SERVER_URL\` and \`HANDOFF_RUNNER_TOKEN\` in the environment 
 3. **Propose an update / completion summary (appears inline in the item chat & Proposals tab):**
    \`node ${cliRef} propose-update <ITEM-ID> --status done --branch <git-branch> --append-note 'Fixed in commit <sha>. Verified with <tests>.' --author agent:agy\`
 4. **When blocked / needing mid-run approval:**
-   \`node ${cliRef} propose-update <ITEM-ID> --mode approval --status in_progress --append-note 'NEEDS APPROVAL: <exact question & options>' --author agent:agy\``;
+   \`node ${cliRef} propose-update <ITEM-ID> --mode approval --status in_progress --append-note 'NEEDS APPROVAL: <exact question & options>' --author agent:agy\`
+5. **Start & map a brand-new project on the VPS (creates dir sibling to handoff, uses \`gh\` CLI to create/clone repo, registers in Handoff, and hot-maps for the runner):**
+   - Create new project with private GitHub repo: \`node ${cliRef} init-project --name 'My App' --description 'Short summary' --private --json\`
+   - Clone an existing GitHub repo: \`node ${cliRef} init-project --name 'My App' --repo owner/my-app --json\`
+   - Local git repo only: \`node ${cliRef} init-project --name 'My App' --local-only --json\`
+   - Queue provisioning on remote VPS runner: \`node ${cliRef} init-project --name 'My App' --private --remote --json\``;
 }
 
 export function createAppServer({ customConfig = null, store = null, pool = null, sseHub = null } = {}) {
@@ -453,10 +458,75 @@ export function createAppServer({ customConfig = null, store = null, pool = null
         }
         if (method === 'POST' && pathname === '/api/projects') {
           const body = await readJsonBody(req);
-          const project = await store.createProject(body);
-          hub.emitGlobal('projects_updated', { project });
-          return sendJson(res, 201, { project });
+          let project = await store.createProject(body);
+          let provision = null;
+          if (body.provision && typeof store.createProjectProvision === 'function') {
+            const provOpts = typeof body.provision === 'object' ? body.provision : {};
+            const pRes = await store.createProjectProvision({
+              projectSlug: project.slug,
+              targetRunnerId: provOpts.targetRunnerId ?? body.targetRunnerId ?? '',
+              action: provOpts.action ?? body.provisionAction ?? '',
+              githubVisibility:
+                provOpts.githubVisibility ??
+                provOpts.github_visibility ??
+                body.githubVisibility ??
+                body.github_visibility ??
+                'none',
+              repoUrl: provOpts.repoUrl ?? body.repo ?? '',
+              localPath: provOpts.localPath ?? body.localPath ?? '',
+              defaultBranch: provOpts.defaultBranch ?? body.default_branch ?? project.default_branch,
+              options: {
+                githubOwner: provOpts.githubOwner || body.githubOwner || '',
+                initReadme: provOpts.initReadme !== false,
+                skipGit: Boolean(provOpts.skipGit),
+              },
+              requestedBy: authState.username || 'user',
+            });
+            provision = pRes.provision;
+            project = pRes.project || project;
+            hub.emitGlobal('runner_updated', { provisionId: provision.id, project: project.slug });
+          }
+          hub.emitGlobal('projects_updated', { project, provision });
+          return sendJson(res, 201, provision ? { project, provision } : { project });
         }
+
+        const projectProvisionMatch = pathname.match(/^\/api\/projects\/([^/]+)\/provision$/);
+        if (projectProvisionMatch && method === 'POST') {
+          const slug = decodeURIComponent(projectProvisionMatch[1]);
+          const body = await readJsonBody(req);
+          const result = await store.createProjectProvision({
+            projectSlug: slug,
+            targetRunnerId: body.targetRunnerId ?? body.target_runner_id ?? '',
+            action: body.action || '',
+            githubVisibility: body.githubVisibility ?? body.github_visibility ?? 'none',
+            repoUrl: body.repoUrl ?? body.repo ?? '',
+            localPath: body.localPath ?? body.local_path ?? '',
+            defaultBranch: body.defaultBranch ?? body.default_branch ?? '',
+            options: {
+              githubOwner: body.githubOwner || '',
+              initReadme: body.initReadme !== false,
+              skipGit: Boolean(body.skipGit),
+            },
+            requestedBy: authState.username || 'user',
+          });
+          hub.emitGlobal('projects_updated', {
+            project: result.project,
+            provision: result.provision,
+          });
+          hub.emitGlobal('runner_updated', {
+            provisionId: result.provision.id,
+            project: result.project.slug,
+          });
+          return sendJson(res, result.reused ? 200 : 201, result);
+        }
+
+        const projectProvisionsListMatch = pathname.match(/^\/api\/projects\/([^/]+)\/provisions$/);
+        if (projectProvisionsListMatch && method === 'GET') {
+          const slug = decodeURIComponent(projectProvisionsListMatch[1]);
+          const provisions = await store.listProjectProvisions({ projectSlug: slug, limit: 20 });
+          return sendJson(res, 200, { provisions });
+        }
+
         const projectAgentMatch = pathname.match(/^\/api\/projects\/([^/]+)\/agent$/);
         if (projectAgentMatch && method === 'GET') {
           const rawSlug = decodeURIComponent(projectAgentMatch[1]);
@@ -874,6 +944,51 @@ export function createAppServer({ customConfig = null, store = null, pool = null
           hub.emitGlobal('item_updated', { item: claimed.item });
           hub.emitGlobal('runner_updated', { sessionId: claimed.session.id });
           return sendJson(res, 200, { claimed });
+        }
+
+        if (method === 'POST' && pathname === '/api/runner/projects/claim') {
+          if (typeof store.claimNextProjectProvision !== 'function') {
+            return sendJson(res, 200, { claimed: null });
+          }
+          const body = await readJsonBody(req);
+          const claimed = await store.claimNextProjectProvision({
+            runnerId: body.runnerId,
+          });
+          if (!claimed) return sendJson(res, 200, { claimed: null });
+          hub.emitGlobal('projects_updated', {
+            project: claimed.project,
+            provision: claimed.provision,
+          });
+          hub.emitGlobal('runner_updated', {
+            provisionId: claimed.provision.id,
+            project: claimed.provision.project_slug,
+          });
+          return sendJson(res, 200, { claimed });
+        }
+
+        const runnerProjCompleteMatch = pathname.match(
+          /^\/api\/runner\/projects\/([^/]+)\/complete$/
+        );
+        if (runnerProjCompleteMatch && method === 'POST') {
+          const provisionId = runnerProjCompleteMatch[1];
+          const body = await readJsonBody(req);
+          const result = await store.completeProjectProvision(provisionId, {
+            status: body.status || 'completed',
+            resultPath: body.resultPath ?? body.result_path ?? '',
+            resultRepoUrl: body.resultRepoUrl ?? body.result_repo_url ?? '',
+            defaultBranch: body.defaultBranch ?? body.default_branch ?? '',
+            log: body.log || '',
+            error: body.error || '',
+          });
+          hub.emitGlobal('projects_updated', {
+            project: result.project,
+            provision: result.provision,
+          });
+          hub.emitGlobal('runner_updated', {
+            provisionId: result.provision.id,
+            project: result.provision.project_slug,
+          });
+          return sendJson(res, 200, { ok: true, ...result });
         }
 
         const runnerRuntimeMatch = pathname.match(/^\/api\/runner\/sessions\/([^/]+)\/runtime$/);

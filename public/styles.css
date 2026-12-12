@@ -2448,6 +2448,93 @@ kbd {
   border-color: rgba(99, 102, 241, 0.45);
 }
 
+/* ---- Project VPS Provisioning & Mapping ---- */
+.project-provision-box {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.checkbox-row input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+.provision-subfields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 2px;
+}
+.provision-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.provision-existing-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.provision-existing-actions select {
+  flex: 1;
+  min-width: 160px;
+}
+.vps-status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+.vps-status-chip.mapped {
+  background: rgba(16, 185, 129, 0.14);
+  color: #34d399;
+  border-color: rgba(16, 185, 129, 0.35);
+}
+.vps-status-chip.provisioning {
+  background: rgba(245, 158, 11, 0.16);
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.4);
+}
+.vps-status-chip.failed {
+  background: rgba(239, 68, 68, 0.15);
+  color: #f87171;
+  border-color: rgba(239, 68, 68, 0.4);
+}
+.vps-status-chip.unmapped {
+  background: var(--bg-elev);
+  color: var(--text-muted);
+}
+.project-vps-indicator {
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.project-vps-indicator.is-failed {
+  color: #f87171;
+}
+.project-vps-indicator.is-provisioning {
+  color: #fbbf24;
+}
+
 @media (max-width: 768px) {
   .agent-btn-full {
     display: none;

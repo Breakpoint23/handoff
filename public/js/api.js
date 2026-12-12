@@ -46,6 +46,10 @@ export const api = {
     request(`./api/projects/${encodeURIComponent(slug)}`, { method: 'PATCH', body: data }),
   deleteProject: (slug) =>
     request(`./api/projects/${encodeURIComponent(slug)}`, { method: 'DELETE' }),
+  provisionProject: (slug, data = {}) =>
+    request(`./api/projects/${encodeURIComponent(slug)}/provision`, { method: 'POST', body: data }),
+  listProjectProvisions: (slug) =>
+    request(`./api/projects/${encodeURIComponent(slug)}/provisions`),
 
   listItems: () => request('./api/items'),
   createItem: (data) => request('./api/items', { method: 'POST', body: data }),

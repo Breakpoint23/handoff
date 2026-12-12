@@ -14,6 +14,9 @@ import {
 const VALID_PROPOSAL_MODES = ['create', 'update', 'plan', 'approval', 'merge', 'dispatch'];
 const VALID_DISPATCH_POLICIES = ['approval', 'direct'];
 const VALID_SENDER_TYPES = ['user', 'agent', 'subagent', 'system'];
+const VALID_PROVISION_ACTIONS = ['create', 'clone', 'map'];
+const VALID_PROVISION_STATUSES = ['queued', 'running', 'completed', 'failed'];
+const VALID_GITHUB_VISIBILITIES = ['none', 'private', 'public', 'internal'];
 const VALID_SESSION_STATUSES = [
   'queued',
   'running',
@@ -36,6 +39,33 @@ function normalizeLabels(labels) {
   return [];
 }
 
+function mapProjectProvisionRow(row) {
+  if (!row) return null;
+  return {
+    id: row.id,
+    project: row.project_slug,
+    project_slug: row.project_slug,
+    runner_id: row.runner_id || null,
+    target_runner_id: row.target_runner_id || '',
+    action: row.action || 'create',
+    status: row.status || 'queued',
+    github_visibility: row.github_visibility || 'none',
+    repo_url: row.repo_url || '',
+    local_path: row.local_path || '',
+    default_branch: row.default_branch || 'main',
+    options: row.options || {},
+    result_repo_url: row.result_repo_url || '',
+    result_path: row.result_path || '',
+    log: row.log || '',
+    error: row.error || '',
+    requested_by: row.requested_by || 'user',
+    started_at: row.started_at instanceof Date ? row.started_at.toISOString() : row.started_at || null,
+    finished_at: row.finished_at instanceof Date ? row.finished_at.toISOString() : row.finished_at || null,
+    created_at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
+    updated_at: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
+  };
+}
+
 function mapProjectRow(row) {
   if (!row) return null;
   return {
@@ -47,6 +77,22 @@ function mapProjectRow(row) {
     color: row.color || '#6366f1',
     created_at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
     updated_at: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
+    latest_provision: row.latest_provision_id
+      ? {
+          id: row.latest_provision_id,
+          runner_id: row.latest_provision_runner_id || null,
+          action: row.latest_provision_action || 'create',
+          status: row.latest_provision_status || 'queued',
+          github_visibility: row.latest_provision_github_visibility || 'none',
+          result_path: row.latest_provision_result_path || '',
+          result_repo_url: row.latest_provision_result_repo_url || '',
+          error: row.latest_provision_error || '',
+          updated_at:
+            row.latest_provision_updated_at instanceof Date
+              ? row.latest_provision_updated_at.toISOString()
+              : row.latest_provision_updated_at || null,
+        }
+      : null,
   };
 }
 
@@ -287,14 +333,53 @@ export class DbStore {
 
   async getProjects() {
     const res = await this.pool.query(
-      'SELECT * FROM projects ORDER BY CASE WHEN slug = $1 THEN 0 ELSE 1 END, name ASC',
+      `SELECT p.*,
+         lp.id AS latest_provision_id,
+         lp.runner_id AS latest_provision_runner_id,
+         lp.action AS latest_provision_action,
+         lp.status AS latest_provision_status,
+         lp.github_visibility AS latest_provision_github_visibility,
+         lp.result_path AS latest_provision_result_path,
+         lp.result_repo_url AS latest_provision_result_repo_url,
+         lp.error AS latest_provision_error,
+         lp.updated_at AS latest_provision_updated_at
+       FROM projects p
+       LEFT JOIN LATERAL (
+         SELECT id, runner_id, action, status, github_visibility, result_path, result_repo_url, error, updated_at
+         FROM project_provisions
+         WHERE project_slug = p.slug
+         ORDER BY created_at DESC
+         LIMIT 1
+       ) lp ON TRUE
+       ORDER BY CASE WHEN p.slug = $1 THEN 0 ELSE 1 END, p.name ASC`,
       ['general']
     );
     return res.rows.map(mapProjectRow);
   }
 
-  async getProject(slug) {
-    const res = await this.pool.query('SELECT * FROM projects WHERE slug = $1', [slug]);
+  async getProject(slug, db = this.pool) {
+    const res = await db.query(
+      `SELECT p.*,
+         lp.id AS latest_provision_id,
+         lp.runner_id AS latest_provision_runner_id,
+         lp.action AS latest_provision_action,
+         lp.status AS latest_provision_status,
+         lp.github_visibility AS latest_provision_github_visibility,
+         lp.result_path AS latest_provision_result_path,
+         lp.result_repo_url AS latest_provision_result_repo_url,
+         lp.error AS latest_provision_error,
+         lp.updated_at AS latest_provision_updated_at
+       FROM projects p
+       LEFT JOIN LATERAL (
+         SELECT id, runner_id, action, status, github_visibility, result_path, result_repo_url, error, updated_at
+         FROM project_provisions
+         WHERE project_slug = p.slug
+         ORDER BY created_at DESC
+         LIMIT 1
+       ) lp ON TRUE
+       WHERE p.slug = $1`,
+      [slug]
+    );
     return mapProjectRow(res.rows[0]);
   }
 
@@ -360,7 +445,213 @@ export class DbStore {
         [slug, `${nextName} Agent`, `${existing.name} Agent`]
       );
     }
-    return mapProjectRow(res.rows[0]);
+    return this.getProject(slug);
+  }
+
+  // ---- Project VPS Provisioning ----
+
+  async createProjectProvision({
+    projectSlug,
+    targetRunnerId = '',
+    action = '',
+    githubVisibility = 'none',
+    repoUrl = '',
+    localPath = '',
+    defaultBranch = '',
+    options = {},
+    requestedBy = 'user',
+  }) {
+    const slug = slugify(projectSlug || '');
+    if (!slug || slug === 'general') {
+      throw new Error('Cannot provision the built-in "general" workspace project.');
+    }
+    const project = await this.getProject(slug);
+    if (!project) throw new Error(`Project "${slug}" not found.`);
+
+    const effectiveRepo = String(repoUrl || project.repo || '').trim();
+    const effectiveAction = VALID_PROVISION_ACTIONS.includes(action)
+      ? action
+      : effectiveRepo
+        ? 'clone'
+        : 'create';
+    const effectiveVisibility = VALID_GITHUB_VISIBILITIES.includes(githubVisibility)
+      ? githubVisibility
+      : 'none';
+    const effectiveBranch = String(defaultBranch || project.default_branch || 'main').trim() || 'main';
+
+    // Avoid duplicate concurrent queued/running provisions for the same project
+    const activeRes = await this.pool.query(
+      `SELECT * FROM project_provisions
+       WHERE project_slug = $1 AND status IN ('queued', 'running')
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [slug]
+    );
+    if (activeRes.rows[0]) {
+      return {
+        provision: mapProjectProvisionRow(activeRes.rows[0]),
+        project: await this.getProject(slug),
+        reused: true,
+      };
+    }
+
+    const id = crypto.randomUUID();
+    const res = await this.pool.query(
+      `INSERT INTO project_provisions (
+        id, project_slug, target_runner_id, action, status, github_visibility,
+        repo_url, local_path, default_branch, options, requested_by
+      ) VALUES ($1,$2,$3,$4,'queued',$5,$6,$7,$8,$9::jsonb,$10)
+      RETURNING *`,
+      [
+        id,
+        slug,
+        String(targetRunnerId || '').trim(),
+        effectiveAction,
+        effectiveVisibility,
+        effectiveRepo,
+        String(localPath || '').trim(),
+        effectiveBranch,
+        JSON.stringify(options && typeof options === 'object' ? options : {}),
+        String(requestedBy || 'user').trim(),
+      ]
+    );
+
+    return {
+      provision: mapProjectProvisionRow(res.rows[0]),
+      project: await this.getProject(slug),
+      reused: false,
+    };
+  }
+
+  async listProjectProvisions({ projectSlug = null, status = null, limit = 30 } = {}) {
+    const clauses = [];
+    const params = [];
+    if (projectSlug) {
+      params.push(slugify(projectSlug));
+      clauses.push(`project_slug = $${params.length}`);
+    }
+    if (status && VALID_PROVISION_STATUSES.includes(status)) {
+      params.push(status);
+      clauses.push(`status = $${params.length}`);
+    }
+    params.push(Math.min(100, Math.max(1, Number(limit || 30))));
+    const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const res = await this.pool.query(
+      `SELECT * FROM project_provisions ${where} ORDER BY created_at DESC LIMIT $${params.length}`,
+      params
+    );
+    return res.rows.map(mapProjectProvisionRow);
+  }
+
+  async getProjectProvision(id) {
+    const res = await this.pool.query('SELECT * FROM project_provisions WHERE id = $1', [id]);
+    return mapProjectProvisionRow(res.rows[0]);
+  }
+
+  async claimNextProjectProvision({ runnerId }) {
+    const cleanRunnerId = String(runnerId || '').trim();
+    return withTransaction(this.pool, async (client) => {
+      const pickRes = await client.query(
+        `SELECT *
+         FROM project_provisions
+         WHERE status = 'queued'
+           AND (target_runner_id = '' OR target_runner_id = $1)
+         ORDER BY created_at ASC
+         FOR UPDATE SKIP LOCKED
+         LIMIT 1`,
+        [cleanRunnerId]
+      );
+      const picked = pickRes.rows[0];
+      if (!picked) return null;
+
+      if (cleanRunnerId) {
+        await client.query(
+          `INSERT INTO runners (id, name, status, last_heartbeat_at)
+           VALUES ($1, $1, 'online', NOW())
+           ON CONFLICT (id) DO NOTHING`,
+          [cleanRunnerId]
+        );
+      }
+
+      const updRes = await client.query(
+        `UPDATE project_provisions
+         SET status = 'running',
+             runner_id = $2,
+             started_at = NOW(),
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [picked.id, cleanRunnerId || null]
+      );
+
+      const provision = mapProjectProvisionRow(updRes.rows[0]);
+      const project = await this.getProject(provision.project_slug, client);
+      return { provision, project };
+    });
+  }
+
+  async completeProjectProvision(
+    id,
+    {
+      status = 'completed',
+      resultPath = '',
+      resultRepoUrl = '',
+      defaultBranch = '',
+      log = '',
+      error = '',
+    } = {}
+  ) {
+    const safeStatus = status === 'failed' ? 'failed' : 'completed';
+    return withTransaction(this.pool, async (client) => {
+      const existingRes = await client.query('SELECT * FROM project_provisions WHERE id = $1 FOR UPDATE', [
+        id,
+      ]);
+      const existing = existingRes.rows[0];
+      if (!existing) throw new Error(`Project provision "${id}" not found.`);
+
+      const updRes = await client.query(
+        `UPDATE project_provisions
+         SET status = $2,
+             result_path = $3,
+             result_repo_url = $4,
+             log = $5,
+             error = $6,
+             finished_at = NOW(),
+             updated_at = NOW()
+         WHERE id = $1
+         RETURNING *`,
+        [
+          id,
+          safeStatus,
+          String(resultPath || '').trim(),
+          String(resultRepoUrl || '').trim(),
+          String(log || ''),
+          String(error || '').trim(),
+        ]
+      );
+
+      if (safeStatus === 'completed') {
+        const cleanRepo = String(resultRepoUrl || '').trim();
+        const cleanBranch = String(defaultBranch || '').trim();
+        if (cleanRepo || cleanBranch) {
+          await client.query(
+            `UPDATE projects
+             SET repo = CASE
+                   WHEN $2 <> '' AND (repo = '' OR repo NOT LIKE 'http%' AND repo NOT LIKE 'git@%') THEN $2
+                   ELSE repo
+                 END,
+                 default_branch = CASE WHEN $3 <> '' THEN $3 ELSE default_branch END,
+                 updated_at = NOW()
+             WHERE slug = $1`,
+            [existing.project_slug, cleanRepo, cleanBranch]
+          );
+        }
+      }
+
+      const provision = mapProjectProvisionRow(updRes.rows[0]);
+      const project = await this.getProject(existing.project_slug, client);
+      return { provision, project };
+    });
   }
 
   async deleteProject(slug) {
@@ -2037,7 +2328,7 @@ export class DbStore {
   }
 
   async getRunnerDashboard() {
-    const [runners, activeRes, queuedRes, recentRes, totalsRes] = await Promise.all([
+    const [runners, activeRes, queuedRes, recentRes, totalsRes, provisions] = await Promise.all([
       this.listRunners(),
       this.pool.query(
         `SELECT * FROM agent_sessions
@@ -2065,6 +2356,7 @@ export class DbStore {
         FROM agent_sessions
         WHERE parent_session_id IS NULL`
       ),
+      this.listProjectProvisions({ limit: 20 }),
     ]);
 
     const t = totalsRes.rows[0] || {};
@@ -2074,6 +2366,7 @@ export class DbStore {
       active: activeRes.rows.map(mapSessionRow),
       queued: queuedRes.rows.map(mapSessionRow),
       recent: recentRes.rows.map(mapSessionRow),
+      provisions,
       totals: {
         runs: Number(t.runs || 0),
         todayRuns: Number(t.today_runs || 0),

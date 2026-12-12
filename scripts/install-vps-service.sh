@@ -76,6 +76,12 @@ node $cli_path <command> [options]
    \`node $cli_path propose-update <ID> --status done --branch <git-branch> --append-note 'Fixed in commit <sha>. Verified with <tests>.' --author agent:agy\`
 6. When blocked mid-run:
    \`node $cli_path propose-update <ID> --mode approval --status in_progress --append-note 'NEEDS APPROVAL: <exact question & options>' --author agent:agy\`
+7. Start & map a new project on the VPS (creates sibling dir, uses \`gh\` CLI for GitHub create/clone, registers in Handoff, and hot-reloads on the runner):
+   - New private GitHub repo: \`node $cli_path init-project --name 'My App' --description 'Short summary' --private --json\`
+   - Clone existing repo: \`node $cli_path init-project --name 'My App' --repo owner/repo --json\`
+   - Local-only git repo: \`node $cli_path init-project --name 'My App' --local-only --json\`
+   - Queue provisioning on remote VPS runner: \`node $cli_path init-project --name 'My App' --private --remote --json\`
+   - Provision existing unmapped project: \`node $cli_path provision-project <slug> --json\`
 EOF
 
   echo "[handoff-vps] Installed global agy skill at $skill_file"
