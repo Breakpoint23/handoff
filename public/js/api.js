@@ -56,10 +56,19 @@ export const api = {
 
   // Live Chat & Sessions
   getItemChat: (id) => request(`./api/items/${encodeURIComponent(id)}/chat`),
+  getProjectAgent: (slug) =>
+    request(`./api/projects/${encodeURIComponent(slug || 'general')}/agent`),
+  resetItemChat: (id) =>
+    request(`./api/items/${encodeURIComponent(id)}/reset-chat`, { method: 'POST' }),
   sendItemMessage: (id, data) =>
     request(`./api/items/${encodeURIComponent(id)}/messages`, { method: 'POST', body: data }),
   cancelSession: (sessionId) =>
     request(`./api/sessions/${encodeURIComponent(sessionId)}/cancel`, { method: 'POST' }),
+
+  // Agent Dispatch Policy Settings
+  getAgentPolicy: () => request('./api/settings/agent-policy'),
+  updateAgentPolicy: (data) =>
+    request('./api/settings/agent-policy', { method: 'PUT', body: data }),
 
   // DB-Native Proposals
   listProposals: (status = 'pending') =>

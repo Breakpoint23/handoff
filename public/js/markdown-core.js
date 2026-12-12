@@ -1,7 +1,19 @@
 export const VALID_TYPES = ['bug', 'feature'];
+export const ITEM_AGENT_TYPE = 'agent';
+export const ALL_ITEM_TYPES = ['bug', 'feature', 'agent'];
 export const VALID_STATUSES = ['backlog', 'todo', 'in_progress', 'done', 'wont_fix'];
 export const VALID_PRIORITIES = ['low', 'medium', 'high', 'critical'];
 export const VALID_DISPATCH_ACTIONS = ['plan', 'work', 'orchestrate', 'merge', 'message'];
+
+export function isAgentItem(item) {
+  return Boolean(item && item.type === ITEM_AGENT_TYPE);
+}
+
+export function getAgentItemId(projectSlug) {
+  const clean = slugify(projectSlug || 'general');
+  if (clean === 'general') return 'AGENT-WORKSPACE';
+  return `AGENT-${clean.toUpperCase()}`;
+}
 
 export function slugify(input) {
   return (

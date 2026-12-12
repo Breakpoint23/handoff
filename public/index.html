@@ -57,6 +57,11 @@
 
       <nav class="nav-section">
         <div class="nav-label">Workspace</div>
+        <button class="nav-item nav-item-agent" id="btnWorkspaceAgent" title="Open cross-project Workspace Agent">
+          <span class="nav-icon">✦</span>
+          <span>Workspace Agent</span>
+          <span class="badge badge-accent hidden" id="workspaceAgentBadge">●</span>
+        </button>
         <button class="nav-item" data-view="inbox" id="navInbox">
           <span class="nav-icon">💬</span>
           <span>Inbox</span>
@@ -141,6 +146,12 @@
                 <span class="filter-active-dot hidden" id="mobileFilterActiveDot"></span>
               </button>
               <button class="icon-btn" id="btnTheme" title="Toggle theme">◐</button>
+              <button type="button" class="btn btn-agent" id="btnOpenProjectAgent" title="Chat with Project or Workspace Agent">
+                <span class="agent-btn-icon">✦</span>
+                <span class="agent-btn-full" id="topbarAgentLabel">Workspace Agent</span>
+                <span class="agent-btn-short">Agent</span>
+                <span class="agent-btn-dot hidden" id="topbarAgentDot"></span>
+              </button>
               <button class="btn btn-primary" id="btnNewItem">
                 <span class="new-item-full">+ New Item</span>
                 <span class="new-item-short">+</span>
@@ -210,7 +221,7 @@
       <div class="drawer-actions">
         <div class="drawer-mobile-tabs" id="drawerMobileTabs">
           <button type="button" class="btn btn-ghost btn-xs active" data-pane="chat">💬 Chat</button>
-          <button type="button" class="btn btn-ghost btn-xs" data-pane="details">📝 Details</button>
+          <button type="button" class="btn btn-ghost btn-xs" data-pane="details" id="btnDrawerDetailsTab">📝 Details</button>
         </div>
         <button class="btn btn-danger-ghost btn-sm drawer-delete-desktop" id="btnDeleteItem">Delete</button>
         <button class="icon-btn drawer-close-desktop" id="btnCloseDrawer" title="Close (Esc)">✕</button>
@@ -300,6 +311,9 @@
         </div>
       </form>
 
+      <!-- Left Pane (Agent Mode): Project / Workspace Overview & Controls -->
+      <section class="workbench-agent-overview hidden" id="agentOverviewPane"></section>
+
       <!-- Right Pane: Live Agent & Sub-Agent Chat -->
       <section class="workbench-chat active-pane" id="chatPane">
         <div class="chat-subagents-bar hidden" id="chatSubagentsBar">
@@ -360,6 +374,12 @@
                 <span class="muted small">Verify tests, merge branch &amp; push</span>
               </span>
             </button>
+          </div>
+          <div class="dispatch-actions hidden" id="agentComposerControls">
+            <button type="button" class="dispatch-tab active" data-agent-mode="message" title="Read-only safe advisory chat (can run concurrently with active tickets)">💬 Safe Chat</button>
+            <button type="button" class="dispatch-tab" data-agent-mode="work" title="Repository access with ACP permission approvals">🛠 Assist (Repo)</button>
+            <button type="button" class="dispatch-tab agent-fast-toggle" id="btnAgentFastModel" title="Use faster/cheaper flash model for quick status checks">⚡ Fast (flash)</button>
+            <button type="button" class="dispatch-tab agent-reset-btn" id="btnAgentResetChat" title="Start a fresh agy conversation context while keeping chat history">↻ New Context</button>
           </div>
           <div class="dispatch-actions" id="chatActionGroup">
             <button type="button" class="dispatch-tab active" data-chat-action="message">✉ Chat</button>
@@ -519,6 +539,7 @@
           <span id="mobileRunnerStatusText">Checking runners…</span>
         </div>
         <div class="sheet-quick-actions">
+          <button type="button" class="btn btn-agent btn-sm" id="btnSheetWorkspaceAgent">✦ Workspace Agent</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btnSheetListView">☰ List View</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btnSheetRefresh">↻ Refresh</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btnSheetAgentPrompt">✦ Agent</button>

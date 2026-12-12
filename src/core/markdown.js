@@ -1,8 +1,12 @@
 export {
   VALID_TYPES,
+  ITEM_AGENT_TYPE,
+  ALL_ITEM_TYPES,
   VALID_STATUSES,
   VALID_PRIORITIES,
   VALID_DISPATCH_ACTIONS,
+  isAgentItem,
+  getAgentItemId,
   slugify,
   parseItemMarkdown,
   serializeItemMarkdown,
