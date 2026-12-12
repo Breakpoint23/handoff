@@ -63,19 +63,19 @@ Handoff v2 stores items, live chats, sub-agent runs, and proposals in PostgreSQL
 
 ## CLI Command
 \`\`\`bash
-node "$cli_path" <command> [options]
+node $cli_path <command> [options]
 \`\`\`
 
 ## Standard Workflow
-1. \`node "$cli_path" projects --json\`
-2. \`node "$cli_path" list --project <slug> --json\`
-3. \`node "$cli_path" show <ID>\`
+1. \`node $cli_path projects --json\`
+2. \`node $cli_path list --project <slug> --json\`
+3. \`node $cli_path show <ID>\`
 4. Propose a new item:
-   \`node "$cli_path" propose-create --project <slug> --type bug --title "..." --priority medium --status todo --body "..." --author "agent:agy"\`
-5. Propose an update / completion summary:
-   \`node "$cli_path" propose-update <ID> --status done --branch "<git-branch>" --chat-id "\${ANTIGRAVITY_CONVERSATION_ID:-}" --append-note "Fixed in commit <sha>. Verified with <tests>." --author "agent:agy"\`
+   \`node $cli_path propose-create --project <slug> --type bug --title '...' --priority medium --status todo --body '...' --author agent:agy\`
+5. Propose an update / completion summary (use single quotes, avoid backticks/shell expansions):
+   \`node $cli_path propose-update <ID> --status done --branch <git-branch> --append-note 'Fixed in commit <sha>. Verified with <tests>.' --author agent:agy\`
 6. When blocked mid-run:
-   \`node "$cli_path" propose-update <ID> --mode approval --status in_progress --chat-id "\${ANTIGRAVITY_CONVERSATION_ID:-}" --append-note "NEEDS APPROVAL: <exact question & options>" --author "agent:agy"\`
+   \`node $cli_path propose-update <ID> --mode approval --status in_progress --append-note 'NEEDS APPROVAL: <exact question & options>' --author agent:agy\`
 EOF
 
   echo "[handoff-vps] Installed global agy skill at $skill_file"

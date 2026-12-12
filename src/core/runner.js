@@ -86,6 +86,7 @@ export function buildRunnerPrompt({
   }
 
   const resolvedCli = cliPath || path.join(TOOL_ROOT, 'bin/handoff.js');
+  const cliRef = /\s/.test(resolvedCli) ? `"${resolvedCli}"` : resolvedCli;
   const branchInfo = item.code_branch ? `\n- Code branch: ${item.code_branch}` : '';
   const prInfo = item.code_pr ? `\n- Code PR: ${item.code_pr}` : '';
   const chatInfo = item.chat_id ? `\n- Linked Chat ID: ${item.chat_id}` : '';
@@ -98,11 +99,11 @@ export function buildRunnerPrompt({
         ? 'Approved by user in Handoff — please verify and merge this branch.'
         : 'Approved to start working on this item.');
 
-  const chatIdFlag = '--chat-id "${ANTIGRAVITY_CONVERSATION_ID:-}"';
+  const chatIdFlag = item.chat_id ? `--chat-id ${item.chat_id}` : '';
   const blockerRule = `If you run into an ambiguity, risky/destructive choice, or anything requiring user approval before proceeding:
 - STOP cleanly without guessing.
 - Submit an interactive approval card into the Handoff chat:
-  node "${resolvedCli}" propose-update ${item.id} --mode approval --status in_progress ${chatIdFlag} --append-note "NEEDS APPROVAL: <exact question, trade-offs, and recommended option>" --author "agent:agy"`;
+  node ${cliRef} propose-update ${item.id} --mode approval --status in_progress${chatIdFlag ? ` ${chatIdFlag}` : ''} --append-note 'NEEDS APPROVAL: <exact question, trade-offs, and recommended option>' --author agent:agy`;
 
   let actionInstructions = '';
   if (action === 'plan') {
@@ -121,20 +122,20 @@ The user wants a clear plan and options for approval before you modify any code:
 1. Inspect git status, current branch, and the target branch (${item.code_branch || 'check git branch / chat history'}).
 2. Verify tests pass and there are no unintended uncommitted changes.
 3. Merge the approved branch into the repository's default branch (never force-push main) and push to origin.
-4. Submit completion to Handoff:
-   node "${resolvedCli}" propose-update ${item.id} --status done ${chatIdFlag} --append-note "Merged ${item.code_branch || 'branch'} into main (commit <sha>) and pushed. Verified with <tests>." --author "agent:agy"`;
+4. Submit completion to Handoff (use single quotes around --append-note, avoid backticks/shell expansions):
+   node ${cliRef} propose-update ${item.id} --status done${chatIdFlag ? ` ${chatIdFlag}` : ''} --append-note 'Merged ${item.code_branch || 'branch'} into default branch (commit <sha>) and pushed. Verified with <tests>.' --author agent:agy`;
   } else if (action === 'message') {
     actionInstructions = `Action requested: CHAT MESSAGE / FOLLOW-UP
 Respond directly to the user's message below. If you make code changes or want to update item status/branch, submit a proposal via:
-   node "${resolvedCli}" propose-update ${item.id} ${chatIdFlag}${item.code_branch ? ` --branch "${item.code_branch}"` : ''} --append-note "<concise summary>" --author "agent:agy"`;
+   node ${cliRef} propose-update ${item.id}${chatIdFlag ? ` ${chatIdFlag}` : ''}${item.code_branch ? ` --branch ${item.code_branch}` : ''} --append-note '<concise summary>' --author agent:agy`;
   } else {
     actionInstructions = `Action requested: START WORK (APPROVED TO IMPLEMENT)
 Implement the bug fix or feature described in this Handoff item (following any approved plan in the chat history):
 1. Implement a clean solution on an appropriate feature/fix branch.
 2. Run relevant tests/checks to verify your changes.
 3. Commit your work and push the feature/fix branch (do NOT force-push main).
-4. Submit completion back to Handoff:
-   node "${resolvedCli}" propose-update ${item.id} --status done --branch "<your-branch>" ${chatIdFlag} --append-note "Implemented in commit <sha> on branch <branch>. Verified with <tests>." --author "agent:agy"`;
+4. Submit completion back to Handoff (use single quotes around --append-note, avoid backticks/shell expansions):
+   node ${cliRef} propose-update ${item.id} --status done --branch <your-branch>${chatIdFlag ? ` ${chatIdFlag}` : ''} --append-note 'Implemented in commit <sha> on branch <branch>. Verified with <tests>.' --author agent:agy`;
   }
 
   // Include recent chat context if starting a fresh conversation without --resume
@@ -420,7 +421,7 @@ export async function startRunnerLoop({
       reviewModel: config.runner?.reviewModel || 'flash',
     });
 
-    const sessionMode = session.mode || effectiveMode;
+    const sessionMode = isPlan ? 'plan' : session.mode || effectiveMode;
     const sessionModel = session.model || effectiveModel;
     const sessionAddDir = isPlan ? '' : TOOL_ROOT;
     const resumeChatId = session.agy_conversation_id || item.chat_id || '';

@@ -113,6 +113,7 @@ function verifyBearerToken(req, expectedToken) {
 
 export function buildAgentPrompt(config) {
   const cliPath = path.join(TOOL_ROOT, 'bin/handoff.js');
+  const cliRef = /\s/.test(cliPath) ? `"${cliPath}"` : cliPath;
   const serverUrl = config.serverUrl || 'https://your-handoff-url';
   return `---
 name: handoff
@@ -129,21 +130,21 @@ Handoff v2 stores projects, items, chat threads, sub-agent runs, and proposals i
 
 ## CLI Command
 \`\`\`bash
-node "${cliPath}" <command> [options]
+node ${cliRef} <command> [options]
 \`\`\`
 Requires \`HANDOFF_SERVER_URL\` and \`HANDOFF_RUNNER_TOKEN\` in the environment (or \`.handoff-config.json\`).
 
 ## Standard Workflow
 1. **List projects & open items:**
-   - \`node "${cliPath}" projects --json\`
-   - \`node "${cliPath}" list --project <slug> --json\`
-   - \`node "${cliPath}" show <ITEM-ID>\`
+   - \`node ${cliRef} projects --json\`
+   - \`node ${cliRef} list --project <slug> --json\`
+   - \`node ${cliRef} show <ITEM-ID>\`
 2. **Propose a new bug or feature for user review:**
-   \`node "${cliPath}" propose-create --project <slug> --type bug --title "..." --priority medium --status todo --labels "area,tag" --body "..." --author "agent:agy"\`
+   \`node ${cliRef} propose-create --project <slug> --type bug --title '...' --priority medium --status todo --labels area,tag --body '...' --author agent:agy\`
 3. **Propose an update / completion summary (appears inline in the item chat & Proposals tab):**
-   \`node "${cliPath}" propose-update <ITEM-ID> --status done --branch "<git-branch>" --chat-id "\${ANTIGRAVITY_CONVERSATION_ID:-}" --append-note "Fixed in commit <sha>. Verified with <tests>." --author "agent:agy"\`
+   \`node ${cliRef} propose-update <ITEM-ID> --status done --branch <git-branch> --append-note 'Fixed in commit <sha>. Verified with <tests>.' --author agent:agy\`
 4. **When blocked / needing mid-run approval:**
-   \`node "${cliPath}" propose-update <ITEM-ID> --mode approval --status in_progress --chat-id "\${ANTIGRAVITY_CONVERSATION_ID:-}" --append-note "NEEDS APPROVAL: <exact question & options>" --author "agent:agy"\``;
+   \`node ${cliRef} propose-update <ITEM-ID> --mode approval --status in_progress --append-note 'NEEDS APPROVAL: <exact question & options>' --author agent:agy\``;
 }
 
 export function createAppServer({ customConfig = null, store = null, pool = null, sseHub = null } = {}) {
