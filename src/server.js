@@ -1,23 +1,16 @@
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  loadConfig,
-  saveConfig,
-  sanitizeConfigForClient,
-  TOOL_ROOT,
-} from './core/config.js';
-import { TrackerStore } from './core/store.js';
-import { getGitStatus, syncWithRemote } from './core/git.js';
-import { verifyGithubConnection } from './core/github.js';
-import {
-  getWatcherStatus,
-  readWatcherLog,
-  signalWatcherWakeup,
-} from './core/watcher.js';
+import { loadConfig, sanitizeConfigForClient, TOOL_ROOT } from './core/config.js';
+import { createPool } from './db/pool.js';
+import { runMigrations } from './db/migrate.js';
+import { DbStore } from './core/db-store.js';
+import { SseHub } from './core/sse-hub.js';
 import {
   SESSION_COOKIE_NAME,
+  hashPassword,
   verifyPassword,
   signSessionToken,
   verifySessionToken,
@@ -54,13 +47,13 @@ function sendJson(res, status, payload, extraHeaders = {}) {
   res.end(body);
 }
 
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = 4 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
     req.on('data', (chunk) => {
       total += chunk.length;
-      if (total > 2 * 1024 * 1024) {
+      if (total > maxBytes) {
         reject(new Error('Request body too large'));
         req.destroy();
         return;
@@ -106,56 +99,60 @@ function serveStatic(res, reqPath) {
   fs.createReadStream(fullPath).pipe(res);
 }
 
-function buildAgentPrompt(config, gitStatus) {
+function verifyBearerToken(req, expectedToken) {
+  if (!expectedToken) return false;
+  const authHeader = String(req.headers?.authorization || '');
+  if (!authHeader.startsWith('Bearer ')) return false;
+  const provided = authHeader.slice(7).trim();
+  if (!provided) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expectedToken, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+export function buildAgentPrompt(config) {
   const cliPath = path.join(TOOL_ROOT, 'bin/handoff.js');
-  const ghRepo = config.githubRepo || gitStatus.githubRepoDetected || '<owner>/<trackr-data>';
-  const branch = config.defaultBranch || 'main';
+  const serverUrl = config.serverUrl || 'https://your-handoff-url';
   return `---
 name: handoff
 description: >-
   Use this skill to read, log, or update bugs, feature requests, and project tasks
-  in the user's centralized Handoff tracker (${ghRepo}). Activate when the user asks
-  to check open issues/tasks/backlog, report a bug or feature idea, sync with Handoff,
-  or propose plans, status updates, and completion notes for review.
+  in the user's PostgreSQL-backed Handoff v2 workbench (${serverUrl}). Activate when the user
+  asks to check open issues/tasks/backlog, report a bug or feature idea, post progress to
+  item chat, or propose plans, status updates, and completion notes for review.
 ---
 
-# Handoff Tracker Skill
+# Handoff v2 Agent Skill
 
-Handoff stores bugs and feature requests across all projects as Markdown files in \`${ghRepo}\` (branch \`${branch}\`, local clone: \`${config.dataDir}\`).
-Agents **read** approved items from \`${branch}\` and **propose** all creations or updates via \`proposal/*\` branches + GitHub Pull Requests so the user can review and approve them in the Handoff UI.
+Handoff v2 stores projects, items, chat threads, sub-agent runs, and proposals in PostgreSQL behind the Handoff server API.
 
 ## CLI Command
 \`\`\`bash
 node "${cliPath}" <command> [options]
 \`\`\`
+Requires \`HANDOFF_SERVER_URL\` and \`HANDOFF_RUNNER_TOKEN\` in the environment (or \`.handoff-config.json\`).
 
 ## Standard Workflow
-1. **Sync latest tracker state first:**
-   \`node "${cliPath}" sync\`
-2. **Identify current project slug** (match by repo URL or folder name; fall back to \`general\`):
-   \`node "${cliPath}" projects --json\`
-3. **Read open items, details, and pending proposals** (to avoid duplicates):
+1. **List projects & open items:**
+   - \`node "${cliPath}" projects --json\`
    - \`node "${cliPath}" list --project <slug> --json\`
    - \`node "${cliPath}" show <ITEM-ID>\`
-   - \`node "${cliPath}" proposals --json\`
-4. **Propose a new bug or feature** (NEVER push directly to \`${branch}\`):
-   \`node "${cliPath}" propose-create --project <slug> --type bug --title "..." --priority medium --status todo --labels "area,tag" --body "..." --author "agent" --push --pr\`
-5. **Propose an update to an existing item** (always attach \`--branch\`, \`--chat-id\`, and \`--clear-dispatch\` when completing a dispatch):
-   \`node "${cliPath}" propose-update <ITEM-ID> --status done --branch "<git-branch>" --chat-id "\${ANTIGRAVITY_CONVERSATION_ID:-}" --clear-dispatch --append-note "Fixed in commit <sha>. Verified with <tests>." --author "agent" --push --pr\`
-
-## Handling User Dispatches & Mid-Run Approvals
-- **\`plan\` (default — DO NOT edit code yet):** Explore read-only and propose a concise implementation plan + open questions for user approval before touching files.
-- **\`work\`:** Approved to implement (single agent)! Code the solution on a branch, run tests, and submit \`propose-update\` with \`--branch\`, \`--chat-id\`, and \`--clear-dispatch\`.
-- **\`orchestrate\`:** Opt-in multi-agent pipeline: optional \`flash\` explorer (skip if plan exists) -> implement on feature branch -> independent \`flash\` reviewer over \`git diff\` (max 1 fix loop) -> submit summary via \`propose-update\`.
-- **\`merge\`:** Approved to merge \`code_branch\` in the local project repo — verify tests/status, merge & push (never force-push \`main\`), and report completion via \`propose-update\`.
-- **\`message\`:** Carry out the user's instruction or answer their question and report back via \`propose-update\`.
-- **When blocked / needing approval mid-run:** Do not guess on risky or ambiguous choices. Stop cleanly and call:
-  \`node "${cliPath}" propose-update <ITEM-ID> --status in_progress --chat-id "\${ANTIGRAVITY_CONVERSATION_ID:-}" --clear-dispatch --append-note "NEEDS APPROVAL: <exact question & options>" --author "agent" --push --pr\``;
+2. **Propose a new bug or feature for user review:**
+   \`node "${cliPath}" propose-create --project <slug> --type bug --title "..." --priority medium --status todo --labels "area,tag" --body "..." --author "agent:agy"\`
+3. **Propose an update / completion summary (appears inline in the item chat & Proposals tab):**
+   \`node "${cliPath}" propose-update <ITEM-ID> --status done --branch "<git-branch>" --chat-id "\${ANTIGRAVITY_CONVERSATION_ID:-}" --append-note "Fixed in commit <sha>. Verified with <tests>." --author "agent:agy"\`
+4. **When blocked / needing mid-run approval:**
+   \`node "${cliPath}" propose-update <ITEM-ID> --mode approval --status in_progress --chat-id "\${ANTIGRAVITY_CONVERSATION_ID:-}" --append-note "NEEDS APPROVAL: <exact question & options>" --author "agent:agy"\``;
 }
 
-export function createAppServer(customConfig = null) {
+export function createAppServer({ customConfig = null, store = null, pool = null, sseHub = null } = {}) {
   const loginLimiter = createLoginRateLimiter();
   const ephemeralSecret = generateSessionSecret();
+  const hub = sseHub || new SseHub();
+
+  // Cache hashed password derived from plaintext HANDOFF_AUTH_PASSWORD so login checks stay fast & timing-safe
+  const plainHashCache = new Map();
 
   const resolveConfig = () => {
     if (!customConfig) return loadConfig();
@@ -164,31 +161,59 @@ export function createAppServer(customConfig = null) {
       ...base,
       ...customConfig,
       auth: { ...(base.auth || {}), ...(customConfig.auth || {}) },
-      watcher: { ...(base.watcher || {}), ...(customConfig.watcher || {}) },
+      runner: { ...(base.runner || {}), ...(customConfig.runner || {}) },
     };
   };
 
-  const getAuthState = (req, cfg) => {
-    const authEnabled = Boolean(cfg.auth && cfg.auth.passwordHash);
-    if (!authEnabled) {
-      return { authEnabled: false, authenticated: true, username: cfg.auth?.username || 'admin' };
+  const resolveEffectivePasswordHash = (cfg) => {
+    if (cfg.auth?.passwordHash) return cfg.auth.passwordHash;
+    const plain = cfg.auth?.password;
+    if (!plain) return '';
+    if (!plainHashCache.has(plain)) {
+      plainHashCache.set(plain, hashPassword(plain));
     }
-    const secret = cfg.auth.sessionSecret || ephemeralSecret;
+    return plainHashCache.get(plain);
+  };
+
+  const getAuthState = (req, cfg) => {
+    const runnerAuthorized = verifyBearerToken(req, cfg.runnerToken);
+    const passwordHash = resolveEffectivePasswordHash(cfg);
+    const authEnabled = Boolean(passwordHash);
+
+    if (runnerAuthorized) {
+      return {
+        authEnabled,
+        authenticated: true,
+        isRunner: true,
+        username: 'runner',
+        secret: cfg.auth?.sessionSecret || ephemeralSecret,
+        passwordHash,
+      };
+    }
+
+    if (!authEnabled) {
+      return {
+        authEnabled: false,
+        authenticated: true,
+        isRunner: !cfg.runnerToken, // Open in local dev when no runner token configured
+        username: cfg.auth?.username || 'admin',
+        secret: cfg.auth?.sessionSecret || ephemeralSecret,
+        passwordHash: '',
+      };
+    }
+
+    const secret = cfg.auth?.sessionSecret || ephemeralSecret;
     const cookies = parseCookies(req.headers.cookie);
     const token = cookies[SESSION_COOKIE_NAME];
     const session = verifySessionToken(token, secret);
     return {
       authEnabled: true,
       authenticated: Boolean(session),
-      username: session?.u || cfg.auth.username || 'admin',
+      isRunner: false,
+      username: session?.u || cfg.auth?.username || 'admin',
       secret,
+      passwordHash,
     };
-  };
-
-  const getStore = async (cfg) => {
-    const store = new TrackerStore(cfg);
-    await store.ensureInitialized();
-    return store;
   };
 
   const server = http.createServer(async (req, res) => {
@@ -196,15 +221,24 @@ export function createAppServer(customConfig = null) {
     const pathname = decodeURIComponent(urlObj.pathname);
     const method = req.method || 'GET';
 
-    // Handle API routes
     if (pathname.startsWith('/api/')) {
       const cfg = resolveConfig();
       const authState = getAuthState(req, cfg);
 
+      // Health endpoint (used by Docker / Coolify healthchecks)
       if (method === 'GET' && pathname === '/api/health') {
-        return sendJson(res, 200, {
-          ok: true,
-          mode: 'local',
+        let dbOk = true;
+        if (pool) {
+          try {
+            await pool.query('SELECT 1');
+          } catch {
+            dbOk = false;
+          }
+        }
+        return sendJson(res, dbOk ? 200 : 503, {
+          ok: dbOk,
+          mode: 'db',
+          version: '2.0.0',
           authEnabled: authState.authEnabled,
           authenticated: authState.authenticated,
           username: authState.authEnabled ? cfg.auth?.username || 'admin' : undefined,
@@ -239,7 +273,7 @@ export function createAppServer(customConfig = null) {
           const providedUser = String(body.username || expectedUser).trim();
           const providedPass = String(body.password || '');
           const userOk = providedUser === expectedUser;
-          const passOk = verifyPassword(providedPass, cfg.auth.passwordHash);
+          const passOk = verifyPassword(providedPass, authState.passwordHash);
           if (!userOk || !passOk) {
             loginLimiter.recordFailure(ip);
             return sendJson(res, 401, { error: 'Invalid username or password.' });
@@ -263,40 +297,55 @@ export function createAppServer(customConfig = null) {
         return sendJson(res, 200, { ok: true, authenticated: false }, { 'Set-Cookie': cookie });
       }
 
-      // Enforce session auth on all remaining /api/* endpoints when enabled
-      if (authState.authEnabled && !authState.authenticated) {
+      // Runner endpoints strictly check runner token when configured
+      if (pathname.startsWith('/api/runner/')) {
+        if (cfg.runnerToken && !authState.isRunner) {
+          return sendJson(res, 401, { error: 'Valid runner Bearer token required.' });
+        }
+      } else if (authState.authEnabled && !authState.authenticated) {
         return sendJson(res, 401, {
           error: 'Authentication required.',
           code: 'AUTH_REQUIRED',
         });
       }
 
-      try {
-        const store = await getStore(cfg);
+      if (!store) {
+        return sendJson(res, 503, { error: 'Database store is not initialized.' });
+      }
 
+      try {
+        // ---- Global SSE Stream ----
+        if (method === 'GET' && pathname === '/api/events') {
+          hub.subscribeGlobal(req, res);
+          return;
+        }
+
+        // ---- Bootstrap ----
         if (method === 'GET' && pathname === '/api/bootstrap') {
-          const [git, proposals] = await Promise.all([
-            getGitStatus(cfg.dataDir),
-            store.listProposals(),
+          const [projects, items, proposals, dashboard] = await Promise.all([
+            store.getProjects(),
+            store.listItems(),
+            store.listProposals({ status: 'pending' }),
+            store.getRunnerDashboard(),
           ]);
-          const projects = store.getProjects();
-          const items = store.listItems();
           return sendJson(res, 200, {
+            mode: 'db',
             config: sanitizeConfigForClient(cfg),
-            git,
             projects,
             items,
-            proposalsCount: proposals.filter((p) => p.source !== 'error').length,
+            proposalsCount: proposals.length,
+            runners: dashboard,
           });
         }
 
-        // Projects
+        // ---- Projects ----
         if (method === 'GET' && pathname === '/api/projects') {
-          return sendJson(res, 200, { projects: store.getProjects() });
+          return sendJson(res, 200, { projects: await store.getProjects() });
         }
         if (method === 'POST' && pathname === '/api/projects') {
           const body = await readJsonBody(req);
           const project = await store.createProject(body);
+          hub.emitGlobal('projects_updated', { project });
           return sendJson(res, 201, { project });
         }
         const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
@@ -305,15 +354,17 @@ export function createAppServer(customConfig = null) {
           if (method === 'PATCH') {
             const body = await readJsonBody(req);
             const project = await store.updateProject(slug, body);
+            hub.emitGlobal('projects_updated', { project });
             return sendJson(res, 200, { project });
           }
           if (method === 'DELETE') {
             const result = await store.deleteProject(slug);
+            hub.emitGlobal('projects_updated', result);
             return sendJson(res, 200, result);
           }
         }
 
-        // Items
+        // ---- Items ----
         if (method === 'GET' && pathname === '/api/items') {
           const filters = {
             project: urlObj.searchParams.get('project') || undefined,
@@ -322,140 +373,466 @@ export function createAppServer(customConfig = null) {
             priority: urlObj.searchParams.get('priority') || undefined,
             q: urlObj.searchParams.get('q') || undefined,
           };
-          return sendJson(res, 200, { items: store.listItems(filters) });
+          return sendJson(res, 200, { items: await store.listItems(filters) });
         }
         if (method === 'POST' && pathname === '/api/items') {
           const body = await readJsonBody(req);
           const item = await store.createItem(body);
+          hub.emitGlobal('item_updated', { item });
           return sendJson(res, 201, { item });
         }
-        const dispatchMatch = pathname.match(/^\/api\/items\/([^/]+)\/dispatch$/);
-        if (dispatchMatch && method === 'POST') {
-          const id = dispatchMatch[1];
-          const body = await readJsonBody(req);
-          const item = await store.dispatchItem(id, body);
-          const woken = !body.clear ? signalWatcherWakeup(cfg.watcherPidPath) : false;
-          return sendJson(res, 200, { item, watcherWoken: woken });
+
+        // ---- Item Chat & Live Stream ----
+        const itemStreamMatch = pathname.match(/^\/api\/items\/([^/]+)\/stream$/);
+        if (itemStreamMatch && method === 'GET') {
+          const itemId = itemStreamMatch[1];
+          const item = await store.getItem(itemId);
+          if (!item) return sendJson(res, 404, { error: `Item "${itemId}" not found.` });
+          hub.subscribeItem(item.id, req, res);
+          return;
         }
 
-        // Live Watcher Status & Logs (co-located VPS / local mode)
-        if (method === 'GET' && pathname === '/api/watcher/status') {
-          const status = getWatcherStatus({
-            config: cfg,
-            store,
-            statePath: cfg.watcherStatePath,
-            pidPath: cfg.watcherPidPath,
-          });
-          return sendJson(res, 200, { watcher: status });
+        const itemChatMatch = pathname.match(/^\/api\/items\/([^/]+)\/chat$/);
+        if (itemChatMatch && method === 'GET') {
+          const itemId = itemChatMatch[1];
+          const item = await store.getItem(itemId);
+          if (!item) return sendJson(res, 404, { error: `Item "${itemId}" not found.` });
+          const [messages, sessions, proposals] = await Promise.all([
+            store.listMessages(item.id),
+            store.listSessions({ itemId: item.id, limit: 100 }),
+            store.listProposals({ status: 'all', itemId: item.id }),
+          ]);
+          return sendJson(res, 200, { item, messages, sessions, proposals });
         }
-        const logMatch = pathname.match(/^\/api\/watcher\/logs\/([^/]+)$/);
-        if (logMatch && method === 'GET') {
-          const logId = logMatch[1];
-          const log = readWatcherLog(logId, cfg.watcherLogsDir);
-          return sendJson(res, 200, { log });
+
+        const itemMessagesMatch = pathname.match(/^\/api\/items\/([^/]+)\/messages$/);
+        if (itemMessagesMatch) {
+          const itemId = itemMessagesMatch[1];
+          if (method === 'GET') {
+            const afterId = Number(urlObj.searchParams.get('after') || 0);
+            const messages = await store.listMessages(itemId, { afterId });
+            return sendJson(res, 200, { messages });
+          }
+          if (method === 'POST') {
+            const body = await readJsonBody(req);
+            const dispatch = body.dispatch !== false;
+            if (dispatch) {
+              const result = await store.enqueueSession({
+                itemId,
+                action: body.action || 'message',
+                message: body.content ?? body.message ?? '',
+                codeBranch: body.codeBranch ?? body.code_branch,
+                codePr: body.codePr ?? body.code_pr,
+                chatId: body.chatId ?? body.chat_id,
+                model: body.model || '',
+                mode: body.mode || cfg.runner?.mode || 'auto',
+                author: authState.username || 'user',
+              });
+              hub.emitItem(result.item.id, 'message', { message: result.message });
+              hub.emitItem(result.item.id, 'session_update', { session: result.session });
+              hub.emitGlobal('item_updated', { item: result.item });
+              hub.emitGlobal('runner_updated', { sessionId: result.session.id });
+              return sendJson(res, 201, result);
+            }
+            const item = await store.getItem(itemId);
+            if (!item) return sendJson(res, 404, { error: `Item "${itemId}" not found.` });
+            const msg = await store.addMessage({
+              itemId: item.id,
+              senderType: 'user',
+              senderName: authState.username || 'user',
+              kind: 'text',
+              content: String(body.content ?? body.message ?? '').trim(),
+            });
+            hub.emitItem(item.id, 'message', { message: msg });
+            return sendJson(res, 201, { item, message: msg });
+          }
+        }
+
+        const dispatchMatch = pathname.match(/^\/api\/items\/([^/]+)\/dispatch$/);
+        if (dispatchMatch && method === 'POST') {
+          const itemId = dispatchMatch[1];
+          const body = await readJsonBody(req);
+          const result = await store.enqueueSession({
+            itemId,
+            action: body.action || 'plan',
+            message: body.message ?? body.content ?? '',
+            codeBranch: body.codeBranch ?? body.code_branch,
+            codePr: body.codePr ?? body.code_pr,
+            chatId: body.chatId ?? body.chat_id,
+            model: body.model || '',
+            mode: body.mode || cfg.runner?.mode || 'auto',
+            author: authState.username || 'user',
+          });
+          hub.emitItem(result.item.id, 'message', { message: result.message });
+          hub.emitItem(result.item.id, 'session_update', { session: result.session });
+          hub.emitGlobal('item_updated', { item: result.item });
+          hub.emitGlobal('runner_updated', { sessionId: result.session.id });
+          return sendJson(res, 201, result);
         }
 
         const itemMatch = pathname.match(/^\/api\/items\/([^/]+)$/);
         if (itemMatch) {
           const id = itemMatch[1];
           if (method === 'GET') {
-            const item = store.getItem(id);
+            const item = await store.getItem(id);
             if (!item) return sendJson(res, 404, { error: `Item "${id}" not found.` });
             return sendJson(res, 200, { item });
           }
           if (method === 'PATCH') {
             const body = await readJsonBody(req);
             const item = await store.updateItem(id, body);
+            hub.emitGlobal('item_updated', { item });
             return sendJson(res, 200, { item });
           }
           if (method === 'DELETE') {
             const result = await store.deleteItem(id);
+            hub.emitGlobal('item_deleted', result);
             return sendJson(res, 200, result);
           }
         }
 
-        // Proposals (GitHub PRs & local proposal/* branches)
+        // ---- Sessions ----
+        if (method === 'GET' && pathname === '/api/sessions') {
+          const sessions = await store.listSessions({
+            itemId: urlObj.searchParams.get('itemId') || undefined,
+            status: urlObj.searchParams.get('status') || undefined,
+            limit: Number(urlObj.searchParams.get('limit') || 50),
+          });
+          return sendJson(res, 200, { sessions });
+        }
+        const sessionCancelMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/cancel$/);
+        if (sessionCancelMatch && method === 'POST') {
+          const result = await store.requestCancelSession(sessionCancelMatch[1]);
+          hub.emitItem(result.session.item_id, 'session_update', { session: result.session });
+          if (result.message) {
+            hub.emitItem(result.session.item_id, 'message', { message: result.message });
+          }
+          hub.emitGlobal('runner_updated', { sessionId: result.session.id });
+          return sendJson(res, 200, result);
+        }
+        const sessionMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
+        if (sessionMatch && method === 'GET') {
+          const session = await store.getSession(sessionMatch[1]);
+          if (!session) return sendJson(res, 404, { error: 'Session not found.' });
+          return sendJson(res, 200, { session });
+        }
+
+        // ---- DB-Native Proposals ----
         if (method === 'GET' && pathname === '/api/proposals') {
-          const proposals = await store.listProposals();
+          const status = urlObj.searchParams.get('status') || 'pending';
+          const itemId = urlObj.searchParams.get('itemId') || null;
+          const proposals = await store.listProposals({ status, itemId });
           return sendJson(res, 200, { proposals });
         }
-        if (method === 'POST' && pathname === '/api/proposals/create') {
+        if (
+          method === 'POST' &&
+          (pathname === '/api/proposals' || pathname === '/api/proposals/create')
+        ) {
           const body = await readJsonBody(req);
-          const result = await store.createProposal(body);
+          const payload = body.payload || {
+            project: body.project,
+            type: body.type,
+            title: body.title,
+            status: body.status,
+            priority: body.priority,
+            labels: body.labels,
+            code_branch: body.codeBranch ?? body.code_branch,
+            code_pr: body.codePr ?? body.code_pr,
+            chat_id: body.chatId ?? body.chat_id,
+            body: body.body,
+            append_note: body.appendNote ?? body.append_note,
+          };
+          const result = await store.createProposal({
+            mode: body.mode || 'update',
+            itemId: body.itemId || body.item_id || null,
+            sessionId: body.sessionId || body.session_id || null,
+            title: body.proposalTitle || body.title || '',
+            summary: body.summary || body.appendNote || body.append_note || '',
+            author: body.author || 'agent',
+            payload,
+            postChatMessage: body.postChatMessage !== false,
+          });
+          if (result.proposal.item_id) {
+            hub.emitItem(result.proposal.item_id, 'proposal_update', {
+              proposal: result.proposal,
+            });
+            if (result.message) {
+              hub.emitItem(result.proposal.item_id, 'message', { message: result.message });
+            }
+          }
+          hub.emitGlobal('proposal_updated', { proposal: result.proposal });
           return sendJson(res, 201, result);
         }
-        if (method === 'POST' && pathname === '/api/proposals/approve') {
+
+        const approveMatch = pathname.match(/^\/api\/proposals\/([^/]+)\/approve$/);
+        if (approveMatch && method === 'POST') {
           const body = await readJsonBody(req);
-          const result = await store.approveProposal(body);
-          return sendJson(res, 200, result);
+          const result = await store.approveProposal(approveMatch[1], {
+            note: body.note || '',
+            author: authState.username || 'user',
+          });
+          let followUp = null;
+          if (body.startWork && result.item) {
+            followUp = await store.enqueueSession({
+              itemId: result.item.id,
+              action: body.followUpAction || 'work',
+              message: body.note || 'Plan approved! Proceed with implementation.',
+              author: authState.username || 'user',
+            });
+            hub.emitItem(result.item.id, 'message', { message: followUp.message });
+            hub.emitItem(result.item.id, 'session_update', { session: followUp.session });
+          }
+          if (result.item) {
+            hub.emitItem(result.item.id, 'proposal_update', { proposal: result.proposal });
+            if (result.message) {
+              hub.emitItem(result.item.id, 'message', { message: result.message });
+            }
+            hub.emitGlobal('item_updated', { item: result.item });
+          }
+          hub.emitGlobal('proposal_updated', { proposal: result.proposal });
+          return sendJson(res, 200, { ...result, followUp });
         }
-        if (method === 'POST' && pathname === '/api/proposals/reject') {
+
+        const rejectMatch = pathname.match(/^\/api\/proposals\/([^/]+)\/reject$/);
+        if (rejectMatch && method === 'POST') {
           const body = await readJsonBody(req);
-          const result = await store.rejectProposal(body);
+          const result = await store.rejectProposal(rejectMatch[1], {
+            note: body.note || body.comment || '',
+            author: authState.username || 'user',
+          });
+          if (result.proposal.item_id) {
+            hub.emitItem(result.proposal.item_id, 'proposal_update', {
+              proposal: result.proposal,
+            });
+            if (result.message) {
+              hub.emitItem(result.proposal.item_id, 'message', { message: result.message });
+            }
+          }
+          hub.emitGlobal('proposal_updated', { proposal: result.proposal });
           return sendJson(res, 200, result);
         }
 
-        // Git sync & status
-        if (method === 'GET' && pathname === '/api/git/status') {
-          const git = await getGitStatus(cfg.dataDir);
-          return sendJson(res, 200, { git });
-        }
-        if (method === 'POST' && pathname === '/api/git/sync') {
-          const result = await syncWithRemote(cfg.dataDir, cfg.defaultBranch || 'main');
-          if (!result.ok) return sendJson(res, 400, { error: result.error });
-          return sendJson(res, 200, result);
+        // ---- Runners Dashboard & Runner Protocol ----
+        if (method === 'GET' && pathname === '/api/runners/dashboard') {
+          const dashboard = await store.getRunnerDashboard();
+          return sendJson(res, 200, { runners: dashboard });
         }
 
-        // Config & GitHub check
+        if (method === 'POST' && pathname === '/api/runner/heartbeat') {
+          const body = await readJsonBody(req);
+          const runner = await store.upsertRunnerHeartbeat({
+            id: body.id,
+            name: body.name,
+            hostname: body.hostname,
+            capabilities: body.capabilities || {},
+            maxConcurrency: body.maxConcurrency || 2,
+            status: body.status || 'online',
+          });
+          const running = await store.listSessions({ status: 'running', limit: 50 });
+          const cancelSessionIds = running
+            .filter((s) => s.runner_id === runner.id && s.cancel_requested)
+            .map((s) => s.id);
+          hub.emitGlobal('runner_updated', { runnerId: runner.id });
+          return sendJson(res, 200, { ok: true, runner, cancelSessionIds });
+        }
+
+        if (method === 'POST' && pathname === '/api/runner/claim') {
+          const body = await readJsonBody(req);
+          const claimed = await store.claimNextSession({
+            runnerId: body.runnerId,
+            projects: Array.isArray(body.projects) ? body.projects : null,
+            cwdByProject: body.cwdByProject || {},
+          });
+          if (!claimed) return sendJson(res, 200, { claimed: null });
+          hub.emitItem(claimed.item.id, 'session_update', { session: claimed.session });
+          hub.emitGlobal('item_updated', { item: claimed.item });
+          hub.emitGlobal('runner_updated', { sessionId: claimed.session.id });
+          return sendJson(res, 200, { claimed });
+        }
+
+        const runnerRuntimeMatch = pathname.match(/^\/api\/runner\/sessions\/([^/]+)\/runtime$/);
+        if (runnerRuntimeMatch && method === 'POST') {
+          const body = await readJsonBody(req);
+          const session = await store.updateSessionRuntime(runnerRuntimeMatch[1], {
+            pid: body.pid,
+            agyConversationId: body.agyConversationId,
+            cwd: body.cwd,
+            metadata: body.metadata,
+          });
+          hub.emitItem(session.item_id, 'session_update', { session });
+          return sendJson(res, 200, { session });
+        }
+
+        const runnerStatusMatch = pathname.match(/^\/api\/runner\/sessions\/([^/]+)\/status$/);
+        if (runnerStatusMatch && method === 'GET') {
+          const session = await store.getSession(runnerStatusMatch[1]);
+          if (!session) return sendJson(res, 404, { error: 'Session not found.' });
+          return sendJson(res, 200, {
+            id: session.id,
+            status: session.status,
+            cancel_requested: session.cancel_requested,
+          });
+        }
+
+        const runnerEventsMatch = pathname.match(/^\/api\/runner\/sessions\/([^/]+)\/events$/);
+        if (runnerEventsMatch && method === 'POST') {
+          const sessionId = runnerEventsMatch[1];
+          const session = await store.getSession(sessionId);
+          if (!session) return sendJson(res, 404, { error: 'Session not found.' });
+
+          const body = await readJsonBody(req);
+          const events = Array.isArray(body.events) ? body.events : [body];
+          const savedMessages = [];
+          const subagentSessions = [];
+
+          for (const ev of events) {
+            if (!ev || typeof ev !== 'object') continue;
+
+            // Ephemeral live streaming delta (broadcast over SSE only; not persisted per token)
+            if (ev.type === 'delta') {
+              hub.emitItem(session.item_id, 'delta', {
+                sessionId,
+                senderName: ev.senderName || session.role,
+                subagentKey: ev.subagentKey || null,
+                text: String(ev.text || ''),
+              });
+              continue;
+            }
+
+            if (ev.type === 'conversation_id' && ev.conversationId) {
+              const updated = await store.updateSessionRuntime(sessionId, {
+                agyConversationId: ev.conversationId,
+              });
+              hub.emitItem(session.item_id, 'session_update', { session: updated });
+              continue;
+            }
+
+            if (ev.type === 'subagent') {
+              const sub = await store.upsertSubagentSession({
+                parentSessionId: sessionId,
+                subagentKey: ev.subagentKey || ev.role || `sub-${Date.now()}`,
+                role: ev.role || 'subagent',
+                model: ev.model || '',
+                status: ev.status || 'running',
+                agyConversationId: ev.conversationId || '',
+                summary: ev.summary || '',
+                usage: ev.usage || null,
+                durationMs: ev.durationMs || 0,
+              });
+              subagentSessions.push(sub);
+              hub.emitItem(session.item_id, 'subagent_update', { session: sub });
+              if (ev.postMessage !== false && (ev.summary || ev.prompt)) {
+                const msg = await store.addMessage({
+                  itemId: session.item_id,
+                  sessionId: sub.id,
+                  senderType: 'subagent',
+                  senderName: ev.role || 'Sub-Agent',
+                  kind: 'subagent_event',
+                  content: ev.summary || ev.prompt || '',
+                  metadata: {
+                    parent_session_id: sessionId,
+                    subagent_key: ev.subagentKey,
+                    model: ev.model || '',
+                    status: sub.status,
+                  },
+                });
+                savedMessages.push(msg);
+                hub.emitItem(session.item_id, 'message', { message: msg });
+              }
+              continue;
+            }
+
+            if (ev.type === 'message') {
+              const msg = await store.addMessage({
+                itemId: session.item_id,
+                sessionId: ev.subagentSessionId || sessionId,
+                senderType: ev.senderType || 'agent',
+                senderName: ev.senderName || 'agy',
+                kind: ev.kind || 'text',
+                content: ev.content || '',
+                metadata: ev.metadata || {},
+              });
+              savedMessages.push(msg);
+              hub.emitItem(session.item_id, 'message', { message: msg });
+            }
+          }
+
+          return sendJson(res, 200, {
+            ok: true,
+            cancel_requested: session.cancel_requested,
+            messagesCount: savedMessages.length,
+            subagentsCount: subagentSessions.length,
+          });
+        }
+
+        const runnerCompleteMatch = pathname.match(/^\/api\/runner\/sessions\/([^/]+)\/complete$/);
+        if (runnerCompleteMatch && method === 'POST') {
+          const sessionId = runnerCompleteMatch[1];
+          const body = await readJsonBody(req);
+          const session = await store.completeSession(sessionId, {
+            status: body.status || 'completed',
+            exitCode: body.exitCode ?? 0,
+            agyConversationId: body.agyConversationId || '',
+            usage: body.usage || null,
+            numTurns: body.numTurns || 0,
+            durationMs: body.durationMs || 0,
+            metadata: body.metadata || {},
+          });
+
+          // Persist final assistant message if provided and not already posted
+          if (body.finalMessage && String(body.finalMessage).trim()) {
+            const msg = await store.addMessage({
+              itemId: session.item_id,
+              sessionId: session.id,
+              senderType: 'agent',
+              senderName: body.author || (session.action === 'orchestrate' ? 'agy-orchestrator' : 'agy'),
+              kind: body.messageKind || (session.action === 'plan' ? 'plan' : 'text'),
+              content: String(body.finalMessage).trim(),
+              metadata: {
+                action: session.action,
+                usage: session.usage,
+                duration_ms: session.duration_ms,
+                num_turns: session.num_turns,
+                denied_actions: body.deniedActions || [],
+              },
+            });
+            hub.emitItem(session.item_id, 'message', { message: msg });
+          }
+
+          // Optionally auto-create a DB proposal (e.g., for Plan First runs or mid-run blockers)
+          let proposal = null;
+          if (body.createProposal) {
+            const pRes = await store.createProposal({
+              mode: body.createProposal.mode || 'plan',
+              itemId: session.item_id,
+              sessionId: session.id,
+              title: body.createProposal.title || '',
+              summary: body.createProposal.summary || '',
+              author: body.createProposal.author || 'agent:agy',
+              payload: body.createProposal.payload || {},
+              postChatMessage: body.createProposal.postChatMessage !== false,
+            });
+            proposal = pRes.proposal;
+            hub.emitItem(session.item_id, 'proposal_update', { proposal });
+            if (pRes.message) {
+              hub.emitItem(session.item_id, 'message', { message: pRes.message });
+            }
+            hub.emitGlobal('proposal_updated', { proposal });
+          }
+
+          const item = await store.getItem(session.item_id);
+          hub.emitItem(session.item_id, 'session_update', { session });
+          hub.emitGlobal('item_updated', { item });
+          hub.emitGlobal('runner_updated', { sessionId: session.id });
+          return sendJson(res, 200, { ok: true, session, proposal });
+        }
+
+        // ---- Config & Agent Prompt ----
         if (method === 'GET' && pathname === '/api/config') {
           return sendJson(res, 200, { config: sanitizeConfigForClient(cfg) });
         }
-        if (method === 'PATCH' && pathname === '/api/config') {
-          const body = await readJsonBody(req);
-          const allowed = {};
-          if (body.dataDir !== undefined) allowed.dataDir = String(body.dataDir).trim();
-          if (body.githubRepo !== undefined) allowed.githubRepo = String(body.githubRepo).trim();
-          if (body.githubToken !== undefined) {
-            // Allow clearing token with empty string, or updating with new value
-            allowed.githubToken = String(body.githubToken).trim();
-          }
-          if (body.defaultBranch !== undefined) {
-            allowed.defaultBranch = String(body.defaultBranch).trim() || 'main';
-          }
-          if (body.autoCommit !== undefined) allowed.autoCommit = Boolean(body.autoCommit);
-          if (body.autoPush !== undefined) allowed.autoPush = Boolean(body.autoPush);
-          if (body.projectPaths !== undefined && typeof body.projectPaths === 'object') {
-            allowed.projectPaths = body.projectPaths;
-          }
-          if (body.watcher !== undefined && typeof body.watcher === 'object') {
-            allowed.watcher = body.watcher;
-          }
-
-          const updated = saveConfig(allowed);
-          const nextStore = new TrackerStore(updated);
-          await nextStore.ensureInitialized();
-          const git = await getGitStatus(updated.dataDir);
-          return sendJson(res, 200, {
-            config: sanitizeConfigForClient(updated),
-            git,
-          });
-        }
-        if (method === 'POST' && pathname === '/api/github/test') {
-          const body = await readJsonBody(req);
-          const repo = (body.githubRepo || cfg.githubRepo || '').trim();
-          const token = (body.githubToken || cfg.githubToken || '').trim();
-          if (!repo || !token) {
-            return sendJson(res, 400, {
-              error: 'Provide both a GitHub repository (owner/repo) and a Personal Access Token.',
-            });
-          }
-          const info = await verifyGithubConnection(repo, token);
-          return sendJson(res, 200, { ok: true, repo: info });
-        }
-
         if (method === 'GET' && pathname === '/api/agent-prompt') {
-          const git = await getGitStatus(cfg.dataDir);
-          return sendJson(res, 200, { prompt: buildAgentPrompt(cfg, git) });
+          return sendJson(res, 200, { prompt: buildAgentPrompt(cfg) });
         }
 
         return sendJson(res, 404, { error: 'API route not found' });
@@ -465,13 +842,16 @@ export function createAppServer(customConfig = null) {
       }
     }
 
-    // Serve static frontend files
     if (method === 'GET' || method === 'HEAD') {
       return serveStatic(res, pathname);
     }
 
     res.writeHead(405);
     res.end('Method Not Allowed');
+  });
+
+  server.on('close', () => {
+    hub.closeAll();
   });
 
   return server;
@@ -481,12 +861,25 @@ export function createAppServer(customConfig = null) {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const cfg = loadConfig();
-  const server = createAppServer();
-  const host = process.env.HANDOFF_HOST || '127.0.0.1';
-  server.listen(cfg.port, host, async () => {
-    const store = new TrackerStore(cfg);
-    await store.ensureInitialized();
-    console.log(`\n  Handoff running at http://${host}:${cfg.port}`);
-    console.log(`  Data repo: ${cfg.dataDir}\n`);
+  const pool = createPool(cfg.databaseUrl);
+  await runMigrations(pool);
+  const store = new DbStore(pool);
+  const server = createAppServer({ store, pool });
+
+  server.listen(cfg.port, cfg.host, () => {
+    console.log(`\n  Handoff v2 running at http://${cfg.host}:${cfg.port}`);
+    console.log(`  Database: PostgreSQL connected & migrated`);
+    console.log(
+      `  Auth: ${cfg.auth.passwordHash || cfg.auth.password ? 'enabled' : 'disabled'} | Runner Token: ${cfg.runnerToken ? 'configured' : 'open (dev mode)'}\n`
+    );
   });
+
+  const shutdown = async () => {
+    console.log('\n[server] Shutting down…');
+    server.close();
+    await pool.end().catch(() => {});
+    process.exit(0);
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 }

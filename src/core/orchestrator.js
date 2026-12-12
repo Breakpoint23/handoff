@@ -1,20 +1,24 @@
 import path from 'node:path';
 import { TOOL_ROOT } from './config.js';
 
-export function hasExistingPlan(body) {
-  return /(?:^|\n)#{2,4}\s+(?:Proposed Plan|Approved Architecture Plan|Implementation Plan)/i.test(
-    String(body || '')
+export function hasExistingPlan(body, recentMessages = []) {
+  const regex = /(?:^|\n)#{2,4}\s+(?:Proposed Plan|Approved Architecture Plan|Implementation Plan)/i;
+  if (regex.test(String(body || ''))) return true;
+  return (recentMessages || []).some(
+    (m) => m.kind === 'plan' || regex.test(String(m.content || ''))
   );
 }
 
 /**
- * Build a quota-aware multi-agent orchestration prompt for `agy`.
+ * Build a quota-aware multi-agent orchestration prompt for `agy` (Handoff v2 DB/Chat).
  * Uses `agy`'s native `invoke_subagent` / `run_workflow` primitives with cheap model tiers
- * (`flash` / `flash_lite`) for exploration & independent code review so Google AI Pro quota stays lean.
+ * (`flash` / `flash_lite`) for exploration & independent code review.
  */
 export function buildOrchestratorPrompt({
   item,
   project,
+  session,
+  recentMessages = [],
   cliPath,
   researchModel = 'flash',
   reviewModel = 'flash',
@@ -24,21 +28,22 @@ export function buildOrchestratorPrompt({
   const prInfo = item.code_pr ? `\n- Code PR: ${item.code_pr}` : '';
   const chatInfo = item.chat_id ? `\n- Linked Chat ID: ${item.chat_id}` : '';
   const repoInfo = project?.repo ? `\n- Project repo: ${project.repo}` : '';
-  const userMsg = item.dispatch_message
-    ? item.dispatch_message
-    : 'Orchestrate end-to-end implementation with independent code review.';
-  const planAlreadyPresent = hasExistingPlan(item.body);
+  const userMsg =
+    session?.user_message ||
+    item.dispatch_message ||
+    'Orchestrate end-to-end implementation with independent code review.';
+  const planAlreadyPresent = hasExistingPlan(item.body, recentMessages);
   const chatIdFlag = '--chat-id "${ANTIGRAVITY_CONVERSATION_ID:-}"';
 
   const stage1Instructions = planAlreadyPresent
     ? `### Stage 1 — Plan Check (SKIP REDUNDANT EXPLORATION)
-An approved plan already exists in the item history below. Do NOT burn tokens spawning an explorer sub-agent unless a specific referenced file has moved; go directly to Stage 2.`
+An approved plan already exists in the item history/chat. Do NOT burn tokens spawning an explorer sub-agent unless a specific referenced file has moved; go directly to Stage 2.`
     : `### Stage 1 — Lightweight Codebase Exploration (Cheap \`${researchModel}\` Sub-Agent)
 Before editing code, spawn ONE read-only \`research\` sub-agent via \`invoke_subagent\`:
 - \`TypeName: "research"\`, \`Model: "${researchModel}"\`, \`Role: "Codebase Explorer"\`
 - Ask it to locate the exact files, symbols, existing patterns, and test commands relevant to ${item.id} and return a concise brief (under 25 lines).`;
 
-  return `You are the **Handoff Orchestrator** (dispatch_id: ${item.dispatch_id}) for item ${item.id}.
+  return `You are the **Handoff Orchestrator** (session: ${session?.id || 'local'}) for item ${item.id}.
 Your job is to deliver a verified, independently reviewed solution while staying **quota-conscious** (use \`${researchModel}\` / \`${reviewModel}\` for read-only sub-agents; avoid redundant sub-agents).
 
 Item Summary:
@@ -50,7 +55,7 @@ Item Summary:
 User Instruction:
 ${userMsg}
 
-Full Item Description & History:
+Item Description:
 ${item.body || '(no description)'}
 
 ---
@@ -63,7 +68,7 @@ ${stage1Instructions}
 1. Create or switch to a clean feature/fix branch (e.g. \`${item.code_branch || `${item.type === 'bug' ? 'fix' : 'feat'}/${item.id.toLowerCase()}`}\`). Never commit directly to \`main\` unless explicitly requested.
 2. Implement the solution cleanly:
    - If the task is cohesive, implement it directly in this coordinator session to maximize prompt-cache reuse.
-   - Only fan out parallel \`self\` sub-agents (\`invoke_subagent\` with \`Workspace: "branch"\` or \`run_workflow\`) if the work genuinely splits into independent modules (e.g. separate frontend and backend changes), then integrate their results cleanly on your feature branch.
+   - Only fan out parallel \`self\` sub-agents (\`invoke_subagent\` with \`Workspace: "branch"\` or \`run_workflow\`) if the work genuinely splits into independent modules, then integrate their results cleanly on your feature branch.
 3. Run the repository's relevant tests, typechecks, and build checks and confirm they pass.
 
 ### Stage 3 — Independent Code Review (Fresh \`${reviewModel}\` Reviewer Sub-Agent)
@@ -75,16 +80,12 @@ Before committing and reporting completion, spawn ONE independent read-only revi
 
 ### Stage 4 — Commit, Push Feature Branch & Report Back to Handoff
 1. Commit your verified changes on the feature/fix branch and push that branch to \`origin\` (NEVER force-push \`main\`).
-2. Submit a structured completion PR to Handoff:
-   node "${resolvedCli}" propose-update ${item.id} --status done --branch "<your-branch>" ${chatIdFlag} --clear-dispatch --append-note "#### Orchestrated Run Summary\\n- **Branch / Commit:** \`<branch>\` (\`<sha>\`)\\n- **Sub-Agents Used:** <list roles & models>\\n- **Reviewer Verdict:** <APPROVE / fixed findings>\\n- **Verification:** <exact test commands & results>" --author "agent:agy-orchestrator" --push --pr
+2. Submit a structured completion proposal to Handoff (appears inline in the item's live chat for user approval):
+   node "${resolvedCli}" propose-update ${item.id} --status done --branch "<your-branch>" ${chatIdFlag} --append-note "#### Orchestrated Run Summary\\n- **Branch / Commit:** \`<branch>\` (\`<sha>\`)\\n- **Sub-Agents Used:** <list roles & models>\\n- **Reviewer Verdict:** <APPROVE / fixed findings>\\n- **Verification:** <exact test commands & results>" --author "agent:agy-orchestrator"
 
 ### Mid-Run Blocker / Approval Rule
 If you hit an ambiguity, destructive action, or design choice requiring user approval before continuing:
 - STOP cleanly without guessing.
-- Submit a Handoff proposal so the user can review and reply on their phone:
-  node "${resolvedCli}" propose-update ${item.id} --status in_progress ${chatIdFlag} --clear-dispatch --append-note "NEEDS APPROVAL: <exact question, trade-offs, and recommended option>" --author "agent:agy-orchestrator" --push --pr
-
-Rules:
-- Never write directly to main in the Handoff data repo; always use \`propose-update ... --push --pr\`.
-- Always pass \`${chatIdFlag}\` and \`--clear-dispatch\` in your Handoff \`propose-update\`.`;
+- Submit an approval card directly into the item chat:
+  node "${resolvedCli}" propose-update ${item.id} --mode approval --status in_progress ${chatIdFlag} --append-note "NEEDS APPROVAL: <exact question, trade-offs, and recommended option>" --author "agent:agy-orchestrator"`;
 }

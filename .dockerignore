@@ -1,0 +1,12 @@
+.git
+.github
+.handoff-config.json
+.handoff-watcher-state.json
+.handoff-watcher.pid
+.handoff-logs
+.env
+data
+node_modules
+test
+*.log
+README.md

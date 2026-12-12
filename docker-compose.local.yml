@@ -1,0 +1,8 @@
+# Local port-mapping override for `docker compose -f docker-compose.yml -f docker-compose.local.yml up --build`
+services:
+  handoff:
+    ports:
+      - "${HANDOFF_HOST_PORT:-3456}:3456"
+  postgres:
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5439}:5432"

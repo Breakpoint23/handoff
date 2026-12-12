@@ -1,7 +1,7 @@
 {
   "name": "handoff",
-  "version": "0.1.0",
-  "description": "Lightweight Git-backed feature request, bug tracker, and AI agent approval hub",
+  "version": "2.0.0",
+  "description": "PostgreSQL-backed AI agent workbench, feature & bug tracker, and live streaming chat hub",
   "type": "module",
   "bin": {
     "handoff": "./bin/handoff.js"
@@ -9,10 +9,14 @@
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
-    "watch": "node bin/handoff.js watch",
+    "runner": "node bin/handoff.js runner",
+    "migrate": "node bin/handoff.js migrate",
     "test": "node --test test/*.test.js"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
   }
 }

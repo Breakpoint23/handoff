@@ -6,25 +6,25 @@
   <meta name="theme-color" content="#6366f1" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-  <title>Handoff — Feature &amp; Bug Tracker</title>
+  <title>Handoff — AI Agent Workbench &amp; Tracker</title>
   <link rel="icon" href="./icon.svg" type="image/svg+xml" />
   <link rel="apple-touch-icon" href="./icon.svg" />
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
-  <!-- VPS / Server Login Screen (shown only in server mode when password auth is enabled) -->
+  <!-- Server Login Screen -->
   <div class="unlock-screen hidden" id="loginScreen">
     <div class="unlock-card">
       <div class="brand" style="padding:0;margin-bottom:4px;">
         <div class="brand-mark">H</div>
         <div>
-          <div class="brand-title">Handoff</div>
-          <div class="brand-sub">Private Server Login</div>
+          <div class="brand-title">Handoff v2</div>
+          <div class="brand-sub">PostgreSQL Agent Workbench</div>
         </div>
       </div>
       <p class="muted small" style="margin:0;">
-        Sign in to access your private Handoff server, live agent watcher, and logs. Credentials are verified server-side with an <code>HttpOnly</code> session cookie — no GitHub tokens are stored in this browser.
+        Sign in to access your private Handoff workspace, live agent chat streams, and connected runners.
       </p>
       <form id="loginForm" class="unlock-form">
         <label class="field">
@@ -43,44 +43,6 @@
     </div>
   </div>
 
-  <!-- Hosted Private Unlock Screen (shown only in static/GitHub mode when not yet connected) -->
-  <div class="unlock-screen hidden" id="unlockScreen">
-    <div class="unlock-card">
-      <div class="brand" style="padding:0;margin-bottom:4px;">
-        <div class="brand-mark">H</div>
-        <div>
-          <div class="brand-title">Handoff</div>
-          <div class="brand-sub">Private Browser-Direct GitHub Mode</div>
-        </div>
-      </div>
-      <p class="muted small" style="margin:0;">
-        This static app stores <strong>zero data</strong> on any server. Connect your <strong>private GitHub data repository</strong> using a Fine-Grained PAT — your browser talks directly to <code>api.github.com</code> and keeps the token only in local browser storage.
-      </p>
-      <form id="unlockForm" class="unlock-form">
-        <label class="field">
-          <span>Private GitHub Data Repo (owner/repo)</span>
-          <input type="text" id="unlockRepo" placeholder="username/trackr-data" required autocomplete="off" />
-        </label>
-        <label class="field">
-          <span>Default Branch</span>
-          <input type="text" id="unlockBranch" value="main" placeholder="main" required />
-        </label>
-        <label class="field">
-          <span>Fine-Grained Personal Access Token</span>
-          <input type="password" id="unlockToken" placeholder="github_pat_..." required autocomplete="off" />
-        </label>
-        <div class="info-banner small">
-          Scope the token <strong>only</strong> to your private data repo with:<br />
-          <code>Contents: Read and write</code> &amp; <code>Pull requests: Read and write</code>
-        </div>
-        <div class="small" id="unlockError" style="color:var(--danger);"></div>
-        <button type="submit" class="btn btn-primary" id="btnUnlockSubmit" style="justify-content:center;padding:10px;">
-          Unlock &amp; Connect Private Repo
-        </button>
-      </form>
-    </div>
-  </div>
-
   <div class="sidebar-backdrop hidden" id="sidebarBackdrop"></div>
   <div class="app-shell" id="appShell">
     <!-- Sidebar -->
@@ -88,8 +50,8 @@
       <div class="brand">
         <div class="brand-mark">H</div>
         <div>
-          <div class="brand-title">Handoff</div>
-          <div class="brand-sub" id="repoIndicator">Local Git Repo</div>
+          <div class="brand-title">Handoff <span class="badge-v2">v2</span></div>
+          <div class="brand-sub" id="repoIndicator">PostgreSQL · Live Chat</div>
         </div>
       </div>
 
@@ -105,13 +67,13 @@
         </button>
         <button class="nav-item" data-view="proposals" id="navProposals">
           <span class="nav-icon">⎇</span>
-          <span>Agent Proposals</span>
+          <span>Approvals</span>
           <span class="badge badge-accent hidden" id="proposalsBadge">0</span>
         </button>
-        <button class="nav-item hidden" data-view="watcher" id="navWatcher">
+        <button class="nav-item" data-view="runners" id="navRunners">
           <span class="nav-icon">⚡</span>
-          <span>Watcher &amp; Logs</span>
-          <span class="badge badge-accent hidden" id="watcherActiveBadge">0</span>
+          <span>Runners &amp; Runs</span>
+          <span class="badge badge-accent hidden" id="runnerActiveBadge">0</span>
         </button>
       </nav>
 
@@ -124,14 +86,14 @@
       </div>
 
       <div class="sidebar-footer">
-        <div class="git-pill" id="gitStatusPill" title="Git repository status">
-          <span class="dot" id="gitStatusDot"></span>
-          <span id="gitStatusText">main</span>
+        <div class="git-pill" id="runnerStatusPill" title="Connected Host Runners">
+          <span class="dot" id="runnerStatusDot"></span>
+          <span id="runnerStatusText">Checking runners…</span>
         </div>
         <div class="footer-actions">
-          <button class="btn btn-ghost btn-sm" id="btnSync" title="Pull &amp; push with GitHub">↻ Sync</button>
-          <button class="btn btn-ghost btn-sm" id="btnAgentPrompt" title="Copy AI Agent instructions">✦ Agent</button>
-          <button class="btn btn-ghost btn-sm" id="btnSettings" title="Settings">⚙</button>
+          <button class="btn btn-ghost btn-sm" id="btnRefresh" title="Refresh data">↻ Refresh</button>
+          <button class="btn btn-ghost btn-sm" id="btnAgentPrompt" title="AI Agent / Runner setup">✦ Agent</button>
+          <button class="btn btn-ghost btn-sm hidden" id="btnLogout" title="Sign out">⏻</button>
         </div>
       </div>
     </aside>
@@ -169,123 +131,143 @@
     </main>
   </div>
 
-  <!-- Slide-over Detail Drawer -->
+  <!-- Split Item Workbench Drawer (Details + Live Agent/Sub-Agent Chat) -->
   <div class="drawer-backdrop hidden" id="drawerBackdrop"></div>
-  <aside class="drawer hidden" id="itemDrawer" aria-hidden="true">
+  <aside class="drawer drawer-workbench hidden" id="itemDrawer" aria-hidden="true">
     <div class="drawer-header">
       <div class="drawer-id-row">
         <span class="item-id-chip" id="drawerItemId"></span>
+        <span class="session-live-pill hidden" id="drawerSessionPill"></span>
         <span class="muted small" id="drawerAuthorMeta"></span>
       </div>
       <div class="drawer-actions">
+        <div class="drawer-mobile-tabs" id="drawerMobileTabs">
+          <button type="button" class="btn btn-ghost btn-xs active" data-pane="chat">💬 Chat</button>
+          <button type="button" class="btn btn-ghost btn-xs" data-pane="details">📝 Details</button>
+        </div>
         <button class="btn btn-danger-ghost btn-sm" id="btnDeleteItem">Delete</button>
         <button class="icon-btn" id="btnCloseDrawer" title="Close (Esc)">✕</button>
       </div>
     </div>
-    <form class="drawer-body" id="drawerForm">
-      <input type="text" id="drawerTitle" class="title-input" placeholder="Item title" required />
 
-      <div class="meta-grid">
-        <label>
-          <span>Project</span>
-          <select id="drawerProject"></select>
-        </label>
-        <label>
-          <span>Type</span>
-          <select id="drawerType">
-            <option value="bug">Bug</option>
-            <option value="feature">Feature</option>
-          </select>
-        </label>
-        <label>
-          <span>Status</span>
-          <select id="drawerStatus">
-            <option value="backlog">Backlog</option>
-            <option value="todo">Todo</option>
-            <option value="in_progress">In Progress</option>
-            <option value="done">Done</option>
-            <option value="wont_fix">Won't Fix</option>
-          </select>
-        </label>
-        <label>
-          <span>Priority</span>
-          <select id="drawerPriority">
-            <option value="low">Low</option>
-            <option value="medium">Medium</option>
-            <option value="high">High</option>
-            <option value="critical">Critical</option>
-          </select>
-        </label>
-      </div>
+    <div class="workbench-split">
+      <!-- Left Pane: Item Metadata & Description -->
+      <form class="workbench-details" id="drawerForm">
+        <input type="text" id="drawerTitle" class="title-input" placeholder="Item title" required />
 
-      <label class="field">
-        <span>Labels (comma-separated)</span>
-        <input type="text" id="drawerLabels" placeholder="ui, backend, auth" />
-      </label>
+        <div class="meta-grid">
+          <label>
+            <span>Project</span>
+            <select id="drawerProject"></select>
+          </label>
+          <label>
+            <span>Type</span>
+            <select id="drawerType">
+              <option value="bug">Bug</option>
+              <option value="feature">Feature</option>
+            </select>
+          </label>
+          <label>
+            <span>Status</span>
+            <select id="drawerStatus">
+              <option value="backlog">Backlog</option>
+              <option value="todo">Todo</option>
+              <option value="in_progress">In Progress</option>
+              <option value="done">Done</option>
+              <option value="wont_fix">Won't Fix</option>
+            </select>
+          </label>
+          <label>
+            <span>Priority</span>
+            <select id="drawerPriority">
+              <option value="low">Low</option>
+              <option value="medium">Medium</option>
+              <option value="high">High</option>
+              <option value="critical">Critical</option>
+            </select>
+          </label>
+        </div>
 
-      <div class="meta-grid-2">
         <label class="field">
-          <span>Code Branch</span>
-          <input type="text" id="drawerCodeBranch" placeholder="e.g. feat/fix-chat" />
+          <span>Labels (comma-separated)</span>
+          <input type="text" id="drawerLabels" placeholder="ui, backend, auth" />
         </label>
+
+        <div class="meta-grid-2">
+          <label class="field">
+            <span>Code Branch</span>
+            <input type="text" id="drawerCodeBranch" placeholder="e.g. feat/fix-chat" />
+          </label>
+          <label class="field">
+            <div class="field-header">
+              <span>Code PR / Link</span>
+              <a id="drawerCodePrLink" class="small hidden" href="#" target="_blank" rel="noopener noreferrer">Open ↗</a>
+            </div>
+            <input type="text" id="drawerCodePr" placeholder="https://github.com/.../pull/12" />
+          </label>
+        </div>
+
         <label class="field">
           <div class="field-header">
-            <span>Code PR / Link</span>
-            <a id="drawerCodePrLink" class="small hidden" href="#" target="_blank" rel="noopener noreferrer">Open ↗</a>
+            <span>Linked <code>agy</code> Conversation ID</span>
+            <button type="button" class="btn btn-ghost btn-xs hidden" id="btnCopyChatId">Copy Resume</button>
           </div>
-          <input type="text" id="drawerCodePr" placeholder="https://github.com/.../pull/12" />
+          <input type="text" id="drawerChatId" placeholder="Auto-filled on first agent run" />
         </label>
-      </div>
 
-      <label class="field">
-        <div class="field-header">
-          <span>Agent Chat ID (<code>agy --resume</code>)</span>
-          <button type="button" class="btn btn-ghost btn-xs hidden" id="btnCopyChatId">Copy Resume Cmd</button>
-        </div>
-        <input type="text" id="drawerChatId" placeholder="Auto-filled by agent to keep multi-turn session memory" />
-      </label>
-
-      <section class="dispatch-card" id="drawerDispatchCard">
-        <div class="dispatch-header">
-          <span class="dispatch-title">✦ Agent Dispatch</span>
-          <span class="dispatch-badge hidden" id="drawerDispatchBadge"></span>
+        <div class="field" style="flex:1;display:flex;flex-direction:column;">
+          <div class="field-header">
+            <span>Description (Markdown)</span>
+            <button type="button" class="btn btn-ghost btn-xs" id="btnTogglePreview">Preview</button>
+          </div>
+          <textarea id="drawerBody" rows="8" placeholder="Describe reproduction steps, context, or acceptance criteria..."></textarea>
+          <div id="drawerBodyPreview" class="md-preview hidden"></div>
         </div>
 
-        <div class="dispatch-active hidden" id="drawerActiveDispatch">
-          <div class="dispatch-active-text" id="drawerActiveDispatchText"></div>
-          <button type="button" class="btn btn-ghost btn-xs" id="btnClearDispatch">Clear</button>
+        <div class="drawer-footer">
+          <span class="muted small" id="drawerUpdatedMeta"></span>
+          <button type="submit" class="btn btn-primary btn-sm">Save Details</button>
+        </div>
+      </form>
+
+      <!-- Right Pane: Live Agent & Sub-Agent Chat -->
+      <section class="workbench-chat active-pane" id="chatPane">
+        <div class="chat-subagents-bar hidden" id="chatSubagentsBar">
+          <div class="chat-subagents-title">
+            <span>⚡ Sub-Agents</span>
+            <span class="muted small" id="chatSubagentsCount"></span>
+          </div>
+          <div class="chat-subagents-list" id="chatSubagentsList"></div>
         </div>
 
-        <div class="dispatch-actions" id="dispatchActionGroup">
-          <button type="button" class="dispatch-tab active" data-dispatch-action="plan">📋 Plan First</button>
-          <button type="button" class="dispatch-tab" data-dispatch-action="work">▶ Start Work</button>
-          <button type="button" class="dispatch-tab dispatch-tab-orchestrate" data-dispatch-action="orchestrate" title="Opt-in multi-agent pipeline: Explore (flash) -> Implement -> Independent Review (flash)">⚡ Orchestrate</button>
-          <button type="button" class="dispatch-tab" data-dispatch-action="merge">✓ Approve &amp; Merge</button>
-          <button type="button" class="dispatch-tab" data-dispatch-action="message">✉ Message</button>
+        <div class="chat-timeline" id="chatTimeline"></div>
+
+        <div class="chat-streaming-bubble hidden" id="chatStreamingBubble">
+          <div class="chat-msg-header">
+            <span class="chat-sender">✦ agy</span>
+            <span class="streaming-dot">Streaming live…</span>
+          </div>
+          <div class="chat-msg-body md-preview" id="chatStreamingContent"></div>
         </div>
 
-        <textarea id="drawerDispatchMessage" rows="2" placeholder="Optional instructions for the agent (e.g. focus on backend tests first)..."></textarea>
-
-        <div class="dispatch-footer">
-          <span class="muted small">Writes directive to <code>trackr-data</code> for <code>handoff watch</code></span>
-          <button type="button" class="btn btn-primary btn-sm" id="btnSendDispatch">Send to Agent</button>
+        <div class="chat-composer">
+          <div class="dispatch-actions" id="chatActionGroup">
+            <button type="button" class="dispatch-tab active" data-chat-action="message">✉ Chat</button>
+            <button type="button" class="dispatch-tab" data-chat-action="plan">📋 Plan First</button>
+            <button type="button" class="dispatch-tab" data-chat-action="work">▶ Start Work</button>
+            <button type="button" class="dispatch-tab dispatch-tab-orchestrate" data-chat-action="orchestrate">⚡ Orchestrate</button>
+            <button type="button" class="dispatch-tab" data-chat-action="merge">✓ Merge</button>
+          </div>
+          <div class="chat-input-row">
+            <textarea id="chatInput" rows="2" placeholder="Message the agent or give instructions… (Ctrl/⌘+Enter to send)"></textarea>
+            <div class="chat-input-btns">
+              <button type="button" class="btn btn-danger-ghost btn-sm hidden" id="btnStopSession" title="Stop active agent run">■ Stop</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btnSendChat">Send</button>
+            </div>
+          </div>
         </div>
       </section>
-
-      <div class="field">
-        <div class="field-header">
-          <span>Description (Markdown)</span>
-          <button type="button" class="btn btn-ghost btn-xs" id="btnTogglePreview">Preview</button>
-        </div>
-        <textarea id="drawerBody" rows="12" placeholder="Describe reproduction steps, context, or acceptance criteria..."></textarea>
-        <div id="drawerBodyPreview" class="md-preview hidden"></div>
-      </div>
-
-      <div class="drawer-footer">
-        <span class="muted small" id="drawerFilePath"></span>
-        <button type="submit" class="btn btn-primary">Save Changes</button>
-      </div>
-    </form>
+    </div>
   </aside>
 
   <!-- Create Item Modal -->
@@ -387,101 +369,22 @@
     </div>
   </div>
 
-  <!-- Settings Modal -->
-  <div class="modal-backdrop hidden" id="settingsModal">
-    <div class="modal">
-      <div class="modal-header">
-        <h2>Handoff &amp; Private GitHub Settings</h2>
-        <button class="icon-btn" data-close-modal="settingsModal">✕</button>
-      </div>
-      <form id="settingsForm" class="modal-body">
-        <div class="info-banner" id="settingsInfoBanner">
-          Point <strong>Data Repo Path</strong> to a local clone of your <strong>private GitHub repo</strong> to keep all logged bugs &amp; features private and synced.
-        </div>
-
-        <label class="field" id="cfgDataDirField">
-          <span>Data Repo Path (local directory)</span>
-          <input type="text" id="cfgDataDir" placeholder="/home/you/Documents/Github/trackr-data" required />
-        </label>
-
-        <div class="meta-grid-2">
-          <label class="field">
-            <span>GitHub Repo (owner/repo)</span>
-            <input type="text" id="cfgGithubRepo" placeholder="username/trackr-data" />
-          </label>
-          <label class="field">
-            <span>Default Branch</span>
-            <input type="text" id="cfgDefaultBranch" placeholder="main" />
-          </label>
-        </div>
-
-        <label class="field">
-          <span>GitHub Fine-Grained PAT <span class="muted small" id="cfgTokenStatus"></span></span>
-          <input type="password" id="cfgGithubToken" placeholder="Leave blank to keep existing token (needs Contents + Pull Requests R/W)" autocomplete="off" />
-        </label>
-
-        <div class="checkbox-row" id="cfgAutoCommitRow">
-          <label class="checkbox-label">
-            <input type="checkbox" id="cfgAutoCommit" checked />
-            <span>Auto-commit changes locally in the data repo</span>
-          </label>
-          <label class="checkbox-label">
-            <input type="checkbox" id="cfgAutoPush" />
-            <span>Auto-push changes to GitHub <code>trackr-data</code> (recommended on VPS)</span>
-          </label>
-        </div>
-
-        <div class="settings-test-row">
-          <button type="button" class="btn btn-ghost btn-sm" id="btnTestGithub">Test GitHub Connection</button>
-          <span class="small muted" id="githubTestResult"></span>
-        </div>
-
-        <div class="modal-footer">
-          <button type="button" class="btn btn-danger-ghost hidden" id="btnDisconnectGithub">Lock / Forget Token</button>
-          <button type="button" class="btn btn-danger-ghost hidden" id="btnLogoutServer">Sign Out</button>
-          <div class="spacer"></div>
-          <button type="button" class="btn btn-ghost" data-close-modal="settingsModal">Cancel</button>
-          <button type="submit" class="btn btn-primary">Save Settings</button>
-        </div>
-      </form>
-    </div>
-  </div>
-
-  <!-- Agent Prompt Modal -->
+  <!-- Agent Prompt / Runner Setup Modal -->
   <div class="modal-backdrop hidden" id="agentModal">
     <div class="modal">
       <div class="modal-header">
-        <h2>AI Agent / Harness Instructions</h2>
+        <h2>AI Agent Skill &amp; Host Runner Setup</h2>
         <button class="icon-btn" data-close-modal="agentModal">✕</button>
       </div>
       <div class="modal-body">
         <p class="muted small">
-          Save this as a global skill (e.g. <code>~/.gemini/config/skills/handoff/SKILL.md</code>) or paste into any AI coding harness so agents can read open issues, follow <strong>Plan First</strong> dispatches, link <code>chat_id</code>, and submit proposal PRs for your approval.
+          Connect your VPS host runner with <code>./scripts/install-vps-service.sh install</code> (pointing <code>HANDOFF_SERVER_URL</code> at this Coolify domain), or copy this skill for external agents:
         </p>
         <pre class="code-block" id="agentPromptText">Loading...</pre>
         <div class="modal-footer">
-          <button type="button" class="btn btn-ghost" id="btnSimulateProposal">Simulate Test Proposal</button>
           <div class="spacer"></div>
           <button type="button" class="btn btn-ghost" data-close-modal="agentModal">Close</button>
           <button type="button" class="btn btn-primary" id="btnCopyPrompt">Copy Instructions</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
-  <!-- Watcher Log Viewer Modal -->
-  <div class="modal-backdrop hidden" id="logViewerModal">
-    <div class="modal modal-lg">
-      <div class="modal-header">
-        <h2 id="logViewerTitle">Run Log</h2>
-        <button class="icon-btn" data-close-modal="logViewerModal">✕</button>
-      </div>
-      <div class="modal-body">
-        <div class="muted small" id="logViewerMeta"></div>
-        <pre class="code-block log-viewer-pre" id="logViewerContent">Loading…</pre>
-        <div class="modal-footer">
-          <button type="button" class="btn btn-ghost" id="btnRefreshLog">↻ Refresh Log</button>
-          <button type="button" class="btn btn-primary" data-close-modal="logViewerModal">Close</button>
         </div>
       </div>
     </div>

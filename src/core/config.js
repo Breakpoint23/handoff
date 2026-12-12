@@ -13,40 +13,40 @@ export function getConfigPath() {
   return path.join(TOOL_ROOT, '.handoff-config.json');
 }
 
-export function getDefaultConfig() {
-  return {
-    dataDir: process.env.HANDOFF_DATA_DIR
-      ? path.resolve(process.env.HANDOFF_DATA_DIR)
-      : path.join(TOOL_ROOT, 'data'),
-    port: Number(process.env.HANDOFF_PORT || 3456),
-    githubRepo: process.env.HANDOFF_GITHUB_REPO || '',
-    githubToken: process.env.HANDOFF_GITHUB_TOKEN || process.env.GITHUB_TOKEN || '',
-    defaultBranch: process.env.HANDOFF_DEFAULT_BRANCH || 'main',
-    autoCommit: true,
-    autoPush: false,
-    auth: {
-      username: process.env.HANDOFF_AUTH_USER || 'admin',
-      passwordHash: process.env.HANDOFF_AUTH_PASSWORD_HASH || '',
-      sessionSecret: process.env.HANDOFF_SESSION_SECRET || '',
-    },
-    projectPaths: {},
-    watcher: {
-      intervalSeconds: 30,
-      maxConcurrency: 2,
-      mode: 'auto',
-      model: '',
-      researchModel: 'flash',
-      reviewModel: 'flash',
-      timeoutSeconds: 0,
-    },
-  };
-}
-
 export function expandHome(p) {
   if (!p) return p;
   if (p === '~') return os.homedir();
   if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
   return p;
+}
+
+export function getDefaultConfig() {
+  return {
+    port: Number(process.env.HANDOFF_PORT || process.env.PORT || 3456),
+    host: process.env.HANDOFF_HOST || '0.0.0.0',
+    databaseUrl: process.env.DATABASE_URL || '',
+    serverUrl: process.env.HANDOFF_SERVER_URL || 'http://127.0.0.1:3456',
+    runnerToken: process.env.HANDOFF_RUNNER_TOKEN || '',
+    runnerId: process.env.HANDOFF_RUNNER_ID || os.hostname(),
+    runnerName: process.env.HANDOFF_RUNNER_NAME || os.hostname(),
+    auth: {
+      username: process.env.HANDOFF_AUTH_USER || 'admin',
+      password: process.env.HANDOFF_AUTH_PASSWORD || '',
+      passwordHash: process.env.HANDOFF_AUTH_PASSWORD_HASH || '',
+      sessionSecret: process.env.HANDOFF_SESSION_SECRET || '',
+    },
+    projectPaths: {},
+    runner: {
+      pollIntervalMs: Number(process.env.HANDOFF_POLL_MS || 2500),
+      heartbeatIntervalMs: Number(process.env.HANDOFF_HEARTBEAT_MS || 20000),
+      maxConcurrency: Number(process.env.HANDOFF_CONCURRENCY || 2),
+      mode: process.env.HANDOFF_AGENT_MODE || 'auto',
+      model: process.env.HANDOFF_DEFAULT_MODEL || '',
+      researchModel: process.env.HANDOFF_RESEARCH_MODEL || 'flash',
+      reviewModel: process.env.HANDOFF_REVIEW_MODEL || 'flash',
+      timeoutSeconds: Number(process.env.HANDOFF_TIMEOUT_SECONDS || 0),
+    },
+  };
 }
 
 export function loadConfig() {
@@ -60,6 +60,7 @@ export function loadConfig() {
       fileCfg = {};
     }
   }
+
   const merged = {
     ...defaults,
     ...fileCfg,
@@ -71,27 +72,45 @@ export function loadConfig() {
       ...(defaults.projectPaths || {}),
       ...(fileCfg.projectPaths || {}),
     },
-    watcher: {
-      ...(defaults.watcher || {}),
+    runner: {
+      ...(defaults.runner || {}),
       ...(fileCfg.watcher || {}),
+      ...(fileCfg.runner || {}),
     },
   };
-  // Environment overrides take precedence when explicitly provided
-  if (process.env.HANDOFF_DATA_DIR) merged.dataDir = path.resolve(expandHome(process.env.HANDOFF_DATA_DIR));
-  else merged.dataDir = path.resolve(TOOL_ROOT, expandHome(merged.dataDir || 'data'));
 
-  if (process.env.HANDOFF_GITHUB_REPO) merged.githubRepo = process.env.HANDOFF_GITHUB_REPO;
-  if (process.env.HANDOFF_GITHUB_TOKEN || process.env.GITHUB_TOKEN) {
-    merged.githubToken = process.env.HANDOFF_GITHUB_TOKEN || process.env.GITHUB_TOKEN;
+  // Environment overrides always win (essential for Coolify / Docker)
+  if (process.env.DATABASE_URL) merged.databaseUrl = process.env.DATABASE_URL;
+  if (process.env.HANDOFF_SERVER_URL) merged.serverUrl = process.env.HANDOFF_SERVER_URL;
+  if (process.env.HANDOFF_RUNNER_TOKEN) merged.runnerToken = process.env.HANDOFF_RUNNER_TOKEN;
+  if (process.env.HANDOFF_RUNNER_ID) merged.runnerId = process.env.HANDOFF_RUNNER_ID;
+  if (process.env.HANDOFF_RUNNER_NAME) merged.runnerName = process.env.HANDOFF_RUNNER_NAME;
+  if (process.env.HANDOFF_PORT || process.env.PORT) {
+    merged.port = Number(process.env.HANDOFF_PORT || process.env.PORT);
   }
-  if (process.env.HANDOFF_PORT) merged.port = Number(process.env.HANDOFF_PORT);
+  if (process.env.HANDOFF_HOST) merged.host = process.env.HANDOFF_HOST;
   if (process.env.HANDOFF_AUTH_USER) merged.auth.username = process.env.HANDOFF_AUTH_USER;
+  if (process.env.HANDOFF_AUTH_PASSWORD) merged.auth.password = process.env.HANDOFF_AUTH_PASSWORD;
   if (process.env.HANDOFF_AUTH_PASSWORD_HASH) {
     merged.auth.passwordHash = process.env.HANDOFF_AUTH_PASSWORD_HASH;
   }
   if (process.env.HANDOFF_SESSION_SECRET) {
     merged.auth.sessionSecret = process.env.HANDOFF_SESSION_SECRET;
   }
+  if (process.env.HANDOFF_DEFAULT_MODEL !== undefined) {
+    merged.runner.model = process.env.HANDOFF_DEFAULT_MODEL;
+  }
+  if (process.env.HANDOFF_RESEARCH_MODEL) {
+    merged.runner.researchModel = process.env.HANDOFF_RESEARCH_MODEL;
+  }
+  if (process.env.HANDOFF_REVIEW_MODEL) {
+    merged.runner.reviewModel = process.env.HANDOFF_REVIEW_MODEL;
+  }
+  if (process.env.HANDOFF_CONCURRENCY) {
+    merged.runner.maxConcurrency = Number(process.env.HANDOFF_CONCURRENCY);
+  }
+
+  merged.serverUrl = String(merged.serverUrl || 'http://127.0.0.1:3456').replace(/\/+$/, '');
   return merged;
 }
 
@@ -108,14 +127,11 @@ export function saveConfig(partial) {
       partial.projectPaths !== undefined
         ? { ...(partial.projectPaths || {}) }
         : { ...(current.projectPaths || {}) },
-    watcher:
-      partial.watcher !== undefined
-        ? { ...(current.watcher || {}), ...(partial.watcher || {}) }
-        : { ...(current.watcher || {}) },
+    runner:
+      partial.runner !== undefined
+        ? { ...(current.runner || {}), ...(partial.runner || {}) }
+        : { ...(current.runner || {}) },
   };
-  if (partial.dataDir !== undefined) {
-    next.dataDir = path.resolve(TOOL_ROOT, expandHome(partial.dataDir));
-  }
   if (next.projectPaths && typeof next.projectPaths === 'object') {
     const normalizedPaths = {};
     for (const [slug, dirPath] of Object.entries(next.projectPaths)) {
@@ -133,27 +149,17 @@ export function saveConfig(partial) {
 
 export function sanitizeConfigForClient(cfg) {
   return {
-    dataDir: cfg.dataDir,
     port: cfg.port,
-    githubRepo: cfg.githubRepo || '',
-    hasGithubToken: Boolean(cfg.githubToken),
-    githubTokenPreview: cfg.githubToken
-      ? `${cfg.githubToken.slice(0, 4)}...${cfg.githubToken.slice(-4)}`
-      : '',
-    defaultBranch: cfg.defaultBranch || 'main',
-    autoCommit: Boolean(cfg.autoCommit),
-    autoPush: Boolean(cfg.autoPush),
-    authEnabled: Boolean(cfg.auth && cfg.auth.passwordHash),
+    authEnabled: Boolean(cfg.auth && (cfg.auth.passwordHash || cfg.auth.password)),
     authUsername: (cfg.auth && cfg.auth.username) || 'admin',
-    projectPaths: cfg.projectPaths || {},
-    watcher: cfg.watcher || {
-      intervalSeconds: 30,
-      maxConcurrency: 2,
-      mode: 'auto',
-      model: '',
-      researchModel: 'flash',
-      reviewModel: 'flash',
-      timeoutSeconds: 0,
+    hasRunnerToken: Boolean(cfg.runnerToken),
+    runner: {
+      maxConcurrency: cfg.runner?.maxConcurrency || 2,
+      mode: cfg.runner?.mode || 'auto',
+      model: cfg.runner?.model || '',
+      researchModel: cfg.runner?.researchModel || 'flash',
+      reviewModel: cfg.runner?.reviewModel || 'flash',
+      timeoutSeconds: cfg.runner?.timeoutSeconds || 0,
     },
   };
 }

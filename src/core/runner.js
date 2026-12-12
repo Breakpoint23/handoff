@@ -1,0 +1,652 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { TOOL_ROOT, expandHome } from './config.js';
+import { slugify } from './markdown.js';
+import { buildOrchestratorPrompt } from './orchestrator.js';
+import { AgyStreamParser, formatCompactNumber, formatDuration } from './stream-parser.js';
+
+export function getDefaultRunnerLogsDir() {
+  return path.join(TOOL_ROOT, '.handoff-logs');
+}
+
+function extractRepoDirName(repoUrl) {
+  if (!repoUrl) return '';
+  const cleaned = String(repoUrl).trim().replace(/\/+$/, '').replace(/\.git$/i, '');
+  const parts = cleaned.split(/[/:]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : '';
+}
+
+/**
+ * Resolve a Handoff project slug to a local working directory on this host machine.
+ */
+export function resolveProjectPath(projectSlug, projectMeta, config = {}, searchRoot = null) {
+  const mapped = config.projectPaths && config.projectPaths[projectSlug];
+  if (mapped) {
+    const resolved = path.resolve(expandHome(mapped));
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+      return { path: resolved, source: 'config' };
+    }
+  }
+
+  if (projectMeta && projectMeta.repo && !/^https?:\/\/|^git@/i.test(projectMeta.repo)) {
+    const resolvedRepo = path.resolve(expandHome(projectMeta.repo));
+    if (fs.existsSync(resolvedRepo) && fs.statSync(resolvedRepo).isDirectory()) {
+      return { path: resolvedRepo, source: 'project_repo' };
+    }
+  }
+
+  const parentDir = searchRoot || path.dirname(TOOL_ROOT);
+  if (fs.existsSync(parentDir)) {
+    const repoHint = extractRepoDirName(projectMeta?.repo || '');
+    const targetSlugs = new Set([slugify(projectSlug)]);
+    if (repoHint) targetSlugs.add(slugify(repoHint));
+    if (projectMeta?.name) targetSlugs.add(slugify(projectMeta.name));
+
+    try {
+      const entries = fs.readdirSync(parentDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+        if (targetSlugs.has(slugify(entry.name))) {
+          return { path: path.join(parentDir, entry.name), source: 'auto_sibling' };
+        }
+      }
+    } catch {
+      // Ignore unreadable parent directory
+    }
+  }
+
+  return null;
+}
+
+export function buildRunnerPrompt({
+  item,
+  project,
+  session,
+  recentMessages = [],
+  cliPath,
+  researchModel = 'flash',
+  reviewModel = 'flash',
+}) {
+  const action = session?.action || 'message';
+  if (action === 'orchestrate') {
+    return buildOrchestratorPrompt({
+      item,
+      project,
+      session,
+      recentMessages,
+      cliPath,
+      researchModel,
+      reviewModel,
+    });
+  }
+
+  const resolvedCli = cliPath || path.join(TOOL_ROOT, 'bin/handoff.js');
+  const branchInfo = item.code_branch ? `\n- Code branch: ${item.code_branch}` : '';
+  const prInfo = item.code_pr ? `\n- Code PR: ${item.code_pr}` : '';
+  const chatInfo = item.chat_id ? `\n- Linked Chat ID: ${item.chat_id}` : '';
+  const repoInfo = project?.repo ? `\n- Project repo: ${project.repo}` : '';
+  const userMsg =
+    session?.user_message ||
+    (action === 'plan'
+      ? 'Investigate this item and propose an implementation plan before editing code.'
+      : action === 'merge'
+        ? 'Approved by user in Handoff — please verify and merge this branch.'
+        : 'Approved to start working on this item.');
+
+  const chatIdFlag = '--chat-id "${ANTIGRAVITY_CONVERSATION_ID:-}"';
+  const blockerRule = `If you run into an ambiguity, risky/destructive choice, or anything requiring user approval before proceeding:
+- STOP cleanly without guessing.
+- Submit an interactive approval card into the Handoff chat:
+  node "${resolvedCli}" propose-update ${item.id} --mode approval --status in_progress ${chatIdFlag} --append-note "NEEDS APPROVAL: <exact question, trade-offs, and recommended option>" --author "agent:agy"`;
+
+  let actionInstructions = '';
+  if (action === 'plan') {
+    actionInstructions = `Action requested: PLAN FIRST (READ-ONLY — DO NOT EDIT FILES)
+The user wants a clear plan and options for approval before you modify any code:
+1. Explore the relevant files, components, and architecture using read-only commands and file reads.
+2. Do NOT call write_file or edit_file, and do NOT modify or commit anything in this repository.
+3. Do NOT run the handoff CLI yourself — the Handoff runner will stream your plan directly into the item chat with an Approve & Start Work button.
+4. Output a clear, well-structured Markdown response with:
+   - What you found in the codebase (citing exact file paths)
+   - 2-3 concrete options with pros/cons and your recommendation
+   - A concise step-by-step implementation plan
+   - Any open questions needing the user's approval before starting work.`;
+  } else if (action === 'merge') {
+    actionInstructions = `Action requested: APPROVE & MERGE CODE
+1. Inspect git status, current branch, and the target branch (${item.code_branch || 'check git branch / chat history'}).
+2. Verify tests pass and there are no unintended uncommitted changes.
+3. Merge the approved branch into the repository's default branch (never force-push main) and push to origin.
+4. Submit completion to Handoff:
+   node "${resolvedCli}" propose-update ${item.id} --status done ${chatIdFlag} --append-note "Merged ${item.code_branch || 'branch'} into main (commit <sha>) and pushed. Verified with <tests>." --author "agent:agy"`;
+  } else if (action === 'message') {
+    actionInstructions = `Action requested: CHAT MESSAGE / FOLLOW-UP
+Respond directly to the user's message below. If you make code changes or want to update item status/branch, submit a proposal via:
+   node "${resolvedCli}" propose-update ${item.id} ${chatIdFlag}${item.code_branch ? ` --branch "${item.code_branch}"` : ''} --append-note "<concise summary>" --author "agent:agy"`;
+  } else {
+    actionInstructions = `Action requested: START WORK (APPROVED TO IMPLEMENT)
+Implement the bug fix or feature described in this Handoff item (following any approved plan in the chat history):
+1. Implement a clean solution on an appropriate feature/fix branch.
+2. Run relevant tests/checks to verify your changes.
+3. Commit your work and push the feature/fix branch (do NOT force-push main).
+4. Submit completion back to Handoff:
+   node "${resolvedCli}" propose-update ${item.id} --status done --branch "<your-branch>" ${chatIdFlag} --append-note "Implemented in commit <sha> on branch <branch>. Verified with <tests>." --author "agent:agy"`;
+  }
+
+  // Include recent chat context if starting a fresh conversation without --resume
+  let historyBlock = '';
+  if (!item.chat_id && Array.isArray(recentMessages) && recentMessages.length > 1) {
+    const lines = recentMessages
+      .slice(-8)
+      .filter((m) => m.kind === 'text' || m.kind === 'plan' || m.kind === 'approval_request')
+      .map((m) => `[${m.sender_name || m.sender_type}]: ${String(m.content || '').slice(0, 600)}`);
+    if (lines.length > 0) {
+      historyBlock = `\n\nRecent Item Chat History:\n${lines.join('\n\n')}`;
+    }
+  }
+
+  return `You were dispatched by Handoff (session: ${session?.id || 'local'}) for item ${item.id}.
+
+Item Summary:
+- ID: ${item.id}
+- Project: ${project?.name || item.project} (${item.project})${repoInfo}
+- Type: ${item.type} | Status: ${item.status} | Priority: ${item.priority}
+- Title: ${item.title}${branchInfo}${prInfo}${chatInfo}
+
+User Message:
+${userMsg}
+
+Item Description:
+${item.body || '(no description)'}${historyBlock}
+
+${actionInstructions}
+
+${blockerRule}`;
+}
+
+export function buildAgyStreamArgs({
+  prompt,
+  mode = 'auto',
+  model = '',
+  timeoutSeconds = 0,
+  addDir = TOOL_ROOT,
+  resumeChatId = '',
+  sandbox = false,
+}) {
+  const args = ['-p', prompt];
+  if (resumeChatId) args.push('--resume', resumeChatId);
+  if (mode) args.push('--mode', mode);
+  if (sandbox) args.push('--sandbox');
+  if (model) args.push('--model', model);
+  args.push('--output-format', 'stream-json');
+  if (timeoutSeconds && Number(timeoutSeconds) > 0) {
+    args.push('--print-timeout', `${Number(timeoutSeconds)}s`);
+  }
+  if (addDir) args.push('--add-dir', addDir);
+  return args;
+}
+
+export class HandoffApiClient {
+  constructor({ serverUrl, runnerToken = '', fetchImpl = fetch }) {
+    this.serverUrl = String(serverUrl || 'http://127.0.0.1:3456').replace(/\/+$/, '');
+    this.runnerToken = String(runnerToken || '').trim();
+    this.fetch = fetchImpl;
+  }
+
+  async request(apiPath, { method = 'GET', body = null } = {}) {
+    const headers = {};
+    if (this.runnerToken) headers.Authorization = `Bearer ${this.runnerToken}`;
+    if (body !== null) headers['Content-Type'] = 'application/json';
+
+    const res = await this.fetch(`${this.serverUrl}${apiPath}`, {
+      method,
+      headers,
+      body: body !== null ? JSON.stringify(body) : undefined,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(data.error || `HTTP ${res.status} on ${method} ${apiPath}`);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+}
+
+export function spawnStreamingAgent({
+  command = 'agy',
+  args,
+  cwd,
+  env = {},
+  logFile,
+  onSpawn,
+  onEvents,
+}) {
+  return new Promise((resolve) => {
+    const startedAt = Date.now();
+    fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    const stream = fs.createWriteStream(logFile, { flags: 'a' });
+    stream.write(
+      `# Handoff v2 Runner Session\n# Time: ${new Date(startedAt).toISOString()}\n# CWD: ${cwd}\n# Command: ${command}\n\n`
+    );
+
+    const parser = new AgyStreamParser();
+    const child = spawn(command, args, {
+      cwd,
+      env: { ...process.env, ...env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    if (onSpawn) {
+      try {
+        onSpawn(child);
+      } catch {
+        // Ignore callback errors
+      }
+    }
+
+    child.stdout.on('data', (chunk) => {
+      stream.write(chunk);
+      const events = parser.pushChunk(chunk.toString('utf8'));
+      if (events.length > 0 && onEvents) {
+        onEvents(events);
+      }
+    });
+
+    child.stderr.on('data', (chunk) => {
+      stream.write(chunk);
+    });
+
+    child.on('error', (err) => {
+      stream.write(`\n[runner error] ${err.message}\n`);
+      stream.end();
+      const summary = parser.getSummary();
+      resolve({
+        ok: false,
+        code: -1,
+        error: err.message,
+        ...summary,
+        durationMs: Date.now() - startedAt,
+        logFile,
+      });
+    });
+
+    child.on('close', (code, signal) => {
+      const tailEvents = parser.flush();
+      if (tailEvents.length > 0 && onEvents) {
+        onEvents(tailEvents);
+      }
+      const durationMs = Date.now() - startedAt;
+      const summary = parser.getSummary();
+      stream.write(
+        `\n# Exit code: ${code ?? -1}${signal ? ` (signal: ${signal})` : ''} (${durationMs}ms)${summary.conversationId ? ` | chat_id: ${summary.conversationId}` : ''}\n`
+      );
+      stream.end();
+      resolve({
+        ok: code === 0 && !signal,
+        code: code ?? -1,
+        signal: signal || null,
+        ...summary,
+        durationMs,
+        logFile,
+      });
+    });
+  });
+}
+
+export async function startRunnerLoop({
+  config,
+  once = false,
+  dryRun = false,
+  maxConcurrency,
+  pollIntervalMs,
+  mode,
+  model,
+  timeoutSeconds,
+  agentCommand = 'agy',
+  logsDir = getDefaultRunnerLogsDir(),
+  searchRoot = null,
+  spawnFn = spawnStreamingAgent,
+  fetchImpl = fetch,
+  logger = console,
+}) {
+  const client = new HandoffApiClient({
+    serverUrl: config.serverUrl,
+    runnerToken: config.runnerToken,
+    fetchImpl,
+  });
+
+  const runnerId = config.runnerId || os.hostname();
+  const runnerName = config.runnerName || runnerId;
+  const concurrency = Math.max(1, Number(maxConcurrency || config.runner?.maxConcurrency || 2));
+  const pollMs = Math.max(1000, Number(pollIntervalMs || config.runner?.pollIntervalMs || 2500));
+  const heartbeatMs = Math.max(5000, Number(config.runner?.heartbeatIntervalMs || 20000));
+  const effectiveMode = mode || config.runner?.mode || 'auto';
+  const effectiveModel = model !== undefined ? model : config.runner?.model || '';
+  const effectiveTimeout =
+    timeoutSeconds !== undefined ? timeoutSeconds : config.runner?.timeoutSeconds || 0;
+
+  const activeChildren = new Map(); // sessionId -> { child, cancelled }
+  const inFlightPromises = new Set();
+
+  async function discoverMappedProjects() {
+    const { projects } = await client.request('/api/projects');
+    const cwdByProject = {};
+    for (const p of projects || []) {
+      const resolved = resolveProjectPath(p.slug, p, config, searchRoot);
+      if (resolved) cwdByProject[p.slug] = resolved.path;
+    }
+    return { projects: projects || [], cwdByProject };
+  }
+
+  async function sendHeartbeat(cwdByProject) {
+    try {
+      const res = await client.request('/api/runner/heartbeat', {
+        method: 'POST',
+        body: {
+          id: runnerId,
+          name: runnerName,
+          hostname: os.hostname(),
+          maxConcurrency: concurrency,
+          status: 'online',
+          capabilities: {
+            projects: Object.keys(cwdByProject),
+            agent: agentCommand,
+          },
+        },
+      });
+      // Honor any cancellation requests immediately
+      for (const sid of res.cancelSessionIds || []) {
+        const entry = activeChildren.get(sid);
+        if (entry && !entry.cancelled) {
+          entry.cancelled = true;
+          logger.log(`[runner] Cancelling active session ${sid} as requested by user.`);
+          try {
+            entry.child.kill('SIGTERM');
+          } catch {
+            // Ignore
+          }
+        }
+      }
+    } catch (err) {
+      logger.error(`[runner] Heartbeat failed: ${err.message}`);
+    }
+  }
+
+  async function executeClaimedSession(claimed) {
+    const { session, item, project, recentMessages } = claimed;
+    const isPlan = session.action === 'plan';
+    const cwd =
+      session.cwd ||
+      resolveProjectPath(item.project, project, config, searchRoot)?.path ||
+      process.cwd();
+
+    const prompt = buildRunnerPrompt({
+      item,
+      project,
+      session,
+      recentMessages,
+      cliPath: path.join(TOOL_ROOT, 'bin/handoff.js'),
+      researchModel: config.runner?.researchModel || 'flash',
+      reviewModel: config.runner?.reviewModel || 'flash',
+    });
+
+    const args = buildAgyStreamArgs({
+      prompt,
+      mode: session.mode || effectiveMode,
+      model: session.model || effectiveModel,
+      timeoutSeconds: effectiveTimeout,
+      addDir: isPlan ? '' : TOOL_ROOT,
+      resumeChatId: session.agy_conversation_id || item.chat_id || '',
+      sandbox: isPlan || Boolean(session.sandbox),
+    });
+
+    const logFile = path.join(logsDir, `${session.id}.log`);
+    logger.log(
+      `[runner] Executing ${item.id} (${item.project} · ${session.action}${isPlan ? ', sandbox' : ''}) in ${cwd}`
+    );
+
+    if (dryRun) {
+      logger.log(`[runner][dry-run] Would execute: ${agentCommand} in ${cwd}`);
+      return;
+    }
+
+    // Batch streaming events so deltas flow smoothly (~250ms) without hammering Postgres
+    let pendingEvents = [];
+    let flushing = false;
+    const flushEvents = async () => {
+      if (flushing || pendingEvents.length === 0) return;
+      flushing = true;
+      const batch = pendingEvents;
+      pendingEvents = [];
+      // Coalesce consecutive deltas in the same batch
+      const coalesced = [];
+      for (const ev of batch) {
+        const prev = coalesced[coalesced.length - 1];
+        if (ev.type === 'delta' && prev && prev.type === 'delta' && !ev.subagentKey && !prev.subagentKey) {
+          prev.text += ev.text;
+        } else {
+          coalesced.push(ev);
+        }
+      }
+      try {
+        const res = await client.request(`/api/runner/sessions/${session.id}/events`, {
+          method: 'POST',
+          body: { events: coalesced },
+        });
+        if (res.cancel_requested) {
+          const entry = activeChildren.get(session.id);
+          if (entry && !entry.cancelled) {
+            entry.cancelled = true;
+            try {
+              entry.child.kill('SIGTERM');
+            } catch {
+              // Ignore
+            }
+          }
+        }
+      } catch (err) {
+        logger.error(`[runner] Event push error (${session.id}): ${err.message}`);
+      } finally {
+        flushing = false;
+      }
+    };
+
+    const flushTimer = setInterval(flushEvents, 250);
+    if (flushTimer.unref) flushTimer.unref();
+
+    const runRes = await spawnFn({
+      command: agentCommand,
+      args,
+      cwd,
+      logFile,
+      env: {
+        HANDOFF_SERVER_URL: config.serverUrl,
+        HANDOFF_RUNNER_TOKEN: config.runnerToken || '',
+        HANDOFF_SESSION_ID: session.id,
+      },
+      onSpawn: (child) => {
+        activeChildren.set(session.id, { child, cancelled: false });
+        client
+          .request(`/api/runner/sessions/${session.id}/runtime`, {
+            method: 'POST',
+            body: { pid: child.pid, cwd },
+          })
+          .catch(() => {});
+      },
+      onEvents: (events) => {
+        pendingEvents.push(...events);
+        if (events.some((e) => e.type !== 'delta')) {
+          flushEvents();
+        }
+      },
+    });
+
+    clearInterval(flushTimer);
+    await flushEvents();
+
+    const wasCancelled = Boolean(activeChildren.get(session.id)?.cancelled);
+    activeChildren.delete(session.id);
+
+    const finalStatus = wasCancelled ? 'cancelled' : runRes.ok ? 'completed' : 'failed';
+    const responseText =
+      runRes.response ||
+      (wasCancelled
+        ? 'Run stopped by user.'
+        : !runRes.ok
+          ? `Agent exited with code ${runRes.code}${runRes.error ? `: ${runRes.error}` : ''}.`
+          : '(Agent completed without a final text message.)');
+
+    const deniedList = Array.isArray(runRes.deniedActions) ? runRes.deniedActions : [];
+    const needsApproval =
+      deniedList.length > 0 || /(?:^|\n)NEEDS APPROVAL:/i.test(responseText);
+
+    let createProposal = null;
+    if (isPlan && runRes.ok && !wasCancelled) {
+      createProposal = {
+        mode: 'plan',
+        title: `Proposed Plan for ${item.id}`,
+        summary: responseText.slice(0, 800),
+        author: 'agent:agy',
+        payload: {
+          append_note: `#### Proposed Plan\n\n${responseText}`,
+          chat_id: runRes.conversationId || undefined,
+        },
+        postChatMessage: true,
+      };
+    } else if (needsApproval && !wasCancelled) {
+      const deniedNames = deniedList.map((d) => d.display_name || d.action || 'action').join(', ');
+      createProposal = {
+        mode: 'approval',
+        title: `Approval Needed on ${item.id}`,
+        summary: deniedNames
+          ? `Blocked actions during execution: ${deniedNames}`
+          : responseText.slice(0, 600),
+        author: session.action === 'orchestrate' ? 'agent:agy-orchestrator' : 'agent:agy',
+        payload: {
+          status: 'in_progress',
+          chat_id: runRes.conversationId || undefined,
+        },
+        postChatMessage: true,
+      };
+    }
+
+    await client.request(`/api/runner/sessions/${session.id}/complete`, {
+      method: 'POST',
+      body: {
+        status: finalStatus,
+        exitCode: runRes.code,
+        agyConversationId: runRes.conversationId || '',
+        usage: runRes.usage || null,
+        numTurns: runRes.numTurns || 0,
+        durationMs: runRes.durationMs || 0,
+        deniedActions: deniedList,
+        finalMessage: responseText,
+        messageKind: isPlan ? 'plan' : 'text',
+        author: session.action === 'orchestrate' ? 'agy-orchestrator' : 'agy',
+        createProposal,
+      },
+    });
+
+    const tokStr = runRes.usage?.total_tokens
+      ? `, ${formatCompactNumber(runRes.usage.total_tokens)} tokens`
+      : '';
+    logger.log(
+      `[runner] Finished ${item.id} (${session.id.slice(0, 8)}): ${finalStatus} (${formatDuration(runRes.durationMs)}${tokStr})`
+    );
+  }
+
+  async function pollOnce() {
+    if (inFlightPromises.size >= concurrency) return;
+    let cwdByProject;
+    try {
+      const mapped = await discoverMappedProjects();
+      cwdByProject = mapped.cwdByProject;
+    } catch (err) {
+      logger.error(`[runner] Cannot reach ${config.serverUrl}: ${err.message}`);
+      return;
+    }
+
+    const mappedSlugs = Object.keys(cwdByProject);
+    if (mappedSlugs.length === 0) return;
+
+    while (inFlightPromises.size < concurrency) {
+      let claimRes;
+      try {
+        claimRes = await client.request('/api/runner/claim', {
+          method: 'POST',
+          body: {
+            runnerId,
+            projects: mappedSlugs,
+            cwdByProject,
+          },
+        });
+      } catch (err) {
+        logger.error(`[runner] Claim failed: ${err.message}`);
+        break;
+      }
+
+      if (!claimRes.claimed) break;
+
+      const p = executeClaimedSession(claimRes.claimed)
+        .catch((err) => {
+          logger.error(`[runner] Session execution error: ${err.message}`);
+        })
+        .finally(() => {
+          inFlightPromises.delete(p);
+        });
+      inFlightPromises.add(p);
+    }
+  }
+
+  logger.log(
+    `[runner] Starting Handoff v2 runner "${runnerName}" -> ${config.serverUrl} (concurrency=${concurrency}, poll=${pollMs}ms)`
+  );
+
+  // Initial heartbeat + poll
+  try {
+    const { cwdByProject } = await discoverMappedProjects();
+    logger.log(
+      `[runner] Mapped local projects (${Object.keys(cwdByProject).length}): ${Object.keys(cwdByProject).join(', ') || '(none — run handoff map-project <slug> <path>)'}`
+    );
+    await sendHeartbeat(cwdByProject);
+  } catch (err) {
+    logger.error(`[runner] Initial server connection failed: ${err.message}`);
+  }
+
+  await pollOnce();
+
+  if (once) {
+    if (inFlightPromises.size > 0) {
+      await Promise.allSettled(Array.from(inFlightPromises));
+    }
+    return;
+  }
+
+  const pollTimer = setInterval(pollOnce, pollMs);
+  const hbTimer = setInterval(async () => {
+    try {
+      const { cwdByProject } = await discoverMappedProjects();
+      await sendHeartbeat(cwdByProject);
+    } catch {
+      // Handled in heartbeat
+    }
+  }, heartbeatMs);
+
+  await new Promise((resolve) => {
+    const shutdown = async () => {
+      clearInterval(pollTimer);
+      clearInterval(hbTimer);
+      logger.log('\n[runner] Stopping…');
+      if (inFlightPromises.size > 0) {
+        logger.log(`[runner] Waiting for ${inFlightPromises.size} active session(s) to finish…`);
+        await Promise.allSettled(Array.from(inFlightPromises));
+      }
+      logger.log('[runner] Stopped.');
+      resolve();
+    };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+  });
+}

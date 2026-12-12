@@ -1,4 +1,10 @@
-import { api, initApiMode, getApiMode, getServerHealth } from './api.js';
+import {
+  api,
+  initApi,
+  getServerHealth,
+  connectGlobalStream,
+  connectItemStream,
+} from './api.js';
 import { escapeHtml, renderMarkdown } from './markdown-preview.js';
 
 const STATUS_COLUMNS = [
@@ -8,41 +14,37 @@ const STATUS_COLUMNS = [
   { key: 'done', label: 'Done' },
 ];
 
+const CHAT_PLACEHOLDERS = {
+  message: 'Message the agent or ask a follow-up (resumes linked conversation)…',
+  plan: 'Ask the agent to explore read-only and propose a plan before editing code…',
+  work: 'Approved to implement (single agent) on a feature branch…',
+  orchestrate: 'Multi-agent pipeline: Explorer (flash) → Implement → Independent Reviewer (flash)…',
+  merge: 'Verify tests, merge the code branch into main, and push…',
+};
+
 const state = {
-  view: 'board', // board | list | proposals | watcher
+  view: 'board', // board | list | proposals | runners
   project: 'all',
   type: 'all',
   priority: 'all',
   q: '',
   config: {},
-  git: {},
   projects: [],
   items: [],
   proposals: [],
   proposalsCount: 0,
-  watcher: null,
-  activeLogId: null,
+  runners: null,
   activeItemId: null,
-  dispatchAction: 'plan',
+  activeChat: { messages: [], sessions: [], proposals: [] },
+  streamingText: '',
+  chatAction: 'message',
   previewMode: false,
   dragItemId: null,
+  mobilePane: 'chat',
 };
 
-const DISPATCH_PLACEHOLDERS = {
-  plan: 'Optional guidance — agent will research and propose an implementation plan first without editing code...',
-  work: 'Approved to implement (single agent)! Optional notes (e.g. follow the plan and run tests)...',
-  orchestrate: 'Multi-agent pipeline: Explore (flash) → Implement → Independent Code Review (flash). Best for larger features...',
-  merge: 'Optional merge note (e.g. merge branch into main, push, and mark done)...',
-  message: 'Reply to an agent question or send follow-up instructions (resumes same chat session)...',
-};
-
-function dispatchActionLabel(action) {
-  if (action === 'plan') return 'Plan First';
-  if (action === 'orchestrate') return 'Orchestrate';
-  if (action === 'merge') return 'Approve & Merge';
-  if (action === 'message') return 'Message';
-  return 'Start Work';
-}
+let globalStream = null;
+let itemStream = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -52,6 +54,38 @@ function showToast(message, kind = 'info') {
   el.textContent = message;
   $('toastContainer').appendChild(el);
   setTimeout(() => el.remove(), 3400);
+}
+
+function formatRelative(iso) {
+  if (!iso) return '';
+  const diffSec = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
+  if (diffSec < 60) return 'just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  return `${Math.floor(diffSec / 86400)}d ago`;
+}
+
+function formatCompact(n) {
+  const v = Number(n || 0);
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
+  return String(Math.round(v));
+}
+
+function formatDuration(ms) {
+  const sec = Math.max(0, Math.round(Number(ms || 0) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return s ? `${m}m ${s}s` : `${m}m`;
+}
+
+function actionLabel(action) {
+  if (action === 'plan') return 'Plan First';
+  if (action === 'work') return 'Start Work';
+  if (action === 'orchestrate') return 'Orchestrate';
+  if (action === 'merge') return 'Approve & Merge';
+  return 'Chat';
 }
 
 function getProjectMap() {
@@ -74,14 +108,7 @@ function getFilteredItems() {
   });
 }
 
-function formatRelative(iso) {
-  if (!iso) return '';
-  const diffSec = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
-  if (diffSec < 60) return 'just now';
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
-  return `${Math.floor(diffSec / 86400)}d ago`;
-}
+// ---- Render Sidebar & Topbar ----
 
 function renderSidebar() {
   const projectList = $('projectList');
@@ -113,128 +140,110 @@ function renderSidebar() {
 
   projectList.innerHTML = allHtml + projectsHtml;
 
-  // Proposals badge & Watcher nav visibility (server mode only)
-  const badge = $('proposalsBadge');
-  if (state.proposalsCount > 0) {
-    badge.textContent = String(state.proposalsCount);
-    badge.classList.remove('hidden');
-  } else {
-    badge.classList.add('hidden');
-  }
+  const propBadge = $('proposalsBadge');
+  propBadge.textContent = String(state.proposalsCount);
+  propBadge.classList.toggle('hidden', state.proposalsCount <= 0);
 
-  const isServerMode = getApiMode() === 'local';
-  $('navWatcher').classList.toggle('hidden', !isServerMode);
-  const activeRunsCount = state.watcher?.active?.length || 0;
-  const watcherBadge = $('watcherActiveBadge');
-  if (isServerMode && activeRunsCount > 0) {
-    watcherBadge.textContent = String(activeRunsCount);
-    watcherBadge.classList.remove('hidden');
-  } else {
-    watcherBadge.classList.add('hidden');
-  }
+  const activeCount = state.runners?.active?.length || 0;
+  const runBadge = $('runnerActiveBadge');
+  runBadge.textContent = String(activeCount);
+  runBadge.classList.toggle('hidden', activeCount <= 0);
 
-  // Nav active state
   document.querySelectorAll('.nav-item').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.view === state.view);
   });
 
-  // Git status pill
-  const dot = $('gitStatusDot');
-  const txt = $('gitStatusText');
-  const repoSub = $('repoIndicator');
-  const ghRepo = state.config.githubRepo || state.git.githubRepoDetected;
-  repoSub.textContent = ghRepo || state.config.dataDir || 'Local Git Repo';
-  repoSub.title = state.config.dataDir || '';
-
+  const online = state.runners?.onlineRunners || 0;
+  const dot = $('runnerStatusDot');
+  const txt = $('runnerStatusText');
   dot.className = 'dot';
-  if (getApiMode() === 'github') {
-    const privacyTag = state.git.isPrivate === false ? 'public' : 'private';
-    txt.textContent = `${state.git.branch || 'main'} · cloud (${privacyTag})`;
-    $('btnSync').textContent = '↻ Refresh';
-    $('btnSync').title = 'Refresh latest data from GitHub';
-  } else if (!state.git.remoteUrl) {
-    dot.classList.add('offline');
-    txt.textContent = `${state.git.branch || 'main'} · local only`;
-  } else if (state.git.ahead || state.git.behind) {
-    dot.classList.add('warn');
-    txt.textContent = `${state.git.branch || 'main'} ↑${state.git.ahead} ↓${state.git.behind}`;
+  if (online > 0) {
+    txt.textContent = `${online} runner${online === 1 ? '' : 's'} online`;
   } else {
-    txt.textContent = `${state.git.branch || 'main'} · synced`;
+    dot.classList.add('offline');
+    txt.textContent = 'No runners online';
   }
+
+  $('btnLogout').classList.toggle('hidden', !state.config.authEnabled);
 }
 
 function renderTopbar() {
   const projMap = getProjectMap();
   const titleEl = $('pageTitle');
   const countEl = $('itemCountPill');
-  const searchWrap = $('searchWrap');
-  const filterType = $('filterType');
-  const filterPriority = $('filterPriority');
+  const showFilters = state.view === 'board' || state.view === 'list';
+
+  $('searchWrap').classList.toggle('hidden', !showFilters);
+  $('filterType').classList.toggle('hidden', !showFilters);
+  $('filterPriority').classList.toggle('hidden', !showFilters);
 
   if (state.view === 'proposals') {
-    titleEl.textContent = 'Agent Proposals & Approvals';
+    titleEl.textContent = 'Pending Agent Approvals';
     countEl.textContent = `${state.proposalsCount} pending`;
-    searchWrap.classList.add('hidden');
-    filterType.classList.add('hidden');
-    filterPriority.classList.add('hidden');
-  } else if (state.view === 'watcher') {
-    titleEl.textContent = 'Watcher, Runs & Token Usage';
-    const running = state.watcher?.daemon?.running;
-    countEl.textContent = running ? `Daemon PID ${state.watcher.daemon.pid}` : 'Daemon stopped';
-    searchWrap.classList.add('hidden');
-    filterType.classList.add('hidden');
-    filterPriority.classList.add('hidden');
+  } else if (state.view === 'runners') {
+    titleEl.textContent = 'Host Runners, Live Sessions & Telemetry';
+    const online = state.runners?.onlineRunners || 0;
+    countEl.textContent = `${online} online · ${state.runners?.active?.length || 0} running`;
   } else {
     const activeProj = state.project === 'all' ? null : projMap.get(state.project);
     titleEl.textContent = activeProj ? activeProj.name : 'All Projects';
     const items = getFilteredItems();
     countEl.textContent = `${items.length} ${items.length === 1 ? 'item' : 'items'}`;
-    searchWrap.classList.remove('hidden');
-    filterType.classList.remove('hidden');
-    filterPriority.classList.remove('hidden');
   }
+}
+
+// ---- Board / List / Proposals / Runners Views ----
+
+function renderItemCardBadges(item, projMap) {
+  const proj = projMap.get(item.project);
+  const labelsHtml = (item.labels || [])
+    .slice(0, 3)
+    .map((l) => `<span class="label-chip">${escapeHtml(l)}</span>`)
+    .join('');
+  const activeHtml = item.active_session
+    ? `<span class="dispatch-pill">⚡ ${escapeHtml(item.active_session.status === 'running' ? item.active_session.action : item.active_session.status)}</span>`
+    : '';
+  const propHtml =
+    item.pending_proposals_count > 0
+      ? `<span class="dispatch-pill">✋ ${item.pending_proposals_count} approval</span>`
+      : '';
+  const chatHtml =
+    item.messages_count > 0
+      ? `<span class="label-chip">💬 ${item.messages_count}</span>`
+      : '';
+  const branchHtml = item.code_branch
+    ? `<span class="branch-chip">⎇ ${escapeHtml(item.code_branch)}</span>`
+    : '';
+  const projHtml =
+    state.project === 'all'
+      ? `<span class="project-tag"><span class="project-dot" style="background:${escapeHtml(proj?.color || '#6366f1')}"></span>${escapeHtml(proj?.name || item.project)}</span>`
+      : '';
+
+  return `${activeHtml}${propHtml}${projHtml}${branchHtml}${chatHtml}${labelsHtml}`;
 }
 
 function renderBoardView() {
   const items = getFilteredItems();
   const projMap = getProjectMap();
 
-  const columnsHtml = STATUS_COLUMNS.map((col) => {
+  const colsHtml = STATUS_COLUMNS.map((col) => {
     const colItems = items.filter((i) => i.status === col.key);
     const cardsHtml = colItems
-      .map((item) => {
-        const proj = projMap.get(item.project);
-        const labelsHtml = (item.labels || [])
-          .slice(0, 3)
-          .map((l) => `<span class="label-chip">${escapeHtml(l)}</span>`)
-          .join('');
-        const dispatchHtml = item.dispatch_id
-          ? `<span class="dispatch-pill" title="${escapeHtml(item.dispatch_message || dispatchActionLabel(item.dispatch_action))}">⚡ ${escapeHtml(item.dispatch_action || 'work')}</span>`
-          : '';
-        const branchHtml = item.code_branch
-          ? `<span class="branch-chip" title="Branch: ${escapeHtml(item.code_branch)}">⎇ ${escapeHtml(item.code_branch)}</span>`
-          : '';
-        return `
-          <article class="card" draggable="true" data-item-id="${escapeHtml(item.id)}">
-            <div class="card-top">
-              <span class="item-id-chip">${escapeHtml(item.id)}</span>
-              <span class="type-pill type-${escapeHtml(item.type)}">${escapeHtml(item.type)}</span>
-            </div>
-            <div class="card-title">${escapeHtml(item.title)}</div>
-            <div class="card-meta">
-              <span class="priority-pill priority-${escapeHtml(item.priority)}">${escapeHtml(item.priority)}</span>
-              ${dispatchHtml}
-              ${
-                state.project === 'all'
-                  ? `<span class="project-tag"><span class="project-dot" style="background:${escapeHtml(proj?.color || '#6366f1')}"></span>${escapeHtml(proj?.name || item.project)}</span>`
-                  : ''
-              }
-              ${branchHtml}
-              ${labelsHtml}
-            </div>
-          </article>
-        `;
-      })
+      .map(
+        (item) => `
+      <article class="card" draggable="true" data-item-id="${escapeHtml(item.id)}">
+        <div class="card-top">
+          <span class="item-id-chip">${escapeHtml(item.id)}</span>
+          <span class="type-pill type-${escapeHtml(item.type)}">${escapeHtml(item.type)}</span>
+        </div>
+        <div class="card-title">${escapeHtml(item.title)}</div>
+        <div class="card-meta">
+          <span class="priority-pill priority-${escapeHtml(item.priority)}">${escapeHtml(item.priority)}</span>
+          ${renderItemCardBadges(item, projMap)}
+        </div>
+      </article>
+    `
+      )
       .join('');
 
     return `
@@ -248,262 +257,206 @@ function renderBoardView() {
     `;
   }).join('');
 
-  $('mainContent').innerHTML = `<div class="board">${columnsHtml}</div>`;
-  bindBoardInteractions();
+  $('mainContent').innerHTML = `<div class="board">${colsHtml}</div>`;
+  attachCardListeners();
 }
 
 function renderListView() {
   const items = getFilteredItems();
   const projMap = getProjectMap();
-
   if (items.length === 0) {
-    $('mainContent').innerHTML = `
-      <div class="empty-state">
-        <h3>No matching items yet</h3>
-        <p>Press <strong>N</strong> or click <strong>+ New Item</strong> to log a bug or feature request.</p>
-      </div>
-    `;
+    $('mainContent').innerHTML = `<div class="empty-state"><h3>No items match</h3><p class="muted">Create a bug or feature request to start chatting with your agents.</p></div>`;
     return;
   }
 
-  const rowsHtml = items
+  const rows = items
     .map((item) => {
       const proj = projMap.get(item.project);
       return `
-        <tr class="list-row" data-item-id="${escapeHtml(item.id)}">
-          <td><span class="item-id-chip">${escapeHtml(item.id)}</span></td>
-          <td><span class="type-pill type-${escapeHtml(item.type)}">${escapeHtml(item.type)}</span></td>
-          <td>
-            <strong>${escapeHtml(item.title)}</strong>
-            ${
-              item.dispatch_id
-                ? ` <span class="dispatch-pill">⚡ ${escapeHtml(item.dispatch_action || 'work')}</span>`
-                : ''
-            }
-          </td>
-          <td>
-            <span class="project-tag">
-              <span class="project-dot" style="background:${escapeHtml(proj?.color || '#6366f1')}"></span>
-              ${escapeHtml(proj?.name || item.project)}
-            </span>
-          </td>
-          <td><span class="label-chip">${escapeHtml(item.status.replace('_', ' '))}</span></td>
-          <td><span class="priority-pill priority-${escapeHtml(item.priority)}">${escapeHtml(item.priority)}</span></td>
-          <td class="muted small">${escapeHtml(formatRelative(item.updated_at))}</td>
-        </tr>
-      `;
+      <tr data-item-id="${escapeHtml(item.id)}" style="cursor:pointer;">
+        <td><span class="item-id-chip">${escapeHtml(item.id)}</span></td>
+        <td><span class="type-pill type-${escapeHtml(item.type)}">${escapeHtml(item.type)}</span></td>
+        <td><strong>${escapeHtml(item.title)}</strong> ${item.active_session ? `<span class="dispatch-pill">⚡ ${escapeHtml(item.active_session.status)}</span>` : ''}</td>
+        <td>${escapeHtml(proj?.name || item.project)}</td>
+        <td>${escapeHtml(item.status)}</td>
+        <td><span class="priority-pill priority-${escapeHtml(item.priority)}">${escapeHtml(item.priority)}</span></td>
+        <td class="muted small">${item.messages_count || 0} msgs · ${formatRelative(item.updated_at)}</td>
+      </tr>
+    `;
     })
     .join('');
 
   $('mainContent').innerHTML = `
     <table class="list-table">
-      <thead>
-        <tr>
-          <th>ID</th>
-          <th>Type</th>
-          <th>Title</th>
-          <th>Project</th>
-          <th>Status</th>
-          <th>Priority</th>
-          <th>Updated</th>
-        </tr>
-      </thead>
-      <tbody>${rowsHtml}</tbody>
+      <thead><tr><th>ID</th><th>Type</th><th>Title</th><th>Project</th><th>Status</th><th>Priority</th><th>Activity</th></tr></thead>
+      <tbody>${rows}</tbody>
     </table>
   `;
-
-  document.querySelectorAll('.list-row').forEach((row) => {
-    row.addEventListener('click', () => openDrawer(row.dataset.itemId));
+  $('mainContent').querySelectorAll('tr[data-item-id]').forEach((row) => {
+    row.addEventListener('click', () => openItemDrawer(row.dataset.itemId));
   });
 }
 
-function renderChangeValue(field, val, beforeVal = null) {
-  if (val === null || val === undefined || val === '') return '<em>empty</em>';
-  if (Array.isArray(val)) return escapeHtml(val.join(', ') || 'none');
-  if (field === 'body') {
-    const nextText = String(val);
-    const prevText = typeof beforeVal === 'string' ? beforeVal.trim() : '';
-    if (prevText && nextText.startsWith(prevText) && nextText.length > prevText.length) {
-      const addedPart = nextText.slice(prevText.length).trim();
-      if (addedPart) {
-        return `
-          <div class="diff-body-box md-preview">${renderMarkdown(addedPart)}</div>
-          <details class="raw-diff-details" style="margin-top:6px;">
-            <summary>Show previous description</summary>
-            <div class="diff-body-box md-preview" style="margin-top:6px;opacity:0.85;">${renderMarkdown(prevText)}</div>
-          </details>
-        `;
-      }
-    }
-    return `<div class="diff-body-box md-preview">${renderMarkdown(nextText)}</div>`;
-  }
-  return escapeHtml(String(val));
-}
-
 function renderProposalsView() {
-  const headerBar = `
-    <div class="proposals-header-bar">
-      <div class="muted small">
-        Review pending <strong>GitHub Pull Requests</strong> and local <code>proposal/*</code> branches submitted by AI agents.
-      </div>
-      <div style="display:flex;gap:8px;">
-        <button class="btn btn-ghost btn-sm" id="btnSimulateFromProposals">✦ Simulate Agent Proposal</button>
-        <button class="btn btn-ghost btn-sm" id="btnRefreshProposals">↻ Refresh</button>
-      </div>
-    </div>
-  `;
-
-  if (state.proposals.length === 0) {
+  if (!state.proposals.length) {
     $('mainContent').innerHTML = `
-      ${headerBar}
       <div class="empty-state">
-        <h3>Inbox Zero — No Pending Proposals</h3>
-        <p>When an AI agent proposes a new bug/feature or status update via a GitHub PR or <code>proposal/*</code> branch, it will show up here for one-click approval.</p>
+        <h3>All caught up</h3>
+        <p class="muted">Pending agent plans, mid-run approvals, and item updates appear both here and inline in each item's chat.</p>
       </div>
     `;
-    bindProposalToolbar();
     return;
   }
 
-  const cardsHtml = state.proposals
-    .map((p, idx) => {
-      if (p.source === 'error') {
-        return `
-          <div class="proposal-card" style="border-color: var(--danger);">
-            <div class="proposal-title">⚠ ${escapeHtml(p.title)}</div>
-            <div class="muted small">${escapeHtml(p.description)}</div>
-          </div>
-        `;
-      }
-
-      const sourceBadge =
-        p.source === 'github_pr'
-          ? `<a class="source-pill" href="${escapeHtml(p.htmlUrl)}" target="_blank" rel="noopener">GitHub PR #${p.prNumber} ↗</a>`
-          : `<span class="source-pill">Branch: ${escapeHtml(p.branchName)}</span>`;
-
+  const html = state.proposals
+    .map((p) => {
       const diffsHtml = (p.itemDiffs || [])
         .map((d) => {
           const rows = (d.changes || [])
-            .map(
-              (c) => `
-              <div class="diff-row ${c.field === 'body' ? 'diff-row-body' : ''}">
-                <span class="diff-field">${escapeHtml(c.field)}</span>
-                <div>
-                  ${c.before !== null && c.field !== 'body' ? `<span class="diff-before">${renderChangeValue(c.field, c.before)}</span>→ ` : ''}
-                  <span class="${c.field === 'body' ? 'diff-after-body' : 'diff-after'}">${renderChangeValue(c.field, c.after, c.before)}</span>
-                </div>
-              </div>
-            `
-            )
+            .map((c) => {
+              if (c.field === 'body') {
+                return `<div class="diff-row"><span class="diff-field">body</span><div class="md-preview">${renderMarkdown(String(c.after || '').slice(-1500))}</div></div>`;
+              }
+              return `<div class="diff-row"><span class="diff-field">${escapeHtml(c.field)}</span> <span class="diff-before">${escapeHtml(String(c.before ?? '—'))}</span> → <span class="diff-after">${escapeHtml(String(c.after ?? '—'))}</span></div>`;
+            })
             .join('');
-
-          return `
-            <div class="diff-card">
-              <div class="diff-card-header">
-                <span class="action-pill action-${escapeHtml(d.action)}">${escapeHtml(d.action)}</span>
-                <span class="item-id-chip">${escapeHtml(d.item?.id || d.filePath)}</span>
-                <strong>${escapeHtml(d.item?.title || '')}</strong>
-                <span class="muted small">(${escapeHtml(d.filePath)})</span>
-              </div>
-              <div class="diff-rows">${rows || '<div class="muted small">Metadata change</div>'}</div>
-            </div>
-          `;
+          return `<div class="diff-card">${rows || '<div class="muted small">Plan / approval request</div>'}</div>`;
         })
         .join('');
 
       return `
-        <article class="proposal-card" data-proposal-idx="${idx}">
-          <div class="proposal-top">
+        <article class="proposal-card" data-proposal-id="${escapeHtml(p.id)}">
+          <div class="proposal-header">
             <div>
-              <h3 class="proposal-title">${escapeHtml(p.title)}</h3>
-              <div class="proposal-meta">
-                ${sourceBadge}
-                <span>by <strong>${escapeHtml(p.author || 'agent')}</strong></span>
-                <span>· ${escapeHtml(formatRelative(p.updatedAt))}</span>
-              </div>
+              <span class="item-id-chip">${escapeHtml(p.item_id || 'NEW')}</span>
+              <span class="type-pill">${escapeHtml(p.mode)}</span>
+              <strong>${escapeHtml(p.title)}</strong>
+              <div class="muted small">by ${escapeHtml(p.author)} · ${formatRelative(p.created_at)}</div>
             </div>
             <div class="proposal-actions">
-              <button class="btn btn-danger-ghost btn-sm" data-reject-idx="${idx}">✕ Reject</button>
-              <button class="btn btn-success btn-sm" data-approve-idx="${idx}">✓ Approve &amp; Merge</button>
+              ${p.item_id ? `<button class="btn btn-ghost btn-sm" data-open-item="${escapeHtml(p.item_id)}">Open Chat</button>` : ''}
+              ${p.mode === 'plan' ? `<button class="btn btn-primary btn-sm" data-approve-work="${escapeHtml(p.id)}">Approve &amp; Start Work</button>` : ''}
+              <button class="btn btn-primary btn-sm" data-approve="${escapeHtml(p.id)}">Approve</button>
+              <button class="btn btn-danger-ghost btn-sm" data-reject="${escapeHtml(p.id)}">Reject</button>
             </div>
           </div>
-          ${p.description ? `<div class="proposal-desc md-preview">${renderMarkdown(p.description)}</div>` : ''}
-          ${diffsHtml || '<div class="muted small">Non-item repository changes (see raw diff below).</div>'}
-          ${
-            p.rawDiff
-              ? `<details class="raw-diff-details"><summary>View raw git diff</summary><pre class="code-block">${escapeHtml(p.rawDiff)}</pre></details>`
-              : ''
-          }
+          ${p.summary ? `<div class="md-preview">${renderMarkdown(p.summary)}</div>` : ''}
+          ${diffsHtml}
         </article>
       `;
     })
     .join('');
 
-  $('mainContent').innerHTML = `${headerBar}<div class="proposals-list">${cardsHtml}</div>`;
-  bindProposalToolbar();
+  $('mainContent').innerHTML = `<div class="proposals-list">${html}</div>`;
+  bindProposalActionButtons($('mainContent'));
+}
 
-  document.querySelectorAll('[data-approve-idx]').forEach((btn) => {
-    btn.addEventListener('click', async () => {
-      const proposal = state.proposals[Number(btn.dataset.approveIdx)];
-      btn.disabled = true;
-      btn.textContent = 'Merging…';
-      try {
-        await api.approveProposal(proposal);
-        showToast(`Approved and merged "${proposal.title}"`, 'success');
-        await refreshAll(true);
-      } catch (err) {
-        showToast(err.message, 'error');
-        btn.disabled = false;
-        btn.textContent = '✓ Approve & Merge';
-      }
-    });
+function renderRunnersView() {
+  const dash = state.runners;
+  if (!dash) {
+    $('mainContent').innerHTML = `<div class="empty-state"><h3>Loading runner status…</h3></div>`;
+    return;
+  }
+
+  const runnersHtml = (dash.runners || [])
+    .map(
+      (r) => `
+      <div class="watcher-run-row">
+        <div>
+          <span class="dot ${r.is_online ? '' : 'offline'}" style="display:inline-block;width:8px;height:8px;border-radius:50%;"></span>
+          <strong>${escapeHtml(r.name)}</strong>
+          <span class="muted small">(${escapeHtml(r.hostname)})</span>
+          <span class="label-chip">concurrency: ${r.max_concurrency}</span>
+          ${(r.capabilities?.projects || []).map((slug) => `<span class="label-chip">${escapeHtml(slug)}</span>`).join('')}
+        </div>
+        <div class="muted small">${r.is_online ? 'Online' : 'Offline'} · seen ${formatRelative(r.last_heartbeat_at)}</div>
+      </div>
+    `
+    )
+    .join('');
+
+  const sessionRow = (s, allowCancel = false) => `
+    <div class="watcher-run-row">
+      <div>
+        <span class="item-id-chip" style="cursor:pointer;" data-open-item="${escapeHtml(s.item_id)}">${escapeHtml(s.item_id)}</span>
+        <span class="type-pill">${escapeHtml(s.action)}</span>
+        <span class="label-chip">${escapeHtml(s.project)}</span>
+        <span class="label-chip">${escapeHtml(s.status)}</span>
+      </div>
+      <div>
+        <span class="muted small">${formatDuration(s.duration_ms)} · ${formatCompact(s.usage?.total_tokens || 0)} tok</span>
+        <button class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(s.item_id)}">Chat</button>
+        ${allowCancel ? `<button class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(s.id)}">Stop</button>` : ''}
+      </div>
+    </div>
+  `;
+
+  $('mainContent').innerHTML = `
+    <div class="watcher-stats-grid">
+      <div class="watcher-stat-card"><span class="muted small">Online Runners</span><span class="watcher-stat-val">${dash.onlineRunners} / ${dash.runners.length}</span></div>
+      <div class="watcher-stat-card"><span class="muted small">Active / Queued</span><span class="watcher-stat-val">${dash.active.length} / ${dash.queued.length}</span></div>
+      <div class="watcher-stat-card"><span class="muted small">Tokens Today</span><span class="watcher-stat-val">${formatCompact(dash.totals.todayTokens)}</span><span class="muted small">${dash.totals.todayRuns} runs</span></div>
+      <div class="watcher-stat-card"><span class="muted small">All-Time Tokens</span><span class="watcher-stat-val">${formatCompact(dash.totals.totalTokens)}</span><span class="muted small">${formatCompact(dash.totals.cacheReadTokens)} cached</span></div>
+    </div>
+
+    <div class="watcher-section">
+      <h3>Connected Host Runners</h3>
+      ${runnersHtml || '<div class="muted small">No host runners connected yet. Run <code>handoff runner</code> on your VPS or laptop.</div>'}
+    </div>
+
+    <div class="watcher-section">
+      <h3>Active Sessions (${dash.active.length})</h3>
+      ${dash.active.map((s) => sessionRow(s, true)).join('') || '<div class="muted small">No active agent runs.</div>'}
+    </div>
+
+    <div class="watcher-section">
+      <h3>Queued Sessions (${dash.queued.length})</h3>
+      ${dash.queued.map((s) => sessionRow(s, true)).join('') || '<div class="muted small">Queue is empty.</div>'}
+    </div>
+
+    <div class="watcher-section">
+      <h3>Recent Completed Runs</h3>
+      ${dash.recent.map((s) => sessionRow(s, false)).join('') || '<div class="muted small">No completed runs yet.</div>'}
+    </div>
+  `;
+
+  $('mainContent').querySelectorAll('[data-open-item]').forEach((el) => {
+    el.addEventListener('click', () => openItemDrawer(el.dataset.openItem));
   });
-
-  document.querySelectorAll('[data-reject-idx]').forEach((btn) => {
+  $('mainContent').querySelectorAll('[data-cancel-session]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const proposal = state.proposals[Number(btn.dataset.rejectIdx)];
-      const comment =
-        proposal.source === 'github_pr'
-          ? window.prompt('Optional feedback comment for the agent before closing PR:', '')
-          : '';
-      if (comment === null) return;
-      btn.disabled = true;
       try {
-        await api.rejectProposal({ ...proposal, comment });
-        showToast(`Rejected "${proposal.title}"`, 'info');
-        await refreshAll(true);
+        await api.cancelSession(btn.dataset.cancelSession);
+        showToast('Stop signal sent', 'info');
+        await refreshRunners();
       } catch (err) {
         showToast(err.message, 'error');
-        btn.disabled = false;
       }
     });
   });
 }
 
-function bindProposalToolbar() {
-  const refreshBtn = $('btnRefreshProposals');
-  if (refreshBtn) {
-    refreshBtn.addEventListener('click', () => loadProposals());
-  }
-  const simBtn = $('btnSimulateFromProposals');
-  if (simBtn) {
-    simBtn.addEventListener('click', simulateAgentProposal);
-  }
+function renderMain() {
+  renderSidebar();
+  renderTopbar();
+  if (state.view === 'board') renderBoardView();
+  else if (state.view === 'list') renderListView();
+  else if (state.view === 'proposals') renderProposalsView();
+  else if (state.view === 'runners') renderRunnersView();
 }
 
-function bindBoardInteractions() {
+function attachCardListeners() {
   document.querySelectorAll('.card').forEach((card) => {
-    card.addEventListener('click', () => openDrawer(card.dataset.itemId));
+    card.addEventListener('click', () => openItemDrawer(card.dataset.itemId));
     card.addEventListener('dragstart', () => {
       state.dragItemId = card.dataset.itemId;
       card.classList.add('dragging');
     });
     card.addEventListener('dragend', () => {
-      card.classList.remove('dragging');
       state.dragItemId = null;
+      card.classList.remove('dragging');
     });
   });
-
   document.querySelectorAll('.column').forEach((col) => {
     col.addEventListener('dragover', (e) => {
       e.preventDefault();
@@ -513,606 +466,415 @@ function bindBoardInteractions() {
     col.addEventListener('drop', async (e) => {
       e.preventDefault();
       col.classList.remove('drag-over');
-      const id = state.dragItemId;
-      const nextStatus = col.dataset.status;
-      if (!id || !nextStatus) return;
-      const item = state.items.find((i) => i.id === id);
-      if (!item || item.status === nextStatus) return;
-
-      item.status = nextStatus;
-      render();
+      if (!state.dragItemId) return;
       try {
-        await api.updateItem(id, { status: nextStatus });
-        showToast(`Moved ${id} to ${nextStatus.replace('_', ' ')}`, 'success');
+        await api.updateItem(state.dragItemId, { status: col.dataset.status });
+        await refreshData();
       } catch (err) {
         showToast(err.message, 'error');
-        await refreshAll();
       }
     });
   });
 }
 
-function formatCompactTokens(num) {
-  const n = Number(num || 0);
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2).replace(/\.?0+$/, '')}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}k`;
-  return String(Math.round(n));
+function bindProposalActionButtons(container) {
+  container.querySelectorAll('[data-open-item]').forEach((btn) => {
+    btn.addEventListener('click', () => openItemDrawer(btn.dataset.openItem));
+  });
+  container.querySelectorAll('[data-approve]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        await api.approveProposal(btn.dataset.approve);
+        showToast('Proposal approved', 'success');
+        await refreshData();
+        if (state.activeItemId) await loadItemChat(state.activeItemId);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+  });
+  container.querySelectorAll('[data-approve-work]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        await api.approveProposal(btn.dataset.approveWork, { startWork: true });
+        showToast('Plan approved — Start Work dispatched!', 'success');
+        await refreshData();
+        if (state.activeItemId) await loadItemChat(state.activeItemId);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+  });
+  container.querySelectorAll('[data-reject]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const note = prompt('Optional rejection feedback for the agent:') ?? '';
+      try {
+        await api.rejectProposal(btn.dataset.reject, { note });
+        showToast('Proposal rejected', 'info');
+        await refreshData();
+        if (state.activeItemId) await loadItemChat(state.activeItemId);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+  });
 }
 
-function formatMsShort(ms) {
-  const sec = Math.max(0, Math.round(Number(ms || 0) / 1000));
-  if (sec < 60) return `${sec}s`;
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  return s > 0 ? `${m}m ${s}s` : `${m}m`;
-}
+// ---- Split Item Workbench + Live Agent Chat ----
 
-function renderWatcherView() {
-  const w = state.watcher;
-  const headerBar = `
-    <div class="proposals-header-bar">
-      <div class="muted small">
-        Live status of <code>handoff watch</code> on this server, recent agent runs, and AI Pro token telemetry.
-      </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button class="btn btn-ghost btn-sm" id="btnViewWatcherDaemonLog">📄 Daemon Log</button>
-        <button class="btn btn-ghost btn-sm" id="btnRefreshWatcher">↻ Refresh</button>
-      </div>
-    </div>
-  `;
+function renderChatPane() {
+  const { messages, sessions, proposals } = state.activeChat;
+  const subagents = sessions.filter((s) => s.parent_session_id);
+  const activeCoord = sessions.find(
+    (s) => !s.parent_session_id && (s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval')
+  );
 
-  if (!w) {
-    $('mainContent').innerHTML = `${headerBar}<div class="empty-state"><h3>Loading watcher status…</h3></div>`;
-    return;
+  // Live session badge in drawer header + Stop button
+  const pill = $('drawerSessionPill');
+  const stopBtn = $('btnStopSession');
+  if (activeCoord) {
+    pill.textContent =
+      activeCoord.status === 'running'
+        ? `● Running · ${actionLabel(activeCoord.action)}`
+        : activeCoord.status === 'queued'
+          ? `⏳ Queued · ${actionLabel(activeCoord.action)}`
+          : `✋ Waiting approval`;
+    pill.className = `session-live-pill ${activeCoord.status === 'queued' ? 'queued' : activeCoord.status === 'waiting_approval' ? 'waiting' : ''}`;
+    pill.classList.remove('hidden');
+    stopBtn.classList.toggle(
+      'hidden',
+      activeCoord.status !== 'running' && activeCoord.status !== 'queued'
+    );
+    stopBtn.dataset.sessionId = activeCoord.id;
+  } else {
+    pill.classList.add('hidden');
+    stopBtn.classList.add('hidden');
   }
 
-  const daemonLabel = w.daemon?.running ? `Running (PID ${w.daemon.pid})` : 'Stopped';
-  const daemonTone = w.daemon?.running ? 'var(--ok, #10b981)' : 'var(--danger)';
+  // Sub-Agents Roster Bar
+  const subBar = $('chatSubagentsBar');
+  if (subagents.length > 0) {
+    subBar.classList.remove('hidden');
+    $('chatSubagentsCount').textContent = `${subagents.length} spawned`;
+    $('chatSubagentsList').innerHTML = subagents
+      .map(
+        (s) => `
+      <span class="subagent-chip ${escapeHtml(s.status)}" title="${escapeHtml(s.metadata?.summary || s.role)}">
+        <span class="dot-sm"></span>
+        <strong>${escapeHtml(s.role)}</strong>
+        ${s.model ? `<span class="muted">${escapeHtml(s.model)}</span>` : ''}
+        <span class="muted">${escapeHtml(s.status)}</span>
+      </span>
+    `
+      )
+      .join('');
+  } else {
+    subBar.classList.add('hidden');
+  }
 
-  const activeHtml =
-    (w.active || []).length === 0
-      ? '<div class="muted small">No active agent runs right now.</div>'
-      : w.active
-          .map(
-            (a) => `
-          <div class="watcher-run-row">
-            <div>
-              <strong>${escapeHtml(a.itemId)}</strong>
-              <span class="label-chip">${escapeHtml(a.project)}</span>
-              <span class="dispatch-pill">⚡ ${escapeHtml(a.action)}</span>
-              <span class="muted small">elapsed ${escapeHtml(formatMsShort(a.elapsedMs))}</span>
-            </div>
-            <button class="btn btn-ghost btn-xs" data-view-log="${escapeHtml(a.dispatchId)}">View Log</button>
-          </div>`
-          )
-          .join('');
+  // Timeline messages
+  const timeline = $('chatTimeline');
+  const proposalMap = new Map(proposals.map((p) => [p.id, p]));
 
-  const pendingHtml =
-    (w.pending || []).length === 0
-      ? '<div class="muted small">Queue is empty.</div>'
-      : w.pending
-          .map(
-            (p) => `
-          <div class="watcher-run-row">
-            <div>
-              <strong>${escapeHtml(p.itemId)}</strong>
-              <span class="label-chip">${escapeHtml(p.project)}</span>
-              <span class="dispatch-pill">⚡ ${escapeHtml(p.action)}</span>
-              <span class="muted small">${escapeHtml(p.message || '')}</span>
-            </div>
-            <span class="muted small">${escapeHtml(formatRelative(p.requestedAt))}</span>
-          </div>`
-          )
-          .join('');
+  if (!messages.length) {
+    timeline.innerHTML = `
+      <div class="chat-empty">
+        <strong>Start a live agent session</strong>
+        <p>Pick <b>Plan First</b>, <b>Start Work</b>, <b>Orchestrate</b> (with sub-agents), or send a direct message below.</p>
+      </div>
+    `;
+  } else {
+    timeline.innerHTML = messages
+      .map((m) => {
+        if (m.kind === 'tool_call' || m.kind === 'tool_result') {
+          const icon = m.kind === 'tool_call' ? '🔧' : '↳';
+          const label =
+            m.kind === 'tool_call'
+              ? `${icon} ${escapeHtml(m.sender_name || 'tool')}`
+              : `${icon} tool output`;
+          return `
+            <details class="chat-tool-details">
+              <summary>${label} <span class="muted">${formatRelative(m.created_at)}</span></summary>
+              <pre>${escapeHtml(m.content)}</pre>
+            </details>
+          `;
+        }
 
-  const recentHtml =
-    (w.recent || []).length === 0
-      ? '<div class="muted small">No completed runs recorded yet.</div>'
-      : w.recent
-          .map((r) => {
-            const tok = r.usage?.total_tokens ? `${formatCompactTokens(r.usage.total_tokens)} tok` : '—';
-            return `
-            <div class="watcher-run-row">
-              <div>
-                <strong>${escapeHtml(r.itemId)}</strong>
-                <span class="label-chip">${escapeHtml(r.project)}</span>
-                <span class="label-chip">${escapeHtml(r.action)}</span>
-                <span class="action-pill ${r.status === 'completed' ? 'action-create' : 'action-delete'}">${escapeHtml(r.status)}</span>
-                <span class="muted small">${escapeHtml(formatMsShort(r.durationMs))} · ${escapeHtml(tok)} · ${escapeHtml(formatRelative(r.finishedAt))}</span>
+        if (m.kind === 'approval_request') {
+          const propId = m.metadata?.proposal_id;
+          const prop = propId ? proposalMap.get(propId) : null;
+          const status = prop?.status || m.metadata?.status || 'pending';
+          const mode = prop?.mode || m.metadata?.mode || 'update';
+          return `
+            <div class="chat-approval-card status-${escapeHtml(status)}">
+              <div class="chat-msg-header">
+                <span class="chat-sender">✋ ${escapeHtml(m.metadata?.title || 'Proposal')}</span>
+                <span class="chat-action-tag">${escapeHtml(status)}</span>
               </div>
-              <button class="btn btn-ghost btn-xs" data-view-log="${escapeHtml(r.dispatchId)}">View Log</button>
-            </div>`;
-          })
-          .join('');
+              <div class="chat-msg-body md-preview">${renderMarkdown(m.content || '')}</div>
+              ${
+                status === 'pending' && propId
+                  ? `<div class="chat-approval-actions">
+                      ${mode === 'plan' ? `<button type="button" class="btn btn-primary btn-xs" data-approve-work="${escapeHtml(propId)}">Approve &amp; Start Work</button>` : ''}
+                      <button type="button" class="btn btn-primary btn-xs" data-approve="${escapeHtml(propId)}">Approve</button>
+                      <button type="button" class="btn btn-danger-ghost btn-xs" data-reject="${escapeHtml(propId)}">Reject</button>
+                    </div>`
+                  : ''
+              }
+            </div>
+          `;
+        }
 
-  $('mainContent').innerHTML = `
-    ${headerBar}
-    <div class="watcher-stats-grid">
-      <div class="watcher-stat-card">
-        <div class="muted small">Watcher Daemon</div>
-        <div class="watcher-stat-val" style="color:${daemonTone};">${escapeHtml(daemonLabel)}</div>
-        <div class="muted small">Max concurrency: ${escapeHtml(String(w.maxConcurrency || 2))}</div>
-      </div>
-      <div class="watcher-stat-card">
-        <div class="muted small">Active / Queued</div>
-        <div class="watcher-stat-val">${(w.active || []).length} / ${(w.pending || []).length}</div>
-        <div class="muted small">Per-repo parallel queue</div>
-      </div>
-      <div class="watcher-stat-card">
-        <div class="muted small">Today's Token Burn</div>
-        <div class="watcher-stat-val">${escapeHtml(formatCompactTokens(w.totals?.todayTokens || 0))}</div>
-        <div class="muted small">${escapeHtml(String(w.totals?.todayRuns || 0))} run(s) today</div>
-      </div>
-      <div class="watcher-stat-card">
-        <div class="muted small">All-Time Tokens</div>
-        <div class="watcher-stat-val">${escapeHtml(formatCompactTokens(w.totals?.totalTokens || 0))}</div>
-        <div class="muted small">${escapeHtml(formatCompactTokens(w.totals?.cacheReadTokens || 0))} cached · ${escapeHtml(String(w.totals?.runs || 0))} runs</div>
-      </div>
-    </div>
-    <div class="watcher-section">
-      <h3>Active Runs</h3>
-      ${activeHtml}
-    </div>
-    <div class="watcher-section">
-      <h3>Pending Queue</h3>
-      ${pendingHtml}
-    </div>
-    <div class="watcher-section">
-      <h3>Recent Runs</h3>
-      ${recentHtml}
-    </div>
-  `;
+        const actionTag = m.metadata?.action
+          ? `<span class="chat-action-tag">${escapeHtml(actionLabel(m.metadata.action))}</span>`
+          : m.metadata?.model
+            ? `<span class="chat-action-tag">${escapeHtml(m.metadata.model)}</span>`
+            : '';
 
-  $('btnRefreshWatcher').addEventListener('click', loadWatcher);
-  $('btnViewWatcherDaemonLog').addEventListener('click', () => openLogViewer('watcher'));
-  document.querySelectorAll('[data-view-log]').forEach((btn) => {
-    btn.addEventListener('click', () => openLogViewer(btn.dataset.viewLog));
-  });
-}
+        const usage = m.metadata?.usage;
+        const statsParts = [];
+        if (usage?.total_tokens) statsParts.push(`${formatCompact(usage.total_tokens)} tokens`);
+        if (m.metadata?.duration_ms) statsParts.push(formatDuration(m.metadata.duration_ms));
+        if (m.metadata?.num_turns) statsParts.push(`${m.metadata.num_turns} turns`);
+        const statsHtml = statsParts.length
+          ? `<div class="chat-stats-foot">${statsParts.join(' · ')}</div>`
+          : '';
 
-async function loadWatcher() {
-  try {
-    const { watcher } = await api.getWatcherStatus();
-    state.watcher = watcher;
-    render();
-  } catch (err) {
-    showToast(err.message, 'error');
+        return `
+          <div class="chat-msg sender-${escapeHtml(m.sender_type)}">
+            <div class="chat-msg-header">
+              <div><span class="chat-sender">${escapeHtml(m.sender_name || m.sender_type)}</span> ${actionTag}</div>
+              <span>${formatRelative(m.created_at)}</span>
+            </div>
+            <div class="chat-msg-body md-preview">${renderMarkdown(m.content || '')}</div>
+            ${statsHtml}
+          </div>
+        `;
+      })
+      .join('');
+
+    bindProposalActionButtons(timeline);
   }
-}
 
-async function openLogViewer(logId) {
-  state.activeLogId = logId;
-  $('logViewerTitle').textContent = logId === 'watcher' ? 'Watcher Daemon Log' : `Run Log: ${logId}`;
-  $('logViewerMeta').textContent = 'Loading…';
-  $('logViewerContent').textContent = 'Loading…';
-  openModal('logViewerModal');
-  try {
-    const { log } = await api.getWatcherLog(logId);
-    $('logViewerMeta').textContent = `${log.id}.log · ${formatCompactTokens(log.size)} bytes${log.truncated ? ' (showing tail)' : ''} · updated ${formatRelative(log.updatedAt)}`;
-    $('logViewerContent').textContent = log.content || '(empty log)';
-  } catch (err) {
-    $('logViewerMeta').textContent = '';
-    $('logViewerContent').textContent = `Error: ${err.message}`;
-  }
-}
-
-function render() {
-  renderSidebar();
-  renderTopbar();
-  if (state.view === 'board') renderBoardView();
-  else if (state.view === 'list') renderListView();
-  else if (state.view === 'watcher') renderWatcherView();
-  else renderProposalsView();
-}
-
-function populateProjectSelect(selectEl, selectedSlug) {
-  selectEl.innerHTML = state.projects
-    .map(
-      (p) =>
-        `<option value="${escapeHtml(p.slug)}" ${p.slug === selectedSlug ? 'selected' : ''}>${escapeHtml(p.name)}</option>`
-    )
-    .join('');
-}
-
-function setDispatchActionUI(action) {
-  state.dispatchAction = action || 'plan';
-  document.querySelectorAll('#dispatchActionGroup .dispatch-tab').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.dispatchAction === state.dispatchAction);
-  });
-  $('drawerDispatchMessage').placeholder =
-    DISPATCH_PLACEHOLDERS[state.dispatchAction] || DISPATCH_PLACEHOLDERS.plan;
-}
-
-function updateChatIdCopyBtn(val) {
-  const btn = $('btnCopyChatId');
-  btn.classList.toggle('hidden', !String(val || '').trim());
-}
-
-function updateCodePrLink(val) {
-  const link = $('drawerCodePrLink');
-  const trimmed = String(val || '').trim();
-  if (/^https?:\/\//i.test(trimmed)) {
-    link.href = trimmed;
-    link.classList.remove('hidden');
+  // Live streaming bubble
+  const streamBox = $('chatStreamingBubble');
+  if (state.streamingText) {
+    streamBox.classList.remove('hidden');
+    $('chatStreamingContent').innerHTML = renderMarkdown(state.streamingText);
   } else {
-    link.href = '#';
-    link.classList.add('hidden');
+    streamBox.classList.add('hidden');
   }
+
+  timeline.scrollTop = timeline.scrollHeight;
 }
 
-function renderDrawerDispatchState(item) {
-  const badge = $('drawerDispatchBadge');
-  const activeBox = $('drawerActiveDispatch');
-  const activeText = $('drawerActiveDispatchText');
-
-  if (item.dispatch_id) {
-    const label = dispatchActionLabel(item.dispatch_action);
-    const ago = item.dispatch_requested_at ? ` · ${formatRelative(item.dispatch_requested_at)}` : '';
-    badge.textContent = `Queued: ${label}`;
-    badge.classList.remove('hidden');
-    activeBox.classList.remove('hidden');
-    activeText.innerHTML = `<strong>${escapeHtml(label)}</strong>${escapeHtml(ago)}<br /><span class="muted">${escapeHtml(
-      item.dispatch_message || 'Waiting for local handoff watcher…'
-    )}</span>`;
-  } else {
-    badge.classList.add('hidden');
-    activeBox.classList.add('hidden');
-    activeText.textContent = '';
-  }
-}
-
-/* Drawer */
-function openDrawer(itemId) {
-  const item = state.items.find((i) => i.id === itemId);
-  if (!item) return;
-  state.activeItemId = item.id;
-  state.previewMode = false;
-
+function populateDrawerFields(item) {
   $('drawerItemId').textContent = item.id;
-  $('drawerAuthorMeta').textContent = `by ${item.author || 'user'} · updated ${formatRelative(item.updated_at)}`;
+  $('drawerAuthorMeta').textContent = `by ${item.author}`;
   $('drawerTitle').value = item.title;
-  populateProjectSelect($('drawerProject'), item.project);
+  $('drawerProject').innerHTML = state.projects
+    .map((p) => `<option value="${escapeHtml(p.slug)}">${escapeHtml(p.name)}</option>`)
+    .join('');
+  $('drawerProject').value = item.project;
   $('drawerType').value = item.type;
   $('drawerStatus').value = item.status;
   $('drawerPriority').value = item.priority;
   $('drawerLabels').value = (item.labels || []).join(', ');
   $('drawerCodeBranch').value = item.code_branch || '';
   $('drawerCodePr').value = item.code_pr || '';
-  updateCodePrLink(item.code_pr || '');
-  $('drawerChatId').value = item.chat_id || '';
-  updateChatIdCopyBtn(item.chat_id || '');
-  $('drawerDispatchMessage').value = '';
-  setDispatchActionUI(item.code_branch && item.status === 'done' ? 'merge' : 'plan');
-  renderDrawerDispatchState(item);
-  const hasBody = Boolean((item.body || '').trim());
-  state.previewMode = hasBody;
-  $('drawerBody').value = item.body || '';
-  $('drawerBody').classList.toggle('hidden', state.previewMode);
-  $('drawerBodyPreview').classList.toggle('hidden', !state.previewMode);
-  $('btnTogglePreview').textContent = state.previewMode ? 'Edit' : 'Preview';
-  if (state.previewMode) {
-    $('drawerBodyPreview').innerHTML = renderMarkdown(item.body || '');
+  const prLink = $('drawerCodePrLink');
+  if (item.code_pr && /^https?:\/\//i.test(item.code_pr)) {
+    prLink.href = item.code_pr;
+    prLink.classList.remove('hidden');
+  } else {
+    prLink.classList.add('hidden');
   }
-  $('drawerFilePath').textContent = item.filePath || '';
+  $('drawerChatId').value = item.chat_id || '';
+  $('btnCopyChatId').classList.toggle('hidden', !item.chat_id);
+  $('drawerBody').value = item.body || '';
+  $('drawerBodyPreview').innerHTML = renderMarkdown(item.body || '');
+  $('drawerUpdatedMeta').textContent = `Updated ${formatRelative(item.updated_at)}`;
+}
+
+async function loadItemChat(itemId) {
+  const data = await api.getItemChat(itemId);
+  if (state.activeItemId !== itemId) return;
+  state.activeChat = {
+    messages: data.messages || [],
+    sessions: data.sessions || [],
+    proposals: data.proposals || [],
+  };
+  populateDrawerFields(data.item);
+  renderChatPane();
+}
+
+function disconnectItemStream() {
+  if (itemStream) {
+    itemStream.close();
+    itemStream = null;
+  }
+}
+
+async function openItemDrawer(itemId) {
+  disconnectItemStream();
+  state.activeItemId = itemId;
+  state.streamingText = '';
+  state.previewMode = false;
+  $('drawerBody').classList.remove('hidden');
+  $('drawerBodyPreview').classList.add('hidden');
 
   $('drawerBackdrop').classList.remove('hidden');
   $('itemDrawer').classList.remove('hidden');
   $('itemDrawer').setAttribute('aria-hidden', 'false');
+
+  const cached = state.items.find((i) => i.id === itemId);
+  if (cached) populateDrawerFields(cached);
+
+  try {
+    await loadItemChat(itemId);
+  } catch (err) {
+    showToast(err.message, 'error');
+    return;
+  }
+
+  itemStream = connectItemStream(itemId, {
+    delta: (data) => {
+      state.streamingText += data.text || '';
+      const streamBox = $('chatStreamingBubble');
+      streamBox.classList.remove('hidden');
+      $('chatStreamingContent').innerHTML = renderMarkdown(state.streamingText);
+      const tl = $('chatTimeline');
+      tl.scrollTop = tl.scrollHeight;
+    },
+    message: (data) => {
+      if (!data.message) return;
+      if (data.message.sender_type === 'agent' && (data.message.kind === 'text' || data.message.kind === 'plan')) {
+        state.streamingText = '';
+      }
+      if (!state.activeChat.messages.some((m) => m.id === data.message.id)) {
+        state.activeChat.messages.push(data.message);
+      }
+      renderChatPane();
+    },
+    session_update: (data) => {
+      if (!data.session) return;
+      const idx = state.activeChat.sessions.findIndex((s) => s.id === data.session.id);
+      if (idx >= 0) state.activeChat.sessions[idx] = data.session;
+      else state.activeChat.sessions.unshift(data.session);
+      if (
+        data.session.status === 'completed' ||
+        data.session.status === 'failed' ||
+        data.session.status === 'cancelled'
+      ) {
+        state.streamingText = '';
+      }
+      renderChatPane();
+    },
+    subagent_update: (data) => {
+      if (!data.session) return;
+      const idx = state.activeChat.sessions.findIndex((s) => s.id === data.session.id);
+      if (idx >= 0) state.activeChat.sessions[idx] = data.session;
+      else state.activeChat.sessions.push(data.session);
+      renderChatPane();
+    },
+    proposal_update: (data) => {
+      if (!data.proposal) return;
+      const idx = state.activeChat.proposals.findIndex((p) => p.id === data.proposal.id);
+      if (idx >= 0) state.activeChat.proposals[idx] = data.proposal;
+      else state.activeChat.proposals.unshift(data.proposal);
+      renderChatPane();
+    },
+  });
 }
 
-function closeDrawer() {
+function closeItemDrawer() {
+  disconnectItemStream();
   state.activeItemId = null;
+  state.streamingText = '';
   $('drawerBackdrop').classList.add('hidden');
   $('itemDrawer').classList.add('hidden');
   $('itemDrawer').setAttribute('aria-hidden', 'true');
 }
 
-/* Modals */
+// ---- Data Loading & Global SSE ----
+
+async function refreshRunners() {
+  const res = await api.getRunnerDashboard();
+  state.runners = res.runners;
+  renderSidebar();
+  if (state.view === 'runners') {
+    renderTopbar();
+    renderRunnersView();
+  }
+}
+
+async function refreshData() {
+  const [boot, propRes] = await Promise.all([api.bootstrap(), api.listProposals('pending')]);
+  state.config = boot.config || {};
+  state.projects = boot.projects || [];
+  state.items = boot.items || [];
+  state.runners = boot.runners || null;
+  state.proposals = propRes.proposals || [];
+  state.proposalsCount = state.proposals.length;
+  renderMain();
+}
+
+function startGlobalEvents() {
+  if (globalStream) globalStream.close();
+  globalStream = connectGlobalStream({
+    item_updated: () => refreshData().catch(() => {}),
+    item_deleted: () => refreshData().catch(() => {}),
+    projects_updated: () => refreshData().catch(() => {}),
+    proposal_updated: () => refreshData().catch(() => {}),
+    runner_updated: () => refreshRunners().catch(() => {}),
+  });
+}
+
+// ---- Modals & Event Bindings ----
+
 function openModal(id) {
   $(id).classList.remove('hidden');
 }
-
 function closeModal(id) {
   $(id).classList.add('hidden');
 }
 
-function closeAllModals() {
-  ['itemModal', 'projectModal', 'settingsModal', 'agentModal', 'logViewerModal'].forEach(closeModal);
-  closeDrawer();
-}
-
 function openCreateItemModal() {
-  $('createItemForm').reset();
-  $('createType').value = 'bug';
-  document.querySelectorAll('#createTypeSegment .seg-btn').forEach((b) => {
-    b.classList.toggle('active', b.dataset.type === 'bug');
-  });
-  const defaultProj = state.project === 'all' ? state.projects[0]?.slug || 'general' : state.project;
-  populateProjectSelect($('createProject'), defaultProj);
+  $('createProject').innerHTML = state.projects
+    .map((p) => `<option value="${escapeHtml(p.slug)}">${escapeHtml(p.name)}</option>`)
+    .join('');
+  if (state.project !== 'all') $('createProject').value = state.project;
+  $('createTitle').value = '';
+  $('createLabels').value = '';
+  $('createBody').value = '';
   openModal('itemModal');
-  setTimeout(() => $('createTitle').focus(), 20);
+  $('createTitle').focus();
 }
 
 function openProjectModal(slug = null) {
   const proj = slug ? state.projects.find((p) => p.slug === slug) : null;
-  $('projectModalTitle').textContent = proj ? `Edit ${proj.name}` : 'New Project';
   $('projectEditSlug').value = proj ? proj.slug : '';
+  $('projectModalTitle').textContent = proj ? `Edit Project: ${proj.name}` : 'New Project';
   $('projectName').value = proj ? proj.name : '';
-  $('projectDesc').value = proj ? proj.description || '' : '';
-  $('projectRepo').value = proj ? proj.repo || '' : '';
+  $('projectDesc').value = proj ? proj.description : '';
+  $('projectRepo').value = proj ? proj.repo : '';
   $('projectColor').value = proj ? proj.color || '#6366f1' : '#6366f1';
   $('btnDeleteProject').classList.toggle('hidden', !proj || proj.slug === 'general');
   openModal('projectModal');
-  setTimeout(() => $('projectName').focus(), 20);
 }
 
-function openSettingsModal() {
-  const isCloud = getApiMode() === 'github';
-  $('cfgDataDirField').classList.toggle('hidden', isCloud);
-  $('cfgDataDir').required = !isCloud;
-  $('cfgAutoCommitRow').classList.toggle('hidden', isCloud);
-  $('btnDisconnectGithub').classList.toggle('hidden', !isCloud);
-  $('btnLogoutServer').classList.toggle('hidden', isCloud || !state.config.authEnabled);
-  $('settingsInfoBanner').innerHTML = isCloud
-    ? 'Running in <strong>Cloud Direct Mode</strong> — your browser commits directly to your private GitHub repository using your locally stored PAT.'
-    : 'Point <strong>Data Repo Path</strong> to a local clone of your <strong>private GitHub repo</strong> to keep all logged bugs &amp; features private and synced.';
-
-  $('cfgDataDir').value = state.config.dataDir || '';
-  $('cfgGithubRepo').value = state.config.githubRepo || state.git.githubRepoDetected || '';
-  $('cfgDefaultBranch').value = state.config.defaultBranch || 'main';
-  $('cfgGithubToken').value = '';
-  $('cfgTokenStatus').textContent = state.config.hasGithubToken
-    ? `(saved: ${state.config.githubTokenPreview})`
-    : '(not configured)';
-  $('cfgAutoCommit').checked = state.config.autoCommit !== false;
-  $('cfgAutoPush').checked = Boolean(state.config.autoPush);
-  $('githubTestResult').textContent = '';
-  openModal('settingsModal');
-}
-
-function showLoginScreen(username = 'admin') {
-  $('loginScreen').classList.remove('hidden');
-  $('unlockScreen').classList.add('hidden');
-  $('appShell').classList.add('hidden');
-  $('loginUsername').value = username || 'admin';
-  $('loginPassword').value = '';
-  $('loginError').textContent = '';
-  setTimeout(() => $('loginPassword').focus(), 20);
-}
-
-function hideLoginScreen() {
-  $('loginScreen').classList.add('hidden');
-  $('appShell').classList.remove('hidden');
-}
-
-function showUnlockScreen() {
-  $('unlockScreen').classList.remove('hidden');
-  $('appShell').classList.add('hidden');
-  $('unlockError').textContent = '';
-  setTimeout(() => $('unlockRepo').focus(), 20);
-}
-
-function hideUnlockScreen() {
-  $('unlockScreen').classList.add('hidden');
-  $('appShell').classList.remove('hidden');
-}
-
-function closeMobileSidebar() {
-  $('sidebar').classList.remove('open');
-  $('sidebarBackdrop').classList.add('hidden');
-}
-
-async function openAgentModal() {
-  openModal('agentModal');
-  $('agentPromptText').textContent = 'Loading instructions...';
-  try {
-    const { prompt } = await api.getAgentPrompt();
-    $('agentPromptText').textContent = prompt;
-  } catch (err) {
-    $('agentPromptText').textContent = `Error: ${err.message}`;
-  }
-}
-
-async function simulateAgentProposal() {
-  try {
-    const targetProject = state.project === 'all' ? state.projects[0]?.slug || 'general' : state.project;
-    if (state.items.length > 0 && Math.random() > 0.5) {
-      const candidate = state.items.find((i) => i.status !== 'done') || state.items[0];
-      await api.createProposal({
-        mode: 'update',
-        itemId: candidate.id,
-        status: candidate.status === 'in_progress' ? 'done' : 'in_progress',
-        appendNote: 'Agent analyzed codebase and proposed this status update for your review.',
-        author: 'agent:demo',
-      });
-    } else {
-      await api.createProposal({
-        mode: 'create',
-        project: targetProject,
-        type: 'bug',
-        title: 'Handle edge case on empty payload',
-        priority: 'high',
-        status: 'todo',
-        labels: ['agent-detected', 'reliability'],
-        body: 'Detected while scanning the repository.\n\n- Add guard clause for empty payload\n- Add regression unit test',
-        author: 'agent:demo',
-      });
-    }
-    showToast('Simulated AI agent proposal created!', 'success');
-    state.view = 'proposals';
-    await refreshAll(true);
-  } catch (err) {
-    showToast(err.message, 'error');
-  }
-}
-
-async function loadProposals() {
-  try {
-    const { proposals } = await api.listProposals();
-    state.proposals = proposals;
-    state.proposalsCount = proposals.filter((p) => p.source !== 'error').length;
-    render();
-  } catch (err) {
-    showToast(err.message, 'error');
-  }
-}
-
-async function refreshAll(includeProposals = false) {
-  if (getApiMode() === 'github' && !api.isConnected()) {
-    showUnlockScreen();
-    return;
-  }
-  if (getApiMode() === 'local') {
-    const h = getServerHealth();
-    if (h.authEnabled && !h.authenticated) {
-      showLoginScreen(h.username);
-      return;
-    }
-  }
-  try {
-    const data = await api.bootstrap();
-    hideUnlockScreen();
-    hideLoginScreen();
-    state.config = data.config;
-    state.git = data.git;
-    state.projects = data.projects;
-    state.items = data.items;
-    state.proposalsCount = data.proposalsCount;
-    if (includeProposals || state.view === 'proposals') {
-      const { proposals } = await api.listProposals();
-      state.proposals = proposals;
-      state.proposalsCount = proposals.filter((p) => p.source !== 'error').length;
-    }
-    if (getApiMode() === 'local') {
-      api
-        .getWatcherStatus()
-        .then(({ watcher }) => {
-          state.watcher = watcher;
-          if (state.view === 'watcher') render();
-          else renderSidebar();
-        })
-        .catch(() => {});
-    }
-    render();
-  } catch (err) {
-    if (err.code === 'AUTH_REQUIRED' || (getApiMode() === 'local' && err.status === 401)) {
-      showLoginScreen(getServerHealth().username);
-      return;
-    }
-    if (err.code === 'UNAUTHENTICATED' || err.status === 401) {
-      showUnlockScreen();
-      $('unlockError').textContent = err.message;
-      return;
-    }
-    showToast(err.message, 'error');
-  }
-}
-
-/* Event Wiring */
 function bindEvents() {
   // Navigation
   document.querySelectorAll('.nav-item').forEach((btn) => {
-    btn.addEventListener('click', async () => {
+    btn.addEventListener('click', () => {
       state.view = btn.dataset.view;
-      closeMobileSidebar();
-      if (state.view === 'proposals') {
-        await loadProposals();
-      } else if (state.view === 'watcher') {
-        await loadWatcher();
-      } else {
-        render();
-      }
+      $('sidebar').classList.remove('open');
+      $('sidebarBackdrop').classList.add('hidden');
+      renderMain();
     });
   });
 
-  // Mobile sidebar drawer
-  $('btnMobileMenu').addEventListener('click', () => {
-    $('sidebar').classList.toggle('open');
-    $('sidebarBackdrop').classList.toggle('hidden', !$('sidebar').classList.contains('open'));
-  });
-  $('sidebarBackdrop').addEventListener('click', closeMobileSidebar);
-
-  // Server Login screen (VPS / local auth mode)
-  $('loginForm').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const errEl = $('loginError');
-    const btn = $('btnLoginSubmit');
-    errEl.textContent = '';
-    btn.disabled = true;
-    btn.textContent = 'Signing in…';
-    try {
-      await api.login({
-        username: $('loginUsername').value.trim(),
-        password: $('loginPassword').value,
-      });
-      $('loginPassword').value = '';
-      await initApiMode();
-      hideLoginScreen();
-      showToast('Signed in to Handoff server', 'success');
-      await refreshAll();
-    } catch (err) {
-      errEl.textContent = err.message;
-    } finally {
-      btn.disabled = false;
-      btn.textContent = 'Sign In';
-    }
-  });
-
-  $('btnLogoutServer').addEventListener('click', async () => {
-    try {
-      await api.logout();
-      await initApiMode();
-      closeModal('settingsModal');
-      showLoginScreen(state.config.authUsername || 'admin');
-      showToast('Signed out.', 'info');
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  });
-
-  $('btnRefreshLog').addEventListener('click', () => {
-    if (state.activeLogId) openLogViewer(state.activeLogId);
-  });
-
-  // Unlock screen (Hosted GitHub Direct mode)
-  $('unlockForm').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const repo = $('unlockRepo').value.trim();
-    const branch = $('unlockBranch').value.trim() || 'main';
-    const token = $('unlockToken').value.trim();
-    const errEl = $('unlockError');
-    const submitBtn = $('btnUnlockSubmit');
-    errEl.textContent = '';
-    submitBtn.disabled = true;
-    submitBtn.textContent = 'Connecting…';
-    try {
-      const check = await api.testGithub({ githubRepo: repo, githubToken: token });
-      const resolvedBranch = branch || check.repo.defaultBranch || 'main';
-      await api.saveConfig({
-        githubRepo: check.repo.fullName,
-        defaultBranch: resolvedBranch,
-        githubToken: token,
-      });
-      $('unlockToken').value = '';
-      showToast(`Connected to ${check.repo.fullName}`, 'success');
-      await refreshAll();
-    } catch (err) {
-      errEl.textContent = err.message;
-    } finally {
-      submitBtn.disabled = false;
-      submitBtn.textContent = 'Unlock & Connect Private Repo';
-    }
-  });
-
-  $('btnDisconnectGithub').addEventListener('click', () => {
-    if (!window.confirm('Forget your GitHub token on this browser and lock the tracker?')) return;
-    api.disconnect();
-    closeModal('settingsModal');
-    showUnlockScreen();
-    showToast('Locked tracker and cleared token from this browser.', 'info');
-  });
-
-  // Project selection & edit via delegation
+  // Project list clicks
   $('projectList').addEventListener('click', (e) => {
     const editBtn = e.target.closest('[data-edit-project]');
     if (editBtn) {
@@ -1120,82 +882,95 @@ function bindEvents() {
       openProjectModal(editBtn.dataset.editProject);
       return;
     }
-    const projEl = e.target.closest('[data-project]');
-    if (projEl) {
-      state.project = projEl.dataset.project;
-      if (state.view === 'proposals') state.view = 'board';
-      closeMobileSidebar();
-      render();
+    const item = e.target.closest('[data-project]');
+    if (item) {
+      state.project = item.dataset.project;
+      if (state.view !== 'board' && state.view !== 'list') state.view = 'board';
+      $('sidebar').classList.remove('open');
+      $('sidebarBackdrop').classList.add('hidden');
+      renderMain();
     }
   });
 
   // Filters
   $('searchInput').addEventListener('input', (e) => {
-    state.q = e.target.value.trim();
-    render();
+    state.q = e.target.value;
+    renderMain();
   });
   $('filterType').addEventListener('change', (e) => {
     state.type = e.target.value;
-    render();
+    renderMain();
   });
   $('filterPriority').addEventListener('change', (e) => {
     state.priority = e.target.value;
-    render();
+    renderMain();
   });
 
-  // Topbar & Sidebar buttons
-  $('btnNewItem').addEventListener('click', openCreateItemModal);
-  $('btnNewProject').addEventListener('click', () => openProjectModal(null));
-  $('btnSettings').addEventListener('click', openSettingsModal);
-  $('btnAgentPrompt').addEventListener('click', openAgentModal);
+  // Mobile sidebar
+  $('btnMobileMenu').addEventListener('click', () => {
+    $('sidebar').classList.toggle('open');
+    $('sidebarBackdrop').classList.toggle('hidden');
+  });
+  $('sidebarBackdrop').addEventListener('click', () => {
+    $('sidebar').classList.remove('open');
+    $('sidebarBackdrop').classList.add('hidden');
+  });
 
-  $('btnSync').addEventListener('click', async () => {
-    const btn = $('btnSync');
-    const isCloud = getApiMode() === 'github';
-    btn.disabled = true;
-    btn.textContent = isCloud ? '↻ Refreshing…' : '↻ Syncing…';
-    try {
-      await api.syncGit();
-      showToast(isCloud ? 'Refreshed from GitHub!' : 'Synced with GitHub!', 'success');
-      await refreshAll(state.view === 'proposals');
-    } catch (err) {
-      showToast(err.message, 'error');
-    } finally {
-      btn.disabled = false;
-      btn.textContent = isCloud ? '↻ Refresh' : '↻ Sync';
-    }
+  // Mobile drawer tabs
+  $('drawerMobileTabs').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-pane]');
+    if (!btn) return;
+    state.mobilePane = btn.dataset.pane;
+    $('drawerMobileTabs').querySelectorAll('button').forEach((b) => {
+      b.classList.toggle('active', b.dataset.pane === state.mobilePane);
+    });
+    $('chatPane').classList.toggle('active-pane', state.mobilePane === 'chat');
+    $('drawerForm').classList.toggle('active-pane', state.mobilePane === 'details');
   });
 
   // Theme toggle
-  const savedTheme = localStorage.getItem('handoff_theme') || 'dark';
-  document.documentElement.setAttribute('data-theme', savedTheme);
   $('btnTheme').addEventListener('click', () => {
-    const next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
-    document.documentElement.setAttribute('data-theme', next);
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = next;
     localStorage.setItem('handoff_theme', next);
   });
 
-  // Close modals
+  // Buttons
+  $('btnNewItem').addEventListener('click', openCreateItemModal);
+  $('btnNewProject').addEventListener('click', () => openProjectModal(null));
+  $('btnRefresh').addEventListener('click', () => refreshData().then(() => showToast('Refreshed')));
+  $('btnAgentPrompt').addEventListener('click', async () => {
+    openModal('agentModal');
+    try {
+      const { prompt } = await api.getAgentPrompt();
+      $('agentPromptText').textContent = prompt;
+    } catch (err) {
+      $('agentPromptText').textContent = err.message;
+    }
+  });
+  $('btnCopyPrompt').addEventListener('click', async () => {
+    await navigator.clipboard.writeText($('agentPromptText').textContent);
+    showToast('Copied agent skill instructions', 'success');
+  });
+  $('btnLogout').addEventListener('click', async () => {
+    await api.logout();
+    window.location.reload();
+  });
+
+  // Modal close
   document.querySelectorAll('[data-close-modal]').forEach((btn) => {
     btn.addEventListener('click', () => closeModal(btn.dataset.closeModal));
   });
-  document.querySelectorAll('.modal-backdrop').forEach((bg) => {
-    bg.addEventListener('click', (e) => {
-      if (e.target === bg) closeModal(bg.id);
-    });
+
+  // Create item type segmented control
+  $('createTypeSegment').addEventListener('click', (e) => {
+    const btn = e.target.closest('.seg-btn');
+    if (!btn) return;
+    $('createType').value = btn.dataset.type;
+    $('createTypeSegment').querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('active', b === btn));
   });
 
-  // Segmented Bug / Feature toggle
-  document.querySelectorAll('#createTypeSegment .seg-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      $('createType').value = btn.dataset.type;
-      document.querySelectorAll('#createTypeSegment .seg-btn').forEach((b) =>
-        b.classList.toggle('active', b === btn)
-      );
-    });
-  });
-
-  // Create item submit
+  // Create Item Submit
   $('createItemForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     try {
@@ -1209,113 +984,66 @@ function bindEvents() {
         body: $('createBody').value,
       });
       closeModal('itemModal');
-      showToast(`Created ${item.id}: ${item.title}`, 'success');
-      await refreshAll();
+      showToast(`Created ${item.id}`, 'success');
+      await refreshData();
+      openItemDrawer(item.id);
     } catch (err) {
       showToast(err.message, 'error');
     }
   });
 
-  // Drawer interactions
-  $('btnCloseDrawer').addEventListener('click', closeDrawer);
-  $('drawerBackdrop').addEventListener('click', closeDrawer);
+  // Project Form
+  $('projectForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const editSlug = $('projectEditSlug').value;
+    const payload = {
+      name: $('projectName').value,
+      description: $('projectDesc').value,
+      repo: $('projectRepo').value,
+      color: $('projectColor').value,
+    };
+    try {
+      if (editSlug) await api.updateProject(editSlug, payload);
+      else await api.createProject(payload);
+      closeModal('projectModal');
+      showToast(editSlug ? 'Project updated' : 'Project created', 'success');
+      await refreshData();
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  $('btnDeleteProject').addEventListener('click', async () => {
+    const slug = $('projectEditSlug').value;
+    if (!slug || !confirm(`Delete project "${slug}"?`)) return;
+    try {
+      await api.deleteProject(slug);
+      closeModal('projectModal');
+      if (state.project === slug) state.project = 'all';
+      showToast('Project deleted', 'info');
+      await refreshData();
+    } catch (err) {
+      showToast(err.message, 'error');
+    }
+  });
+
+  // Drawer Controls
+  $('btnCloseDrawer').addEventListener('click', closeItemDrawer);
+  $('drawerBackdrop').addEventListener('click', closeItemDrawer);
 
   $('btnTogglePreview').addEventListener('click', () => {
     state.previewMode = !state.previewMode;
+    $('drawerBodyPreview').innerHTML = renderMarkdown($('drawerBody').value);
     $('drawerBody').classList.toggle('hidden', state.previewMode);
     $('drawerBodyPreview').classList.toggle('hidden', !state.previewMode);
     $('btnTogglePreview').textContent = state.previewMode ? 'Edit' : 'Preview';
-    if (state.previewMode) {
-      $('drawerBodyPreview').innerHTML = renderMarkdown($('drawerBody').value);
-    }
-  });
-
-  $('drawerCodePr').addEventListener('input', (e) => {
-    updateCodePrLink(e.target.value);
-  });
-
-  $('drawerChatId').addEventListener('input', (e) => {
-    updateChatIdCopyBtn(e.target.value);
   });
 
   $('btnCopyChatId').addEventListener('click', async () => {
-    const cid = $('drawerChatId').value.trim();
-    if (!cid) return;
-    try {
-      await navigator.clipboard.writeText(`agy --resume ${cid}`);
-      showToast('Copied agy --resume command!', 'success');
-    } catch {
-      showToast(`agy --resume ${cid}`, 'info');
-    }
-  });
-
-  document.querySelectorAll('#dispatchActionGroup .dispatch-tab').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      setDispatchActionUI(btn.dataset.dispatchAction);
-    });
-  });
-
-  $('drawerBodyPreview').addEventListener('dblclick', () => {
-    if (!state.previewMode) return;
-    $('btnTogglePreview').click();
-    $('drawerBody').focus();
-  });
-
-  $('btnSendDispatch').addEventListener('click', async () => {
-    if (!state.activeItemId) return;
-    const btn = $('btnSendDispatch');
-    const action = state.dispatchAction || 'plan';
-    const message = $('drawerDispatchMessage').value.trim();
-    const codeBranch = $('drawerCodeBranch').value.trim();
-    const codePr = $('drawerCodePr').value.trim();
-    const chatId = $('drawerChatId').value.trim();
-
-    if (action === 'message' && !message) {
-      showToast('Enter a message for the agent first.', 'error');
-      $('drawerDispatchMessage').focus();
-      return;
-    }
-
-    btn.disabled = true;
-    btn.textContent = 'Sending…';
-    try {
-      const res = await api.dispatchItem(state.activeItemId, {
-        action,
-        message,
-        codeBranch,
-        codePr,
-        chatId,
-      });
-      const { item, watcherWoken } = res;
-      $('drawerDispatchMessage').value = '';
-      $('drawerBody').value = item.body || '';
-      if (state.previewMode) {
-        $('drawerBodyPreview').innerHTML = renderMarkdown(item.body || '');
-      }
-      renderDrawerDispatchState(item);
-      showToast(
-        `Dispatched ${item.id} (${dispatchActionLabel(action)})${watcherWoken ? ' — watcher woken instantly!' : ' to agent!'}`,
-        'success'
-      );
-      await refreshAll();
-    } catch (err) {
-      showToast(err.message, 'error');
-    } finally {
-      btn.disabled = false;
-      btn.textContent = 'Send to Agent';
-    }
-  });
-
-  $('btnClearDispatch').addEventListener('click', async () => {
-    if (!state.activeItemId) return;
-    try {
-      const { item } = await api.dispatchItem(state.activeItemId, { clear: true });
-      renderDrawerDispatchState(item);
-      showToast(`Cleared agent dispatch on ${item.id}`, 'info');
-      await refreshAll();
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
+    const id = $('drawerChatId').value.trim();
+    if (!id) return;
+    await navigator.clipboard.writeText(`agy --resume ${id}`);
+    showToast('Copied agy --resume command', 'success');
   });
 
   $('drawerForm').addEventListener('submit', async (e) => {
@@ -1334,126 +1062,105 @@ function bindEvents() {
         chat_id: $('drawerChatId').value,
         body: $('drawerBody').value,
       });
-      showToast(`Saved ${state.activeItemId}`, 'success');
-      closeDrawer();
-      await refreshAll();
+      showToast('Item saved', 'success');
+      await refreshData();
     } catch (err) {
       showToast(err.message, 'error');
     }
   });
 
   $('btnDeleteItem').addEventListener('click', async () => {
-    if (!state.activeItemId) return;
-    if (!window.confirm(`Delete ${state.activeItemId}?`)) return;
+    if (!state.activeItemId || !confirm(`Delete ${state.activeItemId} and its chat history?`)) return;
     try {
       await api.deleteItem(state.activeItemId);
-      showToast(`Deleted ${state.activeItemId}`, 'info');
-      closeDrawer();
-      await refreshAll();
+      closeItemDrawer();
+      showToast('Item deleted', 'info');
+      await refreshData();
     } catch (err) {
       showToast(err.message, 'error');
     }
   });
 
-  // Project form
-  $('projectForm').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const editSlug = $('projectEditSlug').value;
-    const payload = {
-      name: $('projectName').value,
-      description: $('projectDesc').value,
-      repo: $('projectRepo').value,
-      color: $('projectColor').value,
-    };
-    try {
-      if (editSlug) {
-        await api.updateProject(editSlug, payload);
-        showToast(`Updated project "${payload.name}"`, 'success');
-      } else {
-        const { project } = await api.createProject(payload);
-        state.project = project.slug;
-        showToast(`Created project "${project.name}"`, 'success');
-      }
-      closeModal('projectModal');
-      await refreshAll();
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
+  // Chat Composer Action Tabs
+  $('chatActionGroup').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-chat-action]');
+    if (!btn) return;
+    state.chatAction = btn.dataset.chatAction;
+    $('chatActionGroup').querySelectorAll('button').forEach((b) => {
+      b.classList.toggle('active', b === btn);
+    });
+    $('chatInput').placeholder = CHAT_PLACEHOLDERS[state.chatAction] || CHAT_PLACEHOLDERS.message;
   });
 
-  $('btnDeleteProject').addEventListener('click', async () => {
-    const slug = $('projectEditSlug').value;
-    if (!slug || !window.confirm(`Delete project "${slug}"?`)) return;
-    try {
-      await api.deleteProject(slug);
-      if (state.project === slug) state.project = 'all';
-      closeModal('projectModal');
-      showToast(`Deleted project "${slug}"`, 'info');
-      await refreshAll();
-    } catch (err) {
-      showToast(err.message, 'error');
+  const sendChatMessage = async () => {
+    if (!state.activeItemId) return;
+    const text = $('chatInput').value.trim();
+    if (!text && state.chatAction === 'message') {
+      showToast('Type a message or pick Plan / Work / Orchestrate', 'error');
+      return;
     }
-  });
-
-  // Settings form
-  $('settingsForm').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const payload = {
-      dataDir: $('cfgDataDir').value,
-      githubRepo: $('cfgGithubRepo').value,
-      defaultBranch: $('cfgDefaultBranch').value,
-      autoCommit: $('cfgAutoCommit').checked,
-      autoPush: $('cfgAutoPush').checked,
-    };
-    const tokenVal = $('cfgGithubToken').value.trim();
-    if (tokenVal) payload.githubToken = tokenVal;
+    const btn = $('btnSendChat');
+    btn.disabled = true;
     try {
-      await api.saveConfig(payload);
-      closeModal('settingsModal');
-      showToast('Settings saved', 'success');
-      await refreshAll(true);
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
-  });
-
-  $('btnTestGithub').addEventListener('click', async () => {
-    const out = $('githubTestResult');
-    out.textContent = 'Testing…';
-    try {
-      const res = await api.testGithub({
-        githubRepo: $('cfgGithubRepo').value.trim(),
-        githubToken: $('cfgGithubToken').value.trim(),
+      await api.sendItemMessage(state.activeItemId, {
+        action: state.chatAction,
+        content: text,
+        codeBranch: $('drawerCodeBranch').value.trim() || undefined,
+        codePr: $('drawerCodePr').value.trim() || undefined,
+        chatId: $('drawerChatId').value.trim() || undefined,
       });
-      out.textContent = `✓ Connected to ${res.repo.fullName} (${res.repo.private ? 'Private' : 'Public'})`;
+      $('chatInput').value = '';
+      showToast(`Dispatched (${actionLabel(state.chatAction)})`, 'success');
+      await loadItemChat(state.activeItemId);
     } catch (err) {
-      out.textContent = `✕ ${err.message}`;
+      showToast(err.message, 'error');
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  $('btnSendChat').addEventListener('click', sendChatMessage);
+  $('chatInput').addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      sendChatMessage();
     }
   });
 
-  // Agent modal buttons
-  $('btnCopyPrompt').addEventListener('click', async () => {
+  $('btnStopSession').addEventListener('click', async () => {
+    const sid = $('btnStopSession').dataset.sessionId;
+    if (!sid) return;
     try {
-      await navigator.clipboard.writeText($('agentPromptText').textContent);
-      showToast('Copied agent instructions!', 'success');
-    } catch {
-      showToast('Select and copy text manually.', 'info');
+      await api.cancelSession(sid);
+      showToast('Stop signal sent to runner', 'info');
+    } catch (err) {
+      showToast(err.message, 'error');
     }
   });
-  $('btnSimulateProposal').addEventListener('click', async () => {
-    closeModal('agentModal');
-    await simulateAgentProposal();
+
+  // Login Form
+  $('loginForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    $('loginError').textContent = '';
+    try {
+      await api.login({
+        username: $('loginUsername').value,
+        password: $('loginPassword').value,
+      });
+      $('loginScreen').classList.add('hidden');
+      await bootWorkspace();
+    } catch (err) {
+      $('loginError').textContent = err.message;
+    }
   });
 
   // Keyboard shortcuts
-  window.addEventListener('keydown', (e) => {
-    const tag = (e.target.tagName || '').toLowerCase();
-    const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
+  document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      closeAllModals();
-      return;
+      closeItemDrawer();
+      ['itemModal', 'projectModal', 'agentModal'].forEach(closeModal);
     }
-    if (typing) return;
+    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
     if (e.key === 'n' || e.key === 'N') {
       e.preventDefault();
       openCreateItemModal();
@@ -1464,5 +1171,28 @@ function bindEvents() {
   });
 }
 
-bindEvents();
-initApiMode().then(() => refreshAll());
+async function bootWorkspace() {
+  await refreshData();
+  startGlobalEvents();
+}
+
+async function main() {
+  const savedTheme = localStorage.getItem('handoff_theme');
+  if (savedTheme) document.documentElement.dataset.theme = savedTheme;
+
+  bindEvents();
+
+  try {
+    const health = await initApi();
+    if (health.authEnabled && !health.authenticated) {
+      $('loginUsername').value = health.username || 'admin';
+      $('loginScreen').classList.remove('hidden');
+      return;
+    }
+    await bootWorkspace();
+  } catch (err) {
+    showToast(`Could not connect to Handoff server: ${err.message}`, 'error');
+  }
+}
+
+main();

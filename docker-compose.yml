@@ -1,0 +1,62 @@
+# Coolify-ready Docker Compose stack for Handoff v2 (PostgreSQL + Web UI/API + SSE Hub)
+#
+# Deploying on Coolify:
+#   1. Create a new "Docker Compose" resource pointing at this repo, branch `v2`.
+#   2. Set your domain on the `handoff` service in Coolify (container port: 3456).
+#   3. Set environment variables in Coolify (see .env.example):
+#      - POSTGRES_PASSWORD (strong random secret)
+#      - HANDOFF_AUTH_USER / HANDOFF_AUTH_PASSWORD (web login)
+#      - HANDOFF_SESSION_SECRET (64-hex random string)
+#      - HANDOFF_RUNNER_TOKEN (shared secret for your host VPS `handoff-runner` daemon)
+#
+# Local development with Docker:
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up --build
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-handoff}
+      POSTGRES_USER: ${POSTGRES_USER:-handoff}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-handoff_change_me}
+    volumes:
+      - handoff_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-handoff} -d ${POSTGRES_DB:-handoff}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  handoff:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    expose:
+      - "3456"
+    environment:
+      NODE_ENV: production
+      HANDOFF_HOST: 0.0.0.0
+      HANDOFF_PORT: 3456
+      DATABASE_URL: postgresql://${POSTGRES_USER:-handoff}:${POSTGRES_PASSWORD:-handoff_change_me}@postgres:5432/${POSTGRES_DB:-handoff}
+      HANDOFF_AUTH_USER: ${HANDOFF_AUTH_USER:-admin}
+      HANDOFF_AUTH_PASSWORD: ${HANDOFF_AUTH_PASSWORD:-}
+      HANDOFF_AUTH_PASSWORD_HASH: ${HANDOFF_AUTH_PASSWORD_HASH:-}
+      HANDOFF_SESSION_SECRET: ${HANDOFF_SESSION_SECRET:-}
+      HANDOFF_RUNNER_TOKEN: ${HANDOFF_RUNNER_TOKEN:-}
+      HANDOFF_DEFAULT_MODEL: ${HANDOFF_DEFAULT_MODEL:-}
+      HANDOFF_RESEARCH_MODEL: ${HANDOFF_RESEARCH_MODEL:-flash}
+      HANDOFF_REVIEW_MODEL: ${HANDOFF_REVIEW_MODEL:-flash}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3456/api/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 15s
+      retries: 5
+
+volumes:
+  handoff_pgdata:
