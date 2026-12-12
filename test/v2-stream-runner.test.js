@@ -149,3 +149,88 @@ test('Formatting & usage helpers work accurately', () => {
   assert.equal(formatCompactNumber(1500000), '1.5M');
   assert.equal(formatDuration(125000), '2m 5s');
 });
+
+test('AgyStreamParser handles native agy init, step_update, subagent, and nested result envelopes', () => {
+  const parser = new AgyStreamParser();
+  const realLines = [
+    JSON.stringify({
+      event: 'init',
+      conversation_id: '19619129-54a0-4667-bad9-2f2e73a4a5f7',
+      init: { cwd: '/home/dev/github/handoff', permission_mode: 'request-review' },
+    }),
+    JSON.stringify({
+      event: 'step_update',
+      step_update: {
+        conversation_id: '19619129-54a0-4667-bad9-2f2e73a4a5f7',
+        step_index: 2,
+        state: 'ACTIVE',
+        step_type: 'tool',
+        tool_name: 'read_file',
+        tool_info: { name: 'read_file', parameters: { Path: '/repo/package.json' } },
+      },
+    }),
+    JSON.stringify({
+      event: 'step_update',
+      step_update: {
+        conversation_id: '19619129-54a0-4667-bad9-2f2e73a4a5f7',
+        step_index: 2,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'read_file',
+        tool_info: { name: 'read_file', parameters: { Path: '/repo/package.json' }, output: '22 lines' },
+      },
+    }),
+    JSON.stringify({
+      event: 'step_update',
+      step_update: {
+        conversation_id: '19619129-54a0-4667-bad9-2f2e73a4a5f7',
+        step_index: 3,
+        state: 'ACTIVE',
+        step_type: 'tool',
+        tool_name: 'invoke_subagent',
+        tool_info: {
+          name: 'invoke_subagent',
+          parameters: { TypeName: 'research', Model: 'flash', Role: 'Codebase Explorer', Prompt: 'Scan src/' },
+        },
+      },
+    }),
+    JSON.stringify({
+      event: 'step_update',
+      step_update: {
+        conversation_id: '19619129-54a0-4667-bad9-2f2e73a4a5f7',
+        step_index: 3,
+        state: 'DONE',
+        step_type: 'tool',
+        tool_name: 'invoke_subagent',
+        tool_info: { name: 'invoke_subagent', output: 'Found 5 modules' },
+      },
+    }),
+    JSON.stringify({
+      event: 'result',
+      result: {
+        conversation_id: '19619129-54a0-4667-bad9-2f2e73a4a5f7',
+        status: 'SUCCESS',
+        response: 'Here is the implementation plan.',
+        duration_seconds: 12.5,
+        num_turns: 2,
+        usage: { input_tokens: 9667, output_tokens: 545, cache_read_tokens: 4000, total_tokens: 10212 },
+        denied_actions: [{ action: 'command', display_name: 'Bash' }],
+      },
+    }),
+  ];
+
+  const events = parser.pushChunk(realLines.join('\n') + '\n');
+  assert.ok(events.some((e) => e.type === 'message' && e.kind === 'tool_call' && /read_file/.test(e.content)));
+  assert.ok(events.some((e) => e.type === 'message' && e.kind === 'tool_result' && /22 lines/.test(e.content)));
+  assert.ok(events.some((e) => e.type === 'subagent' && e.role === 'Codebase Explorer' && e.status === 'running'));
+  assert.ok(events.some((e) => e.type === 'subagent' && e.role === 'Codebase Explorer' && e.status === 'completed'));
+
+  const summary = parser.getSummary();
+  assert.equal(summary.conversationId, '19619129-54a0-4667-bad9-2f2e73a4a5f7');
+  assert.equal(summary.permissionMode, 'request-review');
+  assert.equal(summary.response, 'Here is the implementation plan.');
+  assert.equal(summary.numTurns, 2);
+  assert.equal(summary.usage.total_tokens, 10212);
+  assert.equal(summary.deniedActions.length, 1);
+  assert.equal(summary.deniedActions[0].display_name, 'Bash');
+});

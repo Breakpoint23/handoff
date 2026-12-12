@@ -1,8 +1,7 @@
 /**
  * Real-time NDJSON stream parser for `agy --output-format stream-json`.
- * Extracts conversation IDs, live assistant text deltas, tool calls & results,
- * sub-agent spawns/completions (`invoke_subagent` / `run_workflow`), denied actions,
- * and normalized token usage telemetry.
+ * Supports `agy`'s native event envelope (`event: "init" | "step_update" | "result"`)
+ * as well as generic delta/tool_use/tool_result streaming schemas.
  */
 
 export function normalizeUsage(raw) {
@@ -46,8 +45,15 @@ function summarizeToolInput(toolName, input) {
       ? `${input.toolSummary}: \`${String(input.CommandLine).slice(0, 140)}\``
       : `\`${String(input.CommandLine).slice(0, 160)}\``;
   }
-  if ((toolName === 'read_file' || toolName === 'write_file' || toolName === 'edit_file') && input.Path) {
-    return `\`${input.Path}\``;
+  if (
+    (toolName === 'read_file' ||
+      toolName === 'view_file' ||
+      toolName === 'write_file' ||
+      toolName === 'edit_file' ||
+      toolName === 'replace_file_content') &&
+    (input.Path || input.TargetFile || input.AbsolutePath)
+  ) {
+    return `\`${input.Path || input.TargetFile || input.AbsolutePath}\``;
   }
   if (toolName === 'search_web' && input.query) {
     return `"${String(input.query).slice(0, 120)}"`;
@@ -61,7 +67,10 @@ function summarizeToolInput(toolName, input) {
   const keys = Object.keys(input).slice(0, 3);
   if (keys.length === 0) return '';
   return keys
-    .map((k) => `${k}=${String(typeof input[k] === 'string' ? input[k] : JSON.stringify(input[k])).slice(0, 60)}`)
+    .map(
+      (k) =>
+        `${k}=${String(typeof input[k] === 'string' ? input[k] : JSON.stringify(input[k])).slice(0, 60)}`
+    )
     .join(', ');
 }
 
@@ -82,13 +91,19 @@ function extractTextFromContent(content) {
 }
 
 function isSubagentTool(name) {
-  return name === 'invoke_subagent' || name === 'run_workflow' || name === 'task';
+  return (
+    name === 'invoke_subagent' ||
+    name === 'run_workflow' ||
+    name === 'browser_subagent' ||
+    name === 'task'
+  );
 }
 
 export class AgyStreamParser {
   constructor() {
     this.buffer = '';
     this.conversationId = '';
+    this.permissionMode = '';
     this.accumulatedText = '';
     this.finalResponse = '';
     this.usage = null;
@@ -96,12 +111,10 @@ export class AgyStreamParser {
     this.durationSeconds = 0;
     this.deniedActions = [];
     this.subagentCalls = new Map(); // callId -> { subagentKey, role, model }
+    this.emittedActiveSteps = new Set(); // deduplicate ACTIVE step_update emissions
     this.subagentCounter = 0;
   }
 
-  /**
-   * Feed a raw stdout chunk and return an array of normalized Handoff events.
-   */
   pushChunk(chunk) {
     this.buffer += String(chunk || '');
     const events = [];
@@ -133,34 +146,143 @@ export class AgyStreamParser {
     return this.handleObject(obj);
   }
 
+  _captureConversationId(candidate, out) {
+    if (
+      candidate &&
+      typeof candidate === 'string' &&
+      candidate.trim() &&
+      candidate.trim() !== this.conversationId
+    ) {
+      this.conversationId = candidate.trim();
+      out.push({ type: 'conversation_id', conversationId: this.conversationId });
+    }
+  }
+
   handleObject(obj) {
     const out = [];
+    const evType = String(obj.event || obj.type || '').toLowerCase();
 
-    // 1. Capture conversation ID from any event carrying it
+    // 1. Capture conversation_id from top-level or nested envelopes (`init`, `step_update`, `result`)
     const convId =
       obj.conversation_id ||
       obj.conversationId ||
       obj.session_id ||
       obj.sessionId ||
       obj.conversation?.id ||
+      obj.step_update?.conversation_id ||
+      obj.result?.conversation_id ||
+      obj.init?.conversation_id ||
       '';
-    if (convId && typeof convId === 'string' && convId.trim() && convId.trim() !== this.conversationId) {
-      this.conversationId = convId.trim();
-      out.push({ type: 'conversation_id', conversationId: this.conversationId });
+    this._captureConversationId(convId, out);
+
+    // 2. Handle `agy` native `init` envelope
+    if (evType === 'init' && obj.init && typeof obj.init === 'object') {
+      if (obj.init.permission_mode) {
+        this.permissionMode = String(obj.init.permission_mode);
+      }
+      return out;
     }
 
-    // 2. Capture usage / stats / denied actions whenever present
-    const maybeUsage = normalizeUsage(obj.usage || obj.stats?.usage);
+    // 3. Handle `agy` native `step_update` envelope
+    if (evType === 'step_update' && obj.step_update && typeof obj.step_update === 'object') {
+      const step = obj.step_update;
+      const stepUsage = normalizeUsage(step.usage);
+      if (stepUsage && !this.usage) this.usage = stepUsage;
+
+      const stepType = String(step.step_type || '').toLowerCase();
+      const state = String(step.state || '').toUpperCase();
+      const stepKey = `step-${step.step_index ?? Date.now()}`;
+
+      if (stepType === 'tool') {
+        const toolName = String(step.tool_name || step.tool_info?.name || 'tool').trim();
+        const params = step.tool_info?.parameters || {};
+
+        if (state === 'ACTIVE') {
+          if (!this.emittedActiveSteps.has(stepKey)) {
+            this.emittedActiveSteps.add(stepKey);
+            out.push(
+              ...this._handleToolCall({
+                id: stepKey,
+                name: toolName,
+                input: params,
+              })
+            );
+          }
+          return out;
+        }
+
+        if (state === 'DONE' || state === 'ERROR') {
+          const errMsg = step.tool_info?.error?.message || '';
+          const outputText =
+            errMsg ||
+            (typeof step.tool_info?.output === 'string'
+              ? step.tool_info.output
+              : step.tool_info?.output
+                ? JSON.stringify(step.tool_info.output)
+                : '');
+          if (outputText || this.subagentCalls.has(stepKey)) {
+            out.push(
+              ...this._handleToolResult({
+                tool_use_id: stepKey,
+                content: outputText,
+                is_error: state === 'ERROR' || Boolean(errMsg),
+              })
+            );
+          }
+          return out;
+        }
+      }
+
+      if (stepType === 'agent_response') {
+        const text =
+          typeof step.response === 'string'
+            ? step.response
+            : typeof step.text === 'string'
+              ? step.text
+              : typeof step.content === 'string'
+                ? step.content
+                : '';
+        if (text) {
+          this.accumulatedText += (this.accumulatedText ? '\n' : '') + text;
+          out.push({ type: 'delta', text });
+        }
+      }
+
+      return out;
+    }
+
+    // 4. Handle `agy` native `result` envelope (nested under `obj.result`) OR flat result object
+    const resultPayload =
+      evType === 'result' && obj.result && typeof obj.result === 'object' ? obj.result : obj;
+
+    const maybeUsage = normalizeUsage(resultPayload.usage || resultPayload.stats?.usage);
     if (maybeUsage) this.usage = maybeUsage;
-    if (Number(obj.num_turns || 0) > 0) this.numTurns = Number(obj.num_turns);
-    if (Number(obj.duration_seconds || 0) > 0) this.durationSeconds = Number(obj.duration_seconds);
-    if (Array.isArray(obj.denied_actions) && obj.denied_actions.length > 0) {
-      this.deniedActions = obj.denied_actions;
+    if (Number(resultPayload.num_turns || 0) > 0) this.numTurns = Number(resultPayload.num_turns);
+    if (Number(resultPayload.duration_seconds || 0) > 0) {
+      this.durationSeconds = Number(resultPayload.duration_seconds);
+    }
+    if (Array.isArray(resultPayload.denied_actions) && resultPayload.denied_actions.length > 0) {
+      this.deniedActions = resultPayload.denied_actions;
     }
 
-    const evType = String(obj.type || obj.event || '').toLowerCase();
+    if (
+      evType === 'result' ||
+      typeof resultPayload.response === 'string' ||
+      typeof resultPayload.result === 'string'
+    ) {
+      const resp =
+        typeof resultPayload.response === 'string'
+          ? resultPayload.response
+          : typeof resultPayload.result === 'string'
+            ? resultPayload.result
+            : '';
+      if (resp.trim()) {
+        this.finalResponse = resp.trim();
+      }
+      return out;
+    }
 
-    // 3. Streaming text deltas
+    // 5. Generic streaming text deltas
     if (
       evType === 'delta' ||
       evType === 'text_delta' ||
@@ -182,27 +304,25 @@ export class AgyStreamParser {
       return out;
     }
 
-    // 4. Direct tool call / tool use event
+    // 6. Direct tool call / tool use event
     if (evType === 'tool_use' || evType === 'tool_call' || evType === 'function_call') {
       out.push(...this._handleToolCall(obj));
       return out;
     }
 
-    // 5. Direct tool result event
+    // 7. Direct tool result event
     if (evType === 'tool_result' || evType === 'function_response') {
       out.push(...this._handleToolResult(obj));
       return out;
     }
 
-    // 6. Assistant message event (may contain text blocks + tool_use blocks)
+    // 8. Assistant/message block event
     if (evType === 'assistant' || evType === 'message') {
       const msgObj = obj.message && typeof obj.message === 'object' ? obj.message : obj;
       const role = String(msgObj.role || obj.role || '').toLowerCase();
-      if (role === 'user' || evType === 'user') {
-        // User message block may contain tool_result entries
-        const content = msgObj.content;
-        if (Array.isArray(content)) {
-          for (const block of content) {
+      if (role === 'user') {
+        if (Array.isArray(msgObj.content)) {
+          for (const block of msgObj.content) {
             if (block && block.type === 'tool_result') {
               out.push(...this._handleToolResult(block));
             }
@@ -229,9 +349,10 @@ export class AgyStreamParser {
       return out;
     }
 
-    // 7. Explicit subagent lifecycle event (if emitted directly)
+    // 9. Explicit subagent lifecycle event
     if (evType === 'subagent' || evType === 'subagent_start' || evType === 'subagent_end') {
-      const key = obj.subagent_id || obj.conversation_id || obj.id || `sub-${++this.subagentCounter}`;
+      const key =
+        obj.subagent_id || obj.conversation_id || obj.id || `sub-${++this.subagentCounter}`;
       const status =
         evType === 'subagent_end'
           ? obj.error
@@ -252,20 +373,6 @@ export class AgyStreamParser {
       return out;
     }
 
-    // 8. Final result object (either `type: "result"` or single JSON summary)
-    if (evType === 'result' || typeof obj.response === 'string' || typeof obj.result === 'string') {
-      const resp =
-        typeof obj.response === 'string'
-          ? obj.response
-          : typeof obj.result === 'string'
-            ? obj.result
-            : '';
-      if (resp.trim()) {
-        this.finalResponse = resp.trim();
-      }
-      return out;
-    }
-
     return out;
   }
 
@@ -279,9 +386,13 @@ export class AgyStreamParser {
       const role =
         input.Role ||
         input.role ||
-        (toolName === 'run_workflow' ? 'Workflow Orchestrator' : input.TypeName || 'Sub-Agent');
+        (toolName === 'run_workflow'
+          ? 'Workflow Orchestrator'
+          : toolName === 'browser_subagent'
+            ? 'Browser Sub-Agent'
+            : input.TypeName || 'Sub-Agent');
       const model = input.Model || input.model || 'inherit';
-      const prompt = String(input.Prompt || input.Description || input.prompt || '').trim();
+      const prompt = String(input.Prompt || input.Description || input.Task || input.prompt || '').trim();
 
       this.subagentCalls.set(callId, { subagentKey, role, model });
       return [
@@ -304,7 +415,7 @@ export class AgyStreamParser {
         senderType: 'agent',
         senderName: toolName,
         kind: 'tool_call',
-        content: summary ? `**${toolName}** — ${summary}` : `**${toolName}**`,
+        content: summary ? `${toolName} — ${summary}` : toolName,
         metadata: { tool: toolName, call_id: callId, input },
       },
     ];
@@ -346,7 +457,7 @@ export class AgyStreamParser {
       {
         type: 'message',
         senderType: 'agent',
-        senderName: 'tool',
+        senderName: isError ? 'tool error' : 'tool',
         kind: 'tool_result',
         content: snippet,
         metadata: { call_id: callId, is_error: isError },
@@ -357,6 +468,7 @@ export class AgyStreamParser {
   getSummary() {
     return {
       conversationId: this.conversationId,
+      permissionMode: this.permissionMode,
       response: (this.finalResponse || this.accumulatedText || '').trim(),
       usage: this.usage,
       numTurns: this.numTurns,

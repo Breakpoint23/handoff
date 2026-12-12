@@ -254,8 +254,10 @@ export function spawnStreamingAgent({
       }
     });
 
+    let stderrBuf = '';
     child.stderr.on('data', (chunk) => {
       stream.write(chunk);
+      if (stderrBuf.length < 16 * 1024) stderrBuf += chunk.toString('utf8');
     });
 
     child.on('error', (err) => {
@@ -266,6 +268,7 @@ export function spawnStreamingAgent({
         ok: false,
         code: -1,
         error: err.message,
+        stderr: stderrBuf.trim(),
         ...summary,
         durationMs: Date.now() - startedAt,
         logFile,
@@ -287,6 +290,7 @@ export function spawnStreamingAgent({
         ok: code === 0 && !signal,
         code: code ?? -1,
         signal: signal || null,
+        stderr: stderrBuf.trim(),
         ...summary,
         durationMs,
         logFile,
@@ -489,21 +493,39 @@ export async function startRunnerLoop({
     const wasCancelled = Boolean(activeChildren.get(session.id)?.cancelled);
     activeChildren.delete(session.id);
 
-    const finalStatus = wasCancelled ? 'cancelled' : runRes.ok ? 'completed' : 'failed';
-    const responseText =
-      runRes.response ||
-      (wasCancelled
-        ? 'Run stopped by user.'
-        : !runRes.ok
-          ? `Agent exited with code ${runRes.code}${runRes.error ? `: ${runRes.error}` : ''}.`
-          : '(Agent completed without a final text message.)');
-
     const deniedList = Array.isArray(runRes.deniedActions) ? runRes.deniedActions : [];
+    const deniedNames = deniedList.map((d) => d.display_name || d.action || 'action').join(', ');
+    const stderrNote = runRes.stderr
+      ? `\n\n> **Runner stderr:**\n> \`\`\`\n> ${runRes.stderr.slice(0, 600)}\n> \`\`\``
+      : '';
+
+    const hasRealResponse = Boolean(runRes.response && runRes.response.trim());
+    let responseText = runRes.response || '';
+    if (!hasRealResponse) {
+      if (wasCancelled) {
+        responseText = 'Run stopped by user.';
+      } else if (deniedList.length > 0) {
+        responseText = `**Blocked by headless permission check:** \`${deniedNames}\` was auto-denied by \`agy\` before the agent could finish.${stderrNote}`;
+      } else if (!runRes.ok) {
+        responseText = `Agent exited with code ${runRes.code}${runRes.error ? `: ${runRes.error}` : ''}.${stderrNote}`;
+      } else {
+        responseText = `(Agent completed without a final text message — inspect \`${logFile}\`.)${stderrNote}`;
+      }
+    } else if (deniedList.length > 0) {
+      responseText += `\n\n> **Blocked Actions:** \`${deniedNames}\` was denied during headless execution.`;
+    }
+
+    const finalStatus = wasCancelled
+      ? 'cancelled'
+      : runRes.ok && (hasRealResponse || deniedList.length === 0)
+        ? 'completed'
+        : 'failed';
+
     const needsApproval =
       deniedList.length > 0 || /(?:^|\n)NEEDS APPROVAL:/i.test(responseText);
 
     let createProposal = null;
-    if (isPlan && runRes.ok && !wasCancelled) {
+    if (isPlan && runRes.ok && hasRealResponse && deniedList.length === 0 && !wasCancelled) {
       createProposal = {
         mode: 'plan',
         title: `Proposed Plan for ${item.id}`,
@@ -516,12 +538,11 @@ export async function startRunnerLoop({
         postChatMessage: true,
       };
     } else if (needsApproval && !wasCancelled) {
-      const deniedNames = deniedList.map((d) => d.display_name || d.action || 'action').join(', ');
       createProposal = {
         mode: 'approval',
         title: `Approval Needed on ${item.id}`,
         summary: deniedNames
-          ? `Blocked actions during execution: ${deniedNames}`
+          ? `Headless permission denied for: ${deniedNames}. Fix Ubuntu AppArmor userns (\`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0\`) or allow rules in \`settings.json\`.`
           : responseText.slice(0, 600),
         author: session.action === 'orchestrate' ? 'agent:agy-orchestrator' : 'agent:agy',
         payload: {
