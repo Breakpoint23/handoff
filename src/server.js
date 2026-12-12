@@ -533,15 +533,29 @@ export function createAppServer({ customConfig = null, store = null, pool = null
           const slug = rawSlug === 'workspace' || rawSlug === 'all' ? 'general' : rawSlug;
           const item = await store.ensureProjectAgent(slug);
           if (!item) return sendJson(res, 404, { error: `Project "${slug}" not found.` });
+          const limitParam = urlObj.searchParams.get('limit');
+          const msgLimit = limitParam
+            ? Math.min(1000, Math.max(1, Number(limitParam) || 300))
+            : 300;
           const [messages, sessions, proposals, dispatchPolicy] = await Promise.all([
-            store.listMessages(item.id),
+            store.listMessages(item.id, { limit: msgLimit }),
             store.listSessions({ itemId: item.id, limit: 100 }),
             store.listProposals({ status: 'all', itemId: item.id }),
             typeof store.getEffectiveDispatchPolicy === 'function'
               ? store.getEffectiveDispatchPolicy(slug)
               : 'approval',
           ]);
-          return sendJson(res, 200, { item, messages, sessions, proposals, dispatchPolicy });
+          const totalMessages = Math.max(Number(item.messages_count || 0), messages.length);
+          const hasMoreMessages = totalMessages > messages.length;
+          return sendJson(res, 200, {
+            item,
+            messages,
+            sessions,
+            proposals,
+            dispatchPolicy,
+            hasMoreMessages,
+            totalMessages,
+          });
         }
 
         const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
@@ -594,12 +608,25 @@ export function createAppServer({ customConfig = null, store = null, pool = null
           const itemId = itemChatMatch[1];
           const item = await store.getItem(itemId);
           if (!item) return sendJson(res, 404, { error: `Item "${itemId}" not found.` });
+          const limitParam = urlObj.searchParams.get('limit');
+          const msgLimit = limitParam
+            ? Math.min(1000, Math.max(1, Number(limitParam) || 300))
+            : 300;
           const [messages, sessions, proposals] = await Promise.all([
-            store.listMessages(item.id),
+            store.listMessages(item.id, { limit: msgLimit }),
             store.listSessions({ itemId: item.id, limit: 100 }),
             store.listProposals({ status: 'all', itemId: item.id }),
           ]);
-          return sendJson(res, 200, { item, messages, sessions, proposals });
+          const totalMessages = Math.max(Number(item.messages_count || 0), messages.length);
+          const hasMoreMessages = totalMessages > messages.length;
+          return sendJson(res, 200, {
+            item,
+            messages,
+            sessions,
+            proposals,
+            hasMoreMessages,
+            totalMessages,
+          });
         }
 
         const itemMessagesMatch = pathname.match(/^\/api\/items\/([^/]+)\/messages$/);
@@ -607,8 +634,21 @@ export function createAppServer({ customConfig = null, store = null, pool = null
           const itemId = itemMessagesMatch[1];
           if (method === 'GET') {
             const afterId = Number(urlObj.searchParams.get('after') || 0);
-            const messages = await store.listMessages(itemId, { afterId });
-            return sendJson(res, 200, { messages });
+            const beforeId = Number(urlObj.searchParams.get('before') || 0);
+            const reqLimit = Math.min(1000, Math.max(1, Number(urlObj.searchParams.get('limit') || 300)));
+            const fetched = await store.listMessages(itemId, {
+              afterId,
+              beforeId,
+              limit: reqLimit + 1,
+            });
+            let hasMore = false;
+            let messages = fetched;
+            if (fetched.length > reqLimit) {
+              hasMore = true;
+              messages =
+                afterId > 0 ? fetched.slice(0, reqLimit) : fetched.slice(fetched.length - reqLimit);
+            }
+            return sendJson(res, 200, { messages, hasMore });
           }
           if (method === 'POST') {
             const body = await readJsonBody(req);

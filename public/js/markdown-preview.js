@@ -45,6 +45,38 @@ function parseTableCells(line) {
     .map((c) => c.trim());
 }
 
+function measureIndent(line) {
+  let count = 0;
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === ' ') count += 1;
+    else if (line[i] === '\t') count += 2;
+    else break;
+  }
+  return count;
+}
+
+function parseListLine(line) {
+  const ul = line.match(/^([ \t]*)[-*+]\s+(.*)$/);
+  if (ul) {
+    return {
+      type: 'ul',
+      indent: measureIndent(ul[1]),
+      startNum: 1,
+      text: ul[2].replace(/^\[x\]\s*/i, '☑ ').replace(/^\[\s\]\s*/, '☐ '),
+    };
+  }
+  const ol = line.match(/^([ \t]*)(\d+)\.\s+(.*)$/);
+  if (ol) {
+    return {
+      type: 'ol',
+      indent: measureIndent(ol[1]),
+      startNum: Math.max(1, Number(ol[2]) || 1),
+      text: ol[3],
+    };
+  }
+  return null;
+}
+
 export function renderMarkdown(md) {
   if (!md || !md.trim()) return '<p class="muted">No description yet.</p>';
 
@@ -60,14 +92,17 @@ export function renderMarkdown(md) {
 
   const lines = withPlaceholders.split('\n');
   const out = [];
-  let listType = null; // 'ul' | 'ol' | null
+  const listStack = []; // Array<{ type: 'ul' | 'ol', indent: number, hasOpenLi: boolean }>
   let inBlockquote = false;
 
+  const closeTopList = () => {
+    const frame = listStack.pop();
+    if (!frame) return;
+    if (frame.hasOpenLi) out.push('</li>');
+    out.push(`</${frame.type}>`);
+  };
   const closeList = () => {
-    if (listType) {
-      out.push(`</${listType}>`);
-      listType = null;
-    }
+    while (listStack.length > 0) closeTopList();
   };
   const closeBlockquote = () => {
     if (inBlockquote) {
@@ -75,22 +110,41 @@ export function renderMarkdown(md) {
       inBlockquote = false;
     }
   };
+  const openList = (type, indent, startNum) => {
+    const openTag = type === 'ol' && startNum !== 1 ? `<ol start="${startNum}">` : `<${type}>`;
+    out.push(openTag);
+    listStack.push({ type, indent, hasOpenLi: false });
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const trimmed = line.trim();
 
     if (trimmed.startsWith('@@CODEBLOCK_')) {
-      closeList();
       closeBlockquote();
-      out.push(trimmed);
+      const top = listStack[listStack.length - 1];
+      if (top && top.hasOpenLi && measureIndent(line) > top.indent) {
+        out.push(trimmed);
+      } else {
+        closeList();
+        out.push(trimmed);
+      }
       continue;
     }
 
     // Blank line
     if (!trimmed) {
-      closeList();
       closeBlockquote();
+      if (listStack.length > 0) {
+        // Keep the list open across blank lines if the next non-blank line continues the list
+        let nextIdx = i + 1;
+        while (nextIdx < lines.length && !lines[nextIdx].trim()) nextIdx++;
+        const nextLine = nextIdx < lines.length ? lines[nextIdx] : '';
+        const nextList = nextLine ? parseListLine(nextLine) : null;
+        if (!nextList) {
+          closeList();
+        }
+      }
       continue;
     }
 
@@ -149,28 +203,33 @@ export function renderMarkdown(md) {
     }
     closeBlockquote();
 
-    // Unordered list item
-    const ul = line.match(/^\s*[-*+]\s+(.*)$/);
-    if (ul) {
-      if (listType !== 'ul') {
-        closeList();
-        out.push('<ul>');
-        listType = 'ul';
+    // Unordered or ordered list item (supports nested lists and preserves <ol start="N">)
+    const listItem = parseListLine(line);
+    if (listItem) {
+      while (listStack.length > 0 && listStack[listStack.length - 1].indent > listItem.indent) {
+        closeTopList();
       }
-      const text = ul[1].replace(/^\[x\]\s*/i, '☑ ').replace(/^\[\s\]\s*/, '☐ ');
-      out.push(`<li>${renderInline(text)}</li>`);
+      let top = listStack[listStack.length - 1];
+      if (!top || listItem.indent > top.indent) {
+        openList(listItem.type, listItem.indent, listItem.startNum);
+        top = listStack[listStack.length - 1];
+      } else if (top.type !== listItem.type) {
+        closeTopList();
+        openList(listItem.type, listItem.indent, listItem.startNum);
+        top = listStack[listStack.length - 1];
+      } else if (top.hasOpenLi) {
+        out.push('</li>');
+        top.hasOpenLi = false;
+      }
+      out.push(`<li>${renderInline(listItem.text)}`);
+      top.hasOpenLi = true;
       continue;
     }
 
-    // Ordered list item
-    const ol = line.match(/^\s*\d+\.\s+(.*)$/);
-    if (ol) {
-      if (listType !== 'ol') {
-        closeList();
-        out.push('<ol>');
-        listType = 'ol';
-      }
-      out.push(`<li>${renderInline(ol[1])}</li>`);
+    // Indented continuation line inside an open list item
+    const top = listStack[listStack.length - 1];
+    if (top && top.hasOpenLi && measureIndent(line) > top.indent) {
+      out.push(`<p>${renderInline(trimmed)}</p>`);
       continue;
     }
 

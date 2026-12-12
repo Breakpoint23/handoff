@@ -59,7 +59,18 @@ export const api = {
     request(`./api/items/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   // Live Chat & Sessions
-  getItemChat: (id) => request(`./api/items/${encodeURIComponent(id)}/chat`),
+  getItemChat: (id, { limit } = {}) => {
+    const qs = limit ? `?limit=${encodeURIComponent(limit)}` : '';
+    return request(`./api/items/${encodeURIComponent(id)}/chat${qs}`);
+  },
+  getItemMessages: (id, { before = 0, after = 0, limit = 200 } = {}) => {
+    const params = new URLSearchParams();
+    if (before > 0) params.set('before', String(before));
+    if (after > 0) params.set('after', String(after));
+    if (limit > 0) params.set('limit', String(limit));
+    const qs = params.toString();
+    return request(`./api/items/${encodeURIComponent(id)}/messages${qs ? `?${qs}` : ''}`);
+  },
   getProjectAgent: (slug) =>
     request(`./api/projects/${encodeURIComponent(slug || 'general')}/agent`),
   resetItemChat: (id) =>
@@ -90,7 +101,15 @@ export const api = {
 
 export function connectGlobalStream(handlers = {}) {
   const es = new EventSource('./api/events');
+  let openedOnce = false;
+  es.addEventListener('open', () => {
+    if (openedOnce && typeof handlers.onReconnect === 'function') {
+      handlers.onReconnect();
+    }
+    openedOnce = true;
+  });
   for (const [ev, fn] of Object.entries(handlers)) {
+    if (ev === 'onReconnect' || typeof fn !== 'function') continue;
     es.addEventListener(ev, (e) => {
       try {
         fn(JSON.parse(e.data));
@@ -104,7 +123,15 @@ export function connectGlobalStream(handlers = {}) {
 
 export function connectItemStream(itemId, handlers = {}) {
   const es = new EventSource(`./api/items/${encodeURIComponent(itemId)}/stream`);
+  let openedOnce = false;
+  es.addEventListener('open', () => {
+    if (openedOnce && typeof handlers.onReconnect === 'function') {
+      handlers.onReconnect();
+    }
+    openedOnce = true;
+  });
   for (const [ev, fn] of Object.entries(handlers)) {
+    if (ev === 'onReconnect' || typeof fn !== 'function') continue;
     es.addEventListener(ev, (e) => {
       try {
         fn(JSON.parse(e.data));
