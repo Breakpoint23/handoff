@@ -1050,16 +1050,48 @@ export class DbStore {
 
   // ---- Chat Messages ----
 
-  async listMessages(itemId, { afterId = 0, limit = 200 } = {}) {
+  async listMessages(itemId, { afterId = 0, beforeId = 0, limit = 300 } = {}) {
     const item = await this.getItem(itemId);
     if (!item) throw new Error(`Item "${itemId}" not found.`);
 
+    const safeLimit = Math.min(1001, Math.max(1, Number(limit || 300)));
+    const after = Math.max(0, Number(afterId || 0));
+    const before = Math.max(0, Number(beforeId || 0));
+
+    if (after > 0) {
+      const res = await this.pool.query(
+        `SELECT * FROM messages
+         WHERE item_id = $1 AND id > $2
+         ORDER BY id ASC
+         LIMIT $3`,
+        [item.id, after, safeLimit]
+      );
+      return res.rows.map(mapMessageRow);
+    }
+
+    if (before > 0) {
+      const res = await this.pool.query(
+        `SELECT * FROM (
+           SELECT * FROM messages
+           WHERE item_id = $1 AND id < $2
+           ORDER BY id DESC
+           LIMIT $3
+         ) older
+         ORDER BY id ASC`,
+        [item.id, before, safeLimit]
+      );
+      return res.rows.map(mapMessageRow);
+    }
+
     const res = await this.pool.query(
-      `SELECT * FROM messages
-       WHERE item_id = $1 AND id > $2
-       ORDER BY id ASC
-       LIMIT $3`,
-      [item.id, Number(afterId || 0), Math.min(500, Math.max(1, Number(limit || 200)))]
+      `SELECT * FROM (
+         SELECT * FROM messages
+         WHERE item_id = $1
+         ORDER BY id DESC
+         LIMIT $2
+       ) recent
+       ORDER BY id ASC`,
+      [item.id, safeLimit]
     );
     return res.rows.map(mapMessageRow);
   }
@@ -1532,7 +1564,10 @@ export class DbStore {
       ]);
 
       const recentMsgs = await client.query(
-        `SELECT * FROM messages WHERE item_id = $1 ORDER BY id DESC LIMIT 20`,
+        `SELECT * FROM messages
+         WHERE item_id = $1 AND kind NOT IN ('tool_call', 'tool_result')
+         ORDER BY id DESC
+         LIMIT 20`,
         [session.item_id]
       );
 
@@ -1815,7 +1850,9 @@ export class DbStore {
     }
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
     const res = await this.pool.query(
-      `SELECT * FROM proposals ${where} ORDER BY created_at DESC LIMIT 100`,
+      `SELECT * FROM proposals ${where}
+       ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC
+       LIMIT 100`,
       params
     );
 

@@ -109,7 +109,13 @@ const state = {
   runners: null,
   activeItemId: null,
   activeItem: null,
-  activeChat: { messages: [], sessions: [], proposals: [] },
+  activeChat: {
+    messages: [],
+    sessions: [],
+    proposals: [],
+    hasMoreMessages: false,
+    loadingEarlier: false,
+  },
   streamingText: '',
   chatAction: 'message',
   agentFastModel: false,
@@ -1439,8 +1445,140 @@ function bindProposalActionButtons(container) {
 
 // ---- Split Item Workbench + Live Agent Chat ----
 
-function renderChatPane({ forceScroll = false } = {}) {
-  const { messages, sessions, proposals } = state.activeChat;
+function upsertChatMessage(msg) {
+  if (!msg || msg.id == null) return;
+  const msgId = Number(msg.id);
+  const normalized = { ...msg, id: msgId };
+  const idx = state.activeChat.messages.findIndex((m) => Number(m.id) === msgId);
+  if (idx >= 0) {
+    state.activeChat.messages[idx] = normalized;
+  } else {
+    state.activeChat.messages.push(normalized);
+    state.activeChat.messages.sort((a, b) => Number(a.id) - Number(b.id));
+  }
+}
+
+function mergeFetchedMessages(existing, fetched) {
+  const map = new Map();
+  const fetchedList = Array.isArray(fetched) ? fetched : [];
+  let minFetchedId = Infinity;
+  let maxFetchedId = -Infinity;
+  for (const m of fetchedList) {
+    const id = Number(m.id);
+    if (id < minFetchedId) minFetchedId = id;
+    if (id > maxFetchedId) maxFetchedId = id;
+  }
+  // Keep any earlier paginated messages (< minFetchedId) and any just-arrived SSE messages (> maxFetchedId)
+  for (const m of existing || []) {
+    const id = Number(m.id);
+    if (!Number.isFinite(minFetchedId) || id < minFetchedId || id > maxFetchedId) {
+      map.set(id, { ...m, id });
+    }
+  }
+  // Fresh server data wins for everything inside the fetched range
+  for (const m of fetchedList) {
+    const id = Number(m.id);
+    map.set(id, { ...m, id });
+  }
+  return Array.from(map.values()).sort((a, b) => a.id - b.id);
+}
+
+function renderApprovalCardHtml(prop, msg = null) {
+  const propId = prop?.id || msg?.metadata?.proposal_id || '';
+  const status = prop?.status || msg?.metadata?.status || 'pending';
+  const mode = prop?.mode || msg?.metadata?.mode || 'update';
+  const payload = prop?.payload || msg?.metadata?.payload || {};
+  const isAcpPerm = payload.kind === 'acp_permission';
+  const isDispatch = mode === 'dispatch';
+  const resolution = payload.resolution || msg?.metadata?.resolution || null;
+  const statusLabel =
+    status !== 'pending' && resolution?.optionName
+      ? `${status} · ${resolution.optionName}`
+      : status !== 'pending' && isDispatch && resolution?.action
+        ? `${status} · ${resolution.action}${resolution.overridden ? ' (overridden)' : ''}`
+        : status !== 'pending' && resolution?.created_item_id
+          ? `${status} · ${resolution.created_item_id}`
+          : status;
+  const effectiveProp = prop || { id: propId, mode, payload };
+  const title = prop?.title || msg?.metadata?.title || 'Proposal';
+  const content = msg?.content || prop?.summary || payload?.description || title;
+
+  let postActionHtml = '';
+  if (status === 'approved' && resolution?.target_item_id) {
+    const liveSess = findActiveSessionById(resolution.dispatched_session_id);
+    postActionHtml = `
+      <div class="chat-approval-actions">
+        <button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(resolution.target_item_id)}">Open ${escapeHtml(resolution.target_item_id)}</button>
+        ${
+          liveSess
+            ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(liveSess.id)}">■ Stop Run</button>`
+            : ''
+        }
+      </div>
+    `;
+  } else if (status === 'approved' && resolution?.created_item_id) {
+    postActionHtml = `
+      <div class="chat-approval-actions">
+        <button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(resolution.created_item_id)}">Open ${escapeHtml(resolution.created_item_id)}</button>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="chat-approval-card status-${escapeHtml(status)} ${isAcpPerm ? 'is-acp-permission' : ''} ${isDispatch ? 'is-dispatch-proposal' : ''}">
+      <div class="chat-msg-header">
+        <span class="chat-sender">${isAcpPerm ? '🔐' : isDispatch ? '🚀' : '✋'} ${escapeHtml(title)}</span>
+        <span class="chat-action-tag">${escapeHtml(statusLabel)}</span>
+      </div>
+      <div class="chat-msg-body md-preview">${renderMarkdown(content || '')}</div>
+      ${
+        status === 'pending' && propId
+          ? `<div class="chat-approval-actions">
+              ${renderProposalActionButtons(effectiveProp, { sizeClass: 'btn-xs' })}
+            </div>`
+          : postActionHtml
+      }
+    </div>
+  `;
+}
+
+async function loadEarlierMessages() {
+  const itemId = state.activeItemId;
+  if (!itemId || state.activeChat.loadingEarlier || !state.activeChat.hasMoreMessages) return;
+  const oldest = state.activeChat.messages[0];
+  if (!oldest || oldest.id == null) return;
+
+  state.activeChat.loadingEarlier = true;
+  renderChatPane({ preserveScroll: true });
+
+  const timeline = $('chatTimeline');
+  const prevScrollHeight = timeline ? timeline.scrollHeight : 0;
+  const prevScrollTop = timeline ? timeline.scrollTop : 0;
+
+  try {
+    const res = await api.getItemMessages(itemId, { before: oldest.id, limit: 200 });
+    if (state.activeItemId !== itemId) return;
+    const older = Array.isArray(res.messages) ? res.messages : [];
+    state.activeChat.messages = mergeFetchedMessages(state.activeChat.messages, older);
+    state.activeChat.hasMoreMessages = Boolean(res.hasMore && older.length > 0);
+  } catch (err) {
+    showToast(err.message, 'error');
+  } finally {
+    state.activeChat.loadingEarlier = false;
+    if (state.activeItemId === itemId) {
+      state.chatAutoScroll = false;
+      renderChatPane({ preserveScroll: true });
+      if (timeline) {
+        const delta = timeline.scrollHeight - prevScrollHeight;
+        timeline.scrollTop = Math.max(0, prevScrollTop + delta);
+        updateChatScrollButton();
+      }
+    }
+  }
+}
+
+function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
+  const { messages, sessions, proposals, hasMoreMessages, loadingEarlier } = state.activeChat;
   const subagents = sessions.filter((s) => s.parent_session_id);
   const activeCoord = sessions.find(
     (s) => !s.parent_session_id && (s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval')
@@ -1494,8 +1632,10 @@ function renderChatPane({ forceScroll = false } = {}) {
   // Timeline messages
   const timeline = $('chatTimeline');
   const proposalMap = new Map(proposals.map((p) => [p.id, p]));
+  const renderedProposalIds = new Set();
+  const pendingProposals = proposals.filter((p) => p.status === 'pending');
 
-  if (!messages.length) {
+  if (!messages.length && !pendingProposals.length) {
     const isAgent = isAgentChannel(state.activeItem);
     if (isAgent) {
       const isWs = state.activeItem.project === 'general';
@@ -1532,7 +1672,17 @@ function renderChatPane({ forceScroll = false } = {}) {
       `;
     }
   } else {
-    timeline.innerHTML = messages
+    const loadMoreHtml = hasMoreMessages
+      ? `
+        <div class="chat-load-more-wrap">
+          <button type="button" class="btn btn-ghost btn-xs chat-load-more-btn" id="btnLoadEarlierMessages" ${loadingEarlier ? 'disabled' : ''}>
+            ${loadingEarlier ? 'Loading earlier messages…' : '↑ Load earlier messages'}
+          </button>
+        </div>
+      `
+      : '';
+
+    const messagesHtml = messages
       .map((m) => {
         if (m.kind === 'tool_call' || m.kind === 'tool_result') {
           const icon = m.kind === 'tool_call' ? '🔧' : '↳';
@@ -1550,60 +1700,9 @@ function renderChatPane({ forceScroll = false } = {}) {
 
         if (m.kind === 'approval_request') {
           const propId = m.metadata?.proposal_id;
+          if (propId) renderedProposalIds.add(propId);
           const prop = propId ? proposalMap.get(propId) : null;
-          const status = prop?.status || m.metadata?.status || 'pending';
-          const mode = prop?.mode || m.metadata?.mode || 'update';
-          const payload = prop?.payload || m.metadata?.payload || {};
-          const isAcpPerm = payload.kind === 'acp_permission';
-          const isDispatch = mode === 'dispatch';
-          const resolution = payload.resolution || m.metadata?.resolution || null;
-          const statusLabel =
-            status !== 'pending' && resolution?.optionName
-              ? `${status} · ${resolution.optionName}`
-              : status !== 'pending' && isDispatch && resolution?.action
-                ? `${status} · ${resolution.action}${resolution.overridden ? ' (overridden)' : ''}`
-                : status !== 'pending' && resolution?.created_item_id
-                  ? `${status} · ${resolution.created_item_id}`
-                  : status;
-          const effectiveProp = prop || { id: propId, mode, payload };
-
-          let postActionHtml = '';
-          if (status === 'approved' && resolution?.target_item_id) {
-            const liveSess = findActiveSessionById(resolution.dispatched_session_id);
-            postActionHtml = `
-              <div class="chat-approval-actions">
-                <button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(resolution.target_item_id)}">Open ${escapeHtml(resolution.target_item_id)}</button>
-                ${
-                  liveSess
-                    ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(liveSess.id)}">■ Stop Run</button>`
-                    : ''
-                }
-              </div>
-            `;
-          } else if (status === 'approved' && resolution?.created_item_id) {
-            postActionHtml = `
-              <div class="chat-approval-actions">
-                <button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(resolution.created_item_id)}">Open ${escapeHtml(resolution.created_item_id)}</button>
-              </div>
-            `;
-          }
-
-          return `
-            <div class="chat-approval-card status-${escapeHtml(status)} ${isAcpPerm ? 'is-acp-permission' : ''} ${isDispatch ? 'is-dispatch-proposal' : ''}">
-              <div class="chat-msg-header">
-                <span class="chat-sender">${isAcpPerm ? '🔐' : isDispatch ? '🚀' : '✋'} ${escapeHtml(m.metadata?.title || 'Proposal')}</span>
-                <span class="chat-action-tag">${escapeHtml(statusLabel)}</span>
-              </div>
-              <div class="chat-msg-body md-preview">${renderMarkdown(m.content || '')}</div>
-              ${
-                status === 'pending' && propId
-                  ? `<div class="chat-approval-actions">
-                      ${renderProposalActionButtons(effectiveProp, { sizeClass: 'btn-xs' })}
-                    </div>`
-                  : postActionHtml
-              }
-            </div>
-          `;
+          return renderApprovalCardHtml(prop, m);
         }
 
         const actionTag = m.metadata?.action
@@ -1651,6 +1750,19 @@ function renderChatPane({ forceScroll = false } = {}) {
       })
       .join('');
 
+    // Fallback: ensure any pending proposals not yet rendered in messages remain visible & actionable
+    const unrenderedPendingHtml = pendingProposals
+      .filter((p) => p.id && !renderedProposalIds.has(p.id))
+      .reverse()
+      .map((p) => renderApprovalCardHtml(p, null))
+      .join('');
+
+    timeline.innerHTML = loadMoreHtml + messagesHtml + unrenderedPendingHtml;
+
+    const loadMoreBtn = $('btnLoadEarlierMessages');
+    if (loadMoreBtn) {
+      loadMoreBtn.addEventListener('click', loadEarlierMessages);
+    }
     bindProposalActionButtons(timeline);
   }
 
@@ -1663,12 +1775,14 @@ function renderChatPane({ forceScroll = false } = {}) {
     streamBox.classList.add('hidden');
   }
 
-  if (forceScroll || state.chatAutoScroll) {
-    timeline.scrollTop = timeline.scrollHeight;
-    state.chatAutoScroll = true;
-    $('btnChatScrollBottom')?.classList.add('hidden');
-  } else {
-    updateChatScrollButton();
+  if (!preserveScroll) {
+    if (forceScroll || state.chatAutoScroll) {
+      timeline.scrollTop = timeline.scrollHeight;
+      state.chatAutoScroll = true;
+      $('btnChatScrollBottom')?.classList.add('hidden');
+    } else {
+      updateChatScrollButton();
+    }
   }
 }
 
@@ -1951,10 +2065,19 @@ async function openProjectAgent(slug) {
 async function loadItemChat(itemId, { forceScroll = false } = {}) {
   const data = await api.getItemChat(itemId);
   if (state.activeItemId !== itemId) return;
+  const mergedMessages = mergeFetchedMessages(state.activeChat.messages, data.messages || []);
+  const totalMessages = Math.max(
+    Number(data.totalMessages || data.item?.messages_count || 0),
+    mergedMessages.length
+  );
+  const hasMoreMessages = totalMessages > mergedMessages.length;
+
   state.activeChat = {
-    messages: data.messages || [],
+    messages: mergedMessages,
     sessions: data.sessions || [],
     proposals: data.proposals || [],
+    hasMoreMessages,
+    loadingEarlier: false,
   };
   populateDrawerFields(data.item);
   renderChatPane({ forceScroll });
@@ -1970,6 +2093,13 @@ function disconnectItemStream() {
 async function openItemDrawer(itemId, initialPane = 'chat') {
   disconnectItemStream();
   state.activeItemId = itemId;
+  state.activeChat = {
+    messages: [],
+    sessions: [],
+    proposals: [],
+    hasMoreMessages: false,
+    loadingEarlier: false,
+  };
   state.streamingText = '';
   state.previewMode = false;
   state.chatAutoScroll = true;
@@ -1987,15 +2117,15 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
     state.items.find((i) => i.id === itemId) || state.agents.find((a) => a.id === itemId);
   if (cached) populateDrawerFields(cached);
 
-  try {
-    await loadItemChat(itemId, { forceScroll: true });
-  } catch (err) {
-    showToast(err.message, 'error');
-    return;
-  }
-
+  // Connect SSE stream before fetching initial chat so events emitted mid-fetch are never missed
   itemStream = connectItemStream(itemId, {
+    onReconnect: () => {
+      if (state.activeItemId === itemId) {
+        loadItemChat(itemId).catch(() => {});
+      }
+    },
     delta: (data) => {
+      if (state.activeItemId !== itemId) return;
       state.streamingText += data.text || '';
       const streamBox = $('chatStreamingBubble');
       streamBox.classList.remove('hidden');
@@ -2008,17 +2138,18 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
       }
     },
     message: (data) => {
-      if (!data.message) return;
-      if (data.message.sender_type === 'agent' && (data.message.kind === 'text' || data.message.kind === 'plan')) {
+      if (state.activeItemId !== itemId || !data.message) return;
+      if (
+        data.message.sender_type === 'agent' &&
+        (data.message.kind === 'text' || data.message.kind === 'plan')
+      ) {
         state.streamingText = '';
       }
-      if (!state.activeChat.messages.some((m) => m.id === data.message.id)) {
-        state.activeChat.messages.push(data.message);
-      }
+      upsertChatMessage(data.message);
       renderChatPane();
     },
     session_update: (data) => {
-      if (!data.session) return;
+      if (state.activeItemId !== itemId || !data.session) return;
       const idx = state.activeChat.sessions.findIndex((s) => s.id === data.session.id);
       if (idx >= 0) state.activeChat.sessions[idx] = data.session;
       else state.activeChat.sessions.unshift(data.session);
@@ -2032,20 +2163,29 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
       renderChatPane();
     },
     subagent_update: (data) => {
-      if (!data.session) return;
+      if (state.activeItemId !== itemId || !data.session) return;
       const idx = state.activeChat.sessions.findIndex((s) => s.id === data.session.id);
       if (idx >= 0) state.activeChat.sessions[idx] = data.session;
       else state.activeChat.sessions.push(data.session);
       renderChatPane();
     },
     proposal_update: (data) => {
-      if (!data.proposal) return;
+      if (state.activeItemId !== itemId || !data.proposal) return;
       const idx = state.activeChat.proposals.findIndex((p) => p.id === data.proposal.id);
       if (idx >= 0) state.activeChat.proposals[idx] = data.proposal;
       else state.activeChat.proposals.unshift(data.proposal);
       renderChatPane();
     },
   });
+
+  try {
+    await loadItemChat(itemId, { forceScroll: true });
+  } catch (err) {
+    if (state.activeItemId === itemId) {
+      disconnectItemStream();
+      showToast(err.message, 'error');
+    }
+  }
 }
 
 function closeItemDrawer() {
@@ -2092,6 +2232,10 @@ async function refreshData() {
 function startGlobalEvents() {
   if (globalStream) globalStream.close();
   globalStream = connectGlobalStream({
+    onReconnect: () => {
+      refreshData().catch(() => {});
+      if (state.activeItemId) loadItemChat(state.activeItemId).catch(() => {});
+    },
     item_updated: () => refreshData().catch(() => {}),
     item_deleted: () => refreshData().catch(() => {}),
     projects_updated: () => refreshData().catch(() => {}),
@@ -2662,17 +2806,27 @@ function bindEvents() {
             codePr: $('drawerCodePr').value.trim() || undefined,
             chatId: $('drawerChatId').value.trim() || undefined,
           };
-      await api.sendItemMessage(state.activeItemId, payload);
+      const sentItemId = state.activeItemId;
+      const res = await api.sendItemMessage(sentItemId, payload);
       $('chatInput').value = '';
       $('chatInput').style.height = '';
       state.chatAutoScroll = true;
+      if (state.activeItemId === sentItemId) {
+        if (res?.message) upsertChatMessage(res.message);
+        if (res?.session) {
+          const idx = state.activeChat.sessions.findIndex((s) => s.id === res.session.id);
+          if (idx >= 0) state.activeChat.sessions[idx] = res.session;
+          else state.activeChat.sessions.unshift(res.session);
+        }
+        renderChatPane({ forceScroll: true });
+      }
       showToast(
         isAgent
           ? `Sent to ${state.activeItem.title}${payload.model ? ` (${payload.model})` : ''}`
           : `Dispatched (${actionLabel(state.chatAction)})`,
         'success'
       );
-      await loadItemChat(state.activeItemId, { forceScroll: true });
+      await loadItemChat(sentItemId, { forceScroll: true });
     } catch (err) {
       showToast(err.message, 'error');
     } finally {
@@ -2715,6 +2869,18 @@ function bindEvents() {
       $('loginError').textContent = err.message;
     }
   });
+
+  // Re-sync board and active chat when returning to the tab or regaining network
+  const syncOnResume = () => {
+    refreshData().catch(() => {});
+    if (state.activeItemId) {
+      loadItemChat(state.activeItemId).catch(() => {});
+    }
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) syncOnResume();
+  });
+  window.addEventListener('online', syncOnResume);
 
   // Keyboard shortcuts
   document.addEventListener('keydown', (e) => {
