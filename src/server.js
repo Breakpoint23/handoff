@@ -444,6 +444,7 @@ export function createAppServer({ customConfig = null, store = null, pool = null
               content: String(body.content ?? body.message ?? '').trim(),
             });
             hub.emitItem(item.id, 'message', { message: msg });
+            hub.emitGlobal('item_updated', { itemId: item.id });
             return sendJson(res, 201, { item, message: msg });
           }
         }
@@ -507,6 +508,7 @@ export function createAppServer({ customConfig = null, store = null, pool = null
           if (result.message) {
             hub.emitItem(result.session.item_id, 'message', { message: result.message });
           }
+          hub.emitGlobal('item_updated', { itemId: result.session.item_id });
           hub.emitGlobal('runner_updated', { sessionId: result.session.id });
           return sendJson(res, 200, result);
         }
@@ -755,6 +757,10 @@ export function createAppServer({ customConfig = null, store = null, pool = null
               savedMessages.push(msg);
               hub.emitItem(session.item_id, 'message', { message: msg });
             }
+          }
+
+          if (savedMessages.some((m) => m.kind !== 'tool_call' && m.kind !== 'tool_result')) {
+            hub.emitGlobal('item_updated', { itemId: session.item_id });
           }
 
           return sendJson(res, 200, {

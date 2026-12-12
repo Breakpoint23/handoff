@@ -87,7 +87,12 @@ class MemoryDbStore {
     const pendingProposals = Array.from(this.proposals.values()).filter(
       (p) => p.item_id === item.id && p.status === 'pending'
     ).length;
-    const messagesCount = this.messages.filter((m) => m.item_id === item.id).length;
+    const itemMessages = this.messages.filter((m) => m.item_id === item.id);
+    const messagesCount = itemMessages.length;
+    const visibleMessages = itemMessages.filter(
+      (m) => m.kind !== 'tool_call' && m.kind !== 'tool_result'
+    );
+    const latestVisible = visibleMessages[visibleMessages.length - 1] || null;
     return {
       ...item,
       active_session: active
@@ -95,6 +100,15 @@ class MemoryDbStore {
         : null,
       pending_proposals_count: pendingProposals,
       messages_count: messagesCount,
+      last_message: latestVisible
+        ? {
+            sender_type: latestVisible.sender_type,
+            sender_name: latestVisible.sender_name,
+            kind: latestVisible.kind,
+            content: String(latestVisible.content || '').slice(0, 280),
+            created_at: latestVisible.created_at,
+          }
+        : null,
     };
   }
 
@@ -550,6 +564,24 @@ test('End-to-end auth, runner token gating, live SSE streaming, sub-agent tracki
     assert.equal(chat.proposals[0].mode, 'plan');
     assert.ok(chat.sessions.some((s) => s.parent_session_id && s.role === 'Codebase Explorer'));
 
+    // 8b. Verify bootstrap & items include last_message preview (ignoring tool_call/tool_result)
+    await store.addMessage({
+      itemId: item.id,
+      senderType: 'agent',
+      senderName: 'tool',
+      kind: 'tool_call',
+      content: '{"cmd":"ls"}',
+    });
+    const bootRes = await fetch(`${baseUrl}/api/bootstrap`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(bootRes.status, 200);
+    const bootData = await bootRes.json();
+    const bootItem = bootData.items.find((i) => i.id === item.id);
+    assert.ok(bootItem.last_message, 'bootstrap item should include last_message');
+    assert.notEqual(bootItem.last_message.kind, 'tool_call');
+    assert.ok(bootItem.last_message.content.length > 0);
+
     // 9. Approve plan with startWork=true -> updates item body & queues 'work' session!
     const approveRes = await fetch(`${baseUrl}/api/proposals/${chat.proposals[0].id}/approve`, {
       method: 'POST',
@@ -561,6 +593,52 @@ test('End-to-end auth, runner token gating, live SSE streaming, sub-agent tracki
     assert.equal(approved.proposal.status, 'approved');
     assert.equal(approved.followUp.session.action, 'work');
     assert.equal(approved.followUp.session.status, 'queued');
+
+    // 10. Verify global /api/events SSE fires item_updated on non-dispatch messages and session cancel
+    const globalSseController = new AbortController();
+    const globalSseRes = await fetch(`${baseUrl}/api/events`, {
+      headers: { Cookie: cookie },
+      signal: globalSseController.signal,
+    });
+    assert.equal(globalSseRes.status, 200);
+    const globalChunks = [];
+    const globalReader = globalSseRes.body.getReader();
+    const globalReadLoop = (async () => {
+      const dec = new TextDecoder();
+      try {
+        while (true) {
+          const { done, value } = await globalReader.read();
+          if (done) break;
+          globalChunks.push(dec.decode(value));
+        }
+      } catch {
+        // Aborted on cleanup
+      }
+    })();
+
+    const noteMsgRes = await fetch(`${baseUrl}/api/items/${item.id}/messages`, {
+      method: 'POST',
+      headers: { Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dispatch: false, content: 'Quick note without dispatch' }),
+    });
+    assert.equal(noteMsgRes.status, 201);
+
+    const cancelRes = await fetch(`${baseUrl}/api/sessions/${approved.followUp.session.id}/cancel`, {
+      method: 'POST',
+      headers: { Cookie: cookie },
+    });
+    assert.equal(cancelRes.status, 200);
+
+    await new Promise((r) => setTimeout(r, 60));
+    globalSseController.abort();
+    await globalReadLoop;
+
+    const globalSseText = globalChunks.join('');
+    const itemUpdatedMatches = globalSseText.match(/event: item_updated/g) || [];
+    assert.ok(
+      itemUpdatedMatches.length >= 2,
+      `Expected >=2 global item_updated events (note + cancel), got ${itemUpdatedMatches.length}`
+    );
 
     fs.rmSync(tmpRepo, { recursive: true, force: true });
   } finally {

@@ -77,6 +77,19 @@ function mapItemRow(row) {
       : null,
     pending_proposals_count: Number(row.pending_proposals_count || 0),
     messages_count: Number(row.messages_count || 0),
+    last_message:
+      row.last_message_content != null
+        ? {
+            sender_type: row.last_message_sender_type || 'system',
+            sender_name: row.last_message_sender_name || '',
+            kind: row.last_message_kind || 'text',
+            content: String(row.last_message_content || '').slice(0, 280),
+            created_at:
+              row.last_message_created_at instanceof Date
+                ? row.last_message_created_at.toISOString()
+                : row.last_message_created_at,
+          }
+        : null,
   };
 }
 
@@ -337,7 +350,12 @@ export class DbStore {
         s.status AS active_session_status,
         s.started_at AS active_session_started_at,
         COALESCE(pc.cnt, 0) AS pending_proposals_count,
-        COALESCE(mc.cnt, 0) AS messages_count
+        COALESCE(mc.cnt, 0) AS messages_count,
+        lm.sender_type AS last_message_sender_type,
+        lm.sender_name AS last_message_sender_name,
+        lm.kind AS last_message_kind,
+        lm.content AS last_message_content,
+        lm.created_at AS last_message_created_at
       FROM items i
       LEFT JOIN LATERAL (
         SELECT id, action, status, started_at
@@ -354,6 +372,14 @@ export class DbStore {
       LEFT JOIN LATERAL (
         SELECT COUNT(*)::int AS cnt FROM messages WHERE item_id = i.id
       ) mc ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT sender_type, sender_name, kind, LEFT(content, 280) AS content, created_at
+        FROM messages
+        WHERE item_id = i.id
+          AND kind NOT IN ('tool_call', 'tool_result')
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+      ) lm ON TRUE
       ${where}
       ORDER BY i.updated_at DESC
     `;
@@ -370,7 +396,12 @@ export class DbStore {
         s.status AS active_session_status,
         s.started_at AS active_session_started_at,
         COALESCE(pc.cnt, 0) AS pending_proposals_count,
-        COALESCE(mc.cnt, 0) AS messages_count
+        COALESCE(mc.cnt, 0) AS messages_count,
+        lm.sender_type AS last_message_sender_type,
+        lm.sender_name AS last_message_sender_name,
+        lm.kind AS last_message_kind,
+        lm.content AS last_message_content,
+        lm.created_at AS last_message_created_at
       FROM items i
       LEFT JOIN LATERAL (
         SELECT id, action, status, started_at
@@ -387,6 +418,14 @@ export class DbStore {
       LEFT JOIN LATERAL (
         SELECT COUNT(*)::int AS cnt FROM messages WHERE item_id = i.id
       ) mc ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT sender_type, sender_name, kind, LEFT(content, 280) AS content, created_at
+        FROM messages
+        WHERE item_id = i.id
+          AND kind NOT IN ('tool_call', 'tool_result')
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+      ) lm ON TRUE
       WHERE LOWER(i.id) = LOWER($1)`,
       [String(id || '')]
     );

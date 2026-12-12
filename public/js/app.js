@@ -22,12 +22,36 @@ const CHAT_PLACEHOLDERS = {
   merge: 'Verify tests, merge the code branch into main, and push…',
 };
 
+const CHAT_MODE_META = {
+  message: { icon: '✉', short: 'Chat', label: 'Chat' },
+  plan: { icon: '📋', short: 'Plan', label: 'Plan First' },
+  work: { icon: '▶', short: 'Work', label: 'Start Work' },
+  orchestrate: { icon: '⚡', short: 'Orch', label: 'Orchestrate' },
+  merge: { icon: '✓', short: 'Merge', label: 'Merge' },
+};
+
+const STATUS_LABELS = {
+  backlog: 'Backlog',
+  todo: 'Todo',
+  in_progress: 'In Progress',
+  done: 'Done',
+  wont_fix: "Won't Fix",
+};
+
+function isMobileViewport() {
+  return typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches;
+}
+
 const state = {
-  view: 'board', // board | list | proposals | runners
+  view: isMobileViewport() ? 'inbox' : 'board', // inbox | board | list | proposals | runners
   project: 'all',
   type: 'all',
   priority: 'all',
   q: '',
+  inboxFilter: 'all', // all | attention | chats | open
+  mobileBoardStatus: 'todo',
+  mobileFiltersOpen: false,
+  chatAutoScroll: true,
   config: {},
   projects: [],
   items: [],
@@ -94,6 +118,109 @@ function getProjectMap() {
   return map;
 }
 
+function sanitizeHexColor(color, fallback = '#6366f1') {
+  const value = String(color || '').trim();
+  return /^#[0-9a-f]{3,8}$/i.test(value) ? value : fallback;
+}
+
+function stripMarkdownPreview(text, maxLen = 120) {
+  if (!text) return '';
+  const cleaned = String(text)
+    .replace(/```[\s\S]*?```/g, '[code]')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/!\[([^\]]*)\]\([^)]+\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/[*_~>]+/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+function getItemActivityTime(item) {
+  const candidates = [item.last_message?.created_at, item.updated_at, item.created_at]
+    .filter(Boolean)
+    .map((iso) => new Date(iso).getTime())
+    .filter((ts) => Number.isFinite(ts));
+  return candidates.length ? Math.max(...candidates) : 0;
+}
+
+function getItemActivityIso(item) {
+  const ts = getItemActivityTime(item);
+  return ts ? new Date(ts).toISOString() : item.updated_at || item.created_at || '';
+}
+
+function isItemWaitingApproval(item) {
+  return (item.pending_proposals_count || 0) > 0 || item.active_session?.status === 'waiting_approval';
+}
+
+function isItemLiveSession(item) {
+  return item.active_session?.status === 'running' || item.active_session?.status === 'queued';
+}
+
+function getAttentionCount() {
+  return state.items.filter((i) => isItemWaitingApproval(i) || isItemLiveSession(i)).length;
+}
+
+function formatStatusLabel(status) {
+  return STATUS_LABELS[status] || status || '';
+}
+
+function setMobilePane(pane) {
+  state.mobilePane = pane === 'details' ? 'details' : 'chat';
+  $('drawerMobileTabs').querySelectorAll('button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.pane === state.mobilePane);
+  });
+  $('chatPane').classList.toggle('active-pane', state.mobilePane === 'chat');
+  $('drawerForm').classList.toggle('active-pane', state.mobilePane === 'details');
+}
+
+function setChatModePopoverOpen(open) {
+  const pop = $('chatModePopover');
+  const pill = $('btnChatModePill');
+  if (!pop || !pill) return;
+  pop.classList.toggle('hidden', !open);
+  pill.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+function setChatAction(action) {
+  const next = CHAT_MODE_META[action] ? action : 'message';
+  state.chatAction = next;
+  $('chatActionGroup').querySelectorAll('button').forEach((b) => {
+    b.classList.toggle('active', b.dataset.chatAction === next);
+  });
+  $('chatModePopover').querySelectorAll('[data-chat-action]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.chatAction === next);
+  });
+  const meta = CHAT_MODE_META[next];
+  $('chatModePillIcon').textContent = meta.icon;
+  $('chatModePillLabel').textContent = meta.short;
+  const pill = $('btnChatModePill');
+  pill.classList.toggle('mode-orchestrate', next === 'orchestrate');
+  pill.classList.toggle('mode-active', next !== 'message' && next !== 'orchestrate');
+  $('chatInput').placeholder = CHAT_PLACEHOLDERS[next] || CHAT_PLACEHOLDERS.message;
+  setChatModePopoverOpen(false);
+}
+
+function autoResizeChatInput() {
+  const input = $('chatInput');
+  if (!input) return;
+  input.style.height = 'auto';
+  const maxH = isMobileViewport() ? 120 : 140;
+  input.style.height = `${Math.min(input.scrollHeight, maxH)}px`;
+}
+
+function updateChatScrollButton() {
+  const tl = $('chatTimeline');
+  const btn = $('btnChatScrollBottom');
+  if (!tl || !btn) return;
+  const distanceFromBottom = tl.scrollHeight - tl.scrollTop - tl.clientHeight;
+  const nearBottom = distanceFromBottom < 80;
+  state.chatAutoScroll = nearBottom;
+  btn.classList.toggle('hidden', nearBottom);
+}
+
 function getFilteredItems() {
   return state.items.filter((item) => {
     if (state.project !== 'all' && item.project !== state.project) return false;
@@ -129,16 +256,25 @@ function renderSidebar() {
     .map(
       (p) => `
       <div class="project-item ${state.project === p.slug ? 'active' : ''}" data-project="${escapeHtml(p.slug)}" role="button" tabindex="0">
-        <span class="project-dot" style="background: ${escapeHtml(p.color || '#6366f1')}"></span>
+        <span class="project-dot" style="background: ${sanitizeHexColor(p.color)}"></span>
         <span class="project-name" title="${escapeHtml(p.description || p.name)}">${escapeHtml(p.name)}</span>
         <span class="project-count">${openCount(p.slug)}</span>
-        <button class="project-edit-btn" data-edit-project="${escapeHtml(p.slug)}" title="Edit project">✎</button>
+        <button type="button" class="project-edit-btn" data-edit-project="${escapeHtml(p.slug)}" title="Edit project">✎</button>
       </div>
     `
     )
     .join('');
 
   projectList.innerHTML = allHtml + projectsHtml;
+  const mobileProjectList = $('mobileProjectList');
+  if (mobileProjectList) mobileProjectList.innerHTML = allHtml + projectsHtml;
+
+  const attentionCount = getAttentionCount();
+  const inboxBadge = $('inboxBadge');
+  if (inboxBadge) {
+    inboxBadge.textContent = String(attentionCount);
+    inboxBadge.classList.toggle('hidden', attentionCount <= 0);
+  }
 
   const propBadge = $('proposalsBadge');
   propBadge.textContent = String(state.proposalsCount);
@@ -149,33 +285,77 @@ function renderSidebar() {
   runBadge.textContent = String(activeCount);
   runBadge.classList.toggle('hidden', activeCount <= 0);
 
+  // Sync mobile bottom nav badges & active states
+  const mobileInboxBadge = $('mobileInboxBadge');
+  if (mobileInboxBadge) {
+    mobileInboxBadge.textContent = String(attentionCount);
+    mobileInboxBadge.classList.toggle('hidden', attentionCount <= 0);
+  }
+  const mobilePropBadge = $('mobileProposalsBadge');
+  if (mobilePropBadge) {
+    mobilePropBadge.textContent = String(state.proposalsCount);
+    mobilePropBadge.classList.toggle('hidden', state.proposalsCount <= 0);
+  }
+  const mobileRunBadge = $('mobileRunnerBadge');
+  if (mobileRunBadge) {
+    mobileRunBadge.textContent = String(activeCount);
+    mobileRunBadge.classList.toggle('hidden', activeCount <= 0);
+  }
+
   document.querySelectorAll('.nav-item').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.view === state.view);
   });
+  document.querySelectorAll('.bottom-nav-item[data-view]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.view === state.view);
+  });
+  const moreBtn = $('btnMobileMore');
+  if (moreBtn) moreBtn.classList.toggle('active', state.view === 'list');
 
   const online = state.runners?.onlineRunners || 0;
   const dot = $('runnerStatusDot');
   const txt = $('runnerStatusText');
+  const mDot = $('mobileRunnerStatusDot');
+  const mTxt = $('mobileRunnerStatusText');
   dot.className = 'dot';
+  if (mDot) mDot.className = 'dot';
   if (online > 0) {
-    txt.textContent = `${online} runner${online === 1 ? '' : 's'} online`;
+    const label = `${online} runner${online === 1 ? '' : 's'} online`;
+    txt.textContent = label;
+    if (mTxt) mTxt.textContent = label;
   } else {
     dot.classList.add('offline');
+    if (mDot) mDot.classList.add('offline');
     txt.textContent = 'No runners online';
+    if (mTxt) mTxt.textContent = 'No runners online';
   }
 
   $('btnLogout').classList.toggle('hidden', !state.config.authEnabled);
+  const sheetLogout = $('btnSheetLogout');
+  if (sheetLogout) sheetLogout.classList.toggle('hidden', !state.config.authEnabled);
 }
 
 function renderTopbar() {
   const projMap = getProjectMap();
   const titleEl = $('pageTitle');
   const countEl = $('itemCountPill');
-  const showFilters = state.view === 'board' || state.view === 'list';
+  const showFilters = state.view === 'inbox' || state.view === 'board' || state.view === 'list';
 
   $('searchWrap').classList.toggle('hidden', !showFilters);
   $('filterType').classList.toggle('hidden', !showFilters);
   $('filterPriority').classList.toggle('hidden', !showFilters);
+  $('btnMobileFilters').classList.toggle('hidden', !showFilters);
+  $('topbarFilters').classList.toggle('hidden', !showFilters);
+  $('topbarFilters').classList.toggle('mobile-open', showFilters && state.mobileFiltersOpen);
+  $('btnMobileFilters').setAttribute('aria-expanded', showFilters && state.mobileFiltersOpen ? 'true' : 'false');
+
+  const hasActiveFilters = Boolean(state.q || state.type !== 'all' || state.priority !== 'all');
+  $('mobileFilterActiveDot').classList.toggle('hidden', !hasActiveFilters);
+
+  const activeProj = state.project === 'all' ? null : projMap.get(state.project);
+  $('mobileProjectLabel').textContent = activeProj ? activeProj.name : 'All Projects';
+  $('mobileProjectDot').style.background = activeProj ? sanitizeHexColor(activeProj.color) : 'var(--accent)';
+  $('btnMobileProjectSheet').classList.toggle('hidden', !showFilters);
+  titleEl.classList.toggle('mobile-hide-title', showFilters);
 
   if (state.view === 'proposals') {
     titleEl.textContent = 'Pending Agent Approvals';
@@ -184,8 +364,11 @@ function renderTopbar() {
     titleEl.textContent = 'Host Runners, Live Sessions & Telemetry';
     const online = state.runners?.onlineRunners || 0;
     countEl.textContent = `${online} online · ${state.runners?.active?.length || 0} running`;
+  } else if (state.view === 'inbox') {
+    titleEl.textContent = activeProj ? `${activeProj.name} · Inbox` : 'Agent Inbox';
+    const items = getFilteredItems();
+    countEl.textContent = `${items.length} ${items.length === 1 ? 'thread' : 'threads'}`;
   } else {
-    const activeProj = state.project === 'all' ? null : projMap.get(state.project);
     titleEl.textContent = activeProj ? activeProj.name : 'All Projects';
     const items = getFilteredItems();
     countEl.textContent = `${items.length} ${items.length === 1 ? 'item' : 'items'}`;
@@ -216,25 +399,246 @@ function renderItemCardBadges(item, projMap) {
     : '';
   const projHtml =
     state.project === 'all'
-      ? `<span class="project-tag"><span class="project-dot" style="background:${escapeHtml(proj?.color || '#6366f1')}"></span>${escapeHtml(proj?.name || item.project)}</span>`
+      ? `<span class="project-tag"><span class="project-dot" style="background:${sanitizeHexColor(proj?.color)}"></span>${escapeHtml(proj?.name || item.project)}</span>`
       : '';
 
   return `${activeHtml}${propHtml}${projHtml}${branchHtml}${chatHtml}${labelsHtml}`;
+}
+
+function renderInboxCard(item, projMap, proposalsByItem) {
+  const proj = projMap.get(item.project);
+  const waiting = isItemWaitingApproval(item);
+  const live = isItemLiveSession(item);
+  const pendingProps = proposalsByItem.get(item.id) || [];
+  const firstProp = pendingProps[0] || null;
+
+  const previewText = item.last_message?.content
+    ? `${item.last_message.sender_name || item.last_message.sender_type}: ${stripMarkdownPreview(item.last_message.content, 130)}`
+    : item.body
+      ? stripMarkdownPreview(item.body, 120)
+      : 'No messages yet — tap to start chatting with the agent';
+
+  const statusPill = waiting
+    ? `<span class="inbox-state-pill waiting">✋ Needs Approval</span>`
+    : live
+      ? `<span class="inbox-state-pill live">● ${escapeHtml(item.active_session.status === 'running' ? actionLabel(item.active_session.action) : 'Queued')}</span>`
+      : `<span class="inbox-status-chip">${escapeHtml(formatStatusLabel(item.status))}</span>`;
+
+  const inlineActions = firstProp
+    ? `
+      <div class="inbox-card-actions">
+        ${firstProp.mode === 'plan' ? `<button type="button" class="btn btn-primary btn-xs" data-approve-work="${escapeHtml(firstProp.id)}">Approve &amp; Work</button>` : ''}
+        <button type="button" class="btn btn-primary btn-xs" data-approve="${escapeHtml(firstProp.id)}">Approve</button>
+        <button type="button" class="btn btn-danger-ghost btn-xs" data-reject="${escapeHtml(firstProp.id)}">Reject</button>
+        <button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(item.id)}">Open Chat</button>
+      </div>
+    `
+    : live && item.active_session?.id
+      ? `
+      <div class="inbox-card-actions">
+        <button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(item.id)}">Watch Live</button>
+        <button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(item.active_session.id)}">■ Stop</button>
+      </div>
+    `
+      : '';
+
+  const projChip =
+    state.project === 'all'
+      ? `<span class="project-tag"><span class="project-dot" style="background:${sanitizeHexColor(proj?.color)}"></span>${escapeHtml(proj?.name || item.project)}</span>`
+      : '';
+
+  return `
+    <article class="inbox-card ${waiting ? 'is-waiting' : live ? 'is-live' : ''}">
+      <div class="inbox-card-main" data-inbox-item="${escapeHtml(item.id)}" role="button" tabindex="0">
+        <div class="inbox-card-top">
+          <div class="inbox-card-meta-left">
+            <span class="item-id-chip">${escapeHtml(item.id)}</span>
+            <span class="type-pill type-${escapeHtml(item.type)}">${escapeHtml(item.type)}</span>
+            ${statusPill}
+          </div>
+          <span class="inbox-card-time">${formatRelative(getItemActivityIso(item))}</span>
+        </div>
+        <div class="inbox-card-title">${escapeHtml(item.title)}</div>
+        <div class="inbox-card-preview">${escapeHtml(previewText)}</div>
+        <div class="inbox-card-foot">
+          ${projChip}
+          <span class="priority-pill priority-${escapeHtml(item.priority)}">${escapeHtml(item.priority)}</span>
+          ${item.messages_count > 0 ? `<span class="label-chip">💬 ${item.messages_count}</span>` : ''}
+          ${item.code_branch ? `<span class="branch-chip">⎇ ${escapeHtml(item.code_branch)}</span>` : ''}
+        </div>
+      </div>
+      ${inlineActions}
+    </article>
+  `;
+}
+
+function renderInboxView() {
+  const allFiltered = getFilteredItems();
+  const projMap = getProjectMap();
+  const proposalsByItem = new Map();
+  for (const p of state.proposals) {
+    if (!p.item_id) continue;
+    if (!proposalsByItem.has(p.item_id)) proposalsByItem.set(p.item_id, []);
+    proposalsByItem.get(p.item_id).push(p);
+  }
+
+  const attentionItems = allFiltered.filter((i) => isItemWaitingApproval(i) || isItemLiveSession(i));
+  const chatItems = allFiltered.filter((i) => (i.messages_count || 0) > 0);
+  const openItems = allFiltered.filter((i) => i.status !== 'done' && i.status !== 'wont_fix');
+
+  let visible = allFiltered;
+  if (state.inboxFilter === 'attention') visible = attentionItems;
+  else if (state.inboxFilter === 'chats') visible = chatItems;
+  else if (state.inboxFilter === 'open') visible = openItems;
+
+  const filterBarHtml = `
+    <div class="inbox-filter-bar" id="inboxFilterBar">
+      <button type="button" class="inbox-filter-chip ${state.inboxFilter === 'all' ? 'active' : ''}" data-inbox-filter="all">All <span>${allFiltered.length}</span></button>
+      <button type="button" class="inbox-filter-chip ${state.inboxFilter === 'attention' ? 'active' : ''}" data-inbox-filter="attention">Needs Action <span>${attentionItems.length}</span></button>
+      <button type="button" class="inbox-filter-chip ${state.inboxFilter === 'chats' ? 'active' : ''}" data-inbox-filter="chats">With Chat <span>${chatItems.length}</span></button>
+      <button type="button" class="inbox-filter-chip ${state.inboxFilter === 'open' ? 'active' : ''}" data-inbox-filter="open">Open <span>${openItems.length}</span></button>
+    </div>
+  `;
+
+  if (!visible.length) {
+    $('mainContent').innerHTML = `
+      <div class="inbox-view">
+        ${filterBarHtml}
+        <div class="empty-state">
+          <h3>Nothing here right now</h3>
+          <p class="muted">Create a bug or feature request with <strong>+</strong> to start an agent conversation, or switch filters above.</p>
+        </div>
+      </div>
+    `;
+    bindInboxListeners();
+    return;
+  }
+
+  const sortByRecent = (arr) => [...arr].sort((a, b) => getItemActivityTime(b) - getItemActivityTime(a));
+
+  let sectionsHtml = '';
+  if (state.inboxFilter === 'all') {
+    const waitingList = sortByRecent(visible.filter((i) => isItemWaitingApproval(i)));
+    const waitingIds = new Set(waitingList.map((i) => i.id));
+    const liveList = sortByRecent(visible.filter((i) => !waitingIds.has(i.id) && isItemLiveSession(i)));
+    const liveIds = new Set(liveList.map((i) => i.id));
+    const restList = sortByRecent(visible.filter((i) => !waitingIds.has(i.id) && !liveIds.has(i.id)));
+
+    if (waitingList.length) {
+      sectionsHtml += `
+        <section class="inbox-section">
+          <div class="inbox-section-header">
+            <span>✋ Needs Your Approval</span>
+            <span class="column-count">${waitingList.length}</span>
+          </div>
+          <div class="inbox-list">${waitingList.map((i) => renderInboxCard(i, projMap, proposalsByItem)).join('')}</div>
+        </section>
+      `;
+    }
+    if (liveList.length) {
+      sectionsHtml += `
+        <section class="inbox-section">
+          <div class="inbox-section-header">
+            <span>⚡ Live Agent Sessions</span>
+            <span class="column-count">${liveList.length}</span>
+          </div>
+          <div class="inbox-list">${liveList.map((i) => renderInboxCard(i, projMap, proposalsByItem)).join('')}</div>
+        </section>
+      `;
+    }
+    if (restList.length) {
+      sectionsHtml += `
+        <section class="inbox-section">
+          <div class="inbox-section-header">
+            <span>💬 Conversations &amp; Items</span>
+            <span class="column-count">${restList.length}</span>
+          </div>
+          <div class="inbox-list">${restList.map((i) => renderInboxCard(i, projMap, proposalsByItem)).join('')}</div>
+        </section>
+      `;
+    }
+  } else {
+    const sorted = sortByRecent(visible);
+    sectionsHtml = `<div class="inbox-list">${sorted.map((i) => renderInboxCard(i, projMap, proposalsByItem)).join('')}</div>`;
+  }
+
+  $('mainContent').innerHTML = `
+    <div class="inbox-view">
+      ${filterBarHtml}
+      ${sectionsHtml}
+    </div>
+  `;
+  bindInboxListeners();
+}
+
+function bindInboxListeners() {
+  const container = $('mainContent');
+  container.querySelectorAll('[data-inbox-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.inboxFilter = btn.dataset.inboxFilter;
+      renderInboxView();
+    });
+  });
+
+  bindProposalActionButtons(container);
+
+  container.querySelectorAll('[data-cancel-session]').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      try {
+        await api.cancelSession(btn.dataset.cancelSession);
+        showToast('Stop signal sent', 'info');
+        await refreshRunners();
+        await refreshData();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+  });
+
+  container.querySelectorAll('[data-inbox-item]').forEach((card) => {
+    const open = (e) => {
+      if (e.target.closest('button, a, select, input')) return;
+      openItemDrawer(card.dataset.inboxItem, 'chat');
+    };
+    card.addEventListener('click', open);
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        open(e);
+      }
+    });
+  });
 }
 
 function renderBoardView() {
   const items = getFilteredItems();
   const projMap = getProjectMap();
 
+  const statusTabsHtml = STATUS_COLUMNS.map((col) => {
+    const count = items.filter((i) => i.status === col.key).length;
+    const active = state.mobileBoardStatus === col.key ? 'active' : '';
+    return `<button type="button" class="mobile-board-tab ${active}" data-board-status="${col.key}">${col.label} <span>${count}</span></button>`;
+  }).join('');
+
   const colsHtml = STATUS_COLUMNS.map((col) => {
     const colItems = items.filter((i) => i.status === col.key);
+    const activeColClass = state.mobileBoardStatus === col.key ? 'mobile-col-active' : '';
     const cardsHtml = colItems
       .map(
         (item) => `
       <article class="card" draggable="true" data-item-id="${escapeHtml(item.id)}">
         <div class="card-top">
           <span class="item-id-chip">${escapeHtml(item.id)}</span>
-          <span class="type-pill type-${escapeHtml(item.type)}">${escapeHtml(item.type)}</span>
+          <div class="card-top-right">
+            <select class="card-status-select" data-quick-status="${escapeHtml(item.id)}" aria-label="Change status for ${escapeHtml(item.id)}">
+              ${STATUS_COLUMNS.map(
+                (s) => `<option value="${s.key}" ${item.status === s.key ? 'selected' : ''}>${s.label}</option>`
+              ).join('')}
+              <option value="wont_fix" ${item.status === 'wont_fix' ? 'selected' : ''}>Won't Fix</option>
+            </select>
+            <span class="type-pill type-${escapeHtml(item.type)}">${escapeHtml(item.type)}</span>
+          </div>
         </div>
         <div class="card-title">${escapeHtml(item.title)}</div>
         <div class="card-meta">
@@ -247,17 +651,20 @@ function renderBoardView() {
       .join('');
 
     return `
-      <div class="column" data-status="${col.key}">
+      <div class="column ${activeColClass}" data-status="${col.key}">
         <div class="column-header">
           <div class="column-title">${col.label}</div>
           <span class="column-count">${colItems.length}</span>
         </div>
-        ${cardsHtml || '<div class="muted small" style="padding:10px 4px;opacity:0.6;">Drop items here</div>'}
+        ${cardsHtml || '<div class="muted small column-empty-hint">No items in this column</div>'}
       </div>
     `;
   }).join('');
 
-  $('mainContent').innerHTML = `<div class="board">${colsHtml}</div>`;
+  $('mainContent').innerHTML = `
+    <div class="mobile-board-tabs" id="mobileBoardTabs">${statusTabsHtml}</div>
+    <div class="board">${colsHtml}</div>
+  `;
   attachCardListeners();
 }
 
@@ -273,27 +680,51 @@ function renderListView() {
     .map((item) => {
       const proj = projMap.get(item.project);
       return `
-      <tr data-item-id="${escapeHtml(item.id)}" style="cursor:pointer;">
+      <tr class="list-row" data-item-id="${escapeHtml(item.id)}">
         <td><span class="item-id-chip">${escapeHtml(item.id)}</span></td>
         <td><span class="type-pill type-${escapeHtml(item.type)}">${escapeHtml(item.type)}</span></td>
         <td><strong>${escapeHtml(item.title)}</strong> ${item.active_session ? `<span class="dispatch-pill">⚡ ${escapeHtml(item.active_session.status)}</span>` : ''}</td>
         <td>${escapeHtml(proj?.name || item.project)}</td>
-        <td>${escapeHtml(item.status)}</td>
+        <td>${escapeHtml(formatStatusLabel(item.status))}</td>
         <td><span class="priority-pill priority-${escapeHtml(item.priority)}">${escapeHtml(item.priority)}</span></td>
-        <td class="muted small">${item.messages_count || 0} msgs · ${formatRelative(item.updated_at)}</td>
+        <td class="muted small">${item.messages_count || 0} msgs · ${formatRelative(getItemActivityIso(item))}</td>
       </tr>
     `;
     })
     .join('');
 
+  const mobileCards = items
+    .map((item) => {
+      const proj = projMap.get(item.project);
+      return `
+      <article class="card mobile-list-card" data-item-id="${escapeHtml(item.id)}">
+        <div class="card-top">
+          <span class="item-id-chip">${escapeHtml(item.id)}</span>
+          <span class="type-pill type-${escapeHtml(item.type)}">${escapeHtml(item.type)}</span>
+        </div>
+        <div class="card-title">${escapeHtml(item.title)}</div>
+        <div class="card-meta">
+          <span class="inbox-status-chip">${escapeHtml(formatStatusLabel(item.status))}</span>
+          <span class="priority-pill priority-${escapeHtml(item.priority)}">${escapeHtml(item.priority)}</span>
+          ${renderItemCardBadges(item, projMap)}
+          <span class="muted small" style="margin-left:auto;">${formatRelative(getItemActivityIso(item))}</span>
+        </div>
+      </article>
+    `;
+    })
+    .join('');
+
   $('mainContent').innerHTML = `
-    <table class="list-table">
-      <thead><tr><th>ID</th><th>Type</th><th>Title</th><th>Project</th><th>Status</th><th>Priority</th><th>Activity</th></tr></thead>
-      <tbody>${rows}</tbody>
-    </table>
+    <div class="list-table-wrap">
+      <table class="list-table">
+        <thead><tr><th>ID</th><th>Type</th><th>Title</th><th>Project</th><th>Status</th><th>Priority</th><th>Activity</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    <div class="mobile-list-cards">${mobileCards}</div>
   `;
-  $('mainContent').querySelectorAll('tr[data-item-id]').forEach((row) => {
-    row.addEventListener('click', () => openItemDrawer(row.dataset.itemId));
+  $('mainContent').querySelectorAll('[data-item-id]').forEach((el) => {
+    el.addEventListener('click', () => openItemDrawer(el.dataset.itemId, 'chat'));
   });
 }
 
@@ -439,15 +870,42 @@ function renderRunnersView() {
 function renderMain() {
   renderSidebar();
   renderTopbar();
-  if (state.view === 'board') renderBoardView();
+  if (state.view === 'inbox') renderInboxView();
+  else if (state.view === 'board') renderBoardView();
   else if (state.view === 'list') renderListView();
   else if (state.view === 'proposals') renderProposalsView();
   else if (state.view === 'runners') renderRunnersView();
 }
 
 function attachCardListeners() {
+  document.querySelectorAll('#mobileBoardTabs [data-board-status]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.mobileBoardStatus = btn.dataset.boardStatus;
+      renderBoardView();
+    });
+  });
+
+  document.querySelectorAll('.card-status-select').forEach((sel) => {
+    sel.addEventListener('click', (e) => e.stopPropagation());
+    sel.addEventListener('change', async (e) => {
+      e.stopPropagation();
+      const itemId = sel.dataset.quickStatus;
+      const nextStatus = sel.value;
+      try {
+        await api.updateItem(itemId, { status: nextStatus });
+        showToast(`Moved ${itemId} to ${formatStatusLabel(nextStatus)}`, 'success');
+        await refreshData();
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+  });
+
   document.querySelectorAll('.card').forEach((card) => {
-    card.addEventListener('click', () => openItemDrawer(card.dataset.itemId));
+    card.addEventListener('click', (e) => {
+      if (e.target.closest('select, button, a')) return;
+      openItemDrawer(card.dataset.itemId, 'chat');
+    });
     card.addEventListener('dragstart', () => {
       state.dragItemId = card.dataset.itemId;
       card.classList.add('dragging');
@@ -522,7 +980,7 @@ function bindProposalActionButtons(container) {
 
 // ---- Split Item Workbench + Live Agent Chat ----
 
-function renderChatPane() {
+function renderChatPane({ forceScroll = false } = {}) {
   const { messages, sessions, proposals } = state.activeChat;
   const subagents = sessions.filter((s) => s.parent_session_id);
   const activeCoord = sessions.find(
@@ -665,11 +1123,19 @@ function renderChatPane() {
     streamBox.classList.add('hidden');
   }
 
-  timeline.scrollTop = timeline.scrollHeight;
+  if (forceScroll || state.chatAutoScroll) {
+    timeline.scrollTop = timeline.scrollHeight;
+    state.chatAutoScroll = true;
+    $('btnChatScrollBottom')?.classList.add('hidden');
+  } else {
+    updateChatScrollButton();
+  }
 }
 
 function populateDrawerFields(item) {
   $('drawerItemId').textContent = item.id;
+  const hdrTitle = $('drawerHeaderTitle');
+  if (hdrTitle) hdrTitle.textContent = item.title || '';
   $('drawerAuthorMeta').textContent = `by ${item.author}`;
   $('drawerTitle').value = item.title;
   $('drawerProject').innerHTML = state.projects
@@ -696,7 +1162,7 @@ function populateDrawerFields(item) {
   $('drawerUpdatedMeta').textContent = `Updated ${formatRelative(item.updated_at)}`;
 }
 
-async function loadItemChat(itemId) {
+async function loadItemChat(itemId, { forceScroll = false } = {}) {
   const data = await api.getItemChat(itemId);
   if (state.activeItemId !== itemId) return;
   state.activeChat = {
@@ -705,7 +1171,7 @@ async function loadItemChat(itemId) {
     proposals: data.proposals || [],
   };
   populateDrawerFields(data.item);
-  renderChatPane();
+  renderChatPane({ forceScroll });
 }
 
 function disconnectItemStream() {
@@ -715,11 +1181,15 @@ function disconnectItemStream() {
   }
 }
 
-async function openItemDrawer(itemId) {
+async function openItemDrawer(itemId, initialPane = 'chat') {
   disconnectItemStream();
   state.activeItemId = itemId;
   state.streamingText = '';
   state.previewMode = false;
+  state.chatAutoScroll = true;
+  setMobilePane(initialPane);
+  setChatModePopoverOpen(false);
+  $('btnChatScrollBottom')?.classList.add('hidden');
   $('drawerBody').classList.remove('hidden');
   $('drawerBodyPreview').classList.add('hidden');
 
@@ -731,7 +1201,7 @@ async function openItemDrawer(itemId) {
   if (cached) populateDrawerFields(cached);
 
   try {
-    await loadItemChat(itemId);
+    await loadItemChat(itemId, { forceScroll: true });
   } catch (err) {
     showToast(err.message, 'error');
     return;
@@ -744,7 +1214,11 @@ async function openItemDrawer(itemId) {
       streamBox.classList.remove('hidden');
       $('chatStreamingContent').innerHTML = renderMarkdown(state.streamingText);
       const tl = $('chatTimeline');
-      tl.scrollTop = tl.scrollHeight;
+      if (state.chatAutoScroll) {
+        tl.scrollTop = tl.scrollHeight;
+      } else {
+        updateChatScrollButton();
+      }
     },
     message: (data) => {
       if (!data.message) return;
@@ -791,6 +1265,7 @@ function closeItemDrawer() {
   disconnectItemStream();
   state.activeItemId = null;
   state.streamingText = '';
+  setChatModePopoverOpen(false);
   $('drawerBackdrop').classList.add('hidden');
   $('itemDrawer').classList.add('hidden');
   $('itemDrawer').setAttribute('aria-hidden', 'true');
@@ -864,32 +1339,85 @@ function openProjectModal(slug = null) {
 }
 
 function bindEvents() {
-  // Navigation
+  const switchView = (view) => {
+    state.view = view;
+    $('sidebar').classList.remove('open');
+    $('sidebarBackdrop').classList.add('hidden');
+    closeModal('projectSheetModal');
+    renderMain();
+    $('mainContent').scrollTop = 0;
+  };
+
+  // Navigation (desktop sidebar + mobile bottom bar)
   document.querySelectorAll('.nav-item').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      state.view = btn.dataset.view;
-      $('sidebar').classList.remove('open');
-      $('sidebarBackdrop').classList.add('hidden');
-      renderMain();
-    });
+    btn.addEventListener('click', () => switchView(btn.dataset.view));
+  });
+  document.querySelectorAll('.bottom-nav-item[data-view]').forEach((btn) => {
+    btn.addEventListener('click', () => switchView(btn.dataset.view));
   });
 
-  // Project list clicks
-  $('projectList').addEventListener('click', (e) => {
+  // Project list clicks (shared for sidebar & mobile project sheet)
+  const handleProjectListClick = (e) => {
     const editBtn = e.target.closest('[data-edit-project]');
     if (editBtn) {
       e.stopPropagation();
+      closeModal('projectSheetModal');
       openProjectModal(editBtn.dataset.editProject);
       return;
     }
     const item = e.target.closest('[data-project]');
     if (item) {
       state.project = item.dataset.project;
-      if (state.view !== 'board' && state.view !== 'list') state.view = 'board';
+      if (state.view !== 'inbox' && state.view !== 'board' && state.view !== 'list') {
+        state.view = isMobileViewport() ? 'inbox' : 'board';
+      }
       $('sidebar').classList.remove('open');
       $('sidebarBackdrop').classList.add('hidden');
+      closeModal('projectSheetModal');
       renderMain();
     }
+  };
+  const handleProjectListKeydown = (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (e.target.closest('button')) return;
+    const item = e.target.closest('[data-project]');
+    if (!item) return;
+    e.preventDefault();
+    item.click();
+  };
+  $('projectList').addEventListener('click', handleProjectListClick);
+  $('projectList').addEventListener('keydown', handleProjectListKeydown);
+  $('mobileProjectList').addEventListener('click', handleProjectListClick);
+  $('mobileProjectList').addEventListener('keydown', handleProjectListKeydown);
+
+  // Mobile project/workspace bottom sheet & filter toggle
+  $('btnMobileProjectSheet').addEventListener('click', () => openModal('projectSheetModal'));
+  $('btnMobileMore').addEventListener('click', () => openModal('projectSheetModal'));
+  $('projectSheetModal').addEventListener('click', (e) => {
+    if (e.target === $('projectSheetModal')) closeModal('projectSheetModal');
+  });
+  $('btnSheetListView').addEventListener('click', () => switchView('list'));
+  $('btnSheetRefresh').addEventListener('click', () => {
+    closeModal('projectSheetModal');
+    refreshData().then(() => showToast('Refreshed'));
+  });
+  $('btnSheetAgentPrompt').addEventListener('click', () => {
+    closeModal('projectSheetModal');
+    $('btnAgentPrompt').click();
+  });
+  $('btnSheetLogout').addEventListener('click', () => {
+    closeModal('projectSheetModal');
+    $('btnLogout').click();
+  });
+  $('btnSheetNewProject').addEventListener('click', () => {
+    closeModal('projectSheetModal');
+    openProjectModal(null);
+  });
+
+  $('btnMobileFilters').addEventListener('click', () => {
+    state.mobileFiltersOpen = !state.mobileFiltersOpen;
+    renderTopbar();
+    if (state.mobileFiltersOpen) $('searchInput').focus();
   });
 
   // Filters
@@ -920,12 +1448,7 @@ function bindEvents() {
   $('drawerMobileTabs').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-pane]');
     if (!btn) return;
-    state.mobilePane = btn.dataset.pane;
-    $('drawerMobileTabs').querySelectorAll('button').forEach((b) => {
-      b.classList.toggle('active', b.dataset.pane === state.mobilePane);
-    });
-    $('chatPane').classList.toggle('active-pane', state.mobilePane === 'chat');
-    $('drawerForm').classList.toggle('active-pane', state.mobilePane === 'details');
+    setMobilePane(btn.dataset.pane);
   });
 
   // Theme toggle
@@ -1029,6 +1552,7 @@ function bindEvents() {
 
   // Drawer Controls
   $('btnCloseDrawer').addEventListener('click', closeItemDrawer);
+  $('btnDrawerBack').addEventListener('click', closeItemDrawer);
   $('drawerBackdrop').addEventListener('click', closeItemDrawer);
 
   $('btnTogglePreview').addEventListener('click', () => {
@@ -1063,13 +1587,15 @@ function bindEvents() {
         body: $('drawerBody').value,
       });
       showToast('Item saved', 'success');
+      const hdrTitle = $('drawerHeaderTitle');
+      if (hdrTitle) hdrTitle.textContent = $('drawerTitle').value;
       await refreshData();
     } catch (err) {
       showToast(err.message, 'error');
     }
   });
 
-  $('btnDeleteItem').addEventListener('click', async () => {
+  const handleDeleteActiveItem = async () => {
     if (!state.activeItemId || !confirm(`Delete ${state.activeItemId} and its chat history?`)) return;
     try {
       await api.deleteItem(state.activeItemId);
@@ -1079,17 +1605,42 @@ function bindEvents() {
     } catch (err) {
       showToast(err.message, 'error');
     }
-  });
+  };
+  $('btnDeleteItem').addEventListener('click', handleDeleteActiveItem);
+  $('btnDeleteItemMobile').addEventListener('click', handleDeleteActiveItem);
 
-  // Chat Composer Action Tabs
+  // Chat Composer Action Tabs (desktop) + Compact Mode Pill (mobile)
   $('chatActionGroup').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-chat-action]');
     if (!btn) return;
-    state.chatAction = btn.dataset.chatAction;
-    $('chatActionGroup').querySelectorAll('button').forEach((b) => {
-      b.classList.toggle('active', b === btn);
-    });
-    $('chatInput').placeholder = CHAT_PLACEHOLDERS[state.chatAction] || CHAT_PLACEHOLDERS.message;
+    setChatAction(btn.dataset.chatAction);
+  });
+  $('btnChatModePill').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const isHidden = $('chatModePopover').classList.contains('hidden');
+    setChatModePopoverOpen(isHidden);
+  });
+  $('chatModePopover').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-chat-action]');
+    if (!btn) return;
+    setChatAction(btn.dataset.chatAction);
+    $('chatInput').focus();
+  });
+  document.addEventListener('click', (e) => {
+    if (!$('chatModePopover').classList.contains('hidden')) {
+      if (!e.target.closest('#chatModePopover') && !e.target.closest('#btnChatModePill')) {
+        setChatModePopoverOpen(false);
+      }
+    }
+  });
+
+  // Chat timeline scroll tracking + Jump to latest
+  $('chatTimeline').addEventListener('scroll', updateChatScrollButton, { passive: true });
+  $('btnChatScrollBottom').addEventListener('click', () => {
+    const tl = $('chatTimeline');
+    state.chatAutoScroll = true;
+    tl.scrollTo({ top: tl.scrollHeight, behavior: 'smooth' });
+    $('btnChatScrollBottom').classList.add('hidden');
   });
 
   const sendChatMessage = async () => {
@@ -1101,6 +1652,7 @@ function bindEvents() {
     }
     const btn = $('btnSendChat');
     btn.disabled = true;
+    setChatModePopoverOpen(false);
     try {
       await api.sendItemMessage(state.activeItemId, {
         action: state.chatAction,
@@ -1110,8 +1662,10 @@ function bindEvents() {
         chatId: $('drawerChatId').value.trim() || undefined,
       });
       $('chatInput').value = '';
+      $('chatInput').style.height = '';
+      state.chatAutoScroll = true;
       showToast(`Dispatched (${actionLabel(state.chatAction)})`, 'success');
-      await loadItemChat(state.activeItemId);
+      await loadItemChat(state.activeItemId, { forceScroll: true });
     } catch (err) {
       showToast(err.message, 'error');
     } finally {
@@ -1120,6 +1674,7 @@ function bindEvents() {
   };
 
   $('btnSendChat').addEventListener('click', sendChatMessage);
+  $('chatInput').addEventListener('input', autoResizeChatInput);
   $('chatInput').addEventListener('keydown', (e) => {
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
@@ -1157,8 +1712,12 @@ function bindEvents() {
   // Keyboard shortcuts
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      if (!$('chatModePopover').classList.contains('hidden')) {
+        setChatModePopoverOpen(false);
+        return;
+      }
       closeItemDrawer();
-      ['itemModal', 'projectModal', 'agentModal'].forEach(closeModal);
+      ['itemModal', 'projectModal', 'agentModal', 'projectSheetModal'].forEach(closeModal);
     }
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
     if (e.key === 'n' || e.key === 'N') {
@@ -1166,6 +1725,10 @@ function bindEvents() {
       openCreateItemModal();
     } else if (e.key === '/') {
       e.preventDefault();
+      if (isMobileViewport() && !state.mobileFiltersOpen) {
+        state.mobileFiltersOpen = true;
+        renderTopbar();
+      }
       $('searchInput').focus();
     }
   });
@@ -1181,6 +1744,7 @@ async function main() {
   if (savedTheme) document.documentElement.dataset.theme = savedTheme;
 
   bindEvents();
+  setChatAction(state.chatAction);
 
   try {
     const health = await initApi();
