@@ -54,8 +54,9 @@ Usage:
   handoff status [--json]
 
 Propose changes for user review (saved in PostgreSQL & posted inline in chat):
-  handoff propose-create --project <slug> --type <bug|feature> --title "<title>" [--priority medium] [--status todo] [--labels a,b] [--body "<md>"] [--author agent]
+  handoff propose-create --project <slug> --type <bug|feature> --title "<title>" [--priority medium] [--status todo] [--labels a,b] [--body "<md>"] [--from-item <ID>] [--author agent]
   handoff propose-update <ID> [--mode update|plan|approval|merge] [--status <status>] [--priority <p>] [--title "<title>"] [--labels a,b] [--branch "<branch>"] [--code-pr "<url>"] [--chat-id "<id>"] [--append-note "<note>"] [--author agent]
+  handoff propose-dispatch <TARGET-ID> [--action plan|work|orchestrate|merge|message] [--message "<msg>"] [--model "<m>"] [--from-item <AGENT-ID>] [--author agent:project]
 
 Host Runner & Setup:
   handoff configure [--url https://handoff.example.com] [--token <runner-token>] [--name <runner-name>]
@@ -240,6 +241,7 @@ async function main() {
       }
       const text = flags.message || args.slice(1).join(' ') || '';
       const action = flags.action || (command === 'message' ? 'message' : 'plan');
+      const fromItemId = flags['from-item'] || process.env.HANDOFF_ITEM_ID || '';
       const res = await api.request(`/api/items/${encodeURIComponent(id)}/dispatch`, {
         method: 'POST',
         body: {
@@ -248,6 +250,10 @@ async function main() {
           codeBranch: flags.branch,
           codePr: flags['code-pr'],
           chatId: flags['chat-id'],
+          model: flags.model || '',
+          author: flags.author || undefined,
+          fromItemId: fromItemId && fromItemId.toLowerCase() !== id.toLowerCase() ? fromItemId : undefined,
+          sessionId: process.env.HANDOFF_SESSION_ID || null,
         },
       });
       if (flags.json) {
@@ -264,6 +270,7 @@ async function main() {
         method: 'POST',
         body: {
           mode: 'create',
+          itemId: flags['from-item'] || process.env.HANDOFF_ITEM_ID || null,
           project: flags.project || 'general',
           type: flags.type || 'bug',
           title: flags.title,
@@ -280,6 +287,38 @@ async function main() {
       });
       if (flags.json) console.log(JSON.stringify(res, null, 2));
       else console.log(`Submitted create proposal ${res.proposal.id}: ${res.proposal.title}`);
+      return;
+    }
+
+    case 'propose-dispatch': {
+      const targetId = args[0];
+      if (!targetId) {
+        throw new Error(
+          'Usage: handoff propose-dispatch <TARGET-ID> [--action plan|work|orchestrate|merge|message] [--message "..."]'
+        );
+      }
+      const action = flags.action || 'plan';
+      const message = flags.message || args.slice(1).join(' ') || '';
+      const fromItemId = flags['from-item'] || process.env.HANDOFF_ITEM_ID || targetId;
+      const res = await api.request('/api/proposals', {
+        method: 'POST',
+        body: {
+          mode: 'dispatch',
+          itemId: fromItemId,
+          targetItemId: targetId,
+          action,
+          message,
+          model: flags.model || '',
+          summary: flags.summary || '',
+          author: flags.author || 'agent:project',
+          sessionId: process.env.HANDOFF_SESSION_ID || null,
+        },
+      });
+      if (flags.json) console.log(JSON.stringify(res, null, 2));
+      else
+        console.log(
+          `Submitted dispatch proposal ${res.proposal.id} for ${targetId} (${action}) in ${fromItemId}.`
+        );
       return;
     }
 

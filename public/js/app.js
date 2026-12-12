@@ -42,6 +42,53 @@ function isMobileViewport() {
   return typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches;
 }
 
+const AGENT_QUICK_PROMPTS = {
+  workspace: [
+    {
+      label: '🌐 Cross-Project Briefing',
+      prompt:
+        'Give me a concise briefing across all projects: repo status, active runs, blockers, and the top 3 priorities.',
+    },
+    {
+      label: '⚡ Active & Blocked Runs',
+      prompt:
+        'Check all currently running, queued, or waiting-approval sessions across projects and tell me if anything needs attention.',
+    },
+    {
+      label: '🧹 Dirty Repos Check',
+      prompt:
+        'Check all mapped repositories for uncommitted changes, unpushed commits, or stale branches.',
+    },
+    {
+      label: '🎯 Suggest Next Priorities',
+      prompt:
+        'Review open items across all projects and recommend what I should tackle next, with dispatch suggestions if appropriate.',
+    },
+  ],
+  project: [
+    {
+      label: '📊 Repo & Board Status',
+      prompt:
+        'Give me a concise status update for this repository and its Handoff board (git state, open items, active runs, and blockers).',
+    },
+    {
+      label: '🧹 Branches & Hygiene',
+      prompt:
+        'Inspect local git branches, recent commits, and uncommitted work, and flag anything stale or needing cleanup.',
+    },
+    {
+      label: '🎯 Suggest Next Priority',
+      prompt:
+        'Review the open bugs and features for this project and recommend the highest-leverage next item to work on.',
+    },
+    {
+      label: '📝 Triage & Organize',
+      prompt:
+        'Audit our open items for duplicates, missing priorities, or unclear descriptions and propose clean updates.',
+    },
+  ],
+};
+
 const state = {
   view: isMobileViewport() ? 'inbox' : 'board', // inbox | board | list | proposals | runners
   project: 'all',
@@ -55,13 +102,17 @@ const state = {
   config: {},
   projects: [],
   items: [],
+  agents: [],
+  agentPolicy: { defaultDispatchPolicy: 'approval', byProject: {} },
   proposals: [],
   proposalsCount: 0,
   runners: null,
   activeItemId: null,
+  activeItem: null,
   activeChat: { messages: [], sessions: [], proposals: [] },
   streamingText: '',
   chatAction: 'message',
+  agentFastModel: false,
   previewMode: false,
   dragItemId: null,
   mobilePane: 'chat',
@@ -159,8 +210,31 @@ function isItemLiveSession(item) {
   return item.active_session?.status === 'running' || item.active_session?.status === 'queued';
 }
 
+function isAgentChannel(item) {
+  return Boolean(item && item.type === 'agent');
+}
+
+function getAgentForProject(slug) {
+  const target = !slug || slug === 'all' ? 'general' : slug;
+  return state.agents.find((a) => a.project === target) || null;
+}
+
+function getEffectiveDispatchPolicy(slug) {
+  const target = !slug || slug === 'all' ? 'general' : slug;
+  return state.agentPolicy?.byProject?.[target] || state.agentPolicy?.defaultDispatchPolicy || 'approval';
+}
+
+function findActiveSessionById(sessionId) {
+  if (!sessionId) return null;
+  const active = state.runners?.active || [];
+  const queued = state.runners?.queued || [];
+  return [...active, ...queued].find((s) => s.id === sessionId) || null;
+}
+
 function getAttentionCount() {
-  return state.items.filter((i) => isItemWaitingApproval(i) || isItemLiveSession(i)).length;
+  const itemCount = state.items.filter((i) => isItemWaitingApproval(i) || isItemLiveSession(i)).length;
+  const agentCount = state.agents.filter((a) => isItemWaitingApproval(a) || isItemLiveSession(a)).length;
+  return itemCount + agentCount;
 }
 
 function formatStatusLabel(status) {
@@ -173,7 +247,9 @@ function setMobilePane(pane) {
     b.classList.toggle('active', b.dataset.pane === state.mobilePane);
   });
   $('chatPane').classList.toggle('active-pane', state.mobilePane === 'chat');
-  $('drawerForm').classList.toggle('active-pane', state.mobilePane === 'details');
+  const isAgent = isAgentChannel(state.activeItem);
+  $('drawerForm').classList.toggle('active-pane', !isAgent && state.mobilePane === 'details');
+  $('agentOverviewPane')?.classList.toggle('active-pane', isAgent && state.mobilePane === 'details');
 }
 
 function setChatModePopoverOpen(open) {
@@ -193,13 +269,28 @@ function setChatAction(action) {
   $('chatModePopover').querySelectorAll('[data-chat-action]').forEach((b) => {
     b.classList.toggle('active', b.dataset.chatAction === next);
   });
+  $('agentComposerControls')?.querySelectorAll('[data-agent-mode]').forEach((b) => {
+    b.classList.toggle('active', b.dataset.agentMode === next);
+  });
   const meta = CHAT_MODE_META[next];
   $('chatModePillIcon').textContent = meta.icon;
   $('chatModePillLabel').textContent = meta.short;
   const pill = $('btnChatModePill');
   pill.classList.toggle('mode-orchestrate', next === 'orchestrate');
   pill.classList.toggle('mode-active', next !== 'message' && next !== 'orchestrate');
-  $('chatInput').placeholder = CHAT_PLACEHOLDERS[next] || CHAT_PLACEHOLDERS.message;
+  if (isAgentChannel(state.activeItem)) {
+    const isWs = state.activeItem.project === 'general';
+    $('chatInput').placeholder =
+      next === 'work'
+        ? isWs
+          ? 'Ask Workspace Agent to run repo commands or coordinate changes (ACP approvals active)…'
+          : 'Ask Project Agent to run commands or edit files in this repo (ACP approvals active)…'
+        : isWs
+          ? 'Chat with Workspace Agent about status across all projects, triage, or dispatch…'
+          : 'Chat with Project Agent about this repo, branches, backlog, or dispatch…';
+  } else {
+    $('chatInput').placeholder = CHAT_PLACEHOLDERS[next] || CHAT_PLACEHOLDERS.message;
+  }
   setChatModePopoverOpen(false);
 }
 
@@ -253,21 +344,33 @@ function renderSidebar() {
   `;
 
   const projectsHtml = state.projects
-    .map(
-      (p) => `
+    .map((p) => {
+      const ag = getAgentForProject(p.slug);
+      const agBusy = ag && (isItemWaitingApproval(ag) || isItemLiveSession(ag));
+      return `
       <div class="project-item ${state.project === p.slug ? 'active' : ''}" data-project="${escapeHtml(p.slug)}" role="button" tabindex="0">
         <span class="project-dot" style="background: ${sanitizeHexColor(p.color)}"></span>
         <span class="project-name" title="${escapeHtml(p.description || p.name)}">${escapeHtml(p.name)}</span>
         <span class="project-count">${openCount(p.slug)}</span>
+        <button type="button" class="project-agent-btn ${agBusy ? 'is-busy' : ''}" data-open-project-agent="${escapeHtml(p.slug)}" title="Chat with ${escapeHtml(p.slug === 'general' ? 'Workspace' : p.name)} Agent">✦</button>
         <button type="button" class="project-edit-btn" data-edit-project="${escapeHtml(p.slug)}" title="Edit project">✎</button>
       </div>
-    `
-    )
+    `;
+    })
     .join('');
 
   projectList.innerHTML = allHtml + projectsHtml;
   const mobileProjectList = $('mobileProjectList');
   if (mobileProjectList) mobileProjectList.innerHTML = allHtml + projectsHtml;
+
+  const wsAgent = getAgentForProject('general');
+  const wsBadge = $('workspaceAgentBadge');
+  if (wsBadge) {
+    const wsWaiting = wsAgent && isItemWaitingApproval(wsAgent);
+    const wsLive = wsAgent && isItemLiveSession(wsAgent);
+    wsBadge.textContent = wsWaiting ? '✋' : '●';
+    wsBadge.classList.toggle('hidden', !wsWaiting && !wsLive);
+  }
 
   const attentionCount = getAttentionCount();
   const inboxBadge = $('inboxBadge');
@@ -357,6 +460,19 @@ function renderTopbar() {
   $('btnMobileProjectSheet').classList.toggle('hidden', !showFilters);
   titleEl.classList.toggle('mobile-hide-title', showFilters);
 
+  const topbarAgent = getAgentForProject(state.project);
+  const topbarAgentLabel = $('topbarAgentLabel');
+  const topbarAgentDot = $('topbarAgentDot');
+  if (topbarAgentLabel) {
+    topbarAgentLabel.textContent =
+      !activeProj || activeProj.slug === 'general' ? 'Workspace Agent' : `${activeProj.name} Agent`;
+  }
+  if (topbarAgentDot) {
+    const busy = topbarAgent && (isItemWaitingApproval(topbarAgent) || isItemLiveSession(topbarAgent));
+    topbarAgentDot.classList.toggle('hidden', !busy);
+    topbarAgentDot.classList.toggle('waiting', Boolean(topbarAgent && isItemWaitingApproval(topbarAgent)));
+  }
+
   if (state.view === 'proposals') {
     titleEl.textContent = 'Pending Agent Approvals';
     countEl.textContent = `${state.proposalsCount} pending`;
@@ -434,6 +550,32 @@ function renderProposalActionButtons(prop, { sizeClass = 'btn-xs', openItemId = 
     return `${optBtns}${openBtn}`;
   }
 
+  if (prop.mode === 'dispatch') {
+    const targetId = payload.target_item_id || '';
+    const reqAction = payload.action || 'plan';
+    const actions = [
+      { value: 'plan', label: '📋 Plan' },
+      { value: 'work', label: '▶ Work' },
+      { value: 'orchestrate', label: '⚡ Orchestrate' },
+      { value: 'merge', label: '✓ Merge' },
+      { value: 'message', label: '✉ Message' },
+    ];
+    const selectHtml = `
+      <select class="select-sm dispatch-override-select" data-dispatch-override="${escapeHtml(prop.id)}" title="Override dispatch action before approving">
+        ${actions
+          .map(
+            (a) =>
+              `<option value="${a.value}" ${a.value === reqAction ? 'selected' : ''}>${a.label}</option>`
+          )
+          .join('')}
+      </select>
+    `;
+    const targetBtn = targetId
+      ? `<button type="button" class="btn btn-ghost ${sizeClass}" data-open-item="${escapeHtml(targetId)}">Open ${escapeHtml(targetId)}</button>`
+      : '';
+    return `${selectHtml}<button type="button" class="btn btn-primary ${sizeClass}" data-approve-dispatch="${escapeHtml(prop.id)}">Approve &amp; Dispatch</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-reject="${escapeHtml(prop.id)}">Reject</button>${targetBtn}`;
+  }
+
   const planBtn =
     prop.mode === 'plan'
       ? `<button type="button" class="btn btn-primary ${sizeClass}" data-approve-work="${escapeHtml(prop.id)}">Approve &amp; Work</button>`
@@ -505,6 +647,67 @@ function renderInboxCard(item, projMap, proposalsByItem) {
   `;
 }
 
+function renderAgentInboxStrip(projMap) {
+  const relevantAgents = [];
+  const wsAgent = getAgentForProject('general');
+  if (state.project === 'all') {
+    if (wsAgent) relevantAgents.push(wsAgent);
+    for (const a of state.agents) {
+      if (a.project === 'general') continue;
+      if (isItemWaitingApproval(a) || isItemLiveSession(a) || (a.messages_count || 0) > 0) {
+        relevantAgents.push(a);
+      }
+    }
+    // If no project agents have messages yet, show up to 2 project agents for quick discovery
+    if (relevantAgents.length <= 1) {
+      for (const a of state.agents) {
+        if (a.project !== 'general' && relevantAgents.length < 3) relevantAgents.push(a);
+      }
+    }
+  } else {
+    const projAgent = getAgentForProject(state.project);
+    if (projAgent) relevantAgents.push(projAgent);
+    if (wsAgent && wsAgent.id !== projAgent?.id) relevantAgents.push(wsAgent);
+  }
+
+  if (!relevantAgents.length) return '';
+
+  const cards = relevantAgents
+    .map((a) => {
+      const proj = projMap.get(a.project);
+      const isWs = a.project === 'general';
+      const waiting = isItemWaitingApproval(a);
+      const live = isItemLiveSession(a);
+      const pill = waiting
+        ? `<span class="inbox-state-pill waiting">✋ Approval</span>`
+        : live
+          ? `<span class="inbox-state-pill live">● Live</span>`
+          : `<span class="agent-scope-chip">${isWs ? 'All Projects' : escapeHtml(proj?.name || a.project)}</span>`;
+      const preview = a.last_message?.content
+        ? stripMarkdownPreview(a.last_message.content, 95)
+        : isWs
+          ? 'Cross-project status, triage & coordination'
+          : `Repo status, branches & backlog for ${proj?.name || a.project}`;
+      return `
+        <button type="button" class="agent-strip-card ${waiting ? 'is-waiting' : live ? 'is-live' : ''}" data-open-agent-id="${escapeHtml(a.id)}">
+          <div class="agent-strip-top">
+            <span class="agent-strip-title">✦ ${escapeHtml(a.title)}</span>
+            ${pill}
+          </div>
+          <div class="agent-strip-preview">${escapeHtml(preview)}</div>
+        </button>
+      `;
+    })
+    .join('');
+
+  return `
+    <div class="inbox-agents-strip">
+      <div class="inbox-section-title">✦ General Agents</div>
+      <div class="agent-strip-grid">${cards}</div>
+    </div>
+  `;
+}
+
 function renderInboxView() {
   const allFiltered = getFilteredItems();
   const projMap = getProjectMap();
@@ -515,6 +718,7 @@ function renderInboxView() {
     proposalsByItem.get(p.item_id).push(p);
   }
 
+  const agentsStripHtml = renderAgentInboxStrip(projMap);
   const attentionItems = allFiltered.filter((i) => isItemWaitingApproval(i) || isItemLiveSession(i));
   const chatItems = allFiltered.filter((i) => (i.messages_count || 0) > 0);
   const openItems = allFiltered.filter((i) => i.status !== 'done' && i.status !== 'wont_fix');
@@ -536,10 +740,11 @@ function renderInboxView() {
   if (!visible.length) {
     $('mainContent').innerHTML = `
       <div class="inbox-view">
+        ${agentsStripHtml}
         ${filterBarHtml}
         <div class="empty-state">
           <h3>Nothing here right now</h3>
-          <p class="muted">Create a bug or feature request with <strong>+</strong> to start an agent conversation, or switch filters above.</p>
+          <p class="muted">Create a bug or feature request with <strong>+</strong> to start an agent conversation, or open a General Agent above.</p>
         </div>
       </div>
     `;
@@ -597,6 +802,7 @@ function renderInboxView() {
 
   $('mainContent').innerHTML = `
     <div class="inbox-view">
+      ${agentsStripHtml}
       ${filterBarHtml}
       ${sectionsHtml}
     </div>
@@ -606,6 +812,9 @@ function renderInboxView() {
 
 function bindInboxListeners() {
   const container = $('mainContent');
+  container.querySelectorAll('[data-open-agent-id]').forEach((btn) => {
+    btn.addEventListener('click', () => openItemDrawer(btn.dataset.openAgentId, 'chat'));
+  });
   container.querySelectorAll('[data-inbox-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
       state.inboxFilter = btn.dataset.inboxFilter;
@@ -982,6 +1191,23 @@ function bindProposalActionButtons(container) {
       }
     });
   });
+  container.querySelectorAll('[data-approve-dispatch]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const propId = btn.dataset.approveDispatch;
+      const selectEl = container.querySelector(`[data-dispatch-override="${CSS.escape(propId)}"]`);
+      const overrideAction = selectEl ? selectEl.value : '';
+      try {
+        const res = await api.approveProposal(propId, { overrideAction });
+        const targetId = res?.targetItem?.id || 'item';
+        const act = res?.dispatchedSession?.action || overrideAction || 'plan';
+        showToast(`Dispatched ${targetId} (${actionLabel(act)})`, 'success');
+        await refreshData();
+        if (state.activeItemId) await loadItemChat(state.activeItemId);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+  });
   container.querySelectorAll('[data-approve-work]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       try {
@@ -1034,6 +1260,20 @@ function bindProposalActionButtons(container) {
         group?.querySelectorAll('button').forEach((b) => {
           b.disabled = false;
         });
+        showToast(err.message, 'error');
+      }
+    });
+  });
+  container.querySelectorAll('[data-cancel-session]').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      try {
+        await api.cancelSession(btn.dataset.cancelSession);
+        showToast('Stop signal sent', 'info');
+        await refreshRunners();
+        await refreshData();
+        if (state.activeItemId) await loadItemChat(state.activeItemId);
+      } catch (err) {
         showToast(err.message, 'error');
       }
     });
@@ -1112,12 +1352,41 @@ function renderChatPane({ forceScroll = false } = {}) {
   const proposalMap = new Map(proposals.map((p) => [p.id, p]));
 
   if (!messages.length) {
-    timeline.innerHTML = `
-      <div class="chat-empty">
-        <strong>Start a live agent session</strong>
-        <p>Pick <b>Plan First</b>, <b>Start Work</b>, <b>Orchestrate</b> (with sub-agents), or send a direct message below.</p>
-      </div>
-    `;
+    const isAgent = isAgentChannel(state.activeItem);
+    if (isAgent) {
+      const isWs = state.activeItem.project === 'general';
+      const chips = (isWs ? AGENT_QUICK_PROMPTS.workspace : AGENT_QUICK_PROMPTS.project)
+        .map(
+          (q) =>
+            `<button type="button" class="agent-quick-chip" data-quick-prompt="${escapeHtml(q.prompt)}">${escapeHtml(q.label)}</button>`
+        )
+        .join('');
+      timeline.innerHTML = `
+        <div class="chat-empty chat-empty-agent">
+          <strong>✦ ${escapeHtml(state.activeItem.title)}</strong>
+          <p>${
+            isWs
+              ? 'Ask about status across all your repositories, triage ideas into tickets, or coordinate active runs.'
+              : 'Ask about this repository, branches, recent commits, backlog priorities, or dispatch tickets.'
+          }</p>
+          <div class="agent-quick-chips">${chips}</div>
+        </div>
+      `;
+      timeline.querySelectorAll('[data-quick-prompt]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          $('chatInput').value = btn.dataset.quickPrompt || '';
+          autoResizeChatInput();
+          $('btnSendChat').click();
+        });
+      });
+    } else {
+      timeline.innerHTML = `
+        <div class="chat-empty">
+          <strong>Start a live agent session</strong>
+          <p>Pick <b>Plan First</b>, <b>Start Work</b>, <b>Orchestrate</b> (with sub-agents), or send a direct message below.</p>
+        </div>
+      `;
+    }
   } else {
     timeline.innerHTML = messages
       .map((m) => {
@@ -1142,16 +1411,43 @@ function renderChatPane({ forceScroll = false } = {}) {
           const mode = prop?.mode || m.metadata?.mode || 'update';
           const payload = prop?.payload || m.metadata?.payload || {};
           const isAcpPerm = payload.kind === 'acp_permission';
+          const isDispatch = mode === 'dispatch';
           const resolution = payload.resolution || m.metadata?.resolution || null;
           const statusLabel =
             status !== 'pending' && resolution?.optionName
               ? `${status} · ${resolution.optionName}`
-              : status;
+              : status !== 'pending' && isDispatch && resolution?.action
+                ? `${status} · ${resolution.action}${resolution.overridden ? ' (overridden)' : ''}`
+                : status !== 'pending' && resolution?.created_item_id
+                  ? `${status} · ${resolution.created_item_id}`
+                  : status;
           const effectiveProp = prop || { id: propId, mode, payload };
+
+          let postActionHtml = '';
+          if (status === 'approved' && resolution?.target_item_id) {
+            const liveSess = findActiveSessionById(resolution.dispatched_session_id);
+            postActionHtml = `
+              <div class="chat-approval-actions">
+                <button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(resolution.target_item_id)}">Open ${escapeHtml(resolution.target_item_id)}</button>
+                ${
+                  liveSess
+                    ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(liveSess.id)}">■ Stop Run</button>`
+                    : ''
+                }
+              </div>
+            `;
+          } else if (status === 'approved' && resolution?.created_item_id) {
+            postActionHtml = `
+              <div class="chat-approval-actions">
+                <button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(resolution.created_item_id)}">Open ${escapeHtml(resolution.created_item_id)}</button>
+              </div>
+            `;
+          }
+
           return `
-            <div class="chat-approval-card status-${escapeHtml(status)} ${isAcpPerm ? 'is-acp-permission' : ''}">
+            <div class="chat-approval-card status-${escapeHtml(status)} ${isAcpPerm ? 'is-acp-permission' : ''} ${isDispatch ? 'is-dispatch-proposal' : ''}">
               <div class="chat-msg-header">
-                <span class="chat-sender">${isAcpPerm ? '🔐' : '✋'} ${escapeHtml(m.metadata?.title || 'Proposal')}</span>
+                <span class="chat-sender">${isAcpPerm ? '🔐' : isDispatch ? '🚀' : '✋'} ${escapeHtml(m.metadata?.title || 'Proposal')}</span>
                 <span class="chat-action-tag">${escapeHtml(statusLabel)}</span>
               </div>
               <div class="chat-msg-body md-preview">${renderMarkdown(m.content || '')}</div>
@@ -1160,7 +1456,7 @@ function renderChatPane({ forceScroll = false } = {}) {
                   ? `<div class="chat-approval-actions">
                       ${renderProposalActionButtons(effectiveProp, { sizeClass: 'btn-xs' })}
                     </div>`
-                  : ''
+                  : postActionHtml
               }
             </div>
           `;
@@ -1171,6 +1467,22 @@ function renderChatPane({ forceScroll = false } = {}) {
           : m.metadata?.model
             ? `<span class="chat-action-tag">${escapeHtml(m.metadata.model)}</span>`
             : '';
+
+        const directDispatchRes = m.metadata?.direct_dispatch ? m.metadata?.resolution : null;
+        let directDispatchActionsHtml = '';
+        if (directDispatchRes?.target_item_id) {
+          const liveSess = findActiveSessionById(directDispatchRes.dispatched_session_id);
+          directDispatchActionsHtml = `
+            <div class="chat-approval-actions" style="margin-top:8px;">
+              <button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(directDispatchRes.target_item_id)}">Open ${escapeHtml(directDispatchRes.target_item_id)}</button>
+              ${
+                liveSess
+                  ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(liveSess.id)}">■ Stop Override</button>`
+                  : ''
+              }
+            </div>
+          `;
+        }
 
         const usage = m.metadata?.usage;
         const statsParts = [];
@@ -1188,6 +1500,7 @@ function renderChatPane({ forceScroll = false } = {}) {
               <span>${formatRelative(m.created_at)}</span>
             </div>
             <div class="chat-msg-body md-preview">${renderMarkdown(m.content || '')}</div>
+            ${directDispatchActionsHtml}
             ${statsHtml}
           </div>
         `;
@@ -1215,11 +1528,223 @@ function renderChatPane({ forceScroll = false } = {}) {
   }
 }
 
+function renderAgentOverviewPane(item) {
+  const pane = $('agentOverviewPane');
+  if (!pane || !item) return;
+  const isWs = item.project === 'general';
+  const projMap = getProjectMap();
+  const proj = projMap.get(item.project);
+  const scopeItems = isWs ? state.items : state.items.filter((i) => i.project === item.project);
+  const openCount = scopeItems.filter((i) => i.status !== 'done' && i.status !== 'wont_fix').length;
+  const inProgCount = scopeItems.filter((i) => i.status === 'in_progress').length;
+  const todoCount = scopeItems.filter((i) => i.status === 'todo').length;
+  const backlogCount = scopeItems.filter((i) => i.status === 'backlog').length;
+
+  const activeRuns = [
+    ...(state.runners?.active || []),
+    ...(state.runners?.queued || []),
+  ].filter((s) => s.item_id !== item.id && (isWs || s.project === item.project));
+
+  const effectivePolicy = getEffectiveDispatchPolicy(item.project);
+  const quickPrompts = isWs ? AGENT_QUICK_PROMPTS.workspace : AGENT_QUICK_PROMPTS.project;
+
+  const projectsSummaryHtml = isWs
+    ? `
+      <div class="agent-ov-section">
+        <div class="agent-ov-label">Projects (${state.projects.length})</div>
+        <div class="agent-ov-projects">
+          ${state.projects
+            .map((p) => {
+              const cnt = state.items.filter(
+                (i) => i.project === p.slug && i.status !== 'done' && i.status !== 'wont_fix'
+              ).length;
+              return `
+                <button type="button" class="agent-ov-proj-row" data-switch-agent-project="${escapeHtml(p.slug)}">
+                  <span class="project-dot" style="background:${sanitizeHexColor(p.color)}"></span>
+                  <span class="agent-ov-proj-name">${escapeHtml(p.name)}</span>
+                  <span class="muted small">${cnt} open</span>
+                </button>
+              `;
+            })
+            .join('')}
+        </div>
+      </div>
+    `
+    : `
+      <div class="agent-ov-section">
+        <div class="agent-ov-label">Repository</div>
+        <div class="agent-ov-meta-box">
+          <div><strong>${escapeHtml(proj?.name || item.project)}</strong> <span class="muted small">(${escapeHtml(item.project)})</span></div>
+          ${proj?.repo ? `<div class="muted small mono">${escapeHtml(proj.repo)}</div>` : '<div class="muted small">No repo URL configured</div>'}
+          <div class="muted small">Default branch: <code>${escapeHtml(proj?.default_branch || 'main')}</code></div>
+        </div>
+      </div>
+    `;
+
+  const runsHtml =
+    activeRuns.length > 0
+      ? activeRuns
+          .map(
+            (s) => `
+          <div class="agent-ov-run-row">
+            <div>
+              <button type="button" class="btn-link" data-open-item="${escapeHtml(s.item_id)}">${escapeHtml(s.item_id)}</button>
+              <span class="muted small">· ${escapeHtml(s.action)} · ${escapeHtml(s.status)}</span>
+            </div>
+            <button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(s.id)}">■ Stop</button>
+          </div>
+        `
+          )
+          .join('')
+      : '<div class="muted small">No other item sessions running right now.</div>';
+
+  pane.innerHTML = `
+    <div class="agent-ov-header">
+      <div class="agent-ov-title">✦ ${escapeHtml(item.title)}</div>
+      <div class="muted small">${escapeHtml(item.body || '')}</div>
+    </div>
+
+    <div class="agent-ov-stats">
+      <div class="agent-ov-stat"><strong>${openCount}</strong><span>Open</span></div>
+      <div class="agent-ov-stat"><strong>${inProgCount}</strong><span>In Progress</span></div>
+      <div class="agent-ov-stat"><strong>${todoCount}</strong><span>Todo</span></div>
+      <div class="agent-ov-stat"><strong>${backlogCount}</strong><span>Backlog</span></div>
+    </div>
+
+    ${projectsSummaryHtml}
+
+    <div class="agent-ov-section">
+      <div class="agent-ov-label">Active Runs (${activeRuns.length})</div>
+      <div class="agent-ov-runs">${runsHtml}</div>
+    </div>
+
+    <div class="agent-ov-section">
+      <label class="field">
+        <span>Dispatch Power Policy</span>
+        <select id="agentDispatchPolicySelect" data-policy-project="${escapeHtml(item.project)}">
+          <option value="approval" ${effectivePolicy === 'approval' ? 'selected' : ''}>Ask before dispatching (Override card · Recommended)</option>
+          <option value="direct" ${effectivePolicy === 'direct' ? 'selected' : ''}>Allow direct dispatch (Stop override in chat)</option>
+        </select>
+      </label>
+      <div class="muted small">Controls whether this agent proposes a Dispatch Card for approval/override or dispatches item agents directly.</div>
+    </div>
+
+    <div class="agent-ov-section">
+      <div class="agent-ov-label">Quick Actions</div>
+      <div class="agent-quick-chips">
+        ${quickPrompts
+          .map(
+            (q) =>
+              `<button type="button" class="agent-quick-chip" data-quick-prompt="${escapeHtml(q.prompt)}">${escapeHtml(q.label)}</button>`
+          )
+          .join('')}
+      </div>
+    </div>
+
+    <div class="agent-ov-section agent-ov-footer-tools">
+      <div class="agent-ov-label">Conversation Context</div>
+      <div class="agent-ov-context-row">
+        <code class="small muted">${escapeHtml(item.chat_id ? `${item.chat_id.slice(0, 14)}…` : 'Fresh session')}</code>
+        <div style="display:flex;gap:6px;">
+          ${item.chat_id ? `<button type="button" class="btn btn-ghost btn-xs" id="btnAgentCopyResume">Copy Resume</button>` : ''}
+          <button type="button" class="btn btn-ghost btn-xs" id="btnAgentOverviewReset">↻ New Context</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  pane.querySelectorAll('[data-open-item]').forEach((btn) => {
+    btn.addEventListener('click', () => openItemDrawer(btn.dataset.openItem, 'chat'));
+  });
+  pane.querySelectorAll('[data-switch-agent-project]').forEach((btn) => {
+    btn.addEventListener('click', () => openProjectAgent(btn.dataset.switchAgentProject));
+  });
+  pane.querySelectorAll('[data-cancel-session]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      try {
+        await api.cancelSession(btn.dataset.cancelSession);
+        showToast('Stop signal sent', 'info');
+        await refreshRunners();
+        await refreshData();
+        if (state.activeItem) renderAgentOverviewPane(state.activeItem);
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+  });
+  pane.querySelectorAll('[data-quick-prompt]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      $('chatInput').value = btn.dataset.quickPrompt || '';
+      autoResizeChatInput();
+      setMobilePane('chat');
+      $('btnSendChat').click();
+    });
+  });
+  const policySel = pane.querySelector('#agentDispatchPolicySelect');
+  if (policySel) {
+    policySel.addEventListener('change', async () => {
+      try {
+        const res = await api.updateAgentPolicy({
+          project: policySel.dataset.policyProject,
+          dispatchPolicy: policySel.value,
+        });
+        state.agentPolicy = res.agentPolicy || state.agentPolicy;
+        showToast(
+          policySel.value === 'direct'
+            ? 'Direct dispatch enabled (use Stop button to override)'
+            : 'Approval-gated dispatch enabled',
+          'success'
+        );
+      } catch (err) {
+        showToast(err.message, 'error');
+      }
+    });
+  }
+  const copyBtn = pane.querySelector('#btnAgentCopyResume');
+  if (copyBtn && item.chat_id) {
+    copyBtn.addEventListener('click', async () => {
+      await navigator.clipboard.writeText(`agy --resume ${item.chat_id}`);
+      showToast('Copied agy --resume command', 'success');
+    });
+  }
+  const resetBtn = pane.querySelector('#btnAgentOverviewReset');
+  if (resetBtn) {
+    resetBtn.addEventListener('click', () => handleResetActiveChat());
+  }
+}
+
 function populateDrawerFields(item) {
+  state.activeItem = item;
+  const isAgent = isAgentChannel(item);
+  $('itemDrawer').classList.toggle('is-agent-drawer', isAgent);
+  $('drawerForm').classList.toggle('hidden', isAgent);
+  $('agentOverviewPane')?.classList.toggle('hidden', !isAgent);
+  $('btnDeleteItem')?.classList.toggle('hidden', isAgent);
+  $('chatActionGroup')?.classList.toggle('hidden', isAgent);
+  $('btnChatModePill')?.classList.toggle('hidden', isAgent);
+  $('agentComposerControls')?.classList.toggle('hidden', !isAgent);
+  const detailsTab = $('btnDrawerDetailsTab');
+  if (detailsTab) detailsTab.textContent = isAgent ? '⚙ Overview' : '📝 Details';
+
   $('drawerItemId').textContent = item.id;
   const hdrTitle = $('drawerHeaderTitle');
   if (hdrTitle) hdrTitle.textContent = item.title || '';
-  $('drawerAuthorMeta').textContent = `by ${item.author}`;
+  $('drawerAuthorMeta').textContent = isAgent
+    ? item.project === 'general'
+      ? 'Cross-project Coordinator'
+      : `Project Coordinator · ${item.project}`
+    : `by ${item.author}`;
+
+  if (isAgent) {
+    if (state.chatAction !== 'message' && state.chatAction !== 'work') {
+      state.chatAction = 'message';
+    }
+    setChatAction(state.chatAction);
+    renderAgentOverviewPane(item);
+    setMobilePane(state.mobilePane);
+    return;
+  }
+
   $('drawerTitle').value = item.title;
   $('drawerProject').innerHTML = state.projects
     .map((p) => `<option value="${escapeHtml(p.slug)}">${escapeHtml(p.name)}</option>`)
@@ -1243,6 +1768,40 @@ function populateDrawerFields(item) {
   $('drawerBody').value = item.body || '';
   $('drawerBodyPreview').innerHTML = renderMarkdown(item.body || '');
   $('drawerUpdatedMeta').textContent = `Updated ${formatRelative(item.updated_at)}`;
+  setChatAction(state.chatAction);
+  setMobilePane(state.mobilePane);
+}
+
+async function handleResetActiveChat() {
+  if (!state.activeItemId) return;
+  try {
+    const res = await api.resetItemChat(state.activeItemId);
+    showToast('Started fresh agent conversation context', 'success');
+    await refreshData();
+    if (res?.item) populateDrawerFields(res.item);
+    await loadItemChat(state.activeItemId, { forceScroll: true });
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function openProjectAgent(slug) {
+  const targetSlug = !slug || slug === 'all' ? 'general' : slug;
+  const cached = getAgentForProject(targetSlug);
+  if (cached) {
+    return openItemDrawer(cached.id, 'chat');
+  }
+  try {
+    const data = await api.getProjectAgent(targetSlug);
+    if (data?.item) {
+      if (!state.agents.some((a) => a.id === data.item.id)) {
+        state.agents.push(data.item);
+      }
+      return openItemDrawer(data.item.id, 'chat');
+    }
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
 }
 
 async function loadItemChat(itemId, { forceScroll = false } = {}) {
@@ -1280,7 +1839,8 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
   $('itemDrawer').classList.remove('hidden');
   $('itemDrawer').setAttribute('aria-hidden', 'false');
 
-  const cached = state.items.find((i) => i.id === itemId);
+  const cached =
+    state.items.find((i) => i.id === itemId) || state.agents.find((a) => a.id === itemId);
   if (cached) populateDrawerFields(cached);
 
   try {
@@ -1347,6 +1907,7 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
 function closeItemDrawer() {
   disconnectItemStream();
   state.activeItemId = null;
+  state.activeItem = null;
   state.streamingText = '';
   setChatModePopoverOpen(false);
   $('drawerBackdrop').classList.add('hidden');
@@ -1371,10 +1932,17 @@ async function refreshData() {
   state.config = boot.config || {};
   state.projects = boot.projects || [];
   state.items = boot.items || [];
+  state.agents = boot.agents || [];
+  state.agentPolicy = boot.agentPolicy || { defaultDispatchPolicy: 'approval', byProject: {} };
   state.runners = boot.runners || null;
   state.proposals = propRes.proposals || [];
   state.proposalsCount = state.proposals.length;
   renderMain();
+  if (state.activeItem && isAgentChannel(state.activeItem)) {
+    const fresh = state.agents.find((a) => a.id === state.activeItem.id) || state.activeItem;
+    state.activeItem = fresh;
+    renderAgentOverviewPane(fresh);
+  }
 }
 
 function startGlobalEvents() {
@@ -1384,6 +1952,7 @@ function startGlobalEvents() {
     item_deleted: () => refreshData().catch(() => {}),
     projects_updated: () => refreshData().catch(() => {}),
     proposal_updated: () => refreshData().catch(() => {}),
+    settings_updated: () => refreshData().catch(() => {}),
     runner_updated: () => refreshRunners().catch(() => {}),
   });
 }
@@ -1432,7 +2001,19 @@ function bindEvents() {
   };
 
   // Navigation (desktop sidebar + mobile bottom bar)
-  document.querySelectorAll('.nav-item').forEach((btn) => {
+  $('btnWorkspaceAgent')?.addEventListener('click', () => {
+    $('sidebar').classList.remove('open');
+    $('sidebarBackdrop').classList.add('hidden');
+    openProjectAgent('general');
+  });
+  $('btnSheetWorkspaceAgent')?.addEventListener('click', () => {
+    closeModal('projectSheetModal');
+    openProjectAgent('general');
+  });
+  $('btnOpenProjectAgent')?.addEventListener('click', () => {
+    openProjectAgent(state.project);
+  });
+  document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
     btn.addEventListener('click', () => switchView(btn.dataset.view));
   });
   document.querySelectorAll('.bottom-nav-item[data-view]').forEach((btn) => {
@@ -1441,6 +2022,15 @@ function bindEvents() {
 
   // Project list clicks (shared for sidebar & mobile project sheet)
   const handleProjectListClick = (e) => {
+    const agentBtn = e.target.closest('[data-open-project-agent]');
+    if (agentBtn) {
+      e.stopPropagation();
+      $('sidebar').classList.remove('open');
+      $('sidebarBackdrop').classList.add('hidden');
+      closeModal('projectSheetModal');
+      openProjectAgent(agentBtn.dataset.openProjectAgent);
+      return;
+    }
     const editBtn = e.target.closest('[data-edit-project]');
     if (editBtn) {
       e.stopPropagation();
@@ -1692,6 +2282,26 @@ function bindEvents() {
   $('btnDeleteItem').addEventListener('click', handleDeleteActiveItem);
   $('btnDeleteItemMobile').addEventListener('click', handleDeleteActiveItem);
 
+  // Agent Mode Composer Controls (Safe Chat vs Assist Repo, Fast flash model toggle, Reset Context)
+  $('agentComposerControls')?.addEventListener('click', (e) => {
+    const modeBtn = e.target.closest('[data-agent-mode]');
+    if (modeBtn) {
+      setChatAction(modeBtn.dataset.agentMode);
+      return;
+    }
+  });
+  $('btnAgentFastModel')?.addEventListener('click', () => {
+    state.agentFastModel = !state.agentFastModel;
+    $('btnAgentFastModel').classList.toggle('active', state.agentFastModel);
+    showToast(
+      state.agentFastModel
+        ? 'Fast (flash) model enabled for agent chat'
+        : 'Using default runner model for agent chat',
+      'info'
+    );
+  });
+  $('btnAgentResetChat')?.addEventListener('click', handleResetActiveChat);
+
   // Chat Composer Action Tabs (desktop) + Compact Mode Pill (mobile)
   $('chatActionGroup').addEventListener('click', (e) => {
     const btn = e.target.closest('[data-chat-action]');
@@ -1728,26 +2338,43 @@ function bindEvents() {
 
   const sendChatMessage = async () => {
     if (!state.activeItemId) return;
+    const isAgent = isAgentChannel(state.activeItem);
     const text = $('chatInput').value.trim();
-    if (!text && state.chatAction === 'message') {
-      showToast('Type a message or pick Plan / Work / Orchestrate', 'error');
+    if (!text && (state.chatAction === 'message' || isAgent)) {
+      showToast(
+        isAgent ? 'Type a message or click a Quick Action chip' : 'Type a message or pick Plan / Work / Orchestrate',
+        'error'
+      );
       return;
     }
     const btn = $('btnSendChat');
     btn.disabled = true;
     setChatModePopoverOpen(false);
     try {
-      await api.sendItemMessage(state.activeItemId, {
-        action: state.chatAction,
-        content: text,
-        codeBranch: $('drawerCodeBranch').value.trim() || undefined,
-        codePr: $('drawerCodePr').value.trim() || undefined,
-        chatId: $('drawerChatId').value.trim() || undefined,
-      });
+      const payload = isAgent
+        ? {
+            action: state.chatAction === 'work' ? 'work' : 'message',
+            content: text,
+            sandbox: state.chatAction !== 'work',
+            model: state.agentFastModel ? 'flash' : '',
+          }
+        : {
+            action: state.chatAction,
+            content: text,
+            codeBranch: $('drawerCodeBranch').value.trim() || undefined,
+            codePr: $('drawerCodePr').value.trim() || undefined,
+            chatId: $('drawerChatId').value.trim() || undefined,
+          };
+      await api.sendItemMessage(state.activeItemId, payload);
       $('chatInput').value = '';
       $('chatInput').style.height = '';
       state.chatAutoScroll = true;
-      showToast(`Dispatched (${actionLabel(state.chatAction)})`, 'success');
+      showToast(
+        isAgent
+          ? `Sent to ${state.activeItem.title}${payload.model ? ` (${payload.model})` : ''}`
+          : `Dispatched (${actionLabel(state.chatAction)})`,
+        'success'
+      );
       await loadItemChat(state.activeItemId, { forceScroll: true });
     } catch (err) {
       showToast(err.message, 'error');

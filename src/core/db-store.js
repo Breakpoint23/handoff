@@ -2,14 +2,17 @@ import crypto from 'node:crypto';
 import { withTransaction } from '../db/pool.js';
 import {
   VALID_TYPES,
+  ITEM_AGENT_TYPE,
   VALID_STATUSES,
   VALID_PRIORITIES,
   VALID_DISPATCH_ACTIONS,
+  getAgentItemId,
   slugify,
   diffItems,
 } from './markdown.js';
 
-const VALID_PROPOSAL_MODES = ['create', 'update', 'plan', 'approval', 'merge'];
+const VALID_PROPOSAL_MODES = ['create', 'update', 'plan', 'approval', 'merge', 'dispatch'];
+const VALID_DISPATCH_POLICIES = ['approval', 'direct'];
 const VALID_SENDER_TYPES = ['user', 'agent', 'subagent', 'system'];
 const VALID_SESSION_STATUSES = [
   'queued',
@@ -164,7 +167,7 @@ function mapProposalRow(row, currentItem = null) {
       body: payload.body || '',
     };
     itemDiff = diffItems(null, proposed);
-  } else if (currentItem && payload.kind !== 'acp_permission') {
+  } else if (currentItem && payload.kind !== 'acp_permission' && row.mode !== 'dispatch') {
     const merged = applyPayloadToItem(currentItem, payload);
     itemDiff = diffItems(currentItem, merged);
   }
@@ -201,7 +204,12 @@ export function applyPayloadToItem(existing, payload = {}) {
   return {
     ...existing,
     project: payload.project ? slugify(payload.project) : existing.project,
-    type: VALID_TYPES.includes(payload.type) ? payload.type : existing.type,
+    type:
+      existing.type === ITEM_AGENT_TYPE
+        ? ITEM_AGENT_TYPE
+        : VALID_TYPES.includes(payload.type)
+          ? payload.type
+          : existing.type,
     title: payload.title !== undefined && String(payload.title).trim() ? String(payload.title).trim() : existing.title,
     status: VALID_STATUSES.includes(payload.status) ? payload.status : existing.status,
     priority: VALID_PRIORITIES.includes(payload.priority) ? payload.priority : existing.priority,
@@ -293,28 +301,35 @@ export class DbStore {
   async createProject({ name, slug, description = '', repo = '', default_branch = 'main', color = '#6366f1' }) {
     if (!name || !String(name).trim()) throw new Error('Project name is required.');
     const finalSlug = slugify(slug || name);
-    const existing = await this.getProject(finalSlug);
-    if (existing) throw new Error(`Project "${finalSlug}" already exists.`);
+    return withTransaction(this.pool, async (client) => {
+      const existingRes = await client.query('SELECT * FROM projects WHERE slug = $1', [finalSlug]);
+      if (existingRes.rows[0]) throw new Error(`Project "${finalSlug}" already exists.`);
 
-    const res = await this.pool.query(
-      `INSERT INTO projects (slug, name, description, repo, default_branch, color)
-       VALUES ($1, $2, $3, $4, $5, $6)
-       RETURNING *`,
-      [
-        finalSlug,
-        String(name).trim(),
-        String(description || '').trim(),
-        String(repo || '').trim(),
-        String(default_branch || 'main').trim() || 'main',
-        color || '#6366f1',
-      ]
-    );
-    return mapProjectRow(res.rows[0]);
+      const res = await client.query(
+        `INSERT INTO projects (slug, name, description, repo, default_branch, color)
+         VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING *`,
+        [
+          finalSlug,
+          String(name).trim(),
+          String(description || '').trim(),
+          String(repo || '').trim(),
+          String(default_branch || 'main').trim() || 'main',
+          color || '#6366f1',
+        ]
+      );
+      const project = mapProjectRow(res.rows[0]);
+      await this.ensureProjectAgent(finalSlug, client);
+      return project;
+    });
   }
 
   async updateProject(slug, updates = {}) {
     const existing = await this.getProject(slug);
     if (!existing) throw new Error(`Project "${slug}" not found.`);
+
+    const nextName =
+      updates.name !== undefined ? String(updates.name).trim() || existing.name : existing.name;
 
     const res = await this.pool.query(
       `UPDATE projects
@@ -328,7 +343,7 @@ export class DbStore {
        RETURNING *`,
       [
         slug,
-        updates.name !== undefined ? String(updates.name).trim() || existing.name : existing.name,
+        nextName,
         updates.description !== undefined ? String(updates.description).trim() : existing.description,
         updates.repo !== undefined ? String(updates.repo).trim() : existing.repo,
         updates.default_branch !== undefined
@@ -337,23 +352,131 @@ export class DbStore {
         updates.color !== undefined ? String(updates.color) : existing.color,
       ]
     );
+    if (slug !== 'general' && nextName !== existing.name) {
+      await this.pool.query(
+        `UPDATE items
+         SET title = $2, updated_at = NOW()
+         WHERE project_slug = $1 AND type = 'agent' AND title = $3`,
+        [slug, `${nextName} Agent`, `${existing.name} Agent`]
+      );
+    }
     return mapProjectRow(res.rows[0]);
   }
 
   async deleteProject(slug) {
     if (slug === 'general') throw new Error('Cannot delete the default "general" project.');
-    const countRes = await this.pool.query(
-      'SELECT COUNT(*)::int AS cnt FROM items WHERE project_slug = $1',
-      [slug]
-    );
-    if (countRes.rows[0].cnt > 0) {
-      throw new Error(
-        `Project "${slug}" still has ${countRes.rows[0].cnt} item(s). Move or delete them first.`
+    return withTransaction(this.pool, async (client) => {
+      const countRes = await client.query(
+        `SELECT COUNT(*)::int AS cnt FROM items WHERE project_slug = $1 AND type <> 'agent'`,
+        [slug]
       );
+      if (countRes.rows[0].cnt > 0) {
+        throw new Error(
+          `Project "${slug}" still has ${countRes.rows[0].cnt} item(s). Move or delete them first.`
+        );
+      }
+      await client.query(`DELETE FROM items WHERE project_slug = $1 AND type = 'agent'`, [slug]);
+      const del = await client.query('DELETE FROM projects WHERE slug = $1 RETURNING slug', [slug]);
+      if (del.rowCount === 0) throw new Error(`Project "${slug}" not found.`);
+      return { deleted: slug };
+    });
+  }
+
+  // ---- Project & Workspace Agent Channels ----
+
+  async ensureProjectAgent(slug, client = null) {
+    const cleanSlug = slugify(slug || 'general');
+    const run = async (db) => {
+      const existingRes = await db.query(
+        `SELECT id FROM items WHERE project_slug = $1 AND type = 'agent' LIMIT 1`,
+        [cleanSlug]
+      );
+      if (existingRes.rows[0]) {
+        return this.getItem(existingRes.rows[0].id, db);
+      }
+
+      const projRes = await db.query('SELECT * FROM projects WHERE slug = $1', [cleanSlug]);
+      const proj = projRes.rows[0];
+      if (!proj) throw new Error(`Project "${cleanSlug}" not found.`);
+
+      const isWorkspace = cleanSlug === 'general';
+      const id = getAgentItemId(cleanSlug);
+      const title = isWorkspace ? 'Workspace Agent' : `${proj.name} Agent`;
+      const body = isWorkspace
+        ? 'Cross-project coordinator and general assistant across all mapped repositories and Handoff boards.'
+        : `General coordinator and repository assistant for ${proj.name}.`;
+
+      await db.query(
+        `INSERT INTO items (id, project_slug, type, title, status, priority, labels, author, body)
+         VALUES ($1, $2, 'agent', $3, 'in_progress', 'medium', '["agent"]'::jsonb, 'system', $4)
+         ON CONFLICT DO NOTHING`,
+        [id, cleanSlug, title, body]
+      );
+
+      const finalRes = await db.query(
+        `SELECT id FROM items WHERE project_slug = $1 AND type = 'agent' LIMIT 1`,
+        [cleanSlug]
+      );
+      return finalRes.rows[0] ? this.getItem(finalRes.rows[0].id, db) : null;
+    };
+
+    return client ? run(client) : withTransaction(this.pool, run);
+  }
+
+  async listAgentChannels() {
+    const missing = await this.pool.query(
+      `SELECT p.slug
+       FROM projects p
+       WHERE NOT EXISTS (
+         SELECT 1 FROM items i WHERE i.project_slug = p.slug AND i.type = 'agent'
+       )`
+    );
+    for (const row of missing.rows) {
+      await this.ensureProjectAgent(row.slug);
     }
-    const del = await this.pool.query('DELETE FROM projects WHERE slug = $1 RETURNING slug', [slug]);
-    if (del.rowCount === 0) throw new Error(`Project "${slug}" not found.`);
-    return { deleted: slug };
+
+    const res = await this.pool.query(
+      `SELECT i.*,
+        s.id AS active_session_id,
+        s.action AS active_session_action,
+        s.status AS active_session_status,
+        s.started_at AS active_session_started_at,
+        COALESCE(pc.cnt, 0) AS pending_proposals_count,
+        COALESCE(mc.cnt, 0) AS messages_count,
+        lm.sender_type AS last_message_sender_type,
+        lm.sender_name AS last_message_sender_name,
+        lm.kind AS last_message_kind,
+        lm.content AS last_message_content,
+        lm.created_at AS last_message_created_at
+      FROM items i
+      JOIN projects p ON p.slug = i.project_slug
+      LEFT JOIN LATERAL (
+        SELECT id, action, status, started_at
+        FROM agent_sessions
+        WHERE item_id = i.id
+          AND parent_session_id IS NULL
+          AND status IN ('queued', 'running', 'waiting_approval')
+        ORDER BY created_at DESC
+        LIMIT 1
+      ) s ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT COUNT(*)::int AS cnt FROM proposals WHERE item_id = i.id AND status = 'pending'
+      ) pc ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT COUNT(*)::int AS cnt FROM messages WHERE item_id = i.id
+      ) mc ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT sender_type, sender_name, kind, LEFT(content, 280) AS content, created_at
+        FROM messages
+        WHERE item_id = i.id
+          AND kind NOT IN ('tool_call', 'tool_result')
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1
+      ) lm ON TRUE
+      WHERE i.type = 'agent'
+      ORDER BY CASE WHEN i.project_slug = 'general' THEN 0 ELSE 1 END, p.name ASC`
+    );
+    return res.rows.map(mapItemRow);
   }
 
   // ---- Items ----
@@ -369,6 +492,8 @@ export class DbStore {
     if (filters.type && filters.type !== 'all') {
       params.push(filters.type);
       clauses.push(`i.type = $${params.length}`);
+    } else if (!filters.includeAgents) {
+      clauses.push(`i.type <> 'agent'`);
     }
     if (filters.status && filters.status !== 'all') {
       params.push(filters.status);
@@ -590,12 +715,46 @@ export class DbStore {
   }
 
   async deleteItem(id) {
+    const existing = await this.getItem(id);
+    if (!existing) throw new Error(`Item "${id}" not found.`);
+    if (existing.type === ITEM_AGENT_TYPE) {
+      throw new Error('Cannot delete a built-in Project/Workspace Agent channel.');
+    }
     const res = await this.pool.query(
       'DELETE FROM items WHERE LOWER(id) = LOWER($1) RETURNING id',
       [id]
     );
     if (res.rowCount === 0) throw new Error(`Item "${id}" not found.`);
     return { deleted: res.rows[0].id };
+  }
+
+  async resetItemChat(itemId, { author = 'user' } = {}) {
+    return withTransaction(this.pool, async (client) => {
+      const existingRes = await client.query('SELECT * FROM items WHERE LOWER(id) = LOWER($1)', [
+        itemId,
+      ]);
+      if (!existingRes.rows[0]) throw new Error(`Item "${itemId}" not found.`);
+      const existing = mapItemRow(existingRes.rows[0]);
+
+      await client.query(`UPDATE items SET chat_id = '', updated_at = NOW() WHERE id = $1`, [
+        existing.id,
+      ]);
+
+      const msg = await this.addMessage(
+        {
+          itemId: existing.id,
+          senderType: 'system',
+          senderName: author || 'Handoff',
+          kind: 'status_change',
+          content:
+            'Started a fresh agent conversation context (previous chat history remains visible above).',
+          metadata: { reset_chat: true, previous_chat_id: existing.chat_id || '' },
+        },
+        client
+      );
+      const updated = await this.getItem(existing.id, client);
+      return { item: updated, message: msg };
+    });
   }
 
   // ---- Chat Messages ----
@@ -647,95 +806,107 @@ export class DbStore {
 
   // ---- Agent Sessions & Dispatch ----
 
-  async enqueueSession({
-    itemId,
-    action = 'message',
-    message = '',
-    codeBranch,
-    codePr,
-    chatId,
-    model = '',
-    mode = 'auto',
-    author = 'user',
-  }) {
+  async _enqueueSessionWithClient(
+    client,
+    {
+      itemId,
+      action = 'message',
+      message = '',
+      codeBranch,
+      codePr,
+      chatId,
+      model = '',
+      mode = 'auto',
+      sandbox,
+      author = 'user',
+    }
+  ) {
     if (!VALID_DISPATCH_ACTIONS.includes(action)) {
       throw new Error(
         `Invalid dispatch action "${action}". Use: ${VALID_DISPATCH_ACTIONS.join(', ')}`
       );
     }
 
-    return withTransaction(this.pool, async (client) => {
-      const existingRes = await client.query('SELECT * FROM items WHERE LOWER(id) = LOWER($1)', [
-        itemId,
-      ]);
-      if (!existingRes.rows[0]) throw new Error(`Item "${itemId}" not found.`);
-      const item = mapItemRow(existingRes.rows[0]);
+    const existingRes = await client.query('SELECT * FROM items WHERE LOWER(id) = LOWER($1)', [
+      itemId,
+    ]);
+    if (!existingRes.rows[0]) throw new Error(`Item "${itemId}" not found.`);
+    const item = mapItemRow(existingRes.rows[0]);
 
-      // Apply optional branch/PR/chatId metadata updates on dispatch
-      const nextBranch = codeBranch !== undefined ? String(codeBranch || '').trim() : item.code_branch;
-      const nextPr = codePr !== undefined ? String(codePr || '').trim() : item.code_pr;
-      const nextChat = chatId !== undefined ? String(chatId || '').trim() : item.chat_id;
+    // Apply optional branch/PR/chatId metadata updates on dispatch
+    const nextBranch = codeBranch !== undefined ? String(codeBranch || '').trim() : item.code_branch;
+    const nextPr = codePr !== undefined ? String(codePr || '').trim() : item.code_pr;
+    const nextChat = chatId !== undefined ? String(chatId || '').trim() : item.chat_id;
 
-      if (nextBranch !== item.code_branch || nextPr !== item.code_pr || nextChat !== item.chat_id) {
-        await client.query(
-          `UPDATE items SET code_branch = $2, code_pr = $3, chat_id = $4, updated_at = NOW() WHERE id = $1`,
-          [item.id, nextBranch, nextPr, nextChat]
-        );
-      }
+    if (nextBranch !== item.code_branch || nextPr !== item.code_pr || nextChat !== item.chat_id) {
+      await client.query(
+        `UPDATE items SET code_branch = $2, code_pr = $3, chat_id = $4, updated_at = NOW() WHERE id = $1`,
+        [item.id, nextBranch, nextPr, nextChat]
+      );
+    }
 
-      const sessionId = crypto.randomUUID();
-      const isPlan = action === 'plan';
-      const userText = String(message || '').trim();
+    const sessionId = crypto.randomUUID();
+    const isAgent = item.type === ITEM_AGENT_TYPE;
+    const isSandbox =
+      sandbox !== undefined ? Boolean(sandbox) : action === 'plan' || (isAgent && action === 'message');
+    const userText = String(message || '').trim();
 
-      const sessRes = await client.query(
-        `INSERT INTO agent_sessions (
-          id, item_id, project_slug, agy_conversation_id, role, model, action,
-          user_message, mode, sandbox, status
-        ) VALUES ($1,$2,$3,$4,'coordinator',$5,$6,$7,$8,$9,'queued')
-        RETURNING *`,
-        [
-          sessionId,
-          item.id,
-          item.project,
-          nextChat,
-          String(model || '').trim(),
+    const sessRes = await client.query(
+      `INSERT INTO agent_sessions (
+        id, item_id, project_slug, agy_conversation_id, role, model, action,
+        user_message, mode, sandbox, status
+      ) VALUES ($1,$2,$3,$4,'coordinator',$5,$6,$7,$8,$9,'queued')
+      RETURNING *`,
+      [
+        sessionId,
+        item.id,
+        item.project,
+        nextChat,
+        String(model || '').trim(),
+        action,
+        userText,
+        String(mode || 'auto').trim(),
+        isSandbox,
+      ]
+    );
+    const session = mapSessionRow(sessRes.rows[0]);
+
+    const defaultTexts = {
+      plan: 'Investigate this item and propose an implementation plan before editing code.',
+      work: isAgent
+        ? 'Assist with repository tasks using repo access.'
+        : 'Approved to start implementation on a feature branch.',
+      orchestrate:
+        'Approved for orchestrated multi-agent execution (explore -> implement -> independent review).',
+      merge: 'Approved — please verify tests, merge the branch, and push.',
+      message: '(No message text)',
+    };
+
+    const msg = await this.addMessage(
+      {
+        itemId: item.id,
+        sessionId: session.id,
+        senderType: 'user',
+        senderName: author || 'user',
+        kind: 'text',
+        content: userText || defaultTexts[action] || '',
+        metadata: {
           action,
-          userText,
-          String(mode || 'auto').trim(),
-          isPlan,
-        ]
-      );
-      const session = mapSessionRow(sessRes.rows[0]);
-
-      const defaultTexts = {
-        plan: 'Investigate this item and propose an implementation plan before editing code.',
-        work: 'Approved to start implementation on a feature branch.',
-        orchestrate:
-          'Approved for orchestrated multi-agent execution (explore -> implement -> independent review).',
-        merge: 'Approved — please verify tests, merge the branch, and push.',
-        message: '(No message text)',
-      };
-
-      const msg = await this.addMessage(
-        {
-          itemId: item.id,
-          sessionId: session.id,
-          senderType: 'user',
-          senderName: author || 'user',
-          kind: 'text',
-          content: userText || defaultTexts[action] || '',
-          metadata: {
-            action,
-            code_branch: nextBranch || undefined,
-            code_pr: nextPr || undefined,
-          },
+          model: String(model || '').trim() || undefined,
+          sandbox: isSandbox || undefined,
+          code_branch: nextBranch || undefined,
+          code_pr: nextPr || undefined,
         },
-        client
-      );
+      },
+      client
+    );
 
-      const updatedItem = await this.getItem(item.id, client);
-      return { item: updatedItem, session, message: msg };
-    });
+    const updatedItem = await this.getItem(item.id, client);
+    return { item: updatedItem, session, message: msg };
+  }
+
+  async enqueueSession(options = {}) {
+    return withTransaction(this.pool, (client) => this._enqueueSessionWithClient(client, options));
   }
 
   async listSessions({ itemId, status, limit = 50 } = {}) {
@@ -863,9 +1034,140 @@ export class DbStore {
     });
   }
 
+  async getAgentContextSnapshot(projectSlug, client = this.pool, excludeSessionId = null) {
+    const isWorkspace = projectSlug === 'general';
+    const [projectsRes, itemsRes, activeSessRes, proposalsRes] = await Promise.all([
+      client.query(
+        'SELECT slug, name, repo, default_branch FROM projects ORDER BY CASE WHEN slug = $1 THEN 0 ELSE 1 END, name ASC',
+        ['general']
+      ),
+      isWorkspace
+        ? client.query(
+            `SELECT id, project_slug, type, title, status, priority, code_branch, updated_at
+             FROM items
+             WHERE type <> 'agent'
+             ORDER BY
+               CASE status WHEN 'in_progress' THEN 0 WHEN 'todo' THEN 1 WHEN 'backlog' THEN 2 ELSE 3 END,
+               CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,
+               updated_at DESC
+             LIMIT 60`
+          )
+        : client.query(
+            `SELECT id, project_slug, type, title, status, priority, code_branch, updated_at
+             FROM items
+             WHERE project_slug = $1 AND type <> 'agent'
+             ORDER BY
+               CASE status WHEN 'in_progress' THEN 0 WHEN 'todo' THEN 1 WHEN 'backlog' THEN 2 ELSE 3 END,
+               CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,
+               updated_at DESC
+             LIMIT 50`,
+            [projectSlug]
+          ),
+      isWorkspace
+        ? client.query(
+            `SELECT s.id, s.item_id, s.project_slug, s.action, s.status, s.started_at, i.title AS item_title, i.type AS item_type
+             FROM agent_sessions s
+             JOIN items i ON i.id = s.item_id
+             WHERE s.parent_session_id IS NULL
+               AND s.status IN ('queued', 'running', 'waiting_approval')
+               AND ($1::uuid IS NULL OR s.id <> $1::uuid)
+             ORDER BY s.created_at DESC
+             LIMIT 25`,
+            [excludeSessionId || null]
+          )
+        : client.query(
+            `SELECT s.id, s.item_id, s.project_slug, s.action, s.status, s.started_at, i.title AS item_title, i.type AS item_type
+             FROM agent_sessions s
+             JOIN items i ON i.id = s.item_id
+             WHERE s.project_slug = $1
+               AND s.parent_session_id IS NULL
+               AND s.status IN ('queued', 'running', 'waiting_approval')
+               AND ($2::uuid IS NULL OR s.id <> $2::uuid)
+             ORDER BY s.created_at DESC
+             LIMIT 15`,
+            [projectSlug, excludeSessionId || null]
+          ),
+      isWorkspace
+        ? client.query(
+            `SELECT p.id, p.item_id, p.mode, p.title, p.created_at, i.project_slug
+             FROM proposals p
+             LEFT JOIN items i ON i.id = p.item_id
+             WHERE p.status = 'pending'
+             ORDER BY p.created_at DESC
+             LIMIT 20`
+          )
+        : client.query(
+            `SELECT p.id, p.item_id, p.mode, p.title, p.created_at, i.project_slug
+             FROM proposals p
+             LEFT JOIN items i ON i.id = p.item_id
+             WHERE p.status = 'pending'
+               AND (i.project_slug = $1 OR p.payload->>'project' = $1)
+             ORDER BY p.created_at DESC
+             LIMIT 15`,
+            [projectSlug]
+          ),
+    ]);
+
+    const items = itemsRes.rows.map((r) => ({
+      id: r.id,
+      project: r.project_slug,
+      type: r.type,
+      title: r.title,
+      status: r.status,
+      priority: r.priority,
+      code_branch: r.code_branch || '',
+    }));
+
+    const countsByStatus = { backlog: 0, todo: 0, in_progress: 0, done: 0, wont_fix: 0 };
+    const countsByProject = {};
+    for (const it of items) {
+      if (countsByStatus[it.status] !== undefined) countsByStatus[it.status]++;
+      if (!countsByProject[it.project]) {
+        countsByProject[it.project] = { open: 0, in_progress: 0, todo: 0, backlog: 0, done: 0 };
+      }
+      if (countsByProject[it.project][it.status] !== undefined) {
+        countsByProject[it.project][it.status]++;
+      }
+      if (it.status !== 'done' && it.status !== 'wont_fix') {
+        countsByProject[it.project].open++;
+      }
+    }
+
+    return {
+      scope: isWorkspace ? 'workspace' : 'project',
+      projects: projectsRes.rows.map((p) => ({
+        slug: p.slug,
+        name: p.name,
+        repo: p.repo || '',
+        default_branch: p.default_branch || 'main',
+        counts: countsByProject[p.slug] || { open: 0, in_progress: 0, todo: 0, backlog: 0, done: 0 },
+      })),
+      countsByStatus,
+      openItems: items.filter((i) => i.status !== 'done' && i.status !== 'wont_fix').slice(0, 30),
+      activeSessions: activeSessRes.rows.map((s) => ({
+        id: s.id,
+        item_id: s.item_id,
+        item_title: s.item_title || '',
+        item_type: s.item_type || '',
+        project: s.project_slug,
+        action: s.action,
+        status: s.status,
+      })),
+      pendingProposals: proposalsRes.rows.map((p) => ({
+        id: p.id,
+        item_id: p.item_id || '',
+        project: p.project_slug || '',
+        mode: p.mode,
+        title: p.title,
+      })),
+    };
+  }
+
   /**
    * Atomically claim the next queued session that this runner can execute.
-   * Enforces per-project serialization across ALL runners so two agents never mutate the same repo simultaneously.
+   * Enforces per-item serialization and per-project mutation serialization across ALL runners,
+   * while allowing read-only Project/Workspace Agent chats (type='agent' AND sandbox=TRUE)
+   * to run concurrently with active feature/bug sessions in the same repo.
    */
   async claimNextSession({ runnerId, projects = null, cwdByProject = {} }) {
     return withTransaction(this.pool, async (client) => {
@@ -879,18 +1181,30 @@ export class DbStore {
       const pickRes = await client.query(
         `SELECT s.*
          FROM agent_sessions s
+         JOIN items i ON i.id = s.item_id
          WHERE s.status = 'queued'
            AND s.parent_session_id IS NULL
            AND s.cancel_requested = FALSE
            ${projectFilter}
            AND NOT EXISTS (
-             SELECT 1 FROM agent_sessions active
-             WHERE active.project_slug = s.project_slug
-               AND active.parent_session_id IS NULL
-               AND active.status IN ('running', 'waiting_approval')
+             SELECT 1 FROM agent_sessions active_same
+             WHERE active_same.item_id = s.item_id
+               AND active_same.parent_session_id IS NULL
+               AND active_same.status IN ('running', 'waiting_approval')
+           )
+           AND (
+             (i.type = 'agent' AND s.sandbox = TRUE)
+             OR NOT EXISTS (
+               SELECT 1 FROM agent_sessions active
+               JOIN items active_item ON active_item.id = active.item_id
+               WHERE active.project_slug = s.project_slug
+                 AND active.parent_session_id IS NULL
+                 AND active.status IN ('running', 'waiting_approval')
+                 AND NOT (active_item.type = 'agent' AND active.sandbox = TRUE)
+             )
            )
          ORDER BY s.created_at ASC
-         FOR UPDATE SKIP LOCKED
+         FOR UPDATE OF s SKIP LOCKED
          LIMIT 1`,
         params
       );
@@ -931,11 +1245,21 @@ export class DbStore {
         [session.item_id]
       );
 
+      const item = mapItemRow(itemRes.rows[0]);
+      let projectContext = null;
+      let dispatchPolicy = 'approval';
+      if (item && item.type === ITEM_AGENT_TYPE) {
+        projectContext = await this.getAgentContextSnapshot(item.project, client, session.id);
+        dispatchPolicy = await this.getEffectiveDispatchPolicy(item.project, client);
+      }
+
       return {
         session,
-        item: mapItemRow(itemRes.rows[0]),
+        item,
         project: mapProjectRow(projRes.rows[0]),
         recentMessages: recentMsgs.rows.reverse().map(mapMessageRow),
+        projectContext,
+        dispatchPolicy,
       };
     });
   }
@@ -1238,7 +1562,41 @@ export class DbStore {
 
     return withTransaction(this.pool, async (client) => {
       let resolvedItem = null;
-      if (itemId) {
+      let normalizedPayload = { ...(payload || {}) };
+
+      if (safeMode === 'dispatch') {
+        const targetId = String(
+          normalizedPayload.target_item_id || normalizedPayload.targetItemId || itemId || ''
+        ).trim();
+        if (!targetId) throw new Error('target_item_id is required for dispatch proposals.');
+        const tRes = await client.query('SELECT * FROM items WHERE LOWER(id) = LOWER($1)', [
+          targetId,
+        ]);
+        if (!tRes.rows[0]) throw new Error(`Target item "${targetId}" not found.`);
+        const targetItem = mapItemRow(tRes.rows[0]);
+        const reqAction = String(normalizedPayload.action || 'plan').trim();
+        if (!VALID_DISPATCH_ACTIONS.includes(reqAction)) {
+          throw new Error(
+            `Invalid dispatch action "${reqAction}". Use: ${VALID_DISPATCH_ACTIONS.join(', ')}`
+          );
+        }
+        normalizedPayload = {
+          ...normalizedPayload,
+          target_item_id: targetItem.id,
+          target_item_title: targetItem.title,
+          target_project: targetItem.project,
+          target_status: targetItem.status,
+          action: reqAction,
+          message: String(normalizedPayload.message || '').trim(),
+          model: String(normalizedPayload.model || '').trim(),
+        };
+        const sourceId = itemId || targetItem.id;
+        const sRes = await client.query('SELECT * FROM items WHERE LOWER(id) = LOWER($1)', [
+          sourceId,
+        ]);
+        if (!sRes.rows[0]) throw new Error(`Item "${sourceId}" not found.`);
+        resolvedItem = mapItemRow(sRes.rows[0]);
+      } else if (itemId) {
         const iRes = await client.query('SELECT * FROM items WHERE LOWER(id) = LOWER($1)', [itemId]);
         if (!iRes.rows[0]) throw new Error(`Item "${itemId}" not found.`);
         resolvedItem = mapItemRow(iRes.rows[0]);
@@ -1249,17 +1607,23 @@ export class DbStore {
       const finalTitle =
         String(title || '').trim() ||
         (safeMode === 'create'
-          ? `Propose ${payload.type || 'bug'}: ${payload.title || 'New item'}`
-          : safeMode === 'plan'
-            ? `Proposed Plan for ${resolvedItem.id}`
-            : safeMode === 'approval'
-              ? `Approval Needed on ${resolvedItem.id}`
-              : `Propose update to ${resolvedItem.id}`);
+          ? `Propose ${normalizedPayload.type || 'bug'}: ${normalizedPayload.title || 'New item'}`
+          : safeMode === 'dispatch'
+            ? `Dispatch ${normalizedPayload.target_item_id} (${normalizedPayload.action}): ${normalizedPayload.target_item_title || ''}`
+            : safeMode === 'plan'
+              ? `Proposed Plan for ${resolvedItem.id}`
+              : safeMode === 'approval'
+                ? `Approval Needed on ${resolvedItem.id}`
+                : `Propose update to ${resolvedItem.id}`);
 
       const proposalId = crypto.randomUUID();
       let chatMsg = null;
 
       if (postChatMessage && resolvedItem) {
+        const defaultContent =
+          safeMode === 'dispatch'
+            ? `Proposed **${normalizedPayload.action}** dispatch for **${normalizedPayload.target_item_id}** (${normalizedPayload.target_item_title || ''})${normalizedPayload.message ? `\n\n> ${normalizedPayload.message}` : ''}`
+            : summary || normalizedPayload.append_note || normalizedPayload.appendNote || finalTitle;
         chatMsg = await this.addMessage(
           {
             itemId: resolvedItem.id,
@@ -1267,12 +1631,12 @@ export class DbStore {
             senderType: 'agent',
             senderName: author || 'agent',
             kind: 'approval_request',
-            content: summary || payload.append_note || payload.appendNote || finalTitle,
+            content: summary || defaultContent,
             metadata: {
               proposal_id: proposalId,
               mode: safeMode,
               title: finalTitle,
-              payload,
+              payload: normalizedPayload,
               status: 'pending',
             },
           },
@@ -1294,7 +1658,7 @@ export class DbStore {
           finalTitle,
           String(summary || '').trim(),
           String(author || 'agent').trim(),
-          JSON.stringify(payload || {}),
+          JSON.stringify(normalizedPayload || {}),
         ]
       );
 
@@ -1319,7 +1683,10 @@ export class DbStore {
     });
   }
 
-  async approveProposal(proposalId, { note = '', author = 'user', optionId = '' } = {}) {
+  async approveProposal(
+    proposalId,
+    { note = '', author = 'user', optionId = '', overrideAction = '', overrideMessage } = {}
+  ) {
     return withTransaction(this.pool, async (client) => {
       const pRes = await client.query('SELECT * FROM proposals WHERE id = $1 FOR UPDATE', [
         proposalId,
@@ -1333,6 +1700,10 @@ export class DbStore {
       const payload = prop.payload || {};
       const isAcpPermission = payload.kind === 'acp_permission';
       let resultItem = null;
+      let sourceItem = null;
+      let targetItem = null;
+      let dispatchedSession = null;
+      let dispatchedMessage = null;
       let nextPayload = payload;
       let resolution = null;
 
@@ -1347,6 +1718,42 @@ export class DbStore {
           const iRes = await client.query('SELECT * FROM items WHERE id = $1', [prop.item_id]);
           resultItem = mapItemRow(iRes.rows[0]);
         }
+      } else if (prop.mode === 'dispatch') {
+        const targetId = String(payload.target_item_id || prop.item_id || '').trim();
+        const reqAction = VALID_DISPATCH_ACTIONS.includes(payload.action) ? payload.action : 'plan';
+        const effectiveAction = VALID_DISPATCH_ACTIONS.includes(overrideAction)
+          ? overrideAction
+          : reqAction;
+        const effectiveMessage =
+          overrideMessage !== undefined && String(overrideMessage).trim()
+            ? String(overrideMessage).trim()
+            : String(payload.message || note || '').trim();
+
+        const dispatched = await this._enqueueSessionWithClient(client, {
+          itemId: targetId,
+          action: effectiveAction,
+          message: effectiveMessage,
+          model: payload.model || '',
+          author,
+        });
+        targetItem = dispatched.item;
+        dispatchedSession = dispatched.session;
+        dispatchedMessage = dispatched.message;
+        resolution = {
+          target_item_id: targetItem.id,
+          action: effectiveAction,
+          requested_action: reqAction,
+          overridden: effectiveAction !== reqAction,
+          dispatched_session_id: dispatchedSession.id,
+          decidedBy: String(author || 'user'),
+          decidedAt: new Date().toISOString(),
+        };
+        nextPayload = { ...payload, resolution };
+
+        if (prop.item_id) {
+          sourceItem = await this.getItem(prop.item_id, client);
+        }
+        resultItem = sourceItem || targetItem;
       } else if (prop.mode === 'create') {
         resultItem = await this.createItem(
           {
@@ -1355,6 +1762,15 @@ export class DbStore {
           },
           client
         );
+        resolution = {
+          created_item_id: resultItem.id,
+          decidedBy: String(author || 'user'),
+          decidedAt: new Date().toISOString(),
+        };
+        nextPayload = { ...payload, resolution };
+        if (prop.item_id) {
+          sourceItem = await this.getItem(prop.item_id, client);
+        }
       } else if (prop.item_id) {
         resultItem = await this.updateItem(
           prop.item_id,
@@ -1419,13 +1835,22 @@ export class DbStore {
       }
 
       let sysMsg = null;
-      if (resultItem) {
-        const content = isAcpPermission
-          ? `Permission granted (${resolution?.optionName || 'Approved'}): ${prop.title}${note ? `\n\nNote: ${note}` : ''}`
-          : `Approved proposal: ${prop.title}${note ? `\n\nNote: ${note}` : ''}`;
+      const msgTargetItemId = sourceItem ? sourceItem.id : resultItem ? resultItem.id : null;
+      if (msgTargetItemId) {
+        let content = `Approved proposal: ${prop.title}${note ? `\n\nNote: ${note}` : ''}`;
+        if (isAcpPermission) {
+          content = `Permission granted (${resolution?.optionName || 'Approved'}): ${prop.title}${note ? `\n\nNote: ${note}` : ''}`;
+        } else if (prop.mode === 'dispatch' && targetItem && dispatchedSession) {
+          const overrideSuffix = resolution?.overridden
+            ? ` (overridden from ${resolution.requested_action})`
+            : '';
+          content = `Dispatched **${targetItem.id}** with action **${resolution.action}**${overrideSuffix}.${note ? `\n\nNote: ${note}` : ''}`;
+        } else if (prop.mode === 'create' && resultItem) {
+          content = `Created **${resultItem.id}**: ${resultItem.title}${note ? `\n\nNote: ${note}` : ''}`;
+        }
         sysMsg = await this.addMessage(
           {
-            itemId: resultItem.id,
+            itemId: msgTargetItemId,
             sessionId: prop.session_id || null,
             senderType: 'system',
             senderName: author || 'user',
@@ -1443,8 +1868,12 @@ export class DbStore {
 
       return {
         ok: true,
-        proposal: mapProposalRow(upd.rows[0], resultItem),
+        proposal: mapProposalRow(upd.rows[0], sourceItem || resultItem),
         item: resultItem,
+        sourceItem,
+        targetItem,
+        dispatchedSession,
+        dispatchedMessage,
         message: sysMsg,
         session: updatedSession,
       };
@@ -1655,20 +2084,64 @@ export class DbStore {
     };
   }
 
-  // ---- App Settings ----
+  // ---- App Settings & Agent Policy ----
 
-  async getSetting(key, fallback = null) {
-    const res = await this.pool.query('SELECT value FROM app_settings WHERE key = $1', [key]);
+  async getSetting(key, fallback = null, client = this.pool) {
+    const res = await client.query('SELECT value FROM app_settings WHERE key = $1', [key]);
     return res.rows[0] ? res.rows[0].value : fallback;
   }
 
-  async setSetting(key, value) {
-    await this.pool.query(
+  async setSetting(key, value, client = this.pool) {
+    await client.query(
       `INSERT INTO app_settings (key, value, updated_at)
        VALUES ($1, $2::jsonb, NOW())
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
       [key, JSON.stringify(value ?? {})]
     );
     return value;
+  }
+
+  async getAgentPolicy(client = this.pool) {
+    const raw = (await this.getSetting('agent_policy', null, client)) || {};
+    const defaultDispatchPolicy = VALID_DISPATCH_POLICIES.includes(raw.defaultDispatchPolicy)
+      ? raw.defaultDispatchPolicy
+      : 'approval';
+    const byProject = {};
+    if (raw.byProject && typeof raw.byProject === 'object') {
+      for (const [slug, val] of Object.entries(raw.byProject)) {
+        if (VALID_DISPATCH_POLICIES.includes(val)) {
+          byProject[slug] = val;
+        }
+      }
+    }
+    return { defaultDispatchPolicy, byProject };
+  }
+
+  async updateAgentPolicy({ defaultDispatchPolicy, project, dispatchPolicy } = {}) {
+    const current = await this.getAgentPolicy();
+    const next = {
+      defaultDispatchPolicy: VALID_DISPATCH_POLICIES.includes(defaultDispatchPolicy)
+        ? defaultDispatchPolicy
+        : current.defaultDispatchPolicy,
+      byProject: { ...current.byProject },
+    };
+    if (project) {
+      const clean = slugify(project);
+      if (dispatchPolicy === '' || dispatchPolicy === 'inherit' || dispatchPolicy === null) {
+        delete next.byProject[clean];
+      } else if (VALID_DISPATCH_POLICIES.includes(dispatchPolicy)) {
+        next.byProject[clean] = dispatchPolicy;
+      } else {
+        throw new Error(`Invalid dispatchPolicy "${dispatchPolicy}". Use: approval, direct, inherit`);
+      }
+    }
+    await this.setSetting('agent_policy', next);
+    return next;
+  }
+
+  async getEffectiveDispatchPolicy(projectSlug, client = this.pool) {
+    const policy = await this.getAgentPolicy(client);
+    const clean = slugify(projectSlug || 'general');
+    return policy.byProject[clean] || policy.defaultDispatchPolicy || 'approval';
   }
 }

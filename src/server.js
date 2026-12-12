@@ -407,9 +407,13 @@ export function createAppServer({ customConfig = null, store = null, pool = null
 
         // ---- Bootstrap ----
         if (method === 'GET' && pathname === '/api/bootstrap') {
-          const [projects, items, proposals, dashboard] = await Promise.all([
+          const [projects, items, agents, agentPolicy, proposals, dashboard] = await Promise.all([
             store.getProjects(),
             store.listItems(),
+            typeof store.listAgentChannels === 'function' ? store.listAgentChannels() : [],
+            typeof store.getAgentPolicy === 'function'
+              ? store.getAgentPolicy()
+              : { defaultDispatchPolicy: 'approval', byProject: {} },
             store.listProposals({ status: 'pending' }),
             store.getRunnerDashboard(),
           ]);
@@ -418,9 +422,29 @@ export function createAppServer({ customConfig = null, store = null, pool = null
             config: sanitizeConfigForClient(cfg),
             projects,
             items,
+            agents,
+            agentPolicy,
             proposalsCount: proposals.length,
             runners: dashboard,
           });
+        }
+
+        // ---- Agent Policy Settings ----
+        if (pathname === '/api/settings/agent-policy') {
+          if (method === 'GET') {
+            const agentPolicy = await store.getAgentPolicy();
+            return sendJson(res, 200, { agentPolicy });
+          }
+          if (method === 'PUT' || method === 'PATCH') {
+            const body = await readJsonBody(req);
+            const agentPolicy = await store.updateAgentPolicy({
+              defaultDispatchPolicy: body.defaultDispatchPolicy,
+              project: body.project,
+              dispatchPolicy: body.dispatchPolicy,
+            });
+            hub.emitGlobal('settings_updated', { agentPolicy });
+            return sendJson(res, 200, { agentPolicy });
+          }
         }
 
         // ---- Projects ----
@@ -433,6 +457,23 @@ export function createAppServer({ customConfig = null, store = null, pool = null
           hub.emitGlobal('projects_updated', { project });
           return sendJson(res, 201, { project });
         }
+        const projectAgentMatch = pathname.match(/^\/api\/projects\/([^/]+)\/agent$/);
+        if (projectAgentMatch && method === 'GET') {
+          const rawSlug = decodeURIComponent(projectAgentMatch[1]);
+          const slug = rawSlug === 'workspace' || rawSlug === 'all' ? 'general' : rawSlug;
+          const item = await store.ensureProjectAgent(slug);
+          if (!item) return sendJson(res, 404, { error: `Project "${slug}" not found.` });
+          const [messages, sessions, proposals, dispatchPolicy] = await Promise.all([
+            store.listMessages(item.id),
+            store.listSessions({ itemId: item.id, limit: 100 }),
+            store.listProposals({ status: 'all', itemId: item.id }),
+            typeof store.getEffectiveDispatchPolicy === 'function'
+              ? store.getEffectiveDispatchPolicy(slug)
+              : 'approval',
+          ]);
+          return sendJson(res, 200, { item, messages, sessions, proposals, dispatchPolicy });
+        }
+
         const projectMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
         if (projectMatch) {
           const slug = projectMatch[1];
@@ -457,6 +498,7 @@ export function createAppServer({ customConfig = null, store = null, pool = null
             status: urlObj.searchParams.get('status') || undefined,
             priority: urlObj.searchParams.get('priority') || undefined,
             q: urlObj.searchParams.get('q') || undefined,
+            includeAgents: urlObj.searchParams.get('includeAgents') === 'true',
           };
           return sendJson(res, 200, { items: await store.listItems(filters) });
         }
@@ -511,6 +553,7 @@ export function createAppServer({ customConfig = null, store = null, pool = null
                 chatId: body.chatId ?? body.chat_id,
                 model: body.model || '',
                 mode: body.mode || cfg.runner?.mode || 'auto',
+                sandbox: body.sandbox,
                 author: authState.username || 'user',
               });
               hub.emitItem(result.item.id, 'message', { message: result.message });
@@ -534,6 +577,17 @@ export function createAppServer({ customConfig = null, store = null, pool = null
           }
         }
 
+        const resetChatMatch = pathname.match(/^\/api\/items\/([^/]+)\/reset-chat$/);
+        if (resetChatMatch && method === 'POST') {
+          const itemId = resetChatMatch[1];
+          const result = await store.resetItemChat(itemId, {
+            author: authState.username || 'user',
+          });
+          hub.emitItem(result.item.id, 'message', { message: result.message });
+          hub.emitGlobal('item_updated', { item: result.item });
+          return sendJson(res, 200, result);
+        }
+
         const dispatchMatch = pathname.match(/^\/api\/items\/([^/]+)\/dispatch$/);
         if (dispatchMatch && method === 'POST') {
           const itemId = dispatchMatch[1];
@@ -547,12 +601,44 @@ export function createAppServer({ customConfig = null, store = null, pool = null
             chatId: body.chatId ?? body.chat_id,
             model: body.model || '',
             mode: body.mode || cfg.runner?.mode || 'auto',
-            author: authState.username || 'user',
+            sandbox: body.sandbox,
+            author: body.author || authState.username || 'user',
           });
           hub.emitItem(result.item.id, 'message', { message: result.message });
           hub.emitItem(result.item.id, 'session_update', { session: result.session });
           hub.emitGlobal('item_updated', { item: result.item });
           hub.emitGlobal('runner_updated', { sessionId: result.session.id });
+
+          // If dispatched by a Project/Workspace Agent, post a live status/override card in the calling thread
+          const fromItemId = String(body.fromItemId ?? body.from_item_id ?? '').trim();
+          if (fromItemId && fromItemId.toLowerCase() !== result.item.id.toLowerCase()) {
+            try {
+              const sourceItem = await store.getItem(fromItemId);
+              if (sourceItem) {
+                const notice = await store.addMessage({
+                  itemId: sourceItem.id,
+                  sessionId: body.sessionId || body.session_id || null,
+                  senderType: 'system',
+                  senderName: body.author || 'agent:project',
+                  kind: 'status_change',
+                  content: `Dispatched **${result.item.id}** (${result.session.action}): ${result.item.title}`,
+                  metadata: {
+                    direct_dispatch: true,
+                    resolution: {
+                      target_item_id: result.item.id,
+                      action: result.session.action,
+                      dispatched_session_id: result.session.id,
+                    },
+                  },
+                });
+                hub.emitItem(sourceItem.id, 'message', { message: notice });
+                hub.emitGlobal('item_updated', { itemId: sourceItem.id });
+              }
+            } catch {
+              // Ignore non-existent fromItemId
+            }
+          }
+
           return sendJson(res, 201, result);
         }
 
@@ -637,10 +723,14 @@ export function createAppServer({ customConfig = null, store = null, pool = null
             chat_id: body.chatId ?? body.chat_id,
             body: body.body,
             append_note: body.appendNote ?? body.append_note,
+            target_item_id: body.targetItemId ?? body.target_item_id,
+            action: body.action,
+            message: body.message,
+            model: body.model,
           };
           const result = await store.createProposal({
             mode: body.mode || 'update',
-            itemId: body.itemId || body.item_id || null,
+            itemId: body.itemId || body.item_id || body.fromItemId || body.from_item_id || null,
             sessionId: body.sessionId || body.session_id || null,
             title: body.proposalTitle || body.title || '',
             summary: body.summary || body.appendNote || body.append_note || '',
@@ -658,6 +748,7 @@ export function createAppServer({ customConfig = null, store = null, pool = null
             if (result.session) {
               hub.emitItem(result.proposal.item_id, 'session_update', { session: result.session });
             }
+            hub.emitGlobal('item_updated', { itemId: result.proposal.item_id });
           }
           hub.emitGlobal('proposal_updated', { proposal: result.proposal });
           return sendJson(res, 201, result);
@@ -670,6 +761,8 @@ export function createAppServer({ customConfig = null, store = null, pool = null
             note: body.note || '',
             author: authState.username || 'user',
             optionId: body.optionId ?? body.option_id ?? '',
+            overrideAction: body.overrideAction ?? body.override_action ?? '',
+            overrideMessage: body.overrideMessage ?? body.override_message,
           });
           notifyPermissionWaiters(result.proposal.id, result.proposal.session_id);
           let followUp = null;
@@ -683,15 +776,29 @@ export function createAppServer({ customConfig = null, store = null, pool = null
             hub.emitItem(result.item.id, 'message', { message: followUp.message });
             hub.emitItem(result.item.id, 'session_update', { session: followUp.session });
           }
-          if (result.item) {
-            hub.emitItem(result.item.id, 'proposal_update', { proposal: result.proposal });
+          const notifyChannelItem = result.sourceItem || result.item;
+          if (notifyChannelItem) {
+            hub.emitItem(notifyChannelItem.id, 'proposal_update', { proposal: result.proposal });
             if (result.message) {
-              hub.emitItem(result.item.id, 'message', { message: result.message });
+              hub.emitItem(notifyChannelItem.id, 'message', { message: result.message });
             }
             if (result.session) {
-              hub.emitItem(result.item.id, 'session_update', { session: result.session });
+              hub.emitItem(notifyChannelItem.id, 'session_update', { session: result.session });
             }
+            hub.emitGlobal('item_updated', { item: notifyChannelItem });
+          }
+          if (result.item && (!notifyChannelItem || result.item.id !== notifyChannelItem.id)) {
             hub.emitGlobal('item_updated', { item: result.item });
+          }
+          if (result.targetItem && result.dispatchedSession) {
+            if (result.dispatchedMessage) {
+              hub.emitItem(result.targetItem.id, 'message', { message: result.dispatchedMessage });
+            }
+            hub.emitItem(result.targetItem.id, 'session_update', {
+              session: result.dispatchedSession,
+            });
+            hub.emitGlobal('item_updated', { item: result.targetItem });
+            hub.emitGlobal('runner_updated', { sessionId: result.dispatchedSession.id });
           }
           if (result.session) {
             hub.emitGlobal('runner_updated', { sessionId: result.session.id });

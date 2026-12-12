@@ -3,8 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { TOOL_ROOT, expandHome } from './config.js';
-import { slugify } from './markdown.js';
+import { slugify, ITEM_AGENT_TYPE } from './markdown.js';
 import { buildOrchestratorPrompt } from './orchestrator.js';
+import {
+  buildProjectAgentPrompt,
+  collectLocalGitSnapshot,
+  collectWorkspaceGitSnapshots,
+  findCommonWorkspaceRoot,
+} from './project-agent.js';
 import { AgyStreamParser, formatCompactNumber, formatDuration } from './stream-parser.js';
 import { spawnAcpAgent, buildAgyAcpArgs } from './acp-client.js';
 
@@ -68,10 +74,28 @@ export function buildRunnerPrompt({
   project,
   session,
   recentMessages = [],
+  projectContext = null,
+  gitSnapshot = null,
+  workspaceSnapshots = [],
+  dispatchPolicy = 'approval',
   cliPath,
   researchModel = 'flash',
   reviewModel = 'flash',
 }) {
+  if (item?.type === ITEM_AGENT_TYPE) {
+    return buildProjectAgentPrompt({
+      item,
+      project,
+      session,
+      recentMessages,
+      projectContext,
+      gitSnapshot,
+      workspaceSnapshots,
+      dispatchPolicy,
+      cliPath,
+    });
+  }
+
   const action = session?.action || 'message';
   if (action === 'orchestrate') {
     return buildOrchestratorPrompt({
@@ -175,6 +199,7 @@ export function buildAgyStreamArgs({
   model = '',
   timeoutSeconds = 0,
   addDir = TOOL_ROOT,
+  addDirs = [],
   resumeChatId = '',
   sandbox = false,
 }) {
@@ -187,7 +212,16 @@ export function buildAgyStreamArgs({
   if (timeoutSeconds && Number(timeoutSeconds) > 0) {
     args.push('--print-timeout', `${Number(timeoutSeconds)}s`);
   }
-  if (addDir) args.push('--add-dir', addDir);
+  const dirs = [];
+  if (addDir) dirs.push(addDir);
+  if (Array.isArray(addDirs)) {
+    for (const d of addDirs) {
+      if (d && !dirs.includes(d)) dirs.push(d);
+    }
+  }
+  for (const dir of dirs) {
+    args.push('--add-dir', dir);
+  }
   return args;
 }
 
@@ -369,6 +403,10 @@ export async function startRunnerLoop({
       const resolved = resolveProjectPath(p.slug, p, config, searchRoot);
       if (resolved) cwdByProject[p.slug] = resolved.path;
     }
+    // Always register 'general' (Workspace Agent) so cross-project coordination is claimable
+    if (!cwdByProject.general) {
+      cwdByProject.general = findCommonWorkspaceRoot(cwdByProject, TOOL_ROOT);
+    }
     return { projects: projects || [], cwdByProject };
   }
 
@@ -403,27 +441,50 @@ export async function startRunnerLoop({
     }
   }
 
-  async function executeClaimedSession(claimed) {
-    const { session, item, project, recentMessages } = claimed;
+  async function executeClaimedSession(claimed, cwdByProject = {}) {
+    const {
+      session,
+      item,
+      project,
+      recentMessages,
+      projectContext = null,
+      dispatchPolicy = 'approval',
+    } = claimed;
+    const isAgent = item?.type === ITEM_AGENT_TYPE;
+    const isWorkspaceAgent = isAgent && item.project === 'general';
     const isPlan = session.action === 'plan';
+    const isAgentReadOnly = isAgent && (Boolean(session.sandbox) || isPlan);
     const cwd =
       session.cwd ||
+      cwdByProject[item.project] ||
       resolveProjectPath(item.project, project, config, searchRoot)?.path ||
-      process.cwd();
+      (isWorkspaceAgent ? findCommonWorkspaceRoot(cwdByProject, TOOL_ROOT) : process.cwd());
+
+    const gitSnapshot = isAgent && !isWorkspaceAgent ? collectLocalGitSnapshot(cwd) : null;
+    const workspaceSnapshots = isWorkspaceAgent ? collectWorkspaceGitSnapshots(cwdByProject) : [];
 
     const prompt = buildRunnerPrompt({
       item,
       project,
       session,
       recentMessages,
+      projectContext,
+      gitSnapshot,
+      workspaceSnapshots,
+      dispatchPolicy,
       cliPath: path.join(TOOL_ROOT, 'bin/handoff.js'),
       researchModel: config.runner?.researchModel || 'flash',
       reviewModel: config.runner?.reviewModel || 'flash',
     });
 
-    const sessionMode = isPlan ? 'plan' : session.mode || effectiveMode;
+    const sessionMode = isPlan || isAgentReadOnly ? 'plan' : session.mode || effectiveMode;
     const sessionModel = session.model || effectiveModel;
-    const sessionAddDir = isPlan ? '' : TOOL_ROOT;
+    const sessionAddDir = isPlan && !isAgent ? '' : TOOL_ROOT;
+    const sessionAddDirs = isWorkspaceAgent
+      ? Object.entries(cwdByProject)
+          .filter(([slug, dir]) => slug !== 'general' && dir && dir !== cwd)
+          .map(([, dir]) => dir)
+      : [];
     const resumeChatId = session.agy_conversation_id || item.chat_id || '';
     const sessionSandbox = isPlan || Boolean(session.sandbox);
     const useAcp = effectiveTransport === 'acp';
@@ -431,6 +492,7 @@ export async function startRunnerLoop({
     const args = useAcp
       ? buildAgyAcpArgs({
           addDir: sessionAddDir,
+          addDirs: sessionAddDirs,
           sandbox: sessionSandbox,
         })
       : buildAgyStreamArgs({
@@ -439,13 +501,14 @@ export async function startRunnerLoop({
           model: sessionModel,
           timeoutSeconds: effectiveTimeout,
           addDir: sessionAddDir,
+          addDirs: sessionAddDirs,
           resumeChatId,
           sandbox: sessionSandbox,
         });
 
     const logFile = path.join(logsDir, `${session.id}.log`);
     logger.log(
-      `[runner] Executing ${item.id} (${item.project} · ${session.action} · ${effectiveTransport}${isPlan ? ', sandbox' : ''}) in ${cwd}`
+      `[runner] Executing ${item.id} (${item.project} · ${session.action} · ${effectiveTransport}${sessionSandbox ? ', sandbox' : ''}) in ${cwd}`
     );
 
     if (dryRun) {
@@ -502,6 +565,7 @@ export async function startRunnerLoop({
       HANDOFF_SERVER_URL: config.serverUrl,
       HANDOFF_RUNNER_TOKEN: config.runnerToken || '',
       HANDOFF_SESSION_ID: session.id,
+      HANDOFF_ITEM_ID: item.id,
     };
 
     const handleSpawn = (child, controller = null) => {
@@ -595,6 +659,7 @@ export async function startRunnerLoop({
           model: sessionModel,
           resumeChatId,
           addDir: sessionAddDir,
+          addDirs: sessionAddDirs,
           sandbox: sessionSandbox,
           timeoutSeconds: effectiveTimeout,
           onSpawn: handleSpawn,
@@ -648,8 +713,16 @@ export async function startRunnerLoop({
     const needsApproval =
       deniedList.length > 0 || /(?:^|\n)NEEDS APPROVAL:/i.test(responseText);
 
+    const agentSenderName = isAgent
+      ? isWorkspaceAgent
+        ? 'Workspace Agent'
+        : `${project?.name || item.project} Agent`
+      : session.action === 'orchestrate'
+        ? 'agy-orchestrator'
+        : 'agy';
+
     let createProposal = null;
-    if (isPlan && runRes.ok && hasRealResponse && deniedList.length === 0 && !wasCancelled) {
+    if (isPlan && !isAgent && runRes.ok && hasRealResponse && deniedList.length === 0 && !wasCancelled) {
       createProposal = {
         mode: 'plan',
         title: `Proposed Plan for ${item.id}`,
@@ -688,8 +761,8 @@ export async function startRunnerLoop({
         durationMs: runRes.durationMs || 0,
         deniedActions: deniedList,
         finalMessage: responseText,
-        messageKind: isPlan ? 'plan' : 'text',
-        author: session.action === 'orchestrate' ? 'agy-orchestrator' : 'agy',
+        messageKind: isPlan && !isAgent ? 'plan' : 'text',
+        author: agentSenderName,
         createProposal,
       },
     });
@@ -734,7 +807,7 @@ export async function startRunnerLoop({
 
       if (!claimRes.claimed) break;
 
-      const p = executeClaimedSession(claimRes.claimed)
+      const p = executeClaimedSession(claimRes.claimed, cwdByProject)
         .catch((err) => {
           logger.error(`[runner] Session execution error: ${err.message}`);
         })
