@@ -9,6 +9,7 @@ import {
   diffItems,
 } from '../../src/core/markdown.js';
 import { DEFAULT_HARNESS_ID, normalizeHarnessId } from '../../src/core/harnesses/base.js';
+import { aggregateUsageSessions } from '../../src/core/quota.js';
 
 /**
  * Shared in-memory Store conforming to DbStore's full v2 contract for fast,
@@ -812,6 +813,7 @@ export class MemoryDbStore {
       usage = null,
       numTurns = 0,
       durationMs = 0,
+      metadata = {},
     }
   ) {
     const s = this.sessions.get(sessionId);
@@ -830,9 +832,13 @@ export class MemoryDbStore {
       }
     }
     if (usage) s.usage = usage;
+    if (metadata && typeof metadata === 'object') {
+      s.metadata = { ...(s.metadata || {}), ...metadata };
+    }
     s.num_turns = numTurns || 0;
     s.duration_ms = durationMs || 0;
     s.finished_at = new Date().toISOString();
+    s.updated_at = s.finished_at;
     for (const p of this.proposals.values()) {
       if (p.session_id === sessionId && p.status === 'pending' && p.payload?.kind === 'acp_permission') {
         p.status = 'rejected';
@@ -1109,6 +1115,22 @@ export class MemoryDbStore {
   async getRunnerDashboard() {
     const runners = Array.from(this.runners.values());
     const sessions = Array.from(this.sessions.values()).filter((s) => !s.parent_session_id);
+    const todayKey = new Date().toISOString().slice(0, 10);
+    let totalTokens = 0;
+    let todayTokens = 0;
+    let cacheReadTokens = 0;
+    let todayRuns = 0;
+    for (const s of sessions) {
+      const tok = Number(s.usage?.total_tokens || s.total_tokens || 0);
+      const cache = Number(s.usage?.cache_read_tokens || s.cache_read_tokens || 0);
+      const ts = String(s.finished_at || s.created_at || '');
+      totalTokens += tok;
+      cacheReadTokens += cache;
+      if (ts.slice(0, 10) === todayKey) {
+        todayRuns += 1;
+        todayTokens += tok;
+      }
+    }
     return {
       runners,
       onlineRunners: runners.filter((r) => r.is_online).length,
@@ -1116,8 +1138,49 @@ export class MemoryDbStore {
       queued: sessions.filter((s) => s.status === 'queued'),
       recent: sessions.filter((s) => ['completed', 'failed', 'cancelled'].includes(s.status)),
       provisions: Array.from(this.provisions.values()),
-      totals: { runs: sessions.length, todayRuns: sessions.length, totalTokens: 0, todayTokens: 0, cacheReadTokens: 0 },
+      totals: { runs: sessions.length, todayRuns, totalTokens, todayTokens, cacheReadTokens },
     };
+  }
+
+  async listRecentQuotaAlerts({ hours = 24, limit = 20 } = {}) {
+    const safeHours = Math.min(24 * 30, Math.max(1, Math.round(Number(hours || 24))));
+    const safeLimit = Math.min(100, Math.max(1, Math.round(Number(limit || 20))));
+    const cutoffMs = Date.now() - safeHours * 3600 * 1000;
+    return Array.from(this.sessions.values())
+      .filter((s) => s.metadata?.quota_alert)
+      .map((s) => {
+        const occurredAt =
+          s.metadata.quota_alert.occurredAt || s.finished_at || s.updated_at || s.created_at || '';
+        return {
+          sessionId: s.id,
+          itemId: s.item_id,
+          project: s.project || s.project_slug || 'general',
+          harness: normalizeHarnessId(s.harness, DEFAULT_HARNESS_ID),
+          model: s.model || '',
+          occurredAt,
+          alert: s.metadata.quota_alert,
+        };
+      })
+      .filter((entry) => {
+        const ts = Date.parse(entry.occurredAt);
+        return !Number.isFinite(ts) || ts >= cutoffMs;
+      })
+      .sort((a, b) => Date.parse(b.occurredAt || 0) - Date.parse(a.occurredAt || 0))
+      .slice(0, safeLimit);
+  }
+
+  async getUsageSummary({ days = 7, project = '', harness = '', includeSubagents = false, now = new Date() } = {}) {
+    const rows = Array.from(this.sessions.values()).map((s) => ({
+      ...s,
+      project_slug: s.project_slug || s.project || 'general',
+    }));
+    return aggregateUsageSessions(rows, {
+      days,
+      project,
+      harness,
+      includeSubagents,
+      now,
+    });
   }
 
   async getSetting(key, fallback = null) {

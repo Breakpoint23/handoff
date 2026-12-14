@@ -129,6 +129,7 @@ export class AgyStreamParser {
     this.numTurns = 0;
     this.durationSeconds = 0;
     this.deniedActions = [];
+    this.lastError = '';
     this.subagentCalls = new Map(); // callId -> { subagentKey, role, model }
     this.emittedActiveSteps = new Set(); // deduplicate ACTIVE step_update emissions
     this.subagentCounter = 0;
@@ -259,8 +260,11 @@ export class AgyStreamParser {
         typeof obj.error === 'string'
           ? obj.error
           : obj.error?.data?.message || obj.error?.message || obj.message || '';
-      if (errMsg && !this.finalResponse && !this.accumulatedText) {
-        this.finalResponse = `Error: ${errMsg}`;
+      if (errMsg) {
+        this.lastError = String(errMsg);
+        if (!this.finalResponse && !this.accumulatedText) {
+          this.finalResponse = `Error: ${errMsg}`;
+        }
       }
       return out;
     }
@@ -576,6 +580,7 @@ export class AgyStreamParser {
       numTurns: this.numTurns,
       durationSeconds: this.durationSeconds,
       deniedActions: this.deniedActions,
+      lastError: this.lastError,
     };
   }
 }

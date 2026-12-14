@@ -10,6 +10,7 @@ import { DbStore } from './core/db-store.js';
 import { SseHub } from './core/sse-hub.js';
 import { buildHarnessCatalog } from './core/harnesses/catalog.js';
 import { DEFAULT_HARNESS_ID } from './core/harnesses/base.js';
+import { buildQuotaStatus, recommendFailoverHarnesses } from './core/quota.js';
 import {
   SESSION_COOKIE_NAME,
   hashPassword,
@@ -412,6 +413,33 @@ export function createAppServer({ customConfig = null, store = null, pool = null
           return;
         }
 
+        const resolveQuotaContext = async (preloadedDashboard = null, preloadedSettings = null) => {
+          const [dashboard, harnessSettings, recentQuotaAlerts] = await Promise.all([
+            preloadedDashboard ? Promise.resolve(preloadedDashboard) : store.getRunnerDashboard(),
+            preloadedSettings
+              ? Promise.resolve(preloadedSettings)
+              : typeof store.getHarnessSettings === 'function'
+                ? store.getHarnessSettings()
+                : Promise.resolve({
+                    defaultHarness: cfg.runner?.harness || DEFAULT_HARNESS_ID,
+                    defaultModel: '',
+                  }),
+            typeof store.listRecentQuotaAlerts === 'function'
+              ? store.listRecentQuotaAlerts({ hours: 24, limit: 20 })
+              : Promise.resolve([]),
+          ]);
+          const defaultHarness =
+            harnessSettings.defaultHarness || cfg.runner?.harness || DEFAULT_HARNESS_ID;
+          const harnesses = buildHarnessCatalog(dashboard?.runners || [], { defaultHarness });
+          const quota = buildQuotaStatus({
+            runners: dashboard?.runners || [],
+            harnessesCatalog: harnesses,
+            recentQuotaAlerts,
+            defaultHarness,
+          });
+          return { dashboard, harnessSettings, harnesses, quota };
+        };
+
         // ---- Bootstrap ----
         if (method === 'GET' && pathname === '/api/bootstrap') {
           const [projects, items, agents, agentPolicy, harnessSettings, proposals, dashboard] =
@@ -428,9 +456,7 @@ export function createAppServer({ customConfig = null, store = null, pool = null
               store.listProposals({ status: 'pending' }),
               store.getRunnerDashboard(),
             ]);
-          const harnesses = buildHarnessCatalog(dashboard?.runners || [], {
-            defaultHarness: harnessSettings.defaultHarness || cfg.runner?.harness || DEFAULT_HARNESS_ID,
-          });
+          const { harnesses, quota } = await resolveQuotaContext(dashboard, harnessSettings);
           return sendJson(res, 200, {
             mode: 'db',
             config: sanitizeConfigForClient(cfg),
@@ -440,9 +466,41 @@ export function createAppServer({ customConfig = null, store = null, pool = null
             agentPolicy,
             harnessSettings,
             harnesses,
+            quota,
             proposalsCount: proposals.length,
             runners: dashboard,
           });
+        }
+
+        // ---- Quota & Usage Aggregation ----
+        if (method === 'GET' && pathname === '/api/quota') {
+          const { quota, harnessSettings } = await resolveQuotaContext();
+          return sendJson(res, 200, { ...quota, harnessSettings });
+        }
+
+        if (method === 'GET' && pathname === '/api/usage/summary') {
+          const rangeParam = String(urlObj.searchParams.get('range') || '').trim().toLowerCase();
+          const daysParam = urlObj.searchParams.get('days');
+          let days = 7;
+          if (daysParam !== null && daysParam !== '') {
+            days = Number(daysParam) || 7;
+          } else if (rangeParam === 'today' || rangeParam === '1d') {
+            days = 1;
+          } else if (rangeParam === '30d' || rangeParam === 'month') {
+            days = 30;
+          } else if (rangeParam === '14d') {
+            days = 14;
+          }
+          const summary =
+            typeof store.getUsageSummary === 'function'
+              ? await store.getUsageSummary({
+                  days,
+                  project: urlObj.searchParams.get('project') || '',
+                  harness: urlObj.searchParams.get('harness') || '',
+                  includeSubagents: urlObj.searchParams.get('includeSubagents') === 'true',
+                })
+              : null;
+          return sendJson(res, 200, summary || {});
         }
 
         // ---- Harnesses & Model Catalog ----
@@ -1026,6 +1084,12 @@ export function createAppServer({ customConfig = null, store = null, pool = null
             .filter((s) => s.runner_id === runner.id && s.cancel_requested)
             .map((s) => s.id);
           hub.emitGlobal('runner_updated', { runnerId: runner.id });
+          if (body.capabilities?.quota) {
+            hub.emitGlobal('quota_updated', {
+              runnerId: runner.id,
+              checkedAt: body.capabilities.quota.checkedAt || new Date().toISOString(),
+            });
+          }
           return sendJson(res, 200, { ok: true, runner, cancelSessionIds });
         }
 
@@ -1314,6 +1378,16 @@ export function createAppServer({ customConfig = null, store = null, pool = null
         if (runnerCompleteMatch && method === 'POST') {
           const sessionId = runnerCompleteMatch[1];
           const body = await readJsonBody(req);
+          const quotaAlert =
+            body.quotaAlert && typeof body.quotaAlert === 'object'
+              ? body.quotaAlert
+              : body.metadata?.quota_alert && typeof body.metadata.quota_alert === 'object'
+                ? body.metadata.quota_alert
+                : null;
+          const completeMeta = {
+            ...(body.metadata || {}),
+            ...(quotaAlert ? { quota_alert: quotaAlert } : {}),
+          };
           const session = await store.completeSession(sessionId, {
             status: body.status || 'completed',
             exitCode: body.exitCode ?? 0,
@@ -1322,16 +1396,28 @@ export function createAppServer({ customConfig = null, store = null, pool = null
             usage: body.usage || null,
             numTurns: body.numTurns || 0,
             durationMs: body.durationMs || 0,
-            metadata: body.metadata || {},
+            metadata: completeMeta,
           });
 
+          const harnessLabel = session.harness || DEFAULT_HARNESS_ID;
+          let failoverOptions = [];
+          if (quotaAlert) {
+            try {
+              const { quota } = await resolveQuotaContext();
+              failoverOptions = recommendFailoverHarnesses(quota.harnesses, harnessLabel);
+            } catch {
+              failoverOptions = [];
+            }
+          }
+
           // Persist final assistant message if provided and not already posted
+          let quotaAlertMessagePosted = false;
           if (body.finalMessage && String(body.finalMessage).trim()) {
-            const harnessLabel = session.harness || DEFAULT_HARNESS_ID;
+            const isQuotaAlertMsg = Boolean(quotaAlert && body.messageKind === 'quota_alert');
             const msg = await store.addMessage({
               itemId: session.item_id,
               sessionId: session.id,
-              senderType: 'agent',
+              senderType: isQuotaAlertMsg ? 'system' : 'agent',
               senderName:
                 body.author ||
                 (session.action === 'orchestrate' ? `${harnessLabel}-orchestrator` : harnessLabel),
@@ -1345,9 +1431,48 @@ export function createAppServer({ customConfig = null, store = null, pool = null
                 duration_ms: session.duration_ms,
                 num_turns: session.num_turns,
                 denied_actions: body.deniedActions || [],
+                ...(isQuotaAlertMsg
+                  ? {
+                      quota_alert: quotaAlert,
+                      failover_options: failoverOptions,
+                    }
+                  : {}),
               },
             });
+            if (isQuotaAlertMsg) quotaAlertMessagePosted = true;
             hub.emitItem(session.item_id, 'message', { message: msg });
+          }
+
+          if (quotaAlert && !quotaAlertMessagePosted) {
+            const alertMsg = await store.addMessage({
+              itemId: session.item_id,
+              sessionId: session.id,
+              senderType: 'system',
+              senderName: 'Handoff Quota Monitor',
+              kind: 'quota_alert',
+              content: quotaAlert.message || quotaAlert.title || 'Harness quota/rate limit reached.',
+              metadata: {
+                action: session.action,
+                harness: harnessLabel,
+                model: session.model || undefined,
+                quota_alert: quotaAlert,
+                failover_options: failoverOptions,
+              },
+            });
+            hub.emitItem(session.item_id, 'message', { message: alertMsg });
+          }
+
+          if (quotaAlert) {
+            hub.emitItem(session.item_id, 'quota_alert', {
+              sessionId: session.id,
+              alert: quotaAlert,
+              failoverOptions,
+            });
+            hub.emitGlobal('quota_updated', {
+              harness: harnessLabel,
+              sessionId: session.id,
+              alert: quotaAlert,
+            });
           }
 
           // Optionally auto-create a DB proposal (e.g., for Plan First runs or mid-run blockers)

@@ -20,6 +20,11 @@ import {
   buildAgyStreamArgs,
   spawnStreamingAgent,
 } from './harnesses/index.js';
+import {
+  DEFAULT_QUOTA_PROBE_INTERVAL_MS,
+  probeAllHarnessQuotas,
+  classifyQuotaError,
+} from './quota.js';
 
 export { buildAgyAcpArgs, spawnAcpAgent, buildAgyStreamArgs, spawnStreamingAgent };
 
@@ -252,6 +257,8 @@ export async function startRunnerLoop({
   agentCommand = 'agy',
   harnessRegistry = null,
   detectHarnessesFn = null,
+  probeQuotasFn = null,
+  quotaProbeIntervalMs,
   logsDir = getDefaultRunnerLogsDir(),
   searchRoot = null,
   spawnFn,
@@ -273,6 +280,10 @@ export async function startRunnerLoop({
   const concurrency = Math.max(1, Number(maxConcurrency || config.runner?.maxConcurrency || 2));
   const pollMs = Math.max(1000, Number(pollIntervalMs || config.runner?.pollIntervalMs || 2500));
   const heartbeatMs = Math.max(5000, Number(config.runner?.heartbeatIntervalMs || 20000));
+  const quotaIntervalMs = Math.max(
+    1000,
+    Number(quotaProbeIntervalMs || config.runner?.quotaProbeIntervalMs || DEFAULT_QUOTA_PROBE_INTERVAL_MS)
+  );
   const configuredDefaultHarness = normalizeHarnessId(
     harness || config.runner?.harness,
     DEFAULT_HARNESS_ID
@@ -311,7 +322,26 @@ export async function startRunnerLoop({
     harnesses: registry.getStaticCatalog(),
     installedIds: [],
   };
+  const runtimeQuotaSignals = new Map(); // harnessId -> latest quotaAlert
+  let quotaProbeCache = null;
   let provisioningBusy = false;
+
+  async function refreshQuotaProbes() {
+    try {
+      const args = {
+        harnesses: harnessDetectionCache.harnesses || [],
+        overrides: harnessOverrides,
+        runtimeSignals: runtimeQuotaSignals,
+        intervalMs: quotaIntervalMs,
+      };
+      quotaProbeCache = probeQuotasFn
+        ? await probeQuotasFn(args)
+        : await probeAllHarnessQuotas(args);
+    } catch (err) {
+      logger.error(`[runner] Quota probe failed: ${err.message}`);
+    }
+    return quotaProbeCache;
+  }
 
   const getClaimableHarnesses = () => {
     // If tests injected mock spawnFn / acpSpawnFn without live binaries, ensure configured default is claimable
@@ -402,6 +432,7 @@ export async function startRunnerLoop({
             defaultHarness: harnessDetectionCache.defaultHarness || configuredDefaultHarness,
             harnesses: harnessDetectionCache.harnesses || [],
             installedHarnesses: harnessDetectionCache.installedIds || [],
+            quota: quotaProbeCache || null,
             transport: effectiveTransport,
             interactivePermissions: effectiveTransport === 'acp',
             hasGh: Boolean(ghStatusCache.installed),
@@ -793,10 +824,47 @@ export async function startRunnerLoop({
       : '';
 
     const hasRealResponse = Boolean(runRes.response && runRes.response.trim());
+    const shouldInspectQuota =
+      !wasCancelled &&
+      (!runRes.ok || runRes.stopReason === 'error' || Boolean(runRes.error) || !hasRealResponse);
+    const quotaAlert = shouldInspectQuota
+      ? classifyQuotaError({
+          error: runRes.error,
+          stderr: runRes.stderr,
+          response: !runRes.ok || !hasRealResponse ? runRes.response : '',
+          code: runRes.code,
+          stopReason: runRes.stopReason,
+          harness: sessionHarness,
+          model: sessionModel,
+        })
+      : null;
+
+    if (quotaAlert) {
+      runtimeQuotaSignals.set(sessionHarness, quotaAlert);
+      await refreshQuotaProbes();
+      try {
+        await sendHeartbeat(cwdByProject, liveCfg);
+      } catch {
+        // Non-fatal heartbeat refresh after quota alert
+      }
+    } else if (runRes.ok && runtimeQuotaSignals.has(sessionHarness)) {
+      runtimeQuotaSignals.delete(sessionHarness);
+      await refreshQuotaProbes();
+      try {
+        await sendHeartbeat(cwdByProject, liveCfg);
+      } catch {
+        // Non-fatal heartbeat refresh after recovery
+      }
+    }
+
     let responseText = runRes.response || '';
+    let messageKind = isPlan && !isAgent ? 'plan' : 'text';
     if (!hasRealResponse) {
       if (wasCancelled) {
         responseText = 'Run stopped by user.';
+      } else if (quotaAlert) {
+        responseText = quotaAlert.message;
+        messageKind = 'quota_alert';
       } else if (deniedList.length > 0) {
         responseText = `**Blocked by headless permission check:** \`${deniedNames}\` was auto-denied by \`agy\` before the agent could finish.${stderrNote}`;
       } else if (!runRes.ok) {
@@ -804,18 +872,25 @@ export async function startRunnerLoop({
       } else {
         responseText = `(Agent completed without a final text message — inspect \`${logFile}\`.)${stderrNote}`;
       }
+    } else if (quotaAlert && !runRes.ok) {
+      // If response is just an echo of the raw error line (e.g. stream-json "Error: 429..."), replace with structured quota alert
+      const trimmedResp = responseText.trim();
+      if (/^error\s*:/i.test(trimmedResp) && trimmedResp.length <= 500) {
+        responseText = quotaAlert.message;
+        messageKind = 'quota_alert';
+      }
     } else if (deniedList.length > 0) {
       responseText += `\n\n> **Blocked Actions:** \`${deniedNames}\` was denied during headless execution.`;
     }
 
     const finalStatus = wasCancelled
       ? 'cancelled'
-      : runRes.ok && (hasRealResponse || deniedList.length === 0)
+      : !quotaAlert && runRes.ok && (hasRealResponse || deniedList.length === 0)
         ? 'completed'
         : 'failed';
 
     const needsApproval =
-      deniedList.length > 0 || /(?:^|\n)NEEDS APPROVAL:/i.test(responseText);
+      !quotaAlert && (deniedList.length > 0 || /(?:^|\n)NEEDS APPROVAL:/i.test(responseText));
 
     const agentSenderName = isAgent
       ? isWorkspaceAgent
@@ -874,8 +949,10 @@ export async function startRunnerLoop({
         numTurns: runRes.numTurns || 0,
         durationMs: runRes.durationMs || 0,
         deniedActions: deniedList,
+        quotaAlert: quotaAlert || null,
+        metadata: quotaAlert ? { quota_alert: quotaAlert } : {},
         finalMessage: responseText,
-        messageKind: isPlan && !isAgent ? 'plan' : 'text',
+        messageKind,
         author: agentSenderName,
         createProposal,
       },
@@ -960,6 +1037,8 @@ export async function startRunnerLoop({
     };
   }
 
+  await refreshQuotaProbes();
+
   // Initial heartbeat + poll
   try {
     const { cwdByProject, liveCfg } = await discoverMappedProjects();
@@ -999,11 +1078,21 @@ export async function startRunnerLoop({
       // Handled in heartbeat
     }
   }, heartbeatMs);
+  const quotaTimer = setInterval(async () => {
+    try {
+      await refreshQuotaProbes();
+      const { cwdByProject, liveCfg } = await discoverMappedProjects();
+      await sendHeartbeat(cwdByProject, liveCfg);
+    } catch {
+      // Handled in quota probe/heartbeat
+    }
+  }, quotaIntervalMs);
 
   await new Promise((resolve) => {
     const shutdown = async () => {
       clearInterval(pollTimer);
       clearInterval(hbTimer);
+      clearInterval(quotaTimer);
       logger.log('\n[runner] Stopping…');
       if (inFlightPromises.size > 0) {
         logger.log(`[runner] Waiting for ${inFlightPromises.size} active session(s) to finish…`);
