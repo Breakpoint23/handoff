@@ -54,6 +54,35 @@ function defaultFormatRelative(iso) {
   return `${Math.floor(diffSec / 86400)}d ago`;
 }
 
+function defaultFormatResetClock(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return '';
+  try {
+    return d.toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+  } catch {
+    return d.toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+  }
+}
+
+function getWindowBadgeLabel(win = '', label = '') {
+  const w = String(win || '').toLowerCase();
+  if (w === '5h') return '5-Hour';
+  if (w === 'weekly') return 'Weekly';
+  if (w === 'daily') return 'Daily';
+  if (w === 'monthly') return 'Monthly';
+  if (w === 'session') return 'Session';
+  const l = String(label || '').toLowerCase();
+  if (/5[- ]?hour|five[- ]?hour|\b5h\b/.test(l)) return '5-Hour';
+  if (/weekly|\bweek\b/.test(l)) return 'Weekly';
+  return '';
+}
+
 function getHarnessColor(harnessId) {
   return HARNESS_COLORS[String(harnessId || '').toLowerCase()] || '#a855f7';
 }
@@ -114,6 +143,135 @@ export function getFailoverCandidates(quota, harnessesCatalog, excludeHarness = 
       fastModel: h.fastModel || '',
       reason: 'Installed on runner',
     }));
+}
+
+function renderBucketRowHtml(b, { escapeHtml, formatCompact }) {
+  const hasRem = b.percentRemaining !== null && b.percentRemaining !== undefined;
+  const remPct = hasRem ? b.percentRemaining : b.percentUsed !== null && b.percentUsed !== undefined ? Math.max(0, 100 - b.percentUsed) : null;
+  const tone = getQuotaBarTone(b.percentUsed, b.status);
+  const winTag = getWindowBadgeLabel(b.window, b.label);
+  const displayLabel =
+    winTag === '5-Hour'
+      ? '5-Hour Quota'
+      : winTag === 'Weekly'
+        ? 'Weekly Quota'
+        : b.label || b.id;
+
+  const rightLabel =
+    remPct !== null
+      ? `${remPct}% remaining`
+      : b.used !== null && b.limit !== null
+        ? `${formatCompact(b.used)} / ${formatCompact(b.limit)}`
+        : formatQuotaStatusMeta(b.status).label;
+
+  const exactReset = b.resetAt ? defaultFormatResetClock(b.resetAt) : '';
+  let resetLine = '';
+  if (b.resetText && exactReset) {
+    resetLine = `⏱ Resets ${b.resetText} (${exactReset})`;
+  } else if (b.resetText) {
+    resetLine = `⏱ Resets ${b.resetText}`;
+  } else if (exactReset) {
+    resetLine = `⏱ Resets ${exactReset}`;
+  } else if (remPct === 100) {
+    resetLine = '✓ Full quota remaining';
+  }
+
+  const barWidth = remPct !== null ? Math.max(remPct > 0 ? 3 : 0, Math.min(100, remPct)) : 0;
+
+  return `
+    <div class="quota-bucket-row" title="${escapeHtml(b.description || '')}">
+      <div class="quota-bucket-head">
+        <span class="quota-bucket-label">
+          ${winTag ? `<span class="quota-window-pill window-${escapeHtml(b.window || winTag.toLowerCase())}">${escapeHtml(winTag)}</span>` : ''}
+          <span>${escapeHtml(displayLabel)}</span>
+        </span>
+        <strong class="quota-bucket-pct quota-tone-${tone}">${escapeHtml(rightLabel)}</strong>
+      </div>
+      <div class="quota-bar-track">
+        <div class="quota-bar-fill tone-${tone}" style="width:${barWidth}%"></div>
+      </div>
+      ${resetLine ? `<div class="quota-bucket-reset muted small">${escapeHtml(resetLine)}</div>` : ''}
+    </div>
+  `;
+}
+
+function renderHarnessBucketsHtml(h, { escapeHtml, formatCompact }) {
+  const buckets = Array.isArray(h.buckets) ? h.buckets : [];
+  if (buckets.length === 0) {
+    const remPct =
+      h.percentRemaining !== null && h.percentRemaining !== undefined
+        ? h.percentRemaining
+        : h.percentUsed !== null && h.percentUsed !== undefined
+          ? Math.max(0, 100 - h.percentUsed)
+          : null;
+    const exactReset = h.resetAt ? defaultFormatResetClock(h.resetAt) : '';
+    const resetInfo = h.resetText
+      ? `Resets ${h.resetText}${exactReset ? ` (${exactReset})` : ''}`
+      : exactReset
+        ? `Resets ${exactReset}`
+        : h.plan || h.source || 'probe';
+    return `
+      <div class="quota-bucket-row">
+        <div class="quota-bucket-head">
+          <span>Live Probe Status</span>
+          <span class="muted small">${escapeHtml(resetInfo)}</span>
+        </div>
+        <div class="quota-bar-track">
+          <div class="quota-bar-fill tone-${getQuotaBarTone(h.percentUsed, h.status)}" style="width:${
+            remPct !== null
+              ? Math.max(remPct > 0 ? 3 : 0, Math.min(100, remPct))
+              : h.status === 'exhausted'
+                ? 0
+                : h.status === 'rate_limited'
+                  ? 15
+                  : h.status === 'ok'
+                    ? 100
+                    : 0
+          }%"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  const hasGroups = buckets.some((b) => Boolean(b.group));
+  if (!hasGroups) {
+    return buckets.map((b) => renderBucketRowHtml(b, { escapeHtml, formatCompact })).join('');
+  }
+
+  const groupOrder = [];
+  const byGroup = new Map();
+  for (const b of buckets) {
+    const gKey = b.group || 'General';
+    if (!byGroup.has(gKey)) {
+      groupOrder.push(gKey);
+      byGroup.set(gKey, { name: gKey, description: b.groupDescription || '', items: [] });
+    }
+    const g = byGroup.get(gKey);
+    if (!g.description && b.groupDescription) g.description = b.groupDescription;
+    g.items.push(b);
+  }
+
+  return groupOrder
+    .map((gKey) => {
+      const grp = byGroup.get(gKey);
+      // Show 5h window before weekly so short-term pressure is immediately visible
+      const sorted = [...grp.items].sort((a, b) => {
+        const rank = (w) => (w === '5h' ? 0 : w === 'daily' ? 1 : w === 'weekly' ? 2 : 3);
+        return rank(a.window) - rank(b.window);
+      });
+      return `
+        <div class="quota-group-box">
+          <div class="quota-group-head">
+            <strong class="quota-group-name">${escapeHtml(grp.name)}</strong>
+            ${grp.description ? `<span class="quota-group-desc muted" title="${escapeHtml(grp.description)}">${escapeHtml(grp.description.replace(/^Models within this group:\s*/i, ''))}</span>` : ''}
+          </div>
+          <div class="quota-group-buckets">
+            ${sorted.map((b) => renderBucketRowHtml(b, { escapeHtml, formatCompact })).join('')}
+          </div>
+        </div>
+      `;
+    })
+    .join('');
 }
 
 function getQuotaBarTone(percentUsed, status) {
@@ -340,52 +498,7 @@ export function renderQuotaDashboardHtml({
         h.models?.[0]?.id ||
         '';
 
-      const bucketsHtml =
-        Array.isArray(h.buckets) && h.buckets.length > 0
-          ? h.buckets
-              .map((b) => {
-                const pct = b.percentUsed !== null && b.percentUsed !== undefined ? b.percentUsed : 0;
-                const tone = getQuotaBarTone(b.percentUsed, b.status);
-                const rightLabel =
-                  b.percentRemaining !== null && b.percentRemaining !== undefined
-                    ? `${b.percentUsed}% used · ${b.percentRemaining}% left`
-                    : b.used !== null && b.limit !== null
-                      ? `${formatCompact(b.used)} / ${formatCompact(b.limit)}`
-                      : formatQuotaStatusMeta(b.status).label;
-                return `
-                  <div class="quota-bucket-row">
-                    <div class="quota-bucket-head">
-                      <span>${escapeHtml(b.label || b.id)}</span>
-                      <span class="muted small">${escapeHtml(rightLabel)}${b.resetText ? ` · resets ${escapeHtml(b.resetText)}` : ''}</span>
-                    </div>
-                    <div class="quota-bar-track">
-                      <div class="quota-bar-fill tone-${tone}" style="width:${Math.max(2, Math.min(100, pct))}%"></div>
-                    </div>
-                  </div>
-                `;
-              })
-              .join('')
-          : `
-            <div class="quota-bucket-row">
-              <div class="quota-bucket-head">
-                <span>Live Probe Status</span>
-                <span class="muted small">${escapeHtml(h.resetText ? `resets ${h.resetText}` : h.plan || h.source || 'probe')}</span>
-              </div>
-              <div class="quota-bar-track">
-                <div class="quota-bar-fill tone-${getQuotaBarTone(h.percentUsed, h.status)}" style="width:${
-                  h.percentUsed !== null && h.percentUsed !== undefined
-                    ? Math.max(2, Math.min(100, h.percentUsed))
-                    : h.status === 'exhausted'
-                      ? 100
-                      : h.status === 'rate_limited'
-                        ? 85
-                        : h.status === 'ok'
-                          ? 18
-                          : 0
-                }%"></div>
-              </div>
-            </div>
-          `;
+      const bucketsHtml = renderHarnessBucketsHtml(h, { escapeHtml, formatCompact });
 
       let actionBtnHtml = '';
       if (isDefault && (h.status === 'exhausted' || h.status === 'rate_limited') && topFailover) {

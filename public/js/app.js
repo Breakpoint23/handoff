@@ -1174,12 +1174,21 @@ function renderRunnersView() {
             .filter((h) => h && h.installed)
             .map((h) => {
               const qSnap = r.capabilities?.quota?.harnesses?.[h.id];
-              const qTag =
-                qSnap && qSnap.status && qSnap.status !== 'ok' && qSnap.status !== 'unknown'
-                  ? ` · ${qSnap.status}`
-                  : qSnap?.percentUsed !== null && qSnap?.percentUsed !== undefined
-                    ? ` · ${qSnap.percentUsed}%`
-                    : '';
+              let qTag = '';
+              if (qSnap) {
+                const b5h = (qSnap.buckets || []).find((b) => b.window === '5h' && b.percentRemaining !== null);
+                const bWk = (qSnap.buckets || []).find((b) => b.window === 'weekly' && b.percentRemaining !== null);
+                if (b5h || bWk) {
+                  const parts = [];
+                  if (b5h) parts.push(`5h ${Math.round(b5h.percentRemaining)}%`);
+                  if (bWk) parts.push(`wk ${Math.round(bWk.percentRemaining)}%`);
+                  qTag = ` · ${parts.join(' · ')}`;
+                } else if (qSnap.status && qSnap.status !== 'ok' && qSnap.status !== 'unknown') {
+                  qTag = ` · ${qSnap.status}`;
+                } else if (qSnap.percentRemaining !== null && qSnap.percentRemaining !== undefined) {
+                  qTag = ` · ${Math.round(qSnap.percentRemaining)}% left`;
+                }
+              }
               return `<span class="label-chip" title="${escapeHtml(`${h.name || h.id} ${h.version || ''} · ${(h.models || []).length} models${qSnap?.summary ? ` · ${qSnap.summary}` : ''}`)}">${escapeHtml(h.id)}${h.authenticated ? ' ✓' : ''}${(h.models || []).length ? ` (${h.models.length})` : ''}${escapeHtml(qTag)}</span>`;
             })
             .join('')}
