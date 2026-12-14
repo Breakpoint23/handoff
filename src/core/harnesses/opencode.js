@@ -1,0 +1,263 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { TOOL_ROOT } from '../config.js';
+import { spawnAcpAgent } from '../acp-client.js';
+import { spawnStreamingAgent } from './stream-exec.js';
+import {
+  HarnessAdapter,
+  probeBinary,
+  defaultExecCommand,
+  normalizeModelEntry,
+  normalizeTurnResult,
+  copySkillFile,
+} from './base.js';
+
+export const OPENCODE_DEFAULT_MODELS = [
+  {
+    id: 'google/gemini-2.5-pro',
+    name: 'Gemini 2.5 Pro (Google)',
+    provider: 'google',
+    tier: 'pro',
+    isDefault: true,
+  },
+  {
+    id: 'google/gemini-2.5-flash',
+    name: 'Gemini 2.5 Flash (Google)',
+    provider: 'google',
+    tier: 'fast',
+    isFast: true,
+  },
+  {
+    id: 'google/gemini-2.5-flash-lite',
+    name: 'Gemini 2.5 Flash Lite (Google)',
+    provider: 'google',
+    tier: 'fast',
+    isFast: true,
+  },
+];
+
+/**
+ * Build CLI args for `opencode acp`.
+ */
+export function buildOpenCodeAcpArgs({ cwd = '' } = {}) {
+  const args = ['acp'];
+  if (cwd) args.push('--cwd', cwd);
+  return args;
+}
+
+/**
+ * Build CLI args for headless `opencode run --format json`.
+ */
+export function buildOpenCodeStreamArgs({
+  prompt,
+  model = '',
+  resumeSessionId = '',
+  resumeChatId = '',
+  mode = 'auto',
+} = {}) {
+  const resumeId = String(resumeSessionId || resumeChatId || '').trim();
+  const args = ['run', '--format', 'json'];
+  if (model) args.push('-m', model);
+  if (resumeId) args.push('-s', resumeId);
+  if (mode === 'plan') args.push('--agent', 'plan');
+  args.push(String(prompt || ''));
+  return args;
+}
+
+/**
+ * Parse `opencode models` stdout into normalized model descriptors.
+ * Lines look like `google/gemini-2.5-pro`, `anthropic/claude-sonnet-4-5`, etc.
+ */
+export function parseOpenCodeModelsOutput(stdout = '') {
+  const seen = new Set();
+  const parsed = [];
+  const lines = String(stdout || '').split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || /\s/.test(line)) continue;
+    // Expect provider/model format or clean model slug
+    if (!/^[a-z0-9._-]+(?:\/[a-z0-9._:-]+)?$/i.test(line)) continue;
+    const key = line.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const entry = normalizeModelEntry(line);
+    if (entry) parsed.push(entry);
+  }
+  // Surface Google/Gemini models first so Google AI Ultra models are easy to pick
+  parsed.sort((a, b) => {
+    const aGoogle = a.provider === 'google' || /gemini/i.test(a.id) ? 0 : 1;
+    const bGoogle = b.provider === 'google' || /gemini/i.test(b.id) ? 0 : 1;
+    if (aGoogle !== bGoogle) return aGoogle - bGoogle;
+    return a.id.localeCompare(b.id);
+  });
+  return parsed;
+}
+
+export class OpenCodeAdapter extends HarnessAdapter {
+  constructor(options = {}) {
+    super({
+      id: 'opencode',
+      name: 'OpenCode',
+      defaultCommand: options.command || process.env.HANDOFF_OPENCODE_COMMAND || 'opencode',
+      transports: ['acp', 'stream-json'],
+      defaultTransport: options.transport || 'acp',
+      defaultModels: OPENCODE_DEFAULT_MODELS,
+    });
+  }
+
+  getResumeCommandHint(sessionId) {
+    const id = String(sessionId || '').trim();
+    return id ? `opencode -s ${id}` : '';
+  }
+
+  async listModels({ command, execFn = defaultExecCommand, env = {} } = {}) {
+    const cmd = this.getCommand(command);
+    try {
+      const res = await execFn(cmd, ['models'], { timeoutMs: 8000, env });
+      if (res.ok && res.stdout) {
+        const discovered = parseOpenCodeModelsOutput(res.stdout);
+        if (discovered.length > 0) {
+          return discovered.slice(0, 80);
+        }
+      }
+    } catch {
+      // Fallback to curated defaults
+    }
+    return this.defaultModels.map((m) => ({ ...m }));
+  }
+
+  async detect({ command, execFn = defaultExecCommand, env = {}, fsImpl = fs } = {}) {
+    const cmd = this.getCommand(command);
+    const probe = await probeBinary({ command: cmd, versionArgs: ['--version'], execFn, env });
+    if (!probe.installed) {
+      return {
+        id: this.id,
+        name: this.name,
+        command: cmd,
+        installed: false,
+        authenticated: false,
+        version: '',
+        transports: [...this.transports],
+        defaultTransport: this.defaultTransport,
+        interactivePermissions: true,
+        fastModel: this.getFastModel(),
+        models: this.defaultModels.map((m) => ({ ...m })),
+        error: probe.stderr || '',
+      };
+    }
+
+    const modelsRes = await execFn(cmd, ['models'], { timeoutMs: 8000, env }).catch(() => ({
+      ok: false,
+      stdout: '',
+    }));
+    const discovered = modelsRes.ok ? parseOpenCodeModelsOutput(modelsRes.stdout) : [];
+    const models = discovered.length > 0 ? discovered.slice(0, 80) : this.defaultModels.map((m) => ({ ...m }));
+
+    const mergedEnv = { ...process.env, ...env };
+    const home = mergedEnv.HOME || os.homedir();
+    const hasAuthFile =
+      fsImpl.existsSync(path.join(home, '.local', 'share', 'opencode', 'auth.json')) ||
+      fsImpl.existsSync(path.join(home, '.config', 'opencode', 'opencode.json'));
+    const hasApiEnv = Boolean(
+      mergedEnv.GEMINI_API_KEY ||
+        mergedEnv.GOOGLE_API_KEY ||
+        mergedEnv.GOOGLE_GENERATIVE_AI_API_KEY ||
+        mergedEnv.ANTHROPIC_API_KEY ||
+        mergedEnv.OPENAI_API_KEY ||
+        mergedEnv.OPENROUTER_API_KEY
+    );
+
+    return {
+      id: this.id,
+      name: this.name,
+      command: cmd,
+      installed: true,
+      authenticated: Boolean(discovered.length > 0 || hasAuthFile || hasApiEnv),
+      version: probe.version,
+      transports: [...this.transports],
+      defaultTransport: this.defaultTransport,
+      interactivePermissions: true,
+      fastModel: this.getFastModel(models),
+      models,
+      error: '',
+    };
+  }
+
+  async runTurn({
+    command,
+    transport = this.defaultTransport,
+    cwd,
+    env = {},
+    logFile,
+    prompt,
+    mode = 'auto',
+    model = '',
+    resumeSessionId = '',
+    resumeChatId = '',
+    sandbox = false,
+    timeoutSeconds = 0,
+    onSpawn,
+    onEvents,
+    onPermissionRequest,
+    acpSpawnFn = spawnAcpAgent,
+    streamSpawnFn = spawnStreamingAgent,
+  }) {
+    const cmd = this.getCommand(command);
+    const resumeId = String(resumeSessionId || resumeChatId || '').trim();
+    const useAcp = String(transport || this.defaultTransport).toLowerCase() !== 'stream-json';
+
+    const rawRes = useAcp
+      ? await acpSpawnFn({
+          harness: this.id,
+          command: cmd,
+          args: buildOpenCodeAcpArgs({ cwd }),
+          cwd,
+          logFile,
+          env,
+          prompt,
+          mode: sandbox ? 'plan' : mode,
+          model,
+          resumeChatId: resumeId,
+          resumeSessionId: resumeId,
+          sandbox,
+          timeoutSeconds,
+          onSpawn,
+          onEvents,
+          onPermissionRequest,
+        })
+      : await streamSpawnFn({
+          harness: this.id,
+          command: cmd,
+          args: buildOpenCodeStreamArgs({
+            prompt,
+            model,
+            resumeSessionId: resumeId,
+            mode: sandbox ? 'plan' : mode,
+          }),
+          cwd,
+          logFile,
+          env,
+          timeoutSeconds,
+          onSpawn,
+          onEvents,
+        });
+
+    return normalizeTurnResult(rawRes, this.id);
+  }
+
+  async installSkill({
+    sourcePath = path.join(TOOL_ROOT, 'skills', 'handoff', 'SKILL.md'),
+    targetDir = path.join(os.homedir(), '.config', 'opencode', 'skills', 'handoff'),
+    content = '',
+    fsImpl = fs,
+  } = {}) {
+    return copySkillFile({
+      sourcePath,
+      targetPath: path.join(targetDir, 'SKILL.md'),
+      content,
+      fsImpl,
+      harnessId: this.id,
+    });
+  }
+}

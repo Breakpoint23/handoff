@@ -1,16 +1,23 @@
 /**
- * Real-time NDJSON stream parser for `agy --output-format stream-json`.
- * Supports `agy`'s native event envelope (`event: "init" | "step_update" | "result"`)
- * as well as generic delta/tool_use/tool_result streaming schemas.
+ * Real-time NDJSON stream parser for `agy --output-format stream-json`,
+ * `opencode run --format json`, and `gemini --output-format stream-json`.
+ * Supports native envelopes as well as generic delta/tool_use/tool_result streaming schemas.
  */
 
 export function normalizeUsage(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  const inputTokens = Number(raw.input_tokens ?? raw.inputTokens ?? 0) || 0;
-  const outputTokens = Number(raw.output_tokens ?? raw.outputTokens ?? 0) || 0;
+  const inputTokens =
+    Number(raw.input_tokens ?? raw.inputTokens ?? raw.input ?? raw.prompt_tokens ?? 0) || 0;
+  const outputTokens =
+    Number(raw.output_tokens ?? raw.outputTokens ?? raw.output ?? raw.completion_tokens ?? 0) || 0;
   const thinkingTokens =
     Number(
-      raw.thinking_tokens ?? raw.thinkingTokens ?? raw.thought_tokens ?? raw.thoughtTokens ?? 0
+      raw.thinking_tokens ??
+        raw.thinkingTokens ??
+        raw.thought_tokens ??
+        raw.thoughtTokens ??
+        raw.reasoning ??
+        0
     ) || 0;
   const cacheReadTokens =
     Number(
@@ -18,10 +25,12 @@ export function normalizeUsage(raw) {
         raw.cacheReadTokens ??
         raw.cached_read_tokens ??
         raw.cachedReadTokens ??
+        raw.cached ??
+        raw.cache?.read ??
         0
     ) || 0;
   const totalTokens =
-    Number(raw.total_tokens ?? raw.totalTokens ?? 0) || inputTokens + outputTokens;
+    Number(raw.total_tokens ?? raw.totalTokens ?? raw.total ?? 0) || inputTokens + outputTokens;
 
   if (!inputTokens && !outputTokens && !cacheReadTokens && !totalTokens) return null;
   return {
@@ -164,7 +173,11 @@ export class AgyStreamParser {
       candidate.trim() !== this.conversationId
     ) {
       this.conversationId = candidate.trim();
-      out.push({ type: 'conversation_id', conversationId: this.conversationId });
+      out.push({
+        type: 'conversation_id',
+        conversationId: this.conversationId,
+        externalSessionId: this.conversationId,
+      });
     }
   }
 
@@ -172,18 +185,85 @@ export class AgyStreamParser {
     const out = [];
     const evType = String(obj.event || obj.type || '').toLowerCase();
 
-    // 1. Capture conversation_id from top-level or nested envelopes (`init`, `step_update`, `result`)
+    // 1. Capture external session / conversation ID across agy, opencode (`sessionID`), and gemini (`session_id`)
     const convId =
       obj.conversation_id ||
       obj.conversationId ||
       obj.session_id ||
       obj.sessionId ||
+      obj.sessionID ||
+      obj.part?.sessionID ||
+      obj.part?.sessionId ||
       obj.conversation?.id ||
       obj.step_update?.conversation_id ||
       obj.result?.conversation_id ||
       obj.init?.conversation_id ||
       '';
     this._captureConversationId(convId, out);
+
+    // 1b. Handle OpenCode NDJSON envelopes (`type: "text" | "tool_use" | "step_finish" | "error"` with `part`)
+    if (obj.part && typeof obj.part === 'object') {
+      const part = obj.part;
+      const partType = String(part.type || evType).toLowerCase();
+      if (evType === 'text' || partType === 'text') {
+        const txt = typeof part.text === 'string' ? part.text : '';
+        if (txt) {
+          this.accumulatedText += txt;
+          out.push({ type: 'delta', text: txt });
+        }
+        return out;
+      }
+      if (evType === 'tool_use' || partType === 'tool') {
+        const toolName = String(part.tool || part.name || 'tool').trim();
+        const callId = String(part.callID || part.callId || part.id || `call-${Date.now()}`);
+        const state = part.state && typeof part.state === 'object' ? part.state : {};
+        const input = state.input || part.input || {};
+        out.push(...this._handleToolCall({ id: callId, name: toolName, input }));
+        const status = String(state.status || '').toLowerCase();
+        if (status === 'completed' || status === 'error' || status === 'failed') {
+          const outputText = state.error || state.output || '';
+          if (outputText || this.subagentCalls.has(callId)) {
+            out.push(
+              ...this._handleToolResult({
+                tool_use_id: callId,
+                content: outputText,
+                is_error: status === 'error' || status === 'failed' || Boolean(state.error),
+              })
+            );
+          }
+        }
+        return out;
+      }
+      if (evType === 'step_finish' || partType === 'step-finish') {
+        const stepUsage = normalizeUsage(part.tokens || part.usage);
+        if (stepUsage) {
+          if (!this.usage) {
+            this.usage = stepUsage;
+          } else {
+            this.usage = {
+              input_tokens: this.usage.input_tokens + stepUsage.input_tokens,
+              output_tokens: this.usage.output_tokens + stepUsage.output_tokens,
+              thinking_tokens: this.usage.thinking_tokens + stepUsage.thinking_tokens,
+              cache_read_tokens: this.usage.cache_read_tokens + stepUsage.cache_read_tokens,
+              total_tokens: this.usage.total_tokens + stepUsage.total_tokens,
+            };
+          }
+        }
+        this.numTurns += 1;
+        return out;
+      }
+    }
+
+    if (evType === 'error' && (obj.error || obj.message)) {
+      const errMsg =
+        typeof obj.error === 'string'
+          ? obj.error
+          : obj.error?.data?.message || obj.error?.message || obj.message || '';
+      if (errMsg && !this.finalResponse && !this.accumulatedText) {
+        this.finalResponse = `Error: ${errMsg}`;
+      }
+      return out;
+    }
 
     // 2. Handle `agy` native `init` envelope
     if (evType === 'init' && obj.init && typeof obj.init === 'object') {
@@ -261,15 +341,19 @@ export class AgyStreamParser {
       return out;
     }
 
-    // 4. Handle `agy` native `result` envelope (nested under `obj.result`) OR flat result object
+    // 4. Handle `agy` native `result` envelope (nested under `obj.result`), Gemini CLI `result` (`stats`), OR flat result object
     const resultPayload =
       evType === 'result' && obj.result && typeof obj.result === 'object' ? obj.result : obj;
 
-    const maybeUsage = normalizeUsage(resultPayload.usage || resultPayload.stats?.usage);
+    const maybeUsage = normalizeUsage(
+      resultPayload.usage || resultPayload.stats?.usage || resultPayload.stats
+    );
     if (maybeUsage) this.usage = maybeUsage;
     if (Number(resultPayload.num_turns || 0) > 0) this.numTurns = Number(resultPayload.num_turns);
     if (Number(resultPayload.duration_seconds || 0) > 0) {
       this.durationSeconds = Number(resultPayload.duration_seconds);
+    } else if (Number(resultPayload.stats?.duration_ms || 0) > 0) {
+      this.durationSeconds = Number(resultPayload.stats.duration_ms) / 1000;
     }
     if (Array.isArray(resultPayload.denied_actions) && resultPayload.denied_actions.length > 0) {
       this.deniedActions = resultPayload.denied_actions;
@@ -352,9 +436,14 @@ export class AgyStreamParser {
             out.push(...this._handleToolCall(block));
           }
         }
-      } else if (typeof content === 'string' && content.trim()) {
-        this.accumulatedText = content;
-        out.push({ type: 'delta', text: content });
+      } else if (typeof content === 'string' && content) {
+        if (obj.delta === true) {
+          this.accumulatedText += content;
+          out.push({ type: 'delta', text: content });
+        } else if (content.trim()) {
+          this.accumulatedText = content;
+          out.push({ type: 'delta', text: content });
+        }
       }
       return out;
     }
@@ -388,8 +477,10 @@ export class AgyStreamParser {
 
   _handleToolCall(block) {
     const toolName = String(block.name || block.tool || block.tool_name || 'tool').trim();
-    const callId = String(block.id || block.call_id || block.tool_use_id || `call-${Date.now()}`);
-    const input = block.input || block.arguments || block.args || {};
+    const callId = String(
+      block.id || block.tool_id || block.call_id || block.tool_use_id || `call-${Date.now()}`
+    );
+    const input = block.input || block.parameters || block.arguments || block.args || {};
 
     if (isSubagentTool(toolName)) {
       const subagentKey = callId || `sub-${++this.subagentCounter}`;
@@ -432,10 +523,10 @@ export class AgyStreamParser {
   }
 
   _handleToolResult(block) {
-    const callId = String(block.tool_use_id || block.call_id || block.id || '');
+    const callId = String(block.tool_use_id || block.tool_id || block.call_id || block.id || '');
     const rawText = extractTextFromContent(block.content ?? block.output ?? block.result ?? '');
     const trimmed = String(rawText || '').trim();
-    const isError = Boolean(block.is_error || block.error);
+    const isError = Boolean(block.is_error || block.error || block.status === 'error');
 
     if (callId && this.subagentCalls.has(callId)) {
       const info = this.subagentCalls.get(callId);
@@ -477,6 +568,7 @@ export class AgyStreamParser {
 
   getSummary() {
     return {
+      externalSessionId: this.conversationId,
       conversationId: this.conversationId,
       permissionMode: this.permissionMode,
       response: (this.finalResponse || this.accumulatedText || '').trim(),
@@ -487,3 +579,5 @@ export class AgyStreamParser {
     };
   }
 }
+
+export const NdjsonStreamParser = AgyStreamParser;

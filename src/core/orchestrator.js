@@ -22,19 +22,24 @@ export function buildOrchestratorPrompt({
   cliPath,
   researchModel = 'flash',
   reviewModel = 'flash',
+  resumeChatId,
 }) {
   const resolvedCli = cliPath || path.join(TOOL_ROOT, 'bin/handoff.js');
   const cliRef = /\s/.test(resolvedCli) ? `"${resolvedCli}"` : resolvedCli;
+  const harnessName = String(session?.harness || 'agy').trim().toLowerCase() || 'agy';
+  const authorTag = `agent:${harnessName}-orchestrator`;
+  const effectiveChatId =
+    resumeChatId !== undefined ? String(resumeChatId || '').trim() : String(item.chat_id || '').trim();
   const branchInfo = item.code_branch ? `\n- Code branch: ${item.code_branch}` : '';
   const prInfo = item.code_pr ? `\n- Code PR: ${item.code_pr}` : '';
-  const chatInfo = item.chat_id ? `\n- Linked Chat ID: ${item.chat_id}` : '';
+  const chatInfo = effectiveChatId ? `\n- Linked Chat ID: ${effectiveChatId}` : '';
   const repoInfo = project?.repo ? `\n- Project repo: ${project.repo}` : '';
   const userMsg =
     session?.user_message ||
     item.dispatch_message ||
     'Orchestrate end-to-end implementation with independent code review.';
   const planAlreadyPresent = hasExistingPlan(item.body, recentMessages);
-  const chatIdFlag = item.chat_id ? ` --chat-id ${item.chat_id}` : '';
+  const chatIdFlag = effectiveChatId ? ` --chat-id ${effectiveChatId}` : '';
 
   const stage1Instructions = planAlreadyPresent
     ? `### Stage 1 — Plan Check (SKIP REDUNDANT EXPLORATION)
@@ -82,11 +87,11 @@ Before committing and reporting completion, spawn ONE independent read-only revi
 ### Stage 4 — Commit, Push Feature Branch & Report Back to Handoff
 1. Commit your verified changes on the feature/fix branch and push that branch to \`origin\` (NEVER force-push \`main\`).
 2. Submit a structured completion proposal to Handoff (use single quotes around --append-note and avoid backticks/shell expansions so CLI allowlists match cleanly):
-   node ${cliRef} propose-update ${item.id} --status done --branch <your-branch>${chatIdFlag} --append-note 'Orchestrated Run Summary: Branch <branch> (<sha>), Sub-Agents Used: <roles/models>, Reviewer Verdict: <verdict>, Verification: <commands & results>' --author agent:agy-orchestrator
+   node ${cliRef} propose-update ${item.id} --status done --branch <your-branch>${chatIdFlag} --append-note 'Orchestrated Run Summary: Branch <branch> (<sha>), Sub-Agents Used: <roles/models>, Reviewer Verdict: <verdict>, Verification: <commands & results>' --author ${authorTag}
 
 ### Mid-Run Blocker / Approval Rule
 If you hit an ambiguity, destructive action, or design choice requiring user approval before continuing:
 - STOP cleanly without guessing.
 - Submit an approval card directly into the item chat:
-  node ${cliRef} propose-update ${item.id} --mode approval --status in_progress${chatIdFlag} --append-note 'NEEDS APPROVAL: <exact question, trade-offs, and recommended option>' --author agent:agy-orchestrator`;
+  node ${cliRef} propose-update ${item.id} --mode approval --status in_progress${chatIdFlag} --append-note 'NEEDS APPROVAL: <exact question, trade-offs, and recommended option>' --author ${authorTag}`;
 }

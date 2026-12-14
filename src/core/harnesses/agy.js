@@ -1,0 +1,184 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { TOOL_ROOT } from '../config.js';
+import { buildAgyAcpArgs, spawnAcpAgent } from '../acp-client.js';
+import { spawnStreamingAgent } from './stream-exec.js';
+import {
+  HarnessAdapter,
+  probeBinary,
+  defaultExecCommand,
+  normalizeTurnResult,
+  copySkillFile,
+} from './base.js';
+
+export const AGY_DEFAULT_MODELS = [
+  { id: 'pro', name: 'Pro (High)', provider: 'antigravity', tier: 'pro' },
+  { id: 'flash', name: 'Flash (Fast)', provider: 'antigravity', tier: 'fast', isFast: true },
+  { id: 'flash_lite', name: 'Flash Lite', provider: 'antigravity', tier: 'fast', isFast: true },
+];
+
+export function buildAgyStreamArgs({
+  prompt,
+  mode = 'auto',
+  model = '',
+  timeoutSeconds = 0,
+  addDir = TOOL_ROOT,
+  addDirs = [],
+  resumeChatId = '',
+  resumeSessionId = '',
+  sandbox = false,
+}) {
+  const resumeId = String(resumeSessionId || resumeChatId || '').trim();
+  const args = ['-p', prompt];
+  if (resumeId) args.push('--resume', resumeId);
+  if (mode) args.push('--mode', mode);
+  if (sandbox) args.push('--sandbox');
+  if (model) args.push('--model', model);
+  args.push('--output-format', 'stream-json');
+  if (timeoutSeconds && Number(timeoutSeconds) > 0) {
+    args.push('--print-timeout', `${Number(timeoutSeconds)}s`);
+  }
+  const dirs = [];
+  if (addDir) dirs.push(addDir);
+  if (Array.isArray(addDirs)) {
+    for (const d of addDirs) {
+      if (d && !dirs.includes(d)) dirs.push(d);
+    }
+  }
+  for (const dir of dirs) {
+    args.push('--add-dir', dir);
+  }
+  return args;
+}
+
+export class AgyAdapter extends HarnessAdapter {
+  constructor(options = {}) {
+    super({
+      id: 'agy',
+      name: 'Antigravity (agy)',
+      defaultCommand: options.command || process.env.HANDOFF_AGY_COMMAND || 'agy',
+      transports: ['acp', 'stream-json'],
+      defaultTransport: options.transport || 'acp',
+      defaultModels: AGY_DEFAULT_MODELS,
+    });
+  }
+
+  getResumeCommandHint(sessionId) {
+    const id = String(sessionId || '').trim();
+    return id ? `agy --resume ${id}` : '';
+  }
+
+  async detect({ command, execFn = defaultExecCommand, env = {}, fsImpl = fs } = {}) {
+    const cmd = this.getCommand(command);
+    const probe = await probeBinary({ command: cmd, versionArgs: ['--version'], execFn, env });
+    const home = env.HOME || os.homedir();
+    const hasLocalState =
+      fsImpl.existsSync(path.join(home, '.gemini', 'antigravity-cli')) ||
+      fsImpl.existsSync(path.join(home, '.gemini', 'config'));
+    const models = await this.listModels({ command: cmd, execFn, env });
+    return {
+      id: this.id,
+      name: this.name,
+      command: cmd,
+      installed: probe.installed,
+      authenticated: Boolean(probe.installed && (hasLocalState || Boolean(probe.version))),
+      version: probe.version,
+      transports: [...this.transports],
+      defaultTransport: this.defaultTransport,
+      interactivePermissions: true,
+      fastModel: this.getFastModel(models),
+      models,
+      error: probe.installed ? '' : probe.stderr || '',
+    };
+  }
+
+  async listModels() {
+    return this.defaultModels.map((m) => ({ ...m }));
+  }
+
+  async runTurn({
+    command,
+    transport = this.defaultTransport,
+    cwd,
+    env = {},
+    logFile,
+    prompt,
+    mode = 'auto',
+    model = '',
+    resumeSessionId = '',
+    resumeChatId = '',
+    addDir = '',
+    addDirs = [],
+    sandbox = false,
+    timeoutSeconds = 0,
+    onSpawn,
+    onEvents,
+    onPermissionRequest,
+    acpSpawnFn = spawnAcpAgent,
+    streamSpawnFn = spawnStreamingAgent,
+  }) {
+    const cmd = this.getCommand(command);
+    const resumeId = String(resumeSessionId || resumeChatId || '').trim();
+    const useAcp = String(transport || 'acp').toLowerCase() !== 'stream-json';
+
+    const rawRes = useAcp
+      ? await acpSpawnFn({
+          harness: this.id,
+          command: cmd,
+          args: buildAgyAcpArgs({ addDir, addDirs, sandbox }),
+          cwd,
+          logFile,
+          env,
+          prompt,
+          mode,
+          model,
+          resumeChatId: resumeId,
+          resumeSessionId: resumeId,
+          addDir,
+          addDirs,
+          sandbox,
+          timeoutSeconds,
+          onSpawn,
+          onEvents,
+          onPermissionRequest,
+        })
+      : await streamSpawnFn({
+          harness: this.id,
+          command: cmd,
+          args: buildAgyStreamArgs({
+            prompt,
+            mode,
+            model,
+            timeoutSeconds,
+            addDir,
+            addDirs,
+            resumeChatId: resumeId,
+            sandbox,
+          }),
+          cwd,
+          logFile,
+          env,
+          timeoutSeconds,
+          onSpawn,
+          onEvents,
+        });
+
+    return normalizeTurnResult(rawRes, this.id);
+  }
+
+  async installSkill({
+    sourcePath = path.join(TOOL_ROOT, 'skills', 'handoff', 'SKILL.md'),
+    targetDir = path.join(os.homedir(), '.gemini', 'config', 'skills', 'handoff'),
+    content = '',
+    fsImpl = fs,
+  } = {}) {
+    return copySkillFile({
+      sourcePath,
+      targetPath: path.join(targetDir, 'SKILL.md'),
+      content,
+      fsImpl,
+      harnessId: this.id,
+    });
+  }
+}

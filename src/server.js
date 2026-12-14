@@ -8,6 +8,8 @@ import { createPool } from './db/pool.js';
 import { runMigrations } from './db/migrate.js';
 import { DbStore } from './core/db-store.js';
 import { SseHub } from './core/sse-hub.js';
+import { buildHarnessCatalog } from './core/harnesses/catalog.js';
+import { DEFAULT_HARNESS_ID } from './core/harnesses/base.js';
 import {
   SESSION_COOKIE_NAME,
   hashPassword,
@@ -412,16 +414,23 @@ export function createAppServer({ customConfig = null, store = null, pool = null
 
         // ---- Bootstrap ----
         if (method === 'GET' && pathname === '/api/bootstrap') {
-          const [projects, items, agents, agentPolicy, proposals, dashboard] = await Promise.all([
-            store.getProjects(),
-            store.listItems(),
-            typeof store.listAgentChannels === 'function' ? store.listAgentChannels() : [],
-            typeof store.getAgentPolicy === 'function'
-              ? store.getAgentPolicy()
-              : { defaultDispatchPolicy: 'approval', byProject: {} },
-            store.listProposals({ status: 'pending' }),
-            store.getRunnerDashboard(),
-          ]);
+          const [projects, items, agents, agentPolicy, harnessSettings, proposals, dashboard] =
+            await Promise.all([
+              store.getProjects(),
+              store.listItems(),
+              typeof store.listAgentChannels === 'function' ? store.listAgentChannels() : [],
+              typeof store.getAgentPolicy === 'function'
+                ? store.getAgentPolicy()
+                : { defaultDispatchPolicy: 'approval', byProject: {} },
+              typeof store.getHarnessSettings === 'function'
+                ? store.getHarnessSettings()
+                : { defaultHarness: cfg.runner?.harness || DEFAULT_HARNESS_ID, defaultModel: '' },
+              store.listProposals({ status: 'pending' }),
+              store.getRunnerDashboard(),
+            ]);
+          const harnesses = buildHarnessCatalog(dashboard?.runners || [], {
+            defaultHarness: harnessSettings.defaultHarness || cfg.runner?.harness || DEFAULT_HARNESS_ID,
+          });
           return sendJson(res, 200, {
             mode: 'db',
             config: sanitizeConfigForClient(cfg),
@@ -429,9 +438,52 @@ export function createAppServer({ customConfig = null, store = null, pool = null
             items,
             agents,
             agentPolicy,
+            harnessSettings,
+            harnesses,
             proposalsCount: proposals.length,
             runners: dashboard,
           });
+        }
+
+        // ---- Harnesses & Model Catalog ----
+        if (method === 'GET' && pathname === '/api/harnesses') {
+          const [dashboard, harnessSettings] = await Promise.all([
+            store.getRunnerDashboard(),
+            typeof store.getHarnessSettings === 'function'
+              ? store.getHarnessSettings()
+              : { defaultHarness: cfg.runner?.harness || DEFAULT_HARNESS_ID, defaultModel: '' },
+          ]);
+          const catalog = buildHarnessCatalog(dashboard?.runners || [], {
+            defaultHarness: harnessSettings.defaultHarness || cfg.runner?.harness || DEFAULT_HARNESS_ID,
+          });
+          return sendJson(res, 200, { ...catalog, harnessSettings });
+        }
+
+        // ---- Harness Settings ----
+        if (pathname === '/api/settings/harness') {
+          if (method === 'GET') {
+            const harnessSettings =
+              typeof store.getHarnessSettings === 'function'
+                ? await store.getHarnessSettings()
+                : { defaultHarness: cfg.runner?.harness || DEFAULT_HARNESS_ID, defaultModel: '' };
+            return sendJson(res, 200, { harnessSettings });
+          }
+          if (method === 'PUT' || method === 'PATCH') {
+            const body = await readJsonBody(req);
+            const harnessSettings = await store.updateHarnessSettings({
+              defaultHarness: body.defaultHarness ?? body.default_harness,
+              defaultModel: body.defaultModel ?? body.default_model,
+              project: body.project,
+              harness: body.harness,
+              model: body.model,
+            });
+            hub.emitGlobal('settings_updated', { harnessSettings });
+            if (body.project) {
+              const project = await store.getProject(body.project);
+              if (project) hub.emitGlobal('projects_updated', { project });
+            }
+            return sendJson(res, 200, { harnessSettings });
+          }
         }
 
         // ---- Agent Policy Settings ----
@@ -661,6 +713,7 @@ export function createAppServer({ customConfig = null, store = null, pool = null
                 codeBranch: body.codeBranch ?? body.code_branch,
                 codePr: body.codePr ?? body.code_pr,
                 chatId: body.chatId ?? body.chat_id,
+                harness: body.harness || '',
                 model: body.model || '',
                 mode: body.mode || cfg.runner?.mode || 'auto',
                 sandbox: body.sandbox,
@@ -709,6 +762,7 @@ export function createAppServer({ customConfig = null, store = null, pool = null
             codeBranch: body.codeBranch ?? body.code_branch,
             codePr: body.codePr ?? body.code_pr,
             chatId: body.chatId ?? body.chat_id,
+            harness: body.harness || '',
             model: body.model || '',
             mode: body.mode || cfg.runner?.mode || 'auto',
             sandbox: body.sandbox,
@@ -836,6 +890,7 @@ export function createAppServer({ customConfig = null, store = null, pool = null
             target_item_id: body.targetItemId ?? body.target_item_id,
             action: body.action,
             message: body.message,
+            harness: body.harness,
             model: body.model,
           };
           const result = await store.createProposal({
@@ -881,6 +936,8 @@ export function createAppServer({ customConfig = null, store = null, pool = null
               itemId: result.item.id,
               action: body.followUpAction || 'work',
               message: body.note || 'Plan approved! Proceed with implementation.',
+              harness: body.harness || '',
+              model: body.model || '',
               author: authState.username || 'user',
             });
             hub.emitItem(result.item.id, 'message', { message: followUp.message });
@@ -977,6 +1034,7 @@ export function createAppServer({ customConfig = null, store = null, pool = null
           const claimed = await store.claimNextSession({
             runnerId: body.runnerId,
             projects: Array.isArray(body.projects) ? body.projects : null,
+            harnesses: Array.isArray(body.harnesses) ? body.harnesses : null,
             cwdByProject: body.cwdByProject || {},
           });
           if (!claimed) return sendJson(res, 200, { claimed: null });
@@ -1036,6 +1094,7 @@ export function createAppServer({ customConfig = null, store = null, pool = null
           const body = await readJsonBody(req);
           const session = await store.updateSessionRuntime(runnerRuntimeMatch[1], {
             pid: body.pid,
+            externalSessionId: body.externalSessionId ?? body.external_session_id,
             agyConversationId: body.agyConversationId,
             cwd: body.cwd,
             metadata: body.metadata,
@@ -1080,9 +1139,11 @@ export function createAppServer({ customConfig = null, store = null, pool = null
               continue;
             }
 
-            if (ev.type === 'conversation_id' && ev.conversationId) {
+            if (ev.type === 'conversation_id' && (ev.externalSessionId || ev.conversationId)) {
+              const extId = ev.externalSessionId || ev.conversationId;
               const updated = await store.updateSessionRuntime(sessionId, {
-                agyConversationId: ev.conversationId,
+                externalSessionId: extId,
+                agyConversationId: session.harness === DEFAULT_HARNESS_ID ? extId : '',
               });
               hub.emitItem(session.item_id, 'session_update', { session: updated });
               continue;
@@ -1093,9 +1154,14 @@ export function createAppServer({ customConfig = null, store = null, pool = null
                 parentSessionId: sessionId,
                 subagentKey: ev.subagentKey || ev.role || `sub-${Date.now()}`,
                 role: ev.role || 'subagent',
+                harness: ev.harness || session.harness || DEFAULT_HARNESS_ID,
                 model: ev.model || '',
                 status: ev.status || 'running',
-                agyConversationId: ev.conversationId || '',
+                externalSessionId: ev.externalSessionId || ev.conversationId || '',
+                agyConversationId:
+                  (ev.harness || session.harness || DEFAULT_HARNESS_ID) === DEFAULT_HARNESS_ID
+                    ? ev.conversationId || ''
+                    : '',
                 summary: ev.summary || '',
                 usage: ev.usage || null,
                 durationMs: ev.durationMs || 0,
@@ -1251,6 +1317,7 @@ export function createAppServer({ customConfig = null, store = null, pool = null
           const session = await store.completeSession(sessionId, {
             status: body.status || 'completed',
             exitCode: body.exitCode ?? 0,
+            externalSessionId: body.externalSessionId ?? body.external_session_id ?? '',
             agyConversationId: body.agyConversationId || '',
             usage: body.usage || null,
             numTurns: body.numTurns || 0,
@@ -1260,15 +1327,20 @@ export function createAppServer({ customConfig = null, store = null, pool = null
 
           // Persist final assistant message if provided and not already posted
           if (body.finalMessage && String(body.finalMessage).trim()) {
+            const harnessLabel = session.harness || DEFAULT_HARNESS_ID;
             const msg = await store.addMessage({
               itemId: session.item_id,
               sessionId: session.id,
               senderType: 'agent',
-              senderName: body.author || (session.action === 'orchestrate' ? 'agy-orchestrator' : 'agy'),
+              senderName:
+                body.author ||
+                (session.action === 'orchestrate' ? `${harnessLabel}-orchestrator` : harnessLabel),
               kind: body.messageKind || (session.action === 'plan' ? 'plan' : 'text'),
               content: String(body.finalMessage).trim(),
               metadata: {
                 action: session.action,
+                harness: harnessLabel,
+                model: session.model || undefined,
                 usage: session.usage,
                 duration_ms: session.duration_ms,
                 num_turns: session.num_turns,

@@ -8,6 +8,7 @@ import {
   slugify,
   diffItems,
 } from '../../src/core/markdown.js';
+import { DEFAULT_HARNESS_ID, normalizeHarnessId } from '../../src/core/harnesses/base.js';
 
 /**
  * Shared in-memory Store conforming to DbStore's full v2 contract for fast,
@@ -30,6 +31,8 @@ export class MemoryDbStore {
           repo: '',
           default_branch: 'main',
           color: '#6366f1',
+          default_harness: '',
+          default_model: '',
           created_at: now,
           updated_at: now,
         },
@@ -72,6 +75,7 @@ export class MemoryDbStore {
       code_branch: '',
       code_pr: '',
       chat_id: '',
+      chat_harness: '',
       created_at: now,
       updated_at: now,
     };
@@ -120,8 +124,16 @@ export class MemoryDbStore {
     const latestVisible = visibleMessages[visibleMessages.length - 1] || null;
     return {
       ...item,
+      chat_harness: item.chat_harness || (item.chat_id ? DEFAULT_HARNESS_ID : ''),
       active_session: active
-        ? { id: active.id, action: active.action, status: active.status, started_at: active.started_at }
+        ? {
+            id: active.id,
+            action: active.action,
+            status: active.status,
+            harness: active.harness || DEFAULT_HARNESS_ID,
+            model: active.model || '',
+            started_at: active.started_at,
+          }
         : null,
       pending_proposals_count: pendingProposals,
       messages_count: itemMsgs.length,
@@ -154,6 +166,10 @@ export class MemoryDbStore {
     repo = '',
     default_branch = 'main',
     color = '#6366f1',
+    default_harness,
+    defaultHarness,
+    default_model,
+    defaultModel,
   }) {
     const finalSlug = slugify(slug || name);
     if (this.projects.has(finalSlug)) throw new Error(`Project "${finalSlug}" already exists.`);
@@ -165,6 +181,8 @@ export class MemoryDbStore {
       repo,
       default_branch: default_branch || 'main',
       color,
+      default_harness: normalizeHarnessId(default_harness ?? defaultHarness ?? ''),
+      default_model: String(default_model ?? defaultModel ?? '').trim(),
       created_at: now,
       updated_at: now,
     };
@@ -176,7 +194,27 @@ export class MemoryDbStore {
   async updateProject(slug, updates = {}) {
     const prev = this.projects.get(slug);
     if (!prev) throw new Error(`Project "${slug}" not found.`);
-    const next = { ...prev, ...updates, slug, updated_at: new Date().toISOString() };
+    const rawHarness =
+      updates.default_harness !== undefined
+        ? updates.default_harness
+        : updates.defaultHarness !== undefined
+          ? updates.defaultHarness
+          : undefined;
+    const rawModel =
+      updates.default_model !== undefined
+        ? updates.default_model
+        : updates.defaultModel !== undefined
+          ? updates.defaultModel
+          : undefined;
+    const next = {
+      ...prev,
+      ...updates,
+      slug,
+      default_harness:
+        rawHarness !== undefined ? normalizeHarnessId(rawHarness) : prev.default_harness || '',
+      default_model: rawModel !== undefined ? String(rawModel || '').trim() : prev.default_model || '',
+      updated_at: new Date().toISOString(),
+    };
     this.projects.set(slug, next);
     return this._hydrateProject(next);
   }
@@ -361,6 +399,17 @@ export class MemoryDbStore {
     const existing = await this.getItem(id);
     if (!existing) throw new Error(`Item "${id}" not found.`);
     const merged = applyPayloadToItem(existing, updates);
+    const explicitChatHarness =
+      updates.chat_harness !== undefined
+        ? updates.chat_harness
+        : updates.chatHarness !== undefined
+          ? updates.chatHarness
+          : undefined;
+    merged.chat_harness = !merged.chat_id
+      ? ''
+      : explicitChatHarness !== undefined
+        ? normalizeHarnessId(explicitChatHarness)
+        : existing.chat_harness || '';
     merged.updated_at = new Date().toISOString();
     this.items.set(existing.id, merged);
     return this._hydrateItem(merged);
@@ -382,6 +431,7 @@ export class MemoryDbStore {
     const prev = this.items.get(item.id);
     const oldChatId = prev.chat_id || '';
     prev.chat_id = '';
+    prev.chat_harness = '';
     prev.updated_at = new Date().toISOString();
     const msg = await this.addMessage({
       itemId: prev.id,
@@ -442,13 +492,57 @@ export class MemoryDbStore {
     itemId,
     action = 'message',
     message = '',
+    codeBranch,
+    codePr,
+    chatId,
     mode = 'auto',
+    harness = '',
     model = '',
     sandbox,
     author = 'user',
   }) {
     const item = await this.getItem(itemId);
     if (!item) throw new Error(`Item "${itemId}" not found.`);
+    const rawItem = this.items.get(item.id);
+    const proj = this.projects.get(item.project) || {};
+    const globalHarness = await this.getHarnessSettings();
+
+    const explicitHarness = normalizeHarnessId(harness);
+    const projectHarness = normalizeHarnessId(proj.default_harness);
+    const effectiveHarness =
+      explicitHarness || projectHarness || globalHarness.defaultHarness || DEFAULT_HARNESS_ID;
+
+    const explicitModel = String(model || '').trim();
+    const projectModel = String(proj.default_model || '').trim();
+    let effectiveModel = explicitModel;
+    if (!effectiveModel && projectModel && (!explicitHarness || projectHarness === effectiveHarness)) {
+      effectiveModel = projectModel;
+    }
+    if (!effectiveModel && globalHarness.defaultModel && globalHarness.defaultHarness === effectiveHarness) {
+      effectiveModel = globalHarness.defaultModel;
+    }
+
+    if (codeBranch !== undefined) rawItem.code_branch = String(codeBranch || '').trim();
+    if (codePr !== undefined) rawItem.code_pr = String(codePr || '').trim();
+
+    let resumeExternalId = '';
+    const rawChatParam = chatId !== undefined ? String(chatId || '').trim() : null;
+    const isExplicitChatOverride = rawChatParam !== null && rawChatParam !== (rawItem.chat_id || '');
+    if (isExplicitChatOverride) {
+      rawItem.chat_id = rawChatParam;
+      rawItem.chat_harness = rawChatParam ? effectiveHarness : '';
+      resumeExternalId = rawChatParam;
+    } else if (rawItem.chat_id) {
+      const prevHarness = normalizeHarnessId(
+        rawItem.chat_harness || DEFAULT_HARNESS_ID,
+        DEFAULT_HARNESS_ID
+      );
+      if (prevHarness === effectiveHarness) {
+        resumeExternalId = rawItem.chat_id;
+      }
+    }
+    const resumeAgyId = effectiveHarness === DEFAULT_HARNESS_ID ? resumeExternalId : '';
+
     const isAgent = item.type === ITEM_AGENT_TYPE;
     const isSandbox =
       sandbox !== undefined ? Boolean(sandbox) : action === 'plan' || (isAgent && action === 'message');
@@ -459,9 +553,11 @@ export class MemoryDbStore {
       project: item.project,
       parent_session_id: null,
       runner_id: null,
-      agy_conversation_id: item.chat_id || '',
+      harness: effectiveHarness,
+      external_session_id: resumeExternalId,
+      agy_conversation_id: resumeAgyId,
       role: 'coordinator',
-      model,
+      model: effectiveModel,
       action,
       user_message: message,
       mode,
@@ -488,7 +584,12 @@ export class MemoryDbStore {
       senderName: author,
       kind: 'text',
       content: message || `Dispatch: ${action}`,
-      metadata: { action, sandbox: isSandbox || undefined, model: model || undefined },
+      metadata: {
+        action,
+        harness: effectiveHarness,
+        sandbox: isSandbox || undefined,
+        model: effectiveModel || undefined,
+      },
     });
     return { item: await this.getItem(item.id), session, message: msg };
   }
@@ -588,17 +689,23 @@ export class MemoryDbStore {
     };
   }
 
-  async claimNextSession({ runnerId, projects = null, cwdByProject = {} }) {
+  async claimNextSession({ runnerId, projects = null, harnesses = null, cwdByProject = {} }) {
     const all = Array.from(this.sessions.values()).sort((a, b) =>
       a.created_at.localeCompare(b.created_at)
     );
     const activeSessions = all.filter(
       (s) => !s.parent_session_id && ['running', 'waiting_approval'].includes(s.status)
     );
+    const cleanHarnesses = Array.isArray(harnesses)
+      ? harnesses.map((h) => normalizeHarnessId(h)).filter(Boolean)
+      : null;
 
     const candidate = all.find((s) => {
       if (s.status !== 'queued' || s.parent_session_id || s.cancel_requested) return false;
       if (projects && projects.length && !projects.includes(s.project)) return false;
+      if (cleanHarnesses && cleanHarnesses.length && !cleanHarnesses.includes(s.harness || DEFAULT_HARNESS_ID)) {
+        return false;
+      }
       if (activeSessions.some((a) => a.item_id === s.item_id)) return false;
       const item = this.items.get(s.item_id);
       const isReadOnlyAgent = item?.type === ITEM_AGENT_TYPE && Boolean(s.sandbox);
@@ -629,16 +736,23 @@ export class MemoryDbStore {
     };
   }
 
-  async updateSessionRuntime(sessionId, { pid, agyConversationId, cwd }) {
+  async updateSessionRuntime(sessionId, { pid, agyConversationId, externalSessionId, cwd, metadata }) {
     const s = this.sessions.get(sessionId);
     if (!s) return null;
+    const effectiveHarness = normalizeHarnessId(s.harness, DEFAULT_HARNESS_ID);
+    const extId = String(externalSessionId || agyConversationId || '').trim();
     if (pid !== undefined) s.pid = pid;
-    if (agyConversationId) {
-      s.agy_conversation_id = agyConversationId;
+    if (extId) {
+      s.external_session_id = extId;
+      if (effectiveHarness === DEFAULT_HARNESS_ID) s.agy_conversation_id = extId;
       const item = this.items.get(s.item_id);
-      if (item) item.chat_id = agyConversationId;
+      if (item) {
+        item.chat_id = extId;
+        item.chat_harness = effectiveHarness;
+      }
     }
     if (cwd) s.cwd = cwd;
+    if (metadata) s.metadata = { ...(s.metadata || {}), ...metadata };
     return s;
   }
 
@@ -646,18 +760,25 @@ export class MemoryDbStore {
     parentSessionId,
     subagentKey,
     role,
+    harness = '',
     model,
     status,
     agyConversationId,
+    externalSessionId,
     summary,
   }) {
     const parent = this.sessions.get(parentSessionId);
+    const effectiveHarness = normalizeHarnessId(harness || parent?.harness, DEFAULT_HARNESS_ID);
+    const extId = String(externalSessionId || agyConversationId || '').trim();
     const existing = Array.from(this.sessions.values()).find(
       (s) => s.parent_session_id === parentSessionId && s.metadata?.subagent_key === subagentKey
     );
     if (existing) {
       existing.status = status;
-      if (agyConversationId) existing.agy_conversation_id = agyConversationId;
+      if (extId) {
+        existing.external_session_id = extId;
+        if (effectiveHarness === DEFAULT_HARNESS_ID) existing.agy_conversation_id = extId;
+      }
       if (summary) existing.metadata.summary = summary;
       return existing;
     }
@@ -667,7 +788,9 @@ export class MemoryDbStore {
       project: parent.project,
       parent_session_id: parentSessionId,
       runner_id: parent.runner_id,
-      agy_conversation_id: agyConversationId || '',
+      harness: effectiveHarness,
+      external_session_id: extId,
+      agy_conversation_id: effectiveHarness === DEFAULT_HARNESS_ID ? extId : '',
       role,
       model,
       action: 'subagent',
@@ -681,16 +804,30 @@ export class MemoryDbStore {
 
   async completeSession(
     sessionId,
-    { status = 'completed', exitCode = 0, agyConversationId = '', usage = null, numTurns = 0, durationMs = 0 }
+    {
+      status = 'completed',
+      exitCode = 0,
+      agyConversationId = '',
+      externalSessionId = '',
+      usage = null,
+      numTurns = 0,
+      durationMs = 0,
+    }
   ) {
     const s = this.sessions.get(sessionId);
     if (!s) return null;
+    const effectiveHarness = normalizeHarnessId(s.harness, DEFAULT_HARNESS_ID);
+    const extId = String(externalSessionId || agyConversationId || '').trim();
     s.status = status;
     s.exit_code = exitCode;
-    if (agyConversationId) {
-      s.agy_conversation_id = agyConversationId;
+    if (extId) {
+      s.external_session_id = extId;
+      if (effectiveHarness === DEFAULT_HARNESS_ID) s.agy_conversation_id = extId;
       const item = this.items.get(s.item_id);
-      if (item) item.chat_id = agyConversationId;
+      if (item) {
+        item.chat_id = extId;
+        item.chat_harness = effectiveHarness;
+      }
     }
     if (usage) s.usage = usage;
     s.num_turns = numTurns || 0;
@@ -848,6 +985,8 @@ export class MemoryDbStore {
         itemId: targetId,
         action: effectiveAction,
         message: effectiveMsg,
+        harness: prop.payload.harness || '',
+        model: prop.payload.model || '',
         author,
       });
       targetItem = dispatched.item;
@@ -1008,6 +1147,34 @@ export class MemoryDbStore {
 
   async getEffectiveDispatchPolicy(projectSlug) {
     return this.agentPolicy.byProject[projectSlug] || this.agentPolicy.defaultDispatchPolicy || 'approval';
+  }
+
+  async getHarnessSettings() {
+    const raw = (await this.getSetting('harness_settings', null)) || {};
+    return {
+      defaultHarness: normalizeHarnessId(raw.defaultHarness, DEFAULT_HARNESS_ID),
+      defaultModel: String(raw.defaultModel || '').trim(),
+    };
+  }
+
+  async updateHarnessSettings({ defaultHarness, defaultModel, project, harness, model } = {}) {
+    const current = await this.getHarnessSettings();
+    const next = {
+      defaultHarness:
+        defaultHarness !== undefined
+          ? normalizeHarnessId(defaultHarness, DEFAULT_HARNESS_ID)
+          : current.defaultHarness,
+      defaultModel:
+        defaultModel !== undefined ? String(defaultModel || '').trim() : current.defaultModel,
+    };
+    await this.setSetting('harness_settings', next);
+    if (project) {
+      await this.updateProject(slugify(project), {
+        ...(harness !== undefined ? { default_harness: normalizeHarnessId(harness) } : {}),
+        ...(model !== undefined ? { default_model: String(model || '').trim() } : {}),
+      });
+    }
+    return next;
   }
 }
 

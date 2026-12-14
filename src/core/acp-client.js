@@ -301,19 +301,29 @@ export function selectAcpModelUpdate(sessionResult = {}, desiredModel = '') {
   const target = String(desiredModel || '').trim().toLowerCase();
   if (!target) return null;
 
-  const matches = (candidate) => {
+  const exactMatch = (candidate) => {
     if (!candidate) return false;
     const val = String(candidate.value ?? candidate.modelId ?? candidate.id ?? '').toLowerCase();
     const name = String(candidate.name ?? '').toLowerCase();
-    return val === target || name === target || val.includes(target) || name.includes(target);
+    return val === target || name === target;
   };
+  const fuzzyMatch = (candidate) => {
+    if (!candidate) return false;
+    const val = String(candidate.value ?? candidate.modelId ?? candidate.id ?? '').toLowerCase();
+    const name = String(candidate.name ?? '').toLowerCase();
+    return (
+      (val && (val.includes(target) || target.includes(val))) ||
+      (name && (name.includes(target) || target.includes(name)))
+    );
+  };
+  const findHit = (list) => list.find(exactMatch) || list.find(fuzzyMatch);
 
   if (Array.isArray(sessionResult.configOptions)) {
     const modelOpt = sessionResult.configOptions.find(
       (c) => String(c.category || c.id || '').toLowerCase() === 'model'
     );
     if (modelOpt && Array.isArray(modelOpt.options)) {
-      const hit = modelOpt.options.find(matches);
+      const hit = findHit(modelOpt.options);
       if (hit && String(hit.value) !== String(modelOpt.currentValue || '')) {
         return {
           method: 'session/set_config_option',
@@ -327,7 +337,7 @@ export function selectAcpModelUpdate(sessionResult = {}, desiredModel = '') {
 
   const availableModels = sessionResult.models?.availableModels;
   if (Array.isArray(availableModels)) {
-    const hit = availableModels.find(matches);
+    const hit = findHit(availableModels);
     const hitId = hit?.modelId || hit?.id;
     if (hitId && String(hitId) !== String(sessionResult.models?.currentModelId || '')) {
       return {
@@ -522,10 +532,12 @@ export class AcpUpdateTranslator {
 }
 
 /**
- * Spawn `agy acp --stdio`, drive a full ACP prompt turn, stream live events, and relay
- * interactive `session/request_permission` callbacks to the caller mid-turn.
+ * Spawn any ACP-compatible agent (`agy acp --stdio`, `opencode acp`, `gemini --experimental-acp`, etc.),
+ * drive a full ACP prompt turn, stream live events, and relay interactive `session/request_permission`
+ * callbacks to the caller mid-turn.
  */
 export async function spawnAcpAgent({
+  harness = 'agy',
   command = 'agy',
   args,
   cwd,
@@ -535,6 +547,7 @@ export async function spawnAcpAgent({
   mode = 'auto',
   model = '',
   resumeChatId = '',
+  resumeSessionId = '',
   addDir = '',
   addDirs = [],
   sandbox = false,
@@ -546,6 +559,7 @@ export async function spawnAcpAgent({
   spawnProcess = spawn,
 }) {
   const startedAt = Date.now();
+  const effectiveResumeId = String(resumeSessionId || resumeChatId || '').trim();
   const effectiveArgs =
     Array.isArray(args) && args.length > 0
       ? args
@@ -554,7 +568,7 @@ export async function spawnAcpAgent({
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
   const logStream = fs.createWriteStream(logFile, { flags: 'a' });
   logStream.write(
-    `# Handoff v2 ACP Runner Session\n# Time: ${new Date(startedAt).toISOString()}\n# CWD: ${cwd}\n# Command: ${command} ${effectiveArgs.join(' ')}\n\n`
+    `# Handoff v2 ACP Runner Session (harness=${harness})\n# Time: ${new Date(startedAt).toISOString()}\n# CWD: ${cwd}\n# Command: ${command} ${effectiveArgs.join(' ')}\n\n`
   );
 
   const child = spawnProcess(command, effectiveArgs, {
@@ -862,16 +876,16 @@ export async function spawnAcpAgent({
 
     // 2. Resume existing conversation or start a new session
     let sessionResult = null;
-    if (resumeChatId) {
+    if (effectiveResumeId) {
       if (sessCaps.resume !== undefined) {
         try {
           sessionResult = await sendRequest(
             'session/resume',
-            { ...baseSessionParams, sessionId: resumeChatId },
+            { ...baseSessionParams, sessionId: effectiveResumeId },
             30000
           );
           if (!sessionResult?.sessionId) {
-            sessionResult = { ...(sessionResult || {}), sessionId: resumeChatId };
+            sessionResult = { ...(sessionResult || {}), sessionId: effectiveResumeId };
           }
         } catch (err) {
           logStream.write(`[runner] session/resume failed (${err.message}); falling back...\n`);
@@ -882,11 +896,11 @@ export async function spawnAcpAgent({
           translator.suppressUpdates = true;
           sessionResult = await sendRequest(
             'session/load',
-            { ...baseSessionParams, sessionId: resumeChatId },
+            { ...baseSessionParams, sessionId: effectiveResumeId },
             30000
           );
           if (!sessionResult?.sessionId) {
-            sessionResult = { ...(sessionResult || {}), sessionId: resumeChatId };
+            sessionResult = { ...(sessionResult || {}), sessionId: effectiveResumeId };
           }
         } catch (err) {
           logStream.write(`[runner] session/load failed (${err.message}); starting fresh session...\n`);
@@ -900,11 +914,18 @@ export async function spawnAcpAgent({
       sessionResult = await sendRequest('session/new', baseSessionParams, 60000);
     }
 
-    activeSessionId = String(sessionResult?.sessionId || resumeChatId || '');
+    activeSessionId = String(sessionResult?.sessionId || effectiveResumeId || '');
     permissionMode = String(sessionResult?.modes?.currentModeId || '');
 
     if (activeSessionId && onEvents) {
-      onEvents([{ type: 'conversation_id', conversationId: activeSessionId }]);
+      onEvents([
+        {
+          type: 'conversation_id',
+          conversationId: activeSessionId,
+          externalSessionId: activeSessionId,
+          harness,
+        },
+      ]);
     }
 
     // 3. Apply requested mode & model if supported
@@ -945,6 +966,8 @@ export async function spawnAcpAgent({
       promptUsage =
         extractAcpUsage(promptRes?.usage) ||
         extractAcpUsage(promptRes?._meta?.antigravity?.turnUsage) ||
+        extractAcpUsage(promptRes?._meta?.opencode?.usage) ||
+        extractAcpUsage(promptRes?._meta?.gemini?.usage) ||
         extractAcpUsage(promptRes?._meta?.usage);
       numTurns = 1;
     }
@@ -1006,6 +1029,8 @@ export async function spawnAcpAgent({
     signal: exitSignal,
     error: runError || (stopReason === 'error' ? 'ACP turn ended with error' : ''),
     stderr: stderrBuf.trim(),
+    harness,
+    externalSessionId: activeSessionId,
     conversationId: activeSessionId,
     permissionMode,
     response,

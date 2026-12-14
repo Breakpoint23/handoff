@@ -10,6 +10,7 @@ import {
   slugify,
   diffItems,
 } from './markdown.js';
+import { DEFAULT_HARNESS_ID, normalizeHarnessId } from './harnesses/base.js';
 
 const VALID_PROPOSAL_MODES = ['create', 'update', 'plan', 'approval', 'merge', 'dispatch'];
 const VALID_DISPATCH_POLICIES = ['approval', 'direct'];
@@ -75,6 +76,8 @@ function mapProjectRow(row) {
     repo: row.repo || '',
     default_branch: row.default_branch || 'main',
     color: row.color || '#6366f1',
+    default_harness: row.default_harness || '',
+    default_model: row.default_model || '',
     created_at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
     updated_at: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
     latest_provision: row.latest_provision_id
@@ -111,6 +114,7 @@ function mapItemRow(row) {
     code_branch: row.code_branch || '',
     code_pr: row.code_pr || '',
     chat_id: row.chat_id || '',
+    chat_harness: row.chat_harness || (row.chat_id ? DEFAULT_HARNESS_ID : ''),
     created_at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
     updated_at: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
     active_session: row.active_session_id
@@ -118,6 +122,8 @@ function mapItemRow(row) {
           id: row.active_session_id,
           action: row.active_session_action,
           status: row.active_session_status,
+          harness: row.active_session_harness || DEFAULT_HARNESS_ID,
+          model: row.active_session_model || '',
           started_at:
             row.active_session_started_at instanceof Date
               ? row.active_session_started_at.toISOString()
@@ -150,6 +156,8 @@ function mapSessionRow(row) {
     project: row.project_slug,
     parent_session_id: row.parent_session_id || null,
     runner_id: row.runner_id || null,
+    harness: normalizeHarnessId(row.harness, DEFAULT_HARNESS_ID),
+    external_session_id: row.external_session_id || row.agy_conversation_id || '',
     agy_conversation_id: row.agy_conversation_id || '',
     role: row.role || 'coordinator',
     model: row.model || '',
@@ -383,16 +391,29 @@ export class DbStore {
     return mapProjectRow(res.rows[0]);
   }
 
-  async createProject({ name, slug, description = '', repo = '', default_branch = 'main', color = '#6366f1' }) {
+  async createProject({
+    name,
+    slug,
+    description = '',
+    repo = '',
+    default_branch = 'main',
+    color = '#6366f1',
+    default_harness,
+    defaultHarness,
+    default_model,
+    defaultModel,
+  }) {
     if (!name || !String(name).trim()) throw new Error('Project name is required.');
     const finalSlug = slugify(slug || name);
+    const cleanHarness = normalizeHarnessId(default_harness ?? defaultHarness ?? '');
+    const cleanModel = String(default_model ?? defaultModel ?? '').trim();
     return withTransaction(this.pool, async (client) => {
       const existingRes = await client.query('SELECT * FROM projects WHERE slug = $1', [finalSlug]);
       if (existingRes.rows[0]) throw new Error(`Project "${finalSlug}" already exists.`);
 
       const res = await client.query(
-        `INSERT INTO projects (slug, name, description, repo, default_branch, color)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        `INSERT INTO projects (slug, name, description, repo, default_branch, color, default_harness, default_model)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          RETURNING *`,
         [
           finalSlug,
@@ -401,6 +422,8 @@ export class DbStore {
           String(repo || '').trim(),
           String(default_branch || 'main').trim() || 'main',
           color || '#6366f1',
+          cleanHarness,
+          cleanModel,
         ]
       );
       const project = mapProjectRow(res.rows[0]);
@@ -415,6 +438,22 @@ export class DbStore {
 
     const nextName =
       updates.name !== undefined ? String(updates.name).trim() || existing.name : existing.name;
+    const rawHarness =
+      updates.default_harness !== undefined
+        ? updates.default_harness
+        : updates.defaultHarness !== undefined
+          ? updates.defaultHarness
+          : undefined;
+    const rawModel =
+      updates.default_model !== undefined
+        ? updates.default_model
+        : updates.defaultModel !== undefined
+          ? updates.defaultModel
+          : undefined;
+    const nextHarness =
+      rawHarness !== undefined ? normalizeHarnessId(rawHarness) : existing.default_harness || '';
+    const nextModel =
+      rawModel !== undefined ? String(rawModel || '').trim() : existing.default_model || '';
 
     const res = await this.pool.query(
       `UPDATE projects
@@ -423,6 +462,8 @@ export class DbStore {
            repo = $4,
            default_branch = $5,
            color = $6,
+           default_harness = $7,
+           default_model = $8,
            updated_at = NOW()
        WHERE slug = $1
        RETURNING *`,
@@ -435,6 +476,8 @@ export class DbStore {
           ? String(updates.default_branch).trim() || 'main'
           : existing.default_branch,
         updates.color !== undefined ? String(updates.color) : existing.color,
+        nextHarness,
+        nextModel,
       ]
     );
     if (slug !== 'general' && nextName !== existing.name) {
@@ -731,6 +774,8 @@ export class DbStore {
         s.id AS active_session_id,
         s.action AS active_session_action,
         s.status AS active_session_status,
+        s.harness AS active_session_harness,
+        s.model AS active_session_model,
         s.started_at AS active_session_started_at,
         COALESCE(pc.cnt, 0) AS pending_proposals_count,
         COALESCE(mc.cnt, 0) AS messages_count,
@@ -742,7 +787,7 @@ export class DbStore {
       FROM items i
       JOIN projects p ON p.slug = i.project_slug
       LEFT JOIN LATERAL (
-        SELECT id, action, status, started_at
+        SELECT id, action, status, harness, model, started_at
         FROM agent_sessions
         WHERE item_id = i.id
           AND parent_session_id IS NULL
@@ -806,6 +851,8 @@ export class DbStore {
         s.id AS active_session_id,
         s.action AS active_session_action,
         s.status AS active_session_status,
+        s.harness AS active_session_harness,
+        s.model AS active_session_model,
         s.started_at AS active_session_started_at,
         COALESCE(pc.cnt, 0) AS pending_proposals_count,
         COALESCE(mc.cnt, 0) AS messages_count,
@@ -816,7 +863,7 @@ export class DbStore {
         lm.created_at AS last_message_created_at
       FROM items i
       LEFT JOIN LATERAL (
-        SELECT id, action, status, started_at
+        SELECT id, action, status, harness, model, started_at
         FROM agent_sessions
         WHERE item_id = i.id
           AND parent_session_id IS NULL
@@ -852,6 +899,8 @@ export class DbStore {
         s.id AS active_session_id,
         s.action AS active_session_action,
         s.status AS active_session_status,
+        s.harness AS active_session_harness,
+        s.model AS active_session_model,
         s.started_at AS active_session_started_at,
         COALESCE(pc.cnt, 0) AS pending_proposals_count,
         COALESCE(mc.cnt, 0) AS messages_count,
@@ -862,7 +911,7 @@ export class DbStore {
         lm.created_at AS last_message_created_at
       FROM items i
       LEFT JOIN LATERAL (
-        SELECT id, action, status, started_at
+        SELECT id, action, status, harness, model, started_at
         FROM agent_sessions
         WHERE item_id = i.id
           AND parent_session_id IS NULL
@@ -969,6 +1018,17 @@ export class DbStore {
         : existing.project;
       const merged = applyPayloadToItem(existing, { ...updates, project: nextProject });
       if (!merged.title) throw new Error('Title cannot be empty.');
+      const explicitChatHarness =
+        updates.chat_harness !== undefined
+          ? updates.chat_harness
+          : updates.chatHarness !== undefined
+            ? updates.chatHarness
+            : undefined;
+      const nextChatHarness = !merged.chat_id
+        ? ''
+        : explicitChatHarness !== undefined
+          ? normalizeHarnessId(explicitChatHarness)
+          : existing.chat_harness || '';
 
       const res = await db.query(
         `UPDATE items
@@ -982,6 +1042,7 @@ export class DbStore {
              code_branch = $9,
              code_pr = $10,
              chat_id = $11,
+             chat_harness = $12,
              updated_at = NOW()
          WHERE id = $1
          RETURNING *`,
@@ -997,6 +1058,7 @@ export class DbStore {
           merged.code_branch,
           merged.code_pr,
           merged.chat_id,
+          nextChatHarness,
         ]
       );
       return mapItemRow(res.rows[0]);
@@ -1027,7 +1089,7 @@ export class DbStore {
       if (!existingRes.rows[0]) throw new Error(`Item "${itemId}" not found.`);
       const existing = mapItemRow(existingRes.rows[0]);
 
-      await client.query(`UPDATE items SET chat_id = '', updated_at = NOW() WHERE id = $1`, [
+      await client.query(`UPDATE items SET chat_id = '', chat_harness = '', updated_at = NOW() WHERE id = $1`, [
         existing.id,
       ]);
 
@@ -1138,6 +1200,7 @@ export class DbStore {
       codeBranch,
       codePr,
       chatId,
+      harness = '',
       model = '',
       mode = 'auto',
       sandbox,
@@ -1156,17 +1219,68 @@ export class DbStore {
     if (!existingRes.rows[0]) throw new Error(`Item "${itemId}" not found.`);
     const item = mapItemRow(existingRes.rows[0]);
 
+    const projRes = await client.query(
+      'SELECT default_harness, default_model FROM projects WHERE slug = $1',
+      [item.project]
+    );
+    const projectDefaults = projRes.rows[0] || {};
+    const globalHarness = await this.getHarnessSettings(client);
+
+    const explicitHarness = normalizeHarnessId(harness);
+    const projectHarness = normalizeHarnessId(projectDefaults.default_harness);
+    const effectiveHarness =
+      explicitHarness || projectHarness || globalHarness.defaultHarness || DEFAULT_HARNESS_ID;
+
+    const explicitModel = String(model || '').trim();
+    const projectModel = String(projectDefaults.default_model || '').trim();
+    let effectiveModel = explicitModel;
+    if (!effectiveModel && projectModel && (!explicitHarness || projectHarness === effectiveHarness)) {
+      effectiveModel = projectModel;
+    }
+    if (!effectiveModel && globalHarness.defaultModel && globalHarness.defaultHarness === effectiveHarness) {
+      effectiveModel = globalHarness.defaultModel;
+    }
+
     // Apply optional branch/PR/chatId metadata updates on dispatch
     const nextBranch = codeBranch !== undefined ? String(codeBranch || '').trim() : item.code_branch;
     const nextPr = codePr !== undefined ? String(codePr || '').trim() : item.code_pr;
-    const nextChat = chatId !== undefined ? String(chatId || '').trim() : item.chat_id;
+    const rawChatIdParam = chatId !== undefined ? String(chatId || '').trim() : null;
+    // Ignore echoed item.chat_id when switching harnesses so stale UI/CLI fields cannot leak an incompatible resume ID
+    const isExplicitChatOverride =
+      rawChatIdParam !== null && rawChatIdParam !== item.chat_id;
+    const nextChat = isExplicitChatOverride ? rawChatIdParam : item.chat_id;
+    const nextChatHarness = isExplicitChatOverride
+      ? rawChatIdParam
+        ? effectiveHarness
+        : ''
+      : item.chat_harness;
 
-    if (nextBranch !== item.code_branch || nextPr !== item.code_pr || nextChat !== item.chat_id) {
+    if (
+      nextBranch !== item.code_branch ||
+      nextPr !== item.code_pr ||
+      nextChat !== item.chat_id ||
+      nextChatHarness !== item.chat_harness
+    ) {
       await client.query(
-        `UPDATE items SET code_branch = $2, code_pr = $3, chat_id = $4, updated_at = NOW() WHERE id = $1`,
-        [item.id, nextBranch, nextPr, nextChat]
+        `UPDATE items SET code_branch = $2, code_pr = $3, chat_id = $4, chat_harness = $5, updated_at = NOW() WHERE id = $1`,
+        [item.id, nextBranch, nextPr, nextChat, nextChatHarness]
       );
     }
+
+    // Per-harness resume safety: only pass an existing session ID when the harness matches
+    let resumeExternalId = '';
+    if (isExplicitChatOverride) {
+      resumeExternalId = rawChatIdParam;
+    } else if (item.chat_id) {
+      const existingChatHarness = normalizeHarnessId(
+        item.chat_harness || DEFAULT_HARNESS_ID,
+        DEFAULT_HARNESS_ID
+      );
+      if (existingChatHarness === effectiveHarness) {
+        resumeExternalId = item.chat_id;
+      }
+    }
+    const resumeAgyId = effectiveHarness === DEFAULT_HARNESS_ID ? resumeExternalId : '';
 
     const sessionId = crypto.randomUUID();
     const isAgent = item.type === ITEM_AGENT_TYPE;
@@ -1176,16 +1290,18 @@ export class DbStore {
 
     const sessRes = await client.query(
       `INSERT INTO agent_sessions (
-        id, item_id, project_slug, agy_conversation_id, role, model, action,
+        id, item_id, project_slug, harness, external_session_id, agy_conversation_id, role, model, action,
         user_message, mode, sandbox, status
-      ) VALUES ($1,$2,$3,$4,'coordinator',$5,$6,$7,$8,$9,'queued')
+      ) VALUES ($1,$2,$3,$4,$5,$6,'coordinator',$7,$8,$9,$10,$11,'queued')
       RETURNING *`,
       [
         sessionId,
         item.id,
         item.project,
-        nextChat,
-        String(model || '').trim(),
+        effectiveHarness,
+        resumeExternalId,
+        resumeAgyId,
+        effectiveModel,
         action,
         userText,
         String(mode || 'auto').trim(),
@@ -1215,7 +1331,8 @@ export class DbStore {
         content: userText || defaultTexts[action] || '',
         metadata: {
           action,
-          model: String(model || '').trim() || undefined,
+          harness: effectiveHarness,
+          model: effectiveModel || undefined,
           sandbox: isSandbox || undefined,
           code_branch: nextBranch || undefined,
           code_pr: nextPr || undefined,
@@ -1492,13 +1609,21 @@ export class DbStore {
    * while allowing read-only Project/Workspace Agent chats (type='agent' AND sandbox=TRUE)
    * to run concurrently with active feature/bug sessions in the same repo.
    */
-  async claimNextSession({ runnerId, projects = null, cwdByProject = {} }) {
+  async claimNextSession({ runnerId, projects = null, harnesses = null, cwdByProject = {} }) {
     return withTransaction(this.pool, async (client) => {
       const params = [];
       let projectFilter = '';
       if (Array.isArray(projects) && projects.length > 0) {
         params.push(projects);
         projectFilter = `AND s.project_slug = ANY($${params.length}::text[])`;
+      }
+      let harnessFilter = '';
+      if (Array.isArray(harnesses) && harnesses.length > 0) {
+        const cleanHarnesses = harnesses.map((h) => normalizeHarnessId(h)).filter(Boolean);
+        if (cleanHarnesses.length > 0) {
+          params.push(cleanHarnesses);
+          harnessFilter = `AND s.harness = ANY($${params.length}::text[])`;
+        }
       }
 
       const pickRes = await client.query(
@@ -1509,6 +1634,7 @@ export class DbStore {
            AND s.parent_session_id IS NULL
            AND s.cancel_requested = FALSE
            ${projectFilter}
+           ${harnessFilter}
            AND NOT EXISTS (
              SELECT 1 FROM agent_sessions active_same
              WHERE active_same.item_id = s.item_id
@@ -1594,9 +1720,11 @@ export class DbStore {
     parentSessionId,
     subagentKey,
     role = 'subagent',
+    harness = '',
     model = '',
     status = 'running',
     agyConversationId = '',
+    externalSessionId = '',
     summary = '',
     usage = null,
     durationMs = 0,
@@ -1604,6 +1732,9 @@ export class DbStore {
     const parent = await this.getSession(parentSessionId);
     if (!parent) throw new Error(`Parent session "${parentSessionId}" not found.`);
 
+    const effectiveHarness = normalizeHarnessId(harness || parent.harness, DEFAULT_HARNESS_ID);
+    const extId = String(externalSessionId || agyConversationId || '').trim();
+    const agyId = effectiveHarness === DEFAULT_HARNESS_ID ? extId : String(agyConversationId || '').trim();
     const safeStatus = VALID_SESSION_STATUSES.includes(status) ? status : 'running';
     const existingRes = await this.pool.query(
       `SELECT * FROM agent_sessions
@@ -1627,14 +1758,15 @@ export class DbStore {
       const upd = await this.pool.query(
         `UPDATE agent_sessions
          SET status = $2,
-             agy_conversation_id = CASE WHEN $3 <> '' THEN $3 ELSE agy_conversation_id END,
-             model = CASE WHEN $4 <> '' THEN $4 ELSE model END,
-             input_tokens = GREATEST(input_tokens, $5),
-             output_tokens = GREATEST(output_tokens, $6),
-             cache_read_tokens = GREATEST(cache_read_tokens, $7),
-             total_tokens = GREATEST(total_tokens, $8),
-             duration_ms = GREATEST(duration_ms, $9),
-             metadata = $10::jsonb,
+             external_session_id = CASE WHEN $3 <> '' THEN $3 ELSE external_session_id END,
+             agy_conversation_id = CASE WHEN $4 <> '' THEN $4 ELSE agy_conversation_id END,
+             model = CASE WHEN $5 <> '' THEN $5 ELSE model END,
+             input_tokens = GREATEST(input_tokens, $6),
+             output_tokens = GREATEST(output_tokens, $7),
+             cache_read_tokens = GREATEST(cache_read_tokens, $8),
+             total_tokens = GREATEST(total_tokens, $9),
+             duration_ms = GREATEST(duration_ms, $10),
+             metadata = $11::jsonb,
              finished_at = ${finishedClause},
              updated_at = NOW()
          WHERE id = $1
@@ -1642,7 +1774,8 @@ export class DbStore {
         [
           prev.id,
           safeStatus,
-          String(agyConversationId || ''),
+          extId,
+          agyId,
           String(model || ''),
           Number(usage?.input_tokens || 0),
           Number(usage?.output_tokens || 0),
@@ -1658,10 +1791,10 @@ export class DbStore {
     const id = crypto.randomUUID();
     const ins = await this.pool.query(
       `INSERT INTO agent_sessions (
-        id, item_id, project_slug, parent_session_id, runner_id, agy_conversation_id,
+        id, item_id, project_slug, parent_session_id, runner_id, harness, external_session_id, agy_conversation_id,
         role, model, action, status, input_tokens, output_tokens, cache_read_tokens,
         total_tokens, duration_ms, metadata, started_at
-      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'subagent',$9,$10,$11,$12,$13,$14,$15::jsonb,NOW())
+      ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'subagent',$11,$12,$13,$14,$15,$16,$17::jsonb,NOW())
       RETURNING *`,
       [
         id,
@@ -1669,7 +1802,9 @@ export class DbStore {
         parent.project,
         parentSessionId,
         parent.runner_id,
-        String(agyConversationId || ''),
+        effectiveHarness,
+        extId,
+        agyId,
         String(role || 'subagent'),
         String(model || ''),
         safeStatus,
@@ -1684,34 +1819,42 @@ export class DbStore {
     return mapSessionRow(ins.rows[0]);
   }
 
-  async updateSessionRuntime(sessionId, { pid, agyConversationId, cwd, metadata } = {}) {
+  async updateSessionRuntime(
+    sessionId,
+    { pid, agyConversationId, externalSessionId, cwd, metadata } = {}
+  ) {
     const existing = await this.getSession(sessionId);
     if (!existing) throw new Error(`Session "${sessionId}" not found.`);
     const nextMeta = metadata ? { ...(existing.metadata || {}), ...metadata } : existing.metadata || {};
+    const effectiveHarness = normalizeHarnessId(existing.harness, DEFAULT_HARNESS_ID);
+    const extId = String(externalSessionId || agyConversationId || '').trim();
+    const agyId = effectiveHarness === DEFAULT_HARNESS_ID ? extId : String(agyConversationId || '').trim();
 
     const res = await this.pool.query(
       `UPDATE agent_sessions
        SET pid = COALESCE($2, pid),
-           agy_conversation_id = CASE WHEN $3 <> '' THEN $3 ELSE agy_conversation_id END,
-           cwd = CASE WHEN $4 <> '' THEN $4 ELSE cwd END,
-           metadata = $5::jsonb,
+           external_session_id = CASE WHEN $3 <> '' THEN $3 ELSE external_session_id END,
+           agy_conversation_id = CASE WHEN $4 <> '' THEN $4 ELSE agy_conversation_id END,
+           cwd = CASE WHEN $5 <> '' THEN $5 ELSE cwd END,
+           metadata = $6::jsonb,
            updated_at = NOW()
        WHERE id = $1
        RETURNING *`,
       [
         sessionId,
         pid !== undefined ? pid : null,
-        String(agyConversationId || ''),
+        extId,
+        agyId,
         String(cwd || ''),
         JSON.stringify(nextMeta),
       ]
     );
 
-    if (agyConversationId) {
-      await this.pool.query('UPDATE items SET chat_id = $2, updated_at = NOW() WHERE id = $1', [
-        existing.item_id,
-        String(agyConversationId),
-      ]);
+    if (extId) {
+      await this.pool.query(
+        'UPDATE items SET chat_id = $2, chat_harness = $3, updated_at = NOW() WHERE id = $1',
+        [existing.item_id, extId, effectiveHarness]
+      );
     }
 
     return mapSessionRow(res.rows[0]);
@@ -1723,6 +1866,7 @@ export class DbStore {
       status = 'completed',
       exitCode = 0,
       agyConversationId = '',
+      externalSessionId = '',
       usage = null,
       numTurns = 0,
       durationMs = 0,
@@ -1737,20 +1881,24 @@ export class DbStore {
       const prev = prevRes.rows[0];
       if (!prev) throw new Error(`Session "${sessionId}" not found.`);
 
+      const effectiveHarness = normalizeHarnessId(prev.harness, DEFAULT_HARNESS_ID);
+      const extId = String(externalSessionId || agyConversationId || '').trim();
+      const agyId = effectiveHarness === DEFAULT_HARNESS_ID ? extId : String(agyConversationId || '').trim();
       const nextMeta = { ...(prev.metadata || {}), ...(metadata || {}) };
       const updRes = await client.query(
         `UPDATE agent_sessions
          SET status = $2,
              exit_code = $3,
-             agy_conversation_id = CASE WHEN $4 <> '' THEN $4 ELSE agy_conversation_id END,
-             input_tokens = $5,
-             output_tokens = $6,
-             thinking_tokens = $7,
-             cache_read_tokens = $8,
-             total_tokens = $9,
-             num_turns = $10,
-             duration_ms = $11,
-             metadata = $12::jsonb,
+             external_session_id = CASE WHEN $4 <> '' THEN $4 ELSE external_session_id END,
+             agy_conversation_id = CASE WHEN $5 <> '' THEN $5 ELSE agy_conversation_id END,
+             input_tokens = $6,
+             output_tokens = $7,
+             thinking_tokens = $8,
+             cache_read_tokens = $9,
+             total_tokens = $10,
+             num_turns = $11,
+             duration_ms = $12,
+             metadata = $13::jsonb,
              finished_at = NOW(),
              updated_at = NOW()
          WHERE id = $1
@@ -1759,7 +1907,8 @@ export class DbStore {
           sessionId,
           safeStatus,
           exitCode ?? null,
-          String(agyConversationId || ''),
+          extId,
+          agyId,
           Number(usage?.input_tokens || prev.input_tokens || 0),
           Number(usage?.output_tokens || prev.output_tokens || 0),
           Number(usage?.thinking_tokens || prev.thinking_tokens || 0),
@@ -1820,11 +1969,11 @@ export class DbStore {
         }
       }
 
-      if (agyConversationId) {
-        await client.query('UPDATE items SET chat_id = $2, updated_at = NOW() WHERE id = $1', [
-          prev.item_id,
-          String(agyConversationId),
-        ]);
+      if (extId) {
+        await client.query(
+          'UPDATE items SET chat_id = $2, chat_harness = $3, updated_at = NOW() WHERE id = $1',
+          [prev.item_id, extId, effectiveHarness]
+        );
       }
 
       const mapped = mapSessionRow(updRes.rows[0]);
@@ -1916,6 +2065,7 @@ export class DbStore {
           target_status: targetItem.status,
           action: reqAction,
           message: String(normalizedPayload.message || '').trim(),
+          harness: normalizeHarnessId(normalizedPayload.harness || ''),
           model: String(normalizedPayload.model || '').trim(),
         };
         const sourceId = itemId || targetItem.id;
@@ -2061,6 +2211,7 @@ export class DbStore {
           itemId: targetId,
           action: effectiveAction,
           message: effectiveMessage,
+          harness: payload.harness || '',
           model: payload.model || '',
           author,
         });
@@ -2473,5 +2624,34 @@ export class DbStore {
     const policy = await this.getAgentPolicy(client);
     const clean = slugify(projectSlug || 'general');
     return policy.byProject[clean] || policy.defaultDispatchPolicy || 'approval';
+  }
+
+  async getHarnessSettings(client = this.pool) {
+    const raw = (await this.getSetting('harness_settings', null, client)) || {};
+    return {
+      defaultHarness: normalizeHarnessId(raw.defaultHarness, DEFAULT_HARNESS_ID),
+      defaultModel: String(raw.defaultModel || '').trim(),
+    };
+  }
+
+  async updateHarnessSettings({ defaultHarness, defaultModel, project, harness, model } = {}) {
+    const current = await this.getHarnessSettings();
+    const next = {
+      defaultHarness:
+        defaultHarness !== undefined
+          ? normalizeHarnessId(defaultHarness, DEFAULT_HARNESS_ID)
+          : current.defaultHarness,
+      defaultModel:
+        defaultModel !== undefined ? String(defaultModel || '').trim() : current.defaultModel,
+    };
+    await this.setSetting('harness_settings', next);
+    if (project) {
+      const clean = slugify(project);
+      await this.updateProject(clean, {
+        ...(harness !== undefined ? { default_harness: normalizeHarnessId(harness) } : {}),
+        ...(model !== undefined ? { default_model: String(model || '').trim() } : {}),
+      });
+    }
+    return next;
   }
 }

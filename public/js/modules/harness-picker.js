@@ -1,0 +1,198 @@
+/**
+ * Harness & Model Picker Helpers for Handoff v2 Web UI.
+ * Keeps harness catalog lookup, fallback defaults, resume commands,
+ * and select rendering modular outside public/js/app.js.
+ */
+
+export const FALLBACK_HARNESSES = [
+  {
+    id: 'agy',
+    name: 'Antigravity (agy)',
+    installed: false,
+    authenticated: false,
+    fastModel: 'flash',
+    models: [
+      { id: 'pro', name: 'Pro (High)', tier: 'pro' },
+      { id: 'flash', name: 'Flash (Fast)', tier: 'fast', isFast: true },
+      { id: 'flash_lite', name: 'Flash Lite', tier: 'fast', isFast: true },
+    ],
+  },
+  {
+    id: 'opencode',
+    name: 'OpenCode',
+    installed: false,
+    authenticated: false,
+    fastModel: 'google/gemini-2.5-flash',
+    models: [
+      { id: 'google/gemini-2.5-pro', name: 'Gemini 2.5 Pro (Google)', tier: 'pro' },
+      { id: 'google/gemini-2.5-flash', name: 'Gemini 2.5 Flash (Google)', tier: 'fast', isFast: true },
+      { id: 'google/gemini-2.5-flash-lite', name: 'Gemini 2.5 Flash Lite (Google)', tier: 'fast', isFast: true },
+    ],
+  },
+  {
+    id: 'gemini',
+    name: 'Gemini CLI',
+    installed: false,
+    authenticated: false,
+    fastModel: 'gemini-2.5-flash',
+    models: [
+      { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', tier: 'pro' },
+      { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', tier: 'fast', isFast: true },
+      { id: 'gemini-2.5-flash-lite', name: 'Gemini 2.5 Flash Lite', tier: 'fast', isFast: true },
+    ],
+  },
+];
+
+export function getHarnessList(harnessesCatalog) {
+  const list = harnessesCatalog?.harnesses;
+  return Array.isArray(list) && list.length > 0 ? list : FALLBACK_HARNESSES;
+}
+
+export function getHarnessInfo(harnessesCatalog, harnessId) {
+  const target = String(harnessId || '').trim().toLowerCase();
+  const list = getHarnessList(harnessesCatalog);
+  return list.find((h) => h.id === target) || list[0];
+}
+
+export function getModelsForHarness(harnessesCatalog, harnessId) {
+  const info = getHarnessInfo(harnessesCatalog, harnessId);
+  return Array.isArray(info?.models) ? info.models : [];
+}
+
+export function getFastModelForHarness(harnessesCatalog, harnessId) {
+  const info = getHarnessInfo(harnessesCatalog, harnessId);
+  if (info?.fastModel) return info.fastModel;
+  const models = getModelsForHarness(harnessesCatalog, harnessId);
+  const fast = models.find(
+    (m) =>
+      m.isFast ||
+      m.tier === 'fast' ||
+      /(?:^|[-_/])(flash|lite|mini|haiku)(?:$|[-_/\d])/i.test(m.id)
+  );
+  return fast?.id || (info?.id === 'agy' ? 'flash' : '');
+}
+
+export function buildResumeCommand(harnessId, sessionId) {
+  const id = String(sessionId || '').trim();
+  if (!id) return '';
+  const h = String(harnessId || 'agy').trim().toLowerCase();
+  if (h === 'opencode') return `opencode -s ${id}`;
+  if (h === 'gemini') return `gemini --resume ${id}`;
+  return `agy --resume ${id}`;
+}
+
+/**
+ * Determine initial harness + model selection when opening an item or project agent drawer.
+ */
+export function resolveInitialChatSelection({
+  item = null,
+  sessions = [],
+  project = null,
+  harnessSettings = null,
+  harnessesCatalog = null,
+} = {}) {
+  const latestCoord = (Array.isArray(sessions) ? sessions : []).find((s) => !s.parent_session_id);
+  const harness =
+    latestCoord?.harness ||
+    item?.chat_harness ||
+    project?.default_harness ||
+    harnessSettings?.defaultHarness ||
+    harnessesCatalog?.defaultHarness ||
+    'agy';
+
+  let model = '';
+  if (latestCoord && latestCoord.harness === harness && latestCoord.model) {
+    model = latestCoord.model;
+  } else if (
+    project?.default_model &&
+    (!project.default_harness || project.default_harness === harness)
+  ) {
+    model = project.default_model;
+  } else if (
+    harnessSettings?.defaultModel &&
+    (!harnessSettings.defaultHarness || harnessSettings.defaultHarness === harness)
+  ) {
+    model = harnessSettings.defaultModel;
+  }
+
+  return { harness, model };
+}
+
+/**
+ * Populate a <select> with available harnesses.
+ */
+export function populateHarnessSelect(
+  selectEl,
+  harnessesCatalog,
+  { selected = '', includeInherit = false, inheritLabel = 'Workspace default' } = {}
+) {
+  if (!selectEl) return;
+  const list = getHarnessList(harnessesCatalog);
+  const frag = document.createDocumentFragment();
+
+  if (includeInherit) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    opt.textContent = inheritLabel;
+    frag.appendChild(opt);
+  }
+
+  for (const h of list) {
+    const opt = document.createElement('option');
+    opt.value = h.id;
+    const statusDot = h.installed ? '● ' : '○ ';
+    const suffix = h.installed ? (h.authenticated ? '' : ' (auth needed)') : ' (not detected)';
+    opt.textContent = `${statusDot}${h.name || h.id}${suffix}`;
+    frag.appendChild(opt);
+  }
+
+  selectEl.innerHTML = '';
+  selectEl.appendChild(frag);
+  if (selected && list.some((h) => h.id === selected)) {
+    selectEl.value = selected;
+  } else if (includeInherit && !selected) {
+    selectEl.value = '';
+  } else if (list.length > 0) {
+    selectEl.value = list[0].id;
+  }
+}
+
+/**
+ * Populate a <select> with models for a given harness.
+ */
+export function populateModelSelect(
+  selectEl,
+  harnessesCatalog,
+  harnessId,
+  { selected = '', defaultLabel = 'Default model' } = {}
+) {
+  if (!selectEl) return;
+  const effectiveHarness = harnessId || harnessesCatalog?.defaultHarness || 'agy';
+  const models = getModelsForHarness(harnessesCatalog, effectiveHarness);
+  const frag = document.createDocumentFragment();
+
+  const defOpt = document.createElement('option');
+  defOpt.value = '';
+  defOpt.textContent = defaultLabel;
+  frag.appendChild(defOpt);
+
+  let foundSelected = !selected;
+  for (const m of models) {
+    const opt = document.createElement('option');
+    opt.value = m.id;
+    opt.textContent = m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id;
+    if (m.id === selected) foundSelected = true;
+    frag.appendChild(opt);
+  }
+
+  if (selected && !foundSelected) {
+    const customOpt = document.createElement('option');
+    customOpt.value = selected;
+    customOpt.textContent = selected;
+    frag.appendChild(customOpt);
+  }
+
+  selectEl.innerHTML = '';
+  selectEl.appendChild(frag);
+  selectEl.value = selected || '';
+}

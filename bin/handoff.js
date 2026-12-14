@@ -51,21 +51,21 @@ Usage:
   handoff list [--project <slug>] [--type bug|feature] [--status <status>] [--priority <p>] [--q <search>] [--json]
   handoff show <ID> [--json]
   handoff proposals [--status pending|all] [--json]
-  handoff message <ID> "<text>" [--action message|plan|work|orchestrate|merge]
-  handoff dispatch <ID> [--action plan|work|orchestrate|merge|message] [--message "<msg>"] [--branch "<branch>"] [--code-pr "<url>"]
+  handoff message <ID> "<text>" [--action message|plan|work|orchestrate|merge] [--harness agy|opencode|gemini] [--model <m>]
+  handoff dispatch <ID> [--action plan|work|orchestrate|merge|message] [--message "<msg>"] [--harness agy|opencode|gemini] [--model <m>] [--branch "<branch>"] [--code-pr "<url>"]
   handoff status [--json]
 
 Propose changes for user review (saved in PostgreSQL & posted inline in chat):
   handoff propose-create --project <slug> --type <bug|feature> --title "<title>" [--priority medium] [--status todo] [--labels a,b] [--body "<md>"] [--from-item <ID>] [--author agent]
   handoff propose-update <ID> [--mode update|plan|approval|merge] [--status <status>] [--priority <p>] [--title "<title>"] [--labels a,b] [--branch "<branch>"] [--code-pr "<url>"] [--chat-id "<id>"] [--append-note "<note>"] [--author agent]
-  handoff propose-dispatch <TARGET-ID> [--action plan|work|orchestrate|merge|message] [--message "<msg>"] [--model "<m>"] [--from-item <AGENT-ID>] [--author agent:project]
+  handoff propose-dispatch <TARGET-ID> [--action plan|work|orchestrate|merge|message] [--message "<msg>"] [--harness agy|opencode|gemini] [--model "<m>"] [--from-item <AGENT-ID>] [--author agent:project]
 
 Host Runner & Setup:
   handoff configure [--url https://handoff.example.com] [--token <runner-token>] [--name <runner-name>] [--projects-dir <dir>]
   handoff init-project [<name>] [--name "<Name>"] [--slug <slug>] [--repo <owner/repo|url>] [--private|--public|--local-only] [--owner <org>] [--path <dir>] [--branch main] [--description "<desc>"] [--color "#6366f1"] [--remote] [--runner <id>] [--existing] [--json]
   handoff provision-project <slug> [--repo <owner/repo|url>] [--private|--public|--local-only] [--path <dir>] [--branch main] [--runner <id>] [--json]
   handoff map-project [<slug> <local-path> [--create] | --unmap <slug>]
-  handoff runner [--once] [--dry-run] [--transport acp|stream-json] [--concurrency 2] [--poll-ms 2500] [--mode auto] [--model <m>] [--timeout 0]
+  handoff runner [--once] [--dry-run] [--harness agy|opencode|gemini] [--transport acp|stream-json] [--concurrency 2] [--poll-ms 2500] [--mode auto] [--model <m>] [--timeout 0]
   handoff migrate                           Run PostgreSQL schema migrations (uses DATABASE_URL)
   handoff import-markdown [./data]          Import legacy Markdown tracker repo into PostgreSQL
   handoff set-password [--user admin] [--password "<pw>"]
@@ -210,7 +210,11 @@ async function main() {
             `Code: ${[item.code_branch && `branch=${item.code_branch}`, item.code_pr && `pr=${item.code_pr}`].filter(Boolean).join(' | ')}`
           );
         }
-        if (item.chat_id) console.log(`Chat ID: ${item.chat_id}`);
+        if (item.chat_id) {
+          console.log(
+            `Session ID: ${item.chat_id}${item.chat_harness ? ` (${item.chat_harness})` : ''}`
+          );
+        }
         console.log('---');
         console.log(item.body || '(no description)');
         if (messages && messages.length > 0) {
@@ -257,6 +261,7 @@ async function main() {
           codeBranch: flags.branch,
           codePr: flags['code-pr'],
           chatId: flags['chat-id'],
+          harness: flags.harness || '',
           model: flags.model || '',
           author: flags.author || undefined,
           fromItemId: fromItemId && fromItemId.toLowerCase() !== id.toLowerCase() ? fromItemId : undefined,
@@ -315,6 +320,7 @@ async function main() {
           targetItemId: targetId,
           action,
           message,
+          harness: flags.harness || '',
           model: flags.model || '',
           summary: flags.summary || '',
           author: flags.author || 'agent:project',
@@ -647,8 +653,14 @@ async function main() {
         `Token Usage:    Today ${formatCompactNumber(runners.totals.todayTokens)} (${runners.totals.todayRuns} runs) | All-time ${formatCompactNumber(runners.totals.totalTokens)} (${runners.totals.runs} runs, ${formatCompactNumber(runners.totals.cacheReadTokens)} cached)`
       );
       for (const r of runners.runners) {
+        const harnesses = Array.isArray(r.capabilities?.harnesses)
+          ? r.capabilities.harnesses
+              .filter((h) => h.installed)
+              .map((h) => h.id)
+              .join(',')
+          : r.capabilities?.agent || 'agy';
         console.log(
-          `  • Runner ${r.name} (${r.hostname}) [${r.status}] projects=${(r.capabilities?.projects || []).join(',') || 'none'}`
+          `  • Runner ${r.name} (${r.hostname}) [${r.status}] harnesses=${harnesses || 'none'} projects=${(r.capabilities?.projects || []).join(',') || 'none'}`
         );
       }
       if (runners.active.length > 0) {
@@ -675,6 +687,7 @@ async function main() {
         reloadConfig: true,
         once: Boolean(flags.once),
         dryRun: Boolean(flags['dry-run']),
+        harness: flags.harness || cfg.runner?.harness || 'agy',
         transport: flags.transport || cfg.runner?.transport || 'acp',
         maxConcurrency: flags.concurrency ? Number(flags.concurrency) : cfg.runner?.maxConcurrency,
         pollIntervalMs: flags['poll-ms'] ? Number(flags['poll-ms']) : cfg.runner?.pollIntervalMs,
