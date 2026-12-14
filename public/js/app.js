@@ -14,6 +14,15 @@ import {
   populateHarnessSelect,
   populateModelSelect,
 } from './modules/harness-picker.js';
+import {
+  formatQuotaStatusMeta,
+  getQuotaHealthBadgeCount,
+  renderQuotaAlertCardHtml,
+  renderComposerQuotaBannerHtml,
+  renderQuotaDashboardHtml,
+  bindQuotaDashboardEvents,
+  bindChatQuotaAlertEvents,
+} from './modules/quota-dashboard.js';
 
 const STATUS_COLUMNS = [
   { key: 'backlog', label: 'Backlog' },
@@ -117,6 +126,13 @@ const state = {
   proposals: [],
   proposalsCount: 0,
   runners: null,
+  quota: null,
+  usageSummary: null,
+  usageLoading: false,
+  usageError: '',
+  usageRangeDays: 7,
+  usageProjectFilter: '',
+  usageHarnessFilter: '',
   activeItemId: null,
   activeItem: null,
   activeChat: {
@@ -493,6 +509,13 @@ function renderSidebar() {
   runBadge.textContent = String(activeCount);
   runBadge.classList.toggle('hidden', activeCount <= 0);
 
+  const quotaAlerts = getQuotaHealthBadgeCount(state.quota);
+  const quotaBadge = $('quotaAlertBadge');
+  if (quotaBadge) {
+    quotaBadge.textContent = String(quotaAlerts);
+    quotaBadge.classList.toggle('hidden', quotaAlerts <= 0);
+  }
+
   // Sync mobile bottom nav badges & active states
   const mobileInboxBadge = $('mobileInboxBadge');
   if (mobileInboxBadge) {
@@ -517,7 +540,7 @@ function renderSidebar() {
     btn.classList.toggle('active', btn.dataset.view === state.view);
   });
   const moreBtn = $('btnMobileMore');
-  if (moreBtn) moreBtn.classList.toggle('active', state.view === 'list');
+  if (moreBtn) moreBtn.classList.toggle('active', state.view === 'list' || state.view === 'usage');
 
   const online = state.runners?.onlineRunners || 0;
   const dot = $('runnerStatusDot');
@@ -585,6 +608,10 @@ function renderTopbar() {
     titleEl.textContent = 'Host Runners, Live Sessions & Telemetry';
     const online = state.runners?.onlineRunners || 0;
     countEl.textContent = `${online} online · ${state.runners?.active?.length || 0} running`;
+  } else if (state.view === 'usage') {
+    titleEl.textContent = 'Quota Monitoring & Usage Dashboard';
+    const overall = formatQuotaStatusMeta(state.quota?.overallStatus || 'unknown');
+    countEl.textContent = `${overall.icon} ${overall.label}`;
   } else if (state.view === 'inbox') {
     titleEl.textContent = activeProj ? `${activeProj.name} · Inbox` : 'Agent Inbox';
     const items = getFilteredItems();
@@ -1145,10 +1172,16 @@ function renderRunnersView() {
           ${r.capabilities?.transport ? `<span class="label-chip">${escapeHtml(r.capabilities.transport)}</span>` : ''}
           ${(Array.isArray(r.capabilities?.harnesses) ? r.capabilities.harnesses : [])
             .filter((h) => h && h.installed)
-            .map(
-              (h) =>
-                `<span class="label-chip" title="${escapeHtml(`${h.name || h.id} ${h.version || ''} · ${(h.models || []).length} models`)}">${escapeHtml(h.id)}${h.authenticated ? ' ✓' : ''}${(h.models || []).length ? ` (${h.models.length})` : ''}</span>`
-            )
+            .map((h) => {
+              const qSnap = r.capabilities?.quota?.harnesses?.[h.id];
+              const qTag =
+                qSnap && qSnap.status && qSnap.status !== 'ok' && qSnap.status !== 'unknown'
+                  ? ` · ${qSnap.status}`
+                  : qSnap?.percentUsed !== null && qSnap?.percentUsed !== undefined
+                    ? ` · ${qSnap.percentUsed}%`
+                    : '';
+              return `<span class="label-chip" title="${escapeHtml(`${h.name || h.id} ${h.version || ''} · ${(h.models || []).length} models${qSnap?.summary ? ` · ${qSnap.summary}` : ''}`)}">${escapeHtml(h.id)}${h.authenticated ? ' ✓' : ''}${(h.models || []).length ? ` (${h.models.length})` : ''}${escapeHtml(qTag)}</span>`;
+            })
             .join('')}
           ${r.capabilities?.hasGh ? `<span class="label-chip">gh CLI${r.capabilities.ghAuthenticated ? ' ✓' : ''}</span>` : ''}
           ${r.capabilities?.projectsDir ? `<span class="label-chip" title="Default projects root">${escapeHtml(r.capabilities.projectsDir)}</span>` : ''}
@@ -1278,6 +1311,61 @@ function renderRunnersView() {
   });
 }
 
+function renderUsageView() {
+  if (!state.usageSummary && !state.quota) {
+    if (state.usageError) {
+      $('mainContent').innerHTML = `
+        <div class="empty-state">
+          <h3>Could not load quota &amp; usage telemetry</h3>
+          <p class="muted small">${escapeHtml(state.usageError)}</p>
+          <button type="button" class="btn btn-primary btn-sm" id="btnRetryUsageLoad">↻ Retry</button>
+        </div>
+      `;
+      $('btnRetryUsageLoad')?.addEventListener('click', () => {
+        refreshQuotaAndUsage().catch(() => {});
+      });
+      return;
+    }
+    $('mainContent').innerHTML = `<div class="empty-state"><h3>Loading quota &amp; usage telemetry…</h3></div>`;
+    return;
+  }
+
+  $('mainContent').innerHTML = renderQuotaDashboardHtml({
+    quota: state.quota,
+    usageSummary: state.usageSummary,
+    projects: state.projects,
+    rangeDays: state.usageRangeDays,
+    filterProject: state.usageProjectFilter,
+    filterHarness: state.usageHarnessFilter,
+    escapeHtml,
+    formatCompact,
+    formatDuration,
+    formatRelative,
+  });
+
+  bindQuotaDashboardEvents($('mainContent'), {
+    onRangeChange: (days) => {
+      state.usageRangeDays = days;
+      refreshQuotaAndUsage().catch(() => {});
+    },
+    onProjectFilterChange: (slug) => {
+      state.usageProjectFilter = slug;
+      refreshQuotaAndUsage().catch(() => {});
+    },
+    onHarnessFilterChange: (harnessId) => {
+      state.usageHarnessFilter = harnessId;
+      refreshQuotaAndUsage().catch(() => {});
+    },
+    onRefresh: () => {
+      refreshQuotaAndUsage()
+        .then(() => showToast('Quota & usage refreshed'))
+        .catch((err) => showToast(err.message, 'error'));
+    },
+    onSetDefaultHarness: (harnessId, modelId) => handleSetDefaultHarness(harnessId, modelId),
+    onOpenItem: (itemId) => openItemDrawer(itemId),
+  });
+}
+
 function renderMain() {
   renderSidebar();
   renderTopbar();
@@ -1286,6 +1374,7 @@ function renderMain() {
   else if (state.view === 'list') renderListView();
   else if (state.view === 'proposals') renderProposalsView();
   else if (state.view === 'runners') renderRunnersView();
+  else if (state.view === 'usage') renderUsageView();
 }
 
 function attachCardListeners() {
@@ -1732,6 +1821,15 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
           return renderApprovalCardHtml(prop, m);
         }
 
+        if (m.kind === 'quota_alert') {
+          return renderQuotaAlertCardHtml(m, {
+            quota: state.quota,
+            harnessesCatalog: state.harnesses,
+            escapeHtml,
+            formatRelative,
+          });
+        }
+
         const tagParts = [];
         if (m.metadata?.action) tagParts.push(actionLabel(m.metadata.action));
         if (m.metadata?.harness) tagParts.push(m.metadata.harness);
@@ -1793,7 +1891,14 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
       loadMoreBtn.addEventListener('click', loadEarlierMessages);
     }
     bindProposalActionButtons(timeline);
+    bindChatQuotaAlertEvents(timeline, {
+      onFailover: (opts) => handleQuotaFailover(opts),
+      onSetDefaultHarness: (h, m) => handleSetDefaultHarness(h, m),
+      onOpenUsageView: () => openUsageViewFromDrawer(),
+    });
   }
+
+  renderComposerQuotaBanner();
 
   // Live streaming bubble
   const streamBox = $('chatStreamingBubble');
@@ -2021,6 +2126,114 @@ function syncChatHarnessSwitchHint() {
   }
 }
 
+function renderComposerQuotaBanner() {
+  const slot = $('chatQuotaBanner');
+  if (!slot) return;
+  const selectedHarness = $('chatHarnessSelect')?.value || state.chatHarness || 'agy';
+  const html = renderComposerQuotaBannerHtml(selectedHarness, {
+    quota: state.quota,
+    harnessesCatalog: state.harnesses,
+    escapeHtml,
+  });
+  if (!html) {
+    slot.innerHTML = '';
+    slot.classList.add('hidden');
+    return;
+  }
+  slot.innerHTML = html;
+  slot.classList.remove('hidden');
+  bindChatQuotaAlertEvents(slot, {
+    onFailover: (opts) => handleQuotaFailover(opts),
+    onSetDefaultHarness: (h, m) => handleSetDefaultHarness(h, m),
+    onOpenUsageView: () => openUsageViewFromDrawer(),
+  });
+}
+
+function openUsageViewFromDrawer() {
+  closeItemDrawer();
+  state.view = 'usage';
+  renderMain();
+  refreshQuotaAndUsage().catch(() => {});
+}
+
+async function handleSetDefaultHarness(harnessId, modelId = '') {
+  if (!harnessId) return;
+  try {
+    await api.updateHarnessSettings({
+      defaultHarness: harnessId,
+      defaultModel: modelId || '',
+    });
+    showToast(
+      `Workspace default harness switched to ${harnessId}${modelId ? ` (${modelId})` : ''}`,
+      'success'
+    );
+    await Promise.all([refreshData(), refreshQuotaAndUsage()]);
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
+async function handleQuotaFailover({ harness, model = '', retry = false } = {}) {
+  if (!harness) return;
+  state.chatHarness = harness;
+  state.chatModel = model || '';
+  const fastModel = getFastModelForHarness(state.harnesses, harness);
+  state.agentFastModel = Boolean(fastModel && state.chatModel === fastModel);
+  $('btnAgentFastModel')?.classList.toggle('active', state.agentFastModel);
+  syncChatHarnessPicker({ resetSelection: false });
+  renderComposerQuotaBanner();
+
+  if (!retry || !state.activeItemId) {
+    showToast(`Switched chat harness to ${harness}${model ? ` (${model})` : ''}`, 'success');
+    $('chatInput')?.focus();
+    return;
+  }
+
+  // Find the most recent user message/action to retry on the failover harness
+  const messages = state.activeChat?.messages || [];
+  let lastUserMsg = null;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].sender_type === 'user' && messages[i].kind === 'text') {
+      lastUserMsg = messages[i];
+      break;
+    }
+  }
+  const retryContent = lastUserMsg?.content || '';
+  const retryAction = lastUserMsg?.metadata?.action || state.chatAction || 'message';
+  const isAgent = isAgentChannel(state.activeItem);
+
+  if (!retryContent && (retryAction === 'message' || isAgent)) {
+    showToast(`Switched to ${harness}. Type a message to continue.`, 'info');
+    $('chatInput')?.focus();
+    return;
+  }
+
+  try {
+    const sentItemId = state.activeItemId;
+    const payload = isAgent
+      ? {
+          action: retryAction === 'work' ? 'work' : 'message',
+          content: retryContent,
+          sandbox: retryAction !== 'work',
+          harness,
+          model: state.chatModel,
+        }
+      : {
+          action: retryAction,
+          content: retryContent,
+          harness,
+          model: state.chatModel,
+          codeBranch: $('drawerCodeBranch')?.value?.trim() || undefined,
+          codePr: $('drawerCodePr')?.value?.trim() || undefined,
+        };
+    await api.sendItemMessage(sentItemId, payload);
+    showToast(`Failed over & retried on ${harness}${state.chatModel ? ` (${state.chatModel})` : ''}`, 'success');
+    await loadItemChat(sentItemId, { forceScroll: true });
+  } catch (err) {
+    showToast(err.message, 'error');
+  }
+}
+
 function syncChatHarnessPicker({ resetSelection = false } = {}) {
   const harnessSel = $('chatHarnessSelect');
   const modelSel = $('chatModelSelect');
@@ -2050,6 +2263,7 @@ function syncChatHarnessPicker({ resetSelection = false } = {}) {
   });
   state.chatModel = modelSel.value || '';
   syncChatHarnessSwitchHint();
+  renderComposerQuotaBanner();
 }
 
 function populateDrawerFields(item) {
@@ -2274,6 +2488,13 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
       else state.activeChat.proposals.unshift(data.proposal);
       renderChatPane();
     },
+    quota_alert: (data) => {
+      if (state.activeItemId !== itemId) return;
+      if (data?.alert?.title) {
+        showToast(data.alert.title, 'error');
+      }
+      refreshQuotaAndUsage().catch(() => {});
+    },
   });
 
   try {
@@ -2302,10 +2523,46 @@ function closeItemDrawer() {
 
 // ---- Data Loading & Global SSE ----
 
+async function refreshQuotaAndUsage() {
+  state.usageLoading = true;
+  state.usageError = '';
+  try {
+    const [quotaResult, usageResult] = await Promise.allSettled([
+      api.getQuota(),
+      api.getUsageSummary({
+        days: state.usageRangeDays,
+        project: state.usageProjectFilter,
+        harness: state.usageHarnessFilter,
+      }),
+    ]);
+    if (quotaResult.status === 'fulfilled' && quotaResult.value) {
+      state.quota = quotaResult.value;
+    }
+    if (usageResult.status === 'fulfilled' && usageResult.value) {
+      state.usageSummary = usageResult.value;
+    }
+    if (quotaResult.status === 'rejected' && usageResult.status === 'rejected') {
+      state.usageError =
+        usageResult.reason?.message || quotaResult.reason?.message || 'Unable to fetch quota telemetry.';
+    }
+  } finally {
+    state.usageLoading = false;
+  }
+  renderSidebar();
+  if (state.view === 'usage') {
+    renderTopbar();
+    renderUsageView();
+  }
+  if (state.activeItemId) {
+    renderComposerQuotaBanner();
+  }
+}
+
 async function refreshRunners() {
-  const [res, harnessRes] = await Promise.all([
+  const [res, harnessRes, quotaRes] = await Promise.all([
     api.getRunnerDashboard(),
     api.getHarnesses().catch(() => null),
+    api.getQuota().catch(() => null),
   ]);
   state.runners = res.runners;
   if (harnessRes) {
@@ -2313,10 +2570,16 @@ async function refreshRunners() {
     if (harnessRes.harnessSettings) state.harnessSettings = harnessRes.harnessSettings;
     if (state.activeItemId) syncChatHarnessPicker({ resetSelection: false });
   }
+  if (quotaRes) {
+    state.quota = quotaRes;
+    if (state.activeItemId) renderComposerQuotaBanner();
+  }
   renderSidebar();
   if (state.view === 'runners') {
     renderTopbar();
     renderRunnersView();
+  } else if (state.view === 'usage') {
+    refreshQuotaAndUsage().catch(() => {});
   }
 }
 
@@ -2329,10 +2592,14 @@ async function refreshData() {
   state.agentPolicy = boot.agentPolicy || { defaultDispatchPolicy: 'approval', byProject: {} };
   state.harnessSettings = boot.harnessSettings || { defaultHarness: 'agy', defaultModel: '' };
   state.harnesses = boot.harnesses || state.harnesses;
+  state.quota = boot.quota || state.quota;
   state.runners = boot.runners || null;
   state.proposals = propRes.proposals || [];
   state.proposalsCount = state.proposals.length;
   renderMain();
+  if (state.view === 'usage') {
+    refreshQuotaAndUsage().catch(() => {});
+  }
   if (state.activeItemId) {
     syncChatHarnessPicker({ resetSelection: false });
   }
@@ -2356,6 +2623,7 @@ function startGlobalEvents() {
     proposal_updated: () => refreshData().catch(() => {}),
     settings_updated: () => refreshData().catch(() => {}),
     runner_updated: () => refreshRunners().catch(() => {}),
+    quota_updated: () => refreshQuotaAndUsage().catch(() => {}),
   });
 }
 
@@ -2524,6 +2792,9 @@ function bindEvents() {
     $('sidebarBackdrop').classList.add('hidden');
     closeModal('projectSheetModal');
     renderMain();
+    if (view === 'usage') {
+      refreshQuotaAndUsage().catch(() => {});
+    }
     $('mainContent').scrollTop = 0;
   };
 
@@ -2596,6 +2867,7 @@ function bindEvents() {
   $('projectSheetModal').addEventListener('click', (e) => {
     if (e.target === $('projectSheetModal')) closeModal('projectSheetModal');
   });
+  $('btnSheetUsageView')?.addEventListener('click', () => switchView('usage'));
   $('btnSheetListView').addEventListener('click', () => switchView('list'));
   $('btnSheetRefresh').addEventListener('click', () => {
     closeModal('projectSheetModal');
@@ -2890,6 +3162,7 @@ function bindEvents() {
       defaultLabel: 'Harness default',
     });
     syncChatHarnessSwitchHint();
+    renderComposerQuotaBanner();
   });
 
   $('chatModelSelect')?.addEventListener('change', (e) => {

@@ -85,6 +85,11 @@
           <span>Runners &amp; Runs</span>
           <span class="badge badge-accent hidden" id="runnerActiveBadge">0</span>
         </button>
+        <button class="nav-item" data-view="usage" id="navUsage">
+          <span class="nav-icon">◔</span>
+          <span>Quota &amp; Usage</span>
+          <span class="badge badge-warn hidden" id="quotaAlertBadge">!</span>
+        </button>
       </nav>
 
       <div class="nav-section projects-section">
@@ -388,6 +393,7 @@
             <button type="button" class="dispatch-tab dispatch-tab-orchestrate" data-chat-action="orchestrate">⚡ Orchestrate</button>
             <button type="button" class="dispatch-tab" data-chat-action="merge">✓ Merge</button>
           </div>
+          <div class="chat-composer-quota-slot hidden" id="chatQuotaBanner"></div>
           <div class="chat-harness-bar" id="chatHarnessBar">
             <label class="chat-harness-field" title="Select AI harness for this turn">
               <span class="chat-harness-label">Harness</span>
@@ -614,6 +620,7 @@
         </div>
         <div class="sheet-quick-actions">
           <button type="button" class="btn btn-agent btn-sm" id="btnSheetWorkspaceAgent">✦ Workspace Agent</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btnSheetUsageView">◔ Quota &amp; Usage</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btnSheetListView">☰ List View</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btnSheetRefresh">↻ Refresh</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btnSheetAgentPrompt">✦ Agent</button>

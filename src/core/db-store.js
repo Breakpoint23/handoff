@@ -11,6 +11,7 @@ import {
   diffItems,
 } from './markdown.js';
 import { DEFAULT_HARNESS_ID, normalizeHarnessId } from './harnesses/base.js';
+import { aggregateUsageSessions } from './quota.js';
 
 const VALID_PROPOSAL_MODES = ['create', 'update', 'plan', 'approval', 'merge', 'dispatch'];
 const VALID_DISPATCH_POLICIES = ['approval', 'direct'];
@@ -2563,6 +2564,73 @@ export class DbStore {
         cacheReadTokens: Number(t.cache_read_tokens || 0),
       },
     };
+  }
+
+  async listRecentQuotaAlerts({ hours = 24, limit = 20 } = {}) {
+    const safeHours = Math.min(24 * 30, Math.max(1, Math.round(Number(hours || 24))));
+    const safeLimit = Math.min(100, Math.max(1, Math.round(Number(limit || 20))));
+    const res = await this.pool.query(
+      `SELECT id, item_id, project_slug, harness, model, metadata, finished_at, updated_at, created_at
+       FROM agent_sessions
+       WHERE metadata ? 'quota_alert'
+         AND COALESCE(finished_at, updated_at, created_at) >= NOW() - ($1::int * INTERVAL '1 hour')
+       ORDER BY COALESCE(finished_at, updated_at, created_at) DESC
+       LIMIT $2`,
+      [safeHours, safeLimit]
+    );
+    return res.rows.map((r) => {
+      const occurredRaw = r.metadata?.quota_alert?.occurredAt || r.finished_at || r.updated_at || r.created_at;
+      return {
+        sessionId: r.id,
+        itemId: r.item_id,
+        project: r.project_slug,
+        harness: normalizeHarnessId(r.harness, DEFAULT_HARNESS_ID),
+        model: r.model || '',
+        occurredAt: occurredRaw instanceof Date ? occurredRaw.toISOString() : String(occurredRaw || ''),
+        alert: r.metadata?.quota_alert || null,
+      };
+    });
+  }
+
+  async getUsageSummary({ days = 7, project = '', harness = '', includeSubagents = false, now = new Date() } = {}) {
+    const safeDays = Math.min(90, Math.max(1, Math.round(Number(days || 7))));
+    const queryDays = Math.max(safeDays, 7);
+    const nowDate = now instanceof Date ? now : new Date(now);
+    const cutoff = new Date(
+      Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate()) -
+        (queryDays - 1) * 86400000
+    );
+    const cleanProject = String(project || '').trim();
+    const cleanHarness = normalizeHarnessId(harness);
+
+    const res = await this.pool.query(
+      `SELECT id, item_id, project_slug, parent_session_id, harness, model, status,
+              input_tokens, output_tokens, thinking_tokens, cache_read_tokens, total_tokens,
+              num_turns, duration_ms, metadata, started_at, finished_at, created_at
+       FROM agent_sessions
+       WHERE ($1::boolean OR parent_session_id IS NULL)
+         AND COALESCE(finished_at, started_at, created_at) >= $2
+         AND ($3::text = '' OR LOWER(project_slug) = LOWER($3))
+         AND ($4::text = '' OR LOWER(harness) = LOWER($4))
+       ORDER BY COALESCE(finished_at, started_at, created_at) DESC
+       LIMIT 10000`,
+      [Boolean(includeSubagents), cutoff.toISOString(), cleanProject, cleanHarness]
+    );
+
+    const normalizedRows = res.rows.map((r) => ({
+      ...r,
+      started_at: r.started_at instanceof Date ? r.started_at.toISOString() : r.started_at,
+      finished_at: r.finished_at instanceof Date ? r.finished_at.toISOString() : r.finished_at,
+      created_at: r.created_at instanceof Date ? r.created_at.toISOString() : r.created_at,
+    }));
+
+    return aggregateUsageSessions(normalizedRows, {
+      days: safeDays,
+      project: cleanProject,
+      harness: cleanHarness,
+      includeSubagents: Boolean(includeSubagents),
+      now: nowDate,
+    });
   }
 
   // ---- App Settings & Agent Policy ----

@@ -98,8 +98,19 @@ export const api = {
   rejectProposal: (id, data = {}) =>
     request(`./api/proposals/${encodeURIComponent(id)}/reject`, { method: 'POST', body: data }),
 
-  // Runners & Telemetry
+  // Runners, Quota & Telemetry
   getRunnerDashboard: () => request('./api/runners/dashboard'),
+  getQuota: () => request('./api/quota'),
+  getUsageSummary: ({ days = 7, range = '', project = '', harness = '', includeSubagents = false } = {}) => {
+    const params = new URLSearchParams();
+    if (range) params.set('range', String(range));
+    else if (days) params.set('days', String(days));
+    if (project) params.set('project', String(project));
+    if (harness) params.set('harness', String(harness));
+    if (includeSubagents) params.set('includeSubagents', 'true');
+    const qs = params.toString();
+    return request(`./api/usage/summary${qs ? `?${qs}` : ''}`);
+  },
   getAgentPrompt: () => request('./api/agent-prompt'),
 };
 

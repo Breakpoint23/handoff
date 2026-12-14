@@ -115,7 +115,11 @@ export function spawnStreamingAgent({
         ok: code === 0 && !signal && !timedOut,
         code: code ?? -1,
         signal: signal || null,
-        error: timedOut ? `Session timed out after ${timeoutSeconds}s` : '',
+        error: timedOut
+          ? `Session timed out after ${timeoutSeconds}s`
+          : code !== 0 && summary.lastError
+            ? summary.lastError
+            : '',
         stderr: stderrBuf.trim(),
         harness,
         ...summary,
