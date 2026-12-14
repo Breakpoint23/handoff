@@ -1,12 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createAppServer } from '../src/server.js';
 import { loadConfig, saveConfig, TOOL_ROOT } from '../src/core/config.js';
 import {
   classifyRepoInput,
@@ -15,322 +13,9 @@ import {
   provisionLocalProject,
 } from '../src/core/project-provisioner.js';
 import { startRunnerLoop } from '../src/core/runner.js';
-import { slugify } from '../src/core/markdown.js';
+import { MemoryDbStore, startTestServer } from './helpers/memory-db-store.js';
 
 const execFileAsync = promisify(execFile);
-
-class ProvisionMemoryStore {
-  constructor() {
-    this.projects = new Map([
-      [
-        'general',
-        {
-          slug: 'general',
-          name: 'General',
-          description: 'Workspace',
-          repo: '',
-          default_branch: 'main',
-          color: '#6366f1',
-          created_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-        },
-      ],
-    ]);
-    this.items = new Map();
-    this.sessions = new Map();
-    this.messages = [];
-    this.msgSeq = 0;
-    this.proposals = new Map();
-    this.runners = new Map();
-    this.provisions = new Map();
-  }
-
-  _hydrateProject(p) {
-    if (!p) return null;
-    const latest = Array.from(this.provisions.values())
-      .filter((pr) => pr.project_slug === p.slug)
-      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0];
-    return {
-      ...p,
-      latest_provision: latest
-        ? {
-            id: latest.id,
-            runner_id: latest.runner_id,
-            action: latest.action,
-            status: latest.status,
-            github_visibility: latest.github_visibility,
-            result_path: latest.result_path,
-            result_repo_url: latest.result_repo_url,
-            error: latest.error,
-            updated_at: latest.updated_at,
-          }
-        : null,
-    };
-  }
-
-  async getProjects() {
-    return Array.from(this.projects.values()).map((p) => this._hydrateProject(p));
-  }
-  async getProject(slug) {
-    return this._hydrateProject(this.projects.get(slug) || null);
-  }
-  async createProject({ name, slug, description = '', repo = '', default_branch = 'main', color = '#6366f1' }) {
-    const finalSlug = slugify(slug || name);
-    if (this.projects.has(finalSlug)) throw new Error(`Project "${finalSlug}" already exists.`);
-    const now = new Date().toISOString();
-    const p = {
-      slug: finalSlug,
-      name: String(name).trim(),
-      description,
-      repo,
-      default_branch: default_branch || 'main',
-      color,
-      created_at: now,
-      updated_at: now,
-    };
-    this.projects.set(finalSlug, p);
-    return this._hydrateProject(p);
-  }
-  async updateProject(slug, updates = {}) {
-    const prev = this.projects.get(slug);
-    if (!prev) throw new Error(`Project "${slug}" not found.`);
-    const next = { ...prev, ...updates, slug, updated_at: new Date().toISOString() };
-    this.projects.set(slug, next);
-    return this._hydrateProject(next);
-  }
-  async deleteProject(slug) {
-    this.projects.delete(slug);
-    return { deleted: slug };
-  }
-
-  async createProjectProvision({
-    projectSlug,
-    targetRunnerId = '',
-    action = '',
-    githubVisibility = 'none',
-    repoUrl = '',
-    localPath = '',
-    defaultBranch = '',
-    options = {},
-    requestedBy = 'user',
-  }) {
-    const slug = slugify(projectSlug);
-    const project = this.projects.get(slug);
-    if (!project) throw new Error(`Project "${slug}" not found.`);
-    const existingActive = Array.from(this.provisions.values()).find(
-      (pr) => pr.project_slug === slug && (pr.status === 'queued' || pr.status === 'running')
-    );
-    if (existingActive) {
-      return { provision: existingActive, project: this._hydrateProject(project), reused: true };
-    }
-    const now = new Date().toISOString();
-    const effectiveRepo = repoUrl || project.repo || '';
-    const provision = {
-      id: crypto.randomUUID(),
-      project: slug,
-      project_slug: slug,
-      runner_id: null,
-      target_runner_id: targetRunnerId || '',
-      action: action || (effectiveRepo ? 'clone' : 'create'),
-      status: 'queued',
-      github_visibility: githubVisibility || 'none',
-      repo_url: effectiveRepo,
-      local_path: localPath || '',
-      default_branch: defaultBranch || project.default_branch || 'main',
-      options: options || {},
-      result_repo_url: '',
-      result_path: '',
-      log: '',
-      error: '',
-      requested_by: requestedBy || 'user',
-      started_at: null,
-      finished_at: null,
-      created_at: now,
-      updated_at: now,
-    };
-    this.provisions.set(provision.id, provision);
-    return { provision, project: this._hydrateProject(project), reused: false };
-  }
-
-  async listProjectProvisions({ projectSlug = null, status = null, limit = 30 } = {}) {
-    let arr = Array.from(this.provisions.values());
-    if (projectSlug) arr = arr.filter((p) => p.project_slug === slugify(projectSlug));
-    if (status) arr = arr.filter((p) => p.status === status);
-    return arr.slice(0, limit);
-  }
-
-  async claimNextProjectProvision({ runnerId }) {
-    const next = Array.from(this.provisions.values()).find(
-      (p) => p.status === 'queued' && (!p.target_runner_id || p.target_runner_id === runnerId)
-    );
-    if (!next) return null;
-    next.status = 'running';
-    next.runner_id = runnerId || null;
-    next.started_at = new Date().toISOString();
-    next.updated_at = next.started_at;
-    return { provision: next, project: this._hydrateProject(this.projects.get(next.project_slug)) };
-  }
-
-  async completeProjectProvision(
-    id,
-    { status = 'completed', resultPath = '', resultRepoUrl = '', defaultBranch = '', log = '', error = '' } = {}
-  ) {
-    const prov = this.provisions.get(id);
-    if (!prov) throw new Error(`Provision "${id}" not found.`);
-    prov.status = status === 'failed' ? 'failed' : 'completed';
-    prov.result_path = resultPath;
-    prov.result_repo_url = resultRepoUrl;
-    prov.log = log;
-    prov.error = error;
-    prov.finished_at = new Date().toISOString();
-    prov.updated_at = prov.finished_at;
-
-    const proj = this.projects.get(prov.project_slug);
-    if (prov.status === 'completed' && proj) {
-      if (resultRepoUrl && (!proj.repo || (!proj.repo.startsWith('http') && !proj.repo.startsWith('git@')))) {
-        proj.repo = resultRepoUrl;
-      }
-      if (defaultBranch) proj.default_branch = defaultBranch;
-      proj.updated_at = prov.finished_at;
-    }
-    return { provision: prov, project: this._hydrateProject(proj) };
-  }
-
-  async listItems() {
-    return Array.from(this.items.values());
-  }
-  async getItem(id) {
-    return this.items.get(id) || null;
-  }
-  async createItem(input) {
-    const id = input.id || `FEAT-${String(this.items.size + 1).padStart(3, '0')}`;
-    const item = {
-      id,
-      project: slugify(input.project || 'general'),
-      type: input.type || 'feature',
-      title: input.title,
-      status: input.status || 'todo',
-      priority: input.priority || 'medium',
-      labels: [],
-      author: 'user',
-      body: input.body || '',
-      code_branch: '',
-      code_pr: '',
-      chat_id: '',
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    };
-    this.items.set(id, item);
-    return item;
-  }
-  async listMessages(itemId) {
-    return this.messages.filter((m) => m.item_id === itemId);
-  }
-  async addMessage({ itemId, sessionId = null, senderType = 'user', senderName = 'user', kind = 'text', content = '', metadata = {} }) {
-    const msg = {
-      id: ++this.msgSeq,
-      item_id: itemId,
-      session_id: sessionId,
-      sender_type: senderType,
-      sender_name: senderName,
-      kind,
-      content,
-      metadata,
-      created_at: new Date().toISOString(),
-    };
-    this.messages.push(msg);
-    return msg;
-  }
-  async enqueueSession({ itemId, action = 'message', message = '', mode = 'auto', model = '', author = 'user' }) {
-    const item = this.items.get(itemId);
-    const session = {
-      id: crypto.randomUUID(),
-      item_id: item.id,
-      project: item.project,
-      parent_session_id: null,
-      runner_id: null,
-      agy_conversation_id: '',
-      role: 'coordinator',
-      model,
-      action,
-      user_message: message,
-      mode,
-      sandbox: action === 'plan',
-      status: 'queued',
-      cancel_requested: false,
-      cwd: '',
-      usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0 },
-      num_turns: 0,
-      duration_ms: 0,
-      created_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    };
-    this.sessions.set(session.id, session);
-    const msg = await this.addMessage({ itemId: item.id, sessionId: session.id, content: message || action, senderName: author });
-    return { item, session, message: msg };
-  }
-  async listSessions({ status } = {}) {
-    let arr = Array.from(this.sessions.values());
-    if (status) arr = arr.filter((s) => s.status === status);
-    return arr;
-  }
-  async getSession(id) {
-    return this.sessions.get(id) || null;
-  }
-  async claimNextSession({ runnerId, projects, cwdByProject = {} }) {
-    const candidate = Array.from(this.sessions.values()).find(
-      (s) => s.status === 'queued' && (!projects || projects.includes(s.project))
-    );
-    if (!candidate) return null;
-    candidate.status = 'running';
-    candidate.runner_id = runnerId;
-    candidate.cwd = cwdByProject[candidate.project] || '';
-    return {
-      session: candidate,
-      item: this.items.get(candidate.item_id),
-      project: await this.getProject(candidate.project),
-      recentMessages: await this.listMessages(candidate.item_id),
-    };
-  }
-  async updateSessionRuntime(id, { pid, cwd }) {
-    const s = this.sessions.get(id);
-    if (pid !== undefined) s.pid = pid;
-    if (cwd) s.cwd = cwd;
-    return s;
-  }
-  async completeSession(id, { status }) {
-    const s = this.sessions.get(id);
-    s.status = status;
-    return s;
-  }
-  async listProposals() {
-    return [];
-  }
-  async upsertRunnerHeartbeat(data) {
-    const rec = { ...data, is_online: true, last_heartbeat_at: new Date().toISOString() };
-    this.runners.set(data.id, rec);
-    return rec;
-  }
-  async getRunnerDashboard() {
-    const runners = Array.from(this.runners.values());
-    return {
-      runners,
-      onlineRunners: runners.filter((r) => r.is_online).length,
-      active: [],
-      queued: [],
-      recent: [],
-      provisions: Array.from(this.provisions.values()),
-      totals: { runs: 0, todayRuns: 0, totalTokens: 0, todayTokens: 0, cacheReadTokens: 0 },
-    };
-  }
-}
-
-async function startTestServer(store, customConfig = {}) {
-  const server = createAppServer({ store, customConfig });
-  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const { port } = server.address();
-  return { server, baseUrl: `http://127.0.0.1:${port}` };
-}
 
 test('classifyRepoInput and resolveTargetProjectDir handle GitHub shorthands, URLs, and sibling paths', () => {
   assert.equal(classifyRepoInput('').kind, 'none');
@@ -458,7 +143,7 @@ test('provisionLocalProject uses gh CLI to create private GitHub repo and clone 
 });
 
 test('End-to-end Web UI -> Runner remote VPS auto-provisioning, hot mapping, and session claim', async () => {
-  const store = new ProvisionMemoryStore();
+  const store = new MemoryDbStore();
   const runnerToken = 'test-provision-token-123';
   const { server, baseUrl } = await startTestServer(store, { runnerToken });
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-e2e-prov-'));
@@ -557,7 +242,7 @@ test('End-to-end Web UI -> Runner remote VPS auto-provisioning, hot mapping, and
 });
 
 test('Runner hot-reloads .handoff-config.json projectPaths without restart', async () => {
-  const store = new ProvisionMemoryStore();
+  const store = new MemoryDbStore();
   const runnerToken = 'test-hotreload-token';
   const { server, baseUrl } = await startTestServer(store, { runnerToken });
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-hotreload-'));
@@ -605,7 +290,7 @@ test('Runner hot-reloads .handoff-config.json projectPaths without restart', asy
 });
 
 test('CLI init-project (local & remote) and map-project (--create, --unmap) work end-to-end', async () => {
-  const store = new ProvisionMemoryStore();
+  const store = new MemoryDbStore();
   const runnerToken = 'test-cli-token-456';
   const { server, baseUrl } = await startTestServer(store, { runnerToken });
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-cli-proj-'));

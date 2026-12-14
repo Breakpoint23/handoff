@@ -1,0 +1,1019 @@
+import crypto from 'node:crypto';
+import { createAppServer } from '../../src/server.js';
+import { applyPayloadToItem, resolveAcpPermissionOption } from '../../src/core/db-store.js';
+import {
+  ITEM_AGENT_TYPE,
+  VALID_DISPATCH_ACTIONS,
+  getAgentItemId,
+  slugify,
+  diffItems,
+} from '../../src/core/markdown.js';
+
+/**
+ * Shared in-memory Store conforming to DbStore's full v2 contract for fast,
+ * deterministic unit & integration tests without requiring external Postgres.
+ *
+ * Supports: projects, items, canonical Project/Workspace Agent channels,
+ * paginated messages, sessions & sub-agents, ACP permissions, dispatch proposals
+ * with action overrides, agent policies, runner heartbeats, and project provisioning.
+ */
+export class MemoryDbStore {
+  constructor() {
+    const now = new Date().toISOString();
+    this.projects = new Map([
+      [
+        'general',
+        {
+          slug: 'general',
+          name: 'General',
+          description: 'Cross-project ideas, bugs, and tasks',
+          repo: '',
+          default_branch: 'main',
+          color: '#6366f1',
+          created_at: now,
+          updated_at: now,
+        },
+      ],
+    ]);
+    this.items = new Map();
+    this.messages = [];
+    this.msgSeq = 0;
+    this.sessions = new Map();
+    this.proposals = new Map();
+    this.runners = new Map();
+    this.provisions = new Map();
+    this.settings = new Map();
+    this.agentPolicy = { defaultDispatchPolicy: 'approval', byProject: {} };
+    this._ensureAgentSync('general');
+  }
+
+  // ---- Internal Hydration Helpers ----
+
+  _ensureAgentSync(slug) {
+    const clean = slugify(slug || 'general');
+    for (const item of this.items.values()) {
+      if (item.project === clean && item.type === ITEM_AGENT_TYPE) return item;
+    }
+    const proj = this.projects.get(clean);
+    if (!proj) throw new Error(`Project "${clean}" not found.`);
+    const isWs = clean === 'general';
+    const id = getAgentItemId(clean);
+    const now = new Date().toISOString();
+    const item = {
+      id,
+      project: clean,
+      type: ITEM_AGENT_TYPE,
+      title: isWs ? 'Workspace Agent' : `${proj.name} Agent`,
+      status: 'in_progress',
+      priority: 'medium',
+      labels: ['agent'],
+      author: 'system',
+      body: isWs ? 'Cross-project coordinator.' : `Coordinator for ${proj.name}.`,
+      code_branch: '',
+      code_pr: '',
+      chat_id: '',
+      created_at: now,
+      updated_at: now,
+    };
+    this.items.set(id, item);
+    return item;
+  }
+
+  _hydrateProject(p) {
+    if (!p) return null;
+    const latest = Array.from(this.provisions.values())
+      .filter((pr) => pr.project_slug === p.slug)
+      .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0];
+    return {
+      ...p,
+      latest_provision: latest
+        ? {
+            id: latest.id,
+            runner_id: latest.runner_id,
+            action: latest.action,
+            status: latest.status,
+            github_visibility: latest.github_visibility,
+            result_path: latest.result_path,
+            result_repo_url: latest.result_repo_url,
+            error: latest.error,
+            updated_at: latest.updated_at,
+          }
+        : null,
+    };
+  }
+
+  _hydrateItem(item) {
+    if (!item) return null;
+    const active = Array.from(this.sessions.values()).find(
+      (s) =>
+        s.item_id === item.id &&
+        !s.parent_session_id &&
+        ['queued', 'running', 'waiting_approval'].includes(s.status)
+    );
+    const pendingProposals = Array.from(this.proposals.values()).filter(
+      (p) => p.item_id === item.id && p.status === 'pending'
+    ).length;
+    const itemMsgs = this.messages.filter((m) => m.item_id === item.id);
+    const visibleMessages = itemMsgs.filter(
+      (m) => m.kind !== 'tool_call' && m.kind !== 'tool_result'
+    );
+    const latestVisible = visibleMessages[visibleMessages.length - 1] || null;
+    return {
+      ...item,
+      active_session: active
+        ? { id: active.id, action: active.action, status: active.status, started_at: active.started_at }
+        : null,
+      pending_proposals_count: pendingProposals,
+      messages_count: itemMsgs.length,
+      last_message: latestVisible
+        ? {
+            sender_type: latestVisible.sender_type,
+            sender_name: latestVisible.sender_name,
+            kind: latestVisible.kind,
+            content: String(latestVisible.content || '').slice(0, 280),
+            created_at: latestVisible.created_at,
+          }
+        : null,
+    };
+  }
+
+  // ---- Projects ----
+
+  async getProjects() {
+    return Array.from(this.projects.values()).map((p) => this._hydrateProject(p));
+  }
+
+  async getProject(slug) {
+    return this._hydrateProject(this.projects.get(slug) || null);
+  }
+
+  async createProject({
+    name,
+    slug,
+    description = '',
+    repo = '',
+    default_branch = 'main',
+    color = '#6366f1',
+  }) {
+    const finalSlug = slugify(slug || name);
+    if (this.projects.has(finalSlug)) throw new Error(`Project "${finalSlug}" already exists.`);
+    const now = new Date().toISOString();
+    const p = {
+      slug: finalSlug,
+      name: String(name || finalSlug).trim(),
+      description,
+      repo,
+      default_branch: default_branch || 'main',
+      color,
+      created_at: now,
+      updated_at: now,
+    };
+    this.projects.set(finalSlug, p);
+    this._ensureAgentSync(finalSlug);
+    return this._hydrateProject(p);
+  }
+
+  async updateProject(slug, updates = {}) {
+    const prev = this.projects.get(slug);
+    if (!prev) throw new Error(`Project "${slug}" not found.`);
+    const next = { ...prev, ...updates, slug, updated_at: new Date().toISOString() };
+    this.projects.set(slug, next);
+    return this._hydrateProject(next);
+  }
+
+  async deleteProject(slug) {
+    if (slug === 'general') throw new Error('Cannot delete general');
+    const nonAgentCount = Array.from(this.items.values()).filter(
+      (i) => i.project === slug && i.type !== ITEM_AGENT_TYPE
+    ).length;
+    if (nonAgentCount > 0) {
+      throw new Error(`Project "${slug}" still has ${nonAgentCount} item(s).`);
+    }
+    for (const [id, it] of this.items.entries()) {
+      if (it.project === slug && it.type === ITEM_AGENT_TYPE) this.items.delete(id);
+    }
+    this.projects.delete(slug);
+    return { deleted: slug };
+  }
+
+  // ---- Project Provisioning ----
+
+  async createProjectProvision({
+    projectSlug,
+    targetRunnerId = '',
+    action = '',
+    githubVisibility = 'none',
+    repoUrl = '',
+    localPath = '',
+    defaultBranch = '',
+    options = {},
+    requestedBy = 'user',
+  }) {
+    const slug = slugify(projectSlug);
+    const project = this.projects.get(slug);
+    if (!project) throw new Error(`Project "${slug}" not found.`);
+    const existingActive = Array.from(this.provisions.values()).find(
+      (pr) => pr.project_slug === slug && (pr.status === 'queued' || pr.status === 'running')
+    );
+    if (existingActive) {
+      return { provision: existingActive, project: this._hydrateProject(project), reused: true };
+    }
+    const now = new Date().toISOString();
+    const effectiveRepo = repoUrl || project.repo || '';
+    const provision = {
+      id: crypto.randomUUID(),
+      project: slug,
+      project_slug: slug,
+      runner_id: null,
+      target_runner_id: targetRunnerId || '',
+      action: action || (effectiveRepo ? 'clone' : 'create'),
+      status: 'queued',
+      github_visibility: githubVisibility || 'none',
+      repo_url: effectiveRepo,
+      local_path: localPath || '',
+      default_branch: defaultBranch || project.default_branch || 'main',
+      options: options || {},
+      result_repo_url: '',
+      result_path: '',
+      log: '',
+      error: '',
+      requested_by: requestedBy || 'user',
+      started_at: null,
+      finished_at: null,
+      created_at: now,
+      updated_at: now,
+    };
+    this.provisions.set(provision.id, provision);
+    return { provision, project: this._hydrateProject(project), reused: false };
+  }
+
+  async listProjectProvisions({ projectSlug = null, status = null, limit = 30 } = {}) {
+    let arr = Array.from(this.provisions.values());
+    if (projectSlug) arr = arr.filter((p) => p.project_slug === slugify(projectSlug));
+    if (status) arr = arr.filter((p) => p.status === status);
+    return arr.slice(0, limit);
+  }
+
+  async claimNextProjectProvision({ runnerId }) {
+    const next = Array.from(this.provisions.values()).find(
+      (p) => p.status === 'queued' && (!p.target_runner_id || p.target_runner_id === runnerId)
+    );
+    if (!next) return null;
+    next.status = 'running';
+    next.runner_id = runnerId || null;
+    next.started_at = new Date().toISOString();
+    next.updated_at = next.started_at;
+    return { provision: next, project: this._hydrateProject(this.projects.get(next.project_slug)) };
+  }
+
+  async completeProjectProvision(
+    id,
+    { status = 'completed', resultPath = '', resultRepoUrl = '', defaultBranch = '', log = '', error = '' } = {}
+  ) {
+    const prov = this.provisions.get(id);
+    if (!prov) throw new Error(`Provision "${id}" not found.`);
+    prov.status = status === 'failed' ? 'failed' : 'completed';
+    prov.result_path = resultPath;
+    prov.result_repo_url = resultRepoUrl;
+    prov.log = log;
+    prov.error = error;
+    prov.finished_at = new Date().toISOString();
+    prov.updated_at = prov.finished_at;
+
+    const proj = this.projects.get(prov.project_slug);
+    if (prov.status === 'completed' && proj) {
+      if (resultRepoUrl && (!proj.repo || (!proj.repo.startsWith('http') && !proj.repo.startsWith('git@')))) {
+        proj.repo = resultRepoUrl;
+      }
+      if (defaultBranch) proj.default_branch = defaultBranch;
+      proj.updated_at = prov.finished_at;
+    }
+    return { provision: prov, project: this._hydrateProject(proj) };
+  }
+
+  // ---- Agent Channels & Items ----
+
+  async ensureProjectAgent(slug) {
+    return this._hydrateItem(this._ensureAgentSync(slug));
+  }
+
+  async listAgentChannels() {
+    for (const slug of this.projects.keys()) this._ensureAgentSync(slug);
+    return Array.from(this.items.values())
+      .filter((i) => i.type === ITEM_AGENT_TYPE)
+      .map((i) => this._hydrateItem(i));
+  }
+
+  async listItems(filters = {}) {
+    return Array.from(this.items.values())
+      .filter((i) => {
+        if (filters.type && filters.type !== 'all') {
+          if (i.type !== filters.type) return false;
+        } else if (!filters.includeAgents && i.type === ITEM_AGENT_TYPE) {
+          return false;
+        }
+        if (filters.project && filters.project !== 'all' && i.project !== filters.project) return false;
+        if (filters.status && filters.status !== 'all' && i.status !== filters.status) return false;
+        return true;
+      })
+      .map((i) => this._hydrateItem(i));
+  }
+
+  async getItem(id) {
+    const found = Array.from(this.items.values()).find(
+      (i) => i.id.toLowerCase() === String(id || '').toLowerCase()
+    );
+    return this._hydrateItem(found || null);
+  }
+
+  async createItem(input) {
+    const type = input.type === 'feature' ? 'feature' : 'bug';
+    const prefix = type === 'feature' ? 'FEAT' : 'BUG';
+    const nextNum =
+      Array.from(this.items.values()).filter((i) => i.id.startsWith(`${prefix}-`)).length + 1;
+    const id = input.id || `${prefix}-${String(nextNum).padStart(3, '0')}`;
+    const project = slugify(input.project || 'general');
+    if (!this.projects.has(project)) {
+      await this.createProject({ name: project, slug: project });
+    }
+    const now = new Date().toISOString();
+    const item = {
+      id,
+      project,
+      type,
+      title: String(input.title || 'Untitled').trim(),
+      status: input.status || 'todo',
+      priority: input.priority || 'medium',
+      labels: Array.isArray(input.labels) ? input.labels : [],
+      author: input.author || 'user',
+      body: input.body || '',
+      code_branch: input.code_branch || '',
+      code_pr: input.code_pr || '',
+      chat_id: input.chat_id || '',
+      created_at: input.created_at || now,
+      updated_at: input.updated_at || now,
+    };
+    this.items.set(id, item);
+    return this._hydrateItem(item);
+  }
+
+  async updateItem(id, updates) {
+    const existing = await this.getItem(id);
+    if (!existing) throw new Error(`Item "${id}" not found.`);
+    const merged = applyPayloadToItem(existing, updates);
+    merged.updated_at = new Date().toISOString();
+    this.items.set(existing.id, merged);
+    return this._hydrateItem(merged);
+  }
+
+  async deleteItem(id) {
+    const item = await this.getItem(id);
+    if (!item) throw new Error(`Item "${id}" not found.`);
+    if (item.type === ITEM_AGENT_TYPE) {
+      throw new Error('Cannot delete a built-in Project/Workspace Agent channel.');
+    }
+    this.items.delete(item.id);
+    return { deleted: item.id };
+  }
+
+  async resetItemChat(itemId, { author = 'user' } = {}) {
+    const item = await this.getItem(itemId);
+    if (!item) throw new Error(`Item "${itemId}" not found.`);
+    const prev = this.items.get(item.id);
+    const oldChatId = prev.chat_id || '';
+    prev.chat_id = '';
+    prev.updated_at = new Date().toISOString();
+    const msg = await this.addMessage({
+      itemId: prev.id,
+      senderType: 'system',
+      senderName: author,
+      kind: 'status_change',
+      content: 'Started a fresh agent conversation context (previous chat history remains visible above).',
+      metadata: { reset_chat: true, previous_chat_id: oldChatId },
+    });
+    return { item: this._hydrateItem(prev), message: msg };
+  }
+
+  // ---- Messages ----
+
+  async listMessages(itemId, { afterId = 0, beforeId = 0, limit = 300 } = {}) {
+    const target = String(itemId || '').toLowerCase();
+    let arr = this.messages.filter((m) => m.item_id.toLowerCase() === target);
+    if (afterId > 0) {
+      arr = arr.filter((m) => m.id > afterId);
+      return limit > 0 ? arr.slice(0, limit) : arr;
+    }
+    if (beforeId > 0) {
+      arr = arr.filter((m) => m.id < beforeId);
+    }
+    if (limit > 0 && arr.length > limit) {
+      return arr.slice(arr.length - limit);
+    }
+    return arr;
+  }
+
+  async addMessage({
+    itemId,
+    sessionId = null,
+    senderType = 'user',
+    senderName = '',
+    kind = 'text',
+    content = '',
+    metadata = {},
+  }) {
+    const msg = {
+      id: ++this.msgSeq,
+      item_id: itemId,
+      session_id: sessionId,
+      sender_type: senderType,
+      sender_name: senderName || senderType,
+      kind,
+      content,
+      metadata,
+      created_at: new Date().toISOString(),
+    };
+    this.messages.push(msg);
+    return msg;
+  }
+
+  // ---- Sessions & Sub-Agents ----
+
+  async enqueueSession({
+    itemId,
+    action = 'message',
+    message = '',
+    mode = 'auto',
+    model = '',
+    sandbox,
+    author = 'user',
+  }) {
+    const item = await this.getItem(itemId);
+    if (!item) throw new Error(`Item "${itemId}" not found.`);
+    const isAgent = item.type === ITEM_AGENT_TYPE;
+    const isSandbox =
+      sandbox !== undefined ? Boolean(sandbox) : action === 'plan' || (isAgent && action === 'message');
+    const now = new Date().toISOString();
+    const session = {
+      id: crypto.randomUUID(),
+      item_id: item.id,
+      project: item.project,
+      parent_session_id: null,
+      runner_id: null,
+      agy_conversation_id: item.chat_id || '',
+      role: 'coordinator',
+      model,
+      action,
+      user_message: message,
+      mode,
+      sandbox: isSandbox,
+      status: 'queued',
+      cancel_requested: false,
+      cwd: '',
+      pid: null,
+      exit_code: null,
+      usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0 },
+      num_turns: 0,
+      duration_ms: 0,
+      metadata: {},
+      started_at: null,
+      finished_at: null,
+      created_at: now,
+      updated_at: now,
+    };
+    this.sessions.set(session.id, session);
+    const msg = await this.addMessage({
+      itemId: item.id,
+      sessionId: session.id,
+      senderType: 'user',
+      senderName: author,
+      kind: 'text',
+      content: message || `Dispatch: ${action}`,
+      metadata: { action, sandbox: isSandbox || undefined, model: model || undefined },
+    });
+    return { item: await this.getItem(item.id), session, message: msg };
+  }
+
+  async listSessions({ itemId, status } = {}) {
+    return Array.from(this.sessions.values()).filter((s) => {
+      if (itemId && s.item_id.toLowerCase() !== itemId.toLowerCase()) return false;
+      if (status && s.status !== status) return false;
+      return true;
+    });
+  }
+
+  async getSession(id) {
+    return this.sessions.get(id) || null;
+  }
+
+  async requestCancelSession(id) {
+    const s = this.sessions.get(id);
+    if (!s) throw new Error(`Session "${id}" not found.`);
+    const cancelledProposalIds = [];
+    if (s.status === 'running' || s.status === 'waiting_approval') {
+      s.cancel_requested = true;
+      for (const p of this.proposals.values()) {
+        if (p.session_id === id && p.status === 'pending' && p.payload?.kind === 'acp_permission') {
+          p.status = 'rejected';
+          p.payload = {
+            ...p.payload,
+            resolution: {
+              outcome: 'cancelled',
+              optionId: '',
+              optionName: 'Cancelled',
+              optionKind: 'cancelled',
+              decidedBy: 'user',
+              decidedAt: new Date().toISOString(),
+            },
+          };
+          cancelledProposalIds.push(p.id);
+        }
+      }
+    } else if (s.status === 'queued') {
+      s.status = 'cancelled';
+      s.cancel_requested = true;
+      s.finished_at = new Date().toISOString();
+    }
+    return { session: s, message: null, cancelledProposalIds };
+  }
+
+  async getAgentContextSnapshot(projectSlug, excludeSessionId = null) {
+    const isWorkspace = projectSlug === 'general';
+    const items = Array.from(this.items.values()).filter(
+      (i) => i.type !== ITEM_AGENT_TYPE && (isWorkspace || i.project === projectSlug)
+    );
+    const activeSessions = Array.from(this.sessions.values())
+      .filter(
+        (s) =>
+          !s.parent_session_id &&
+          ['queued', 'running', 'waiting_approval'].includes(s.status) &&
+          s.id !== excludeSessionId &&
+          (isWorkspace || s.project === projectSlug)
+      )
+      .map((s) => {
+        const it = this.items.get(s.item_id);
+        return {
+          id: s.id,
+          item_id: s.item_id,
+          item_title: it?.title || '',
+          item_type: it?.type || '',
+          project: s.project,
+          action: s.action,
+          status: s.status,
+        };
+      });
+    return {
+      scope: isWorkspace ? 'workspace' : 'project',
+      projects: Array.from(this.projects.values()).map((p) => ({
+        slug: p.slug,
+        name: p.name,
+        repo: p.repo,
+        default_branch: p.default_branch,
+        counts: {
+          open: items.filter((i) => i.project === p.slug && i.status !== 'done').length,
+          in_progress: items.filter((i) => i.project === p.slug && i.status === 'in_progress').length,
+          todo: items.filter((i) => i.project === p.slug && i.status === 'todo').length,
+          backlog: items.filter((i) => i.project === p.slug && i.status === 'backlog').length,
+          done: items.filter((i) => i.project === p.slug && i.status === 'done').length,
+        },
+      })),
+      countsByStatus: {
+        in_progress: items.filter((i) => i.status === 'in_progress').length,
+        todo: items.filter((i) => i.status === 'todo').length,
+        backlog: items.filter((i) => i.status === 'backlog').length,
+        done: items.filter((i) => i.status === 'done').length,
+      },
+      openItems: items.filter((i) => i.status !== 'done' && i.status !== 'wont_fix'),
+      activeSessions,
+      pendingProposals: Array.from(this.proposals.values()).filter((p) => p.status === 'pending'),
+    };
+  }
+
+  async claimNextSession({ runnerId, projects = null, cwdByProject = {} }) {
+    const all = Array.from(this.sessions.values()).sort((a, b) =>
+      a.created_at.localeCompare(b.created_at)
+    );
+    const activeSessions = all.filter(
+      (s) => !s.parent_session_id && ['running', 'waiting_approval'].includes(s.status)
+    );
+
+    const candidate = all.find((s) => {
+      if (s.status !== 'queued' || s.parent_session_id || s.cancel_requested) return false;
+      if (projects && projects.length && !projects.includes(s.project)) return false;
+      if (activeSessions.some((a) => a.item_id === s.item_id)) return false;
+      const item = this.items.get(s.item_id);
+      const isReadOnlyAgent = item?.type === ITEM_AGENT_TYPE && Boolean(s.sandbox);
+      if (isReadOnlyAgent) return true;
+      const blockedByMutation = activeSessions.some((a) => {
+        if (a.project !== s.project) return false;
+        const aItem = this.items.get(a.item_id);
+        return !(aItem?.type === ITEM_AGENT_TYPE && Boolean(a.sandbox));
+      });
+      return !blockedByMutation;
+    });
+
+    if (!candidate) return null;
+    candidate.status = 'running';
+    candidate.runner_id = runnerId;
+    candidate.cwd = cwdByProject[candidate.project] || '';
+    candidate.started_at = new Date().toISOString();
+
+    const item = await this.getItem(candidate.item_id);
+    const isAgent = item?.type === ITEM_AGENT_TYPE;
+    return {
+      session: candidate,
+      item,
+      project: await this.getProject(candidate.project),
+      recentMessages: await this.listMessages(candidate.item_id),
+      projectContext: isAgent ? await this.getAgentContextSnapshot(item.project, candidate.id) : null,
+      dispatchPolicy: isAgent ? await this.getEffectiveDispatchPolicy(item.project) : 'approval',
+    };
+  }
+
+  async updateSessionRuntime(sessionId, { pid, agyConversationId, cwd }) {
+    const s = this.sessions.get(sessionId);
+    if (!s) return null;
+    if (pid !== undefined) s.pid = pid;
+    if (agyConversationId) {
+      s.agy_conversation_id = agyConversationId;
+      const item = this.items.get(s.item_id);
+      if (item) item.chat_id = agyConversationId;
+    }
+    if (cwd) s.cwd = cwd;
+    return s;
+  }
+
+  async upsertSubagentSession({
+    parentSessionId,
+    subagentKey,
+    role,
+    model,
+    status,
+    agyConversationId,
+    summary,
+  }) {
+    const parent = this.sessions.get(parentSessionId);
+    const existing = Array.from(this.sessions.values()).find(
+      (s) => s.parent_session_id === parentSessionId && s.metadata?.subagent_key === subagentKey
+    );
+    if (existing) {
+      existing.status = status;
+      if (agyConversationId) existing.agy_conversation_id = agyConversationId;
+      if (summary) existing.metadata.summary = summary;
+      return existing;
+    }
+    const sub = {
+      id: crypto.randomUUID(),
+      item_id: parent.item_id,
+      project: parent.project,
+      parent_session_id: parentSessionId,
+      runner_id: parent.runner_id,
+      agy_conversation_id: agyConversationId || '',
+      role,
+      model,
+      action: 'subagent',
+      status,
+      metadata: { subagent_key: subagentKey, summary: summary || '' },
+      created_at: new Date().toISOString(),
+    };
+    this.sessions.set(sub.id, sub);
+    return sub;
+  }
+
+  async completeSession(
+    sessionId,
+    { status = 'completed', exitCode = 0, agyConversationId = '', usage = null, numTurns = 0, durationMs = 0 }
+  ) {
+    const s = this.sessions.get(sessionId);
+    if (!s) return null;
+    s.status = status;
+    s.exit_code = exitCode;
+    if (agyConversationId) {
+      s.agy_conversation_id = agyConversationId;
+      const item = this.items.get(s.item_id);
+      if (item) item.chat_id = agyConversationId;
+    }
+    if (usage) s.usage = usage;
+    s.num_turns = numTurns || 0;
+    s.duration_ms = durationMs || 0;
+    s.finished_at = new Date().toISOString();
+    for (const p of this.proposals.values()) {
+      if (p.session_id === sessionId && p.status === 'pending' && p.payload?.kind === 'acp_permission') {
+        p.status = 'rejected';
+        p.payload = {
+          ...p.payload,
+          resolution: {
+            outcome: 'cancelled',
+            optionId: '',
+            optionName: 'Session ended',
+            optionKind: 'cancelled',
+            decidedBy: 'system',
+            decidedAt: new Date().toISOString(),
+          },
+        };
+      }
+    }
+    return s;
+  }
+
+  // ---- Proposals & Approvals ----
+
+  async listProposals({ status = 'pending', itemId = null } = {}) {
+    return Array.from(this.proposals.values()).filter((p) => {
+      if (status && status !== 'all' && p.status !== status) return false;
+      if (itemId && String(p.item_id || '').toLowerCase() !== itemId.toLowerCase()) return false;
+      return true;
+    });
+  }
+
+  async getProposal(id) {
+    return this.proposals.get(id) || null;
+  }
+
+  async createProposal({
+    mode = 'update',
+    itemId = null,
+    sessionId = null,
+    title = '',
+    summary = '',
+    author = 'agent',
+    payload = {},
+    postChatMessage = true,
+  }) {
+    let normalizedPayload = { ...payload };
+    let resolvedItem = itemId ? await this.getItem(itemId) : null;
+
+    if (mode === 'dispatch') {
+      const targetId = normalizedPayload.target_item_id || normalizedPayload.targetItemId || itemId;
+      const targetItem = await this.getItem(targetId);
+      if (!targetItem) throw new Error(`Target item "${targetId}" not found.`);
+      normalizedPayload = {
+        ...normalizedPayload,
+        target_item_id: targetItem.id,
+        target_item_title: targetItem.title,
+        target_project: targetItem.project,
+        target_status: targetItem.status,
+        action: normalizedPayload.action || 'plan',
+        message: normalizedPayload.message || '',
+      };
+      resolvedItem = (itemId && (await this.getItem(itemId))) || targetItem;
+    }
+
+    const id = crypto.randomUUID();
+    const finalTitle =
+      title ||
+      (mode === 'dispatch'
+        ? `Dispatch ${normalizedPayload.target_item_id} (${normalizedPayload.action}): ${normalizedPayload.target_item_title}`
+        : `Proposal for ${resolvedItem?.id || 'new'}`);
+
+    let message = null;
+    if (postChatMessage && resolvedItem) {
+      message = await this.addMessage({
+        itemId: resolvedItem.id,
+        sessionId,
+        senderType: 'agent',
+        senderName: author || 'agent',
+        kind: 'approval_request',
+        content: summary || finalTitle,
+        metadata: { proposal_id: id, mode, title: finalTitle, payload: normalizedPayload, status: 'pending' },
+      });
+    }
+
+    const itemDiffs =
+      resolvedItem && mode !== 'dispatch' && mode !== 'create' && normalizedPayload.kind !== 'acp_permission'
+        ? [diffItems(resolvedItem, applyPayloadToItem(resolvedItem, normalizedPayload))]
+        : [];
+
+    const proposal = {
+      id,
+      item_id: resolvedItem ? resolvedItem.id : null,
+      session_id: sessionId || null,
+      message_id: message ? message.id : null,
+      mode,
+      title: finalTitle,
+      summary: summary || '',
+      author: author || 'agent',
+      payload: normalizedPayload,
+      status: 'pending',
+      decision_note: '',
+      itemDiffs,
+      created_at: new Date().toISOString(),
+    };
+    this.proposals.set(id, proposal);
+
+    let session = null;
+    if (sessionId && mode === 'approval') {
+      const s = this.sessions.get(sessionId);
+      if (s && (s.status === 'running' || s.status === 'waiting_approval')) {
+        s.status = 'waiting_approval';
+        session = s;
+      }
+    }
+    return { proposal, message, session };
+  }
+
+  async approveProposal(
+    proposalId,
+    { note = '', author = 'user', optionId = '', overrideAction = '', overrideMessage } = {}
+  ) {
+    const prop = this.proposals.get(proposalId);
+    if (!prop) throw new Error('Proposal not found');
+    if (prop.status !== 'pending') throw new Error(`Already ${prop.status}`);
+
+    const isAcp = prop.payload?.kind === 'acp_permission';
+    let resultItem = null;
+    const sourceItem = prop.item_id ? await this.getItem(prop.item_id) : null;
+    let targetItem = null;
+    let dispatchedSession = null;
+    let dispatchedMessage = null;
+    let resolution = null;
+    let session = null;
+
+    if (isAcp) {
+      resolution = resolveAcpPermissionOption(prop.payload, {
+        decision: 'approved',
+        optionId,
+        author,
+      });
+      prop.payload = { ...prop.payload, resolution };
+      resultItem = sourceItem;
+    } else if (prop.mode === 'dispatch') {
+      const targetId = prop.payload.target_item_id || prop.item_id;
+      const reqAction = prop.payload.action || 'plan';
+      const effectiveAction = VALID_DISPATCH_ACTIONS.includes(overrideAction) ? overrideAction : reqAction;
+      const effectiveMsg =
+        overrideMessage !== undefined && String(overrideMessage).trim()
+          ? String(overrideMessage).trim()
+          : prop.payload.message || '';
+      const dispatched = await this.enqueueSession({
+        itemId: targetId,
+        action: effectiveAction,
+        message: effectiveMsg,
+        author,
+      });
+      targetItem = dispatched.item;
+      dispatchedSession = dispatched.session;
+      dispatchedMessage = dispatched.message;
+      resolution = {
+        target_item_id: targetItem.id,
+        action: effectiveAction,
+        requested_action: reqAction,
+        overridden: effectiveAction !== reqAction,
+        dispatched_session_id: dispatchedSession.id,
+      };
+      prop.payload = { ...prop.payload, resolution };
+      resultItem = sourceItem || targetItem;
+    } else if (prop.mode === 'create') {
+      resultItem = await this.createItem({ ...prop.payload, author: prop.author });
+      resolution = { created_item_id: resultItem.id };
+      prop.payload = { ...prop.payload, resolution };
+    } else {
+      resultItem = prop.item_id
+        ? await this.updateItem(prop.item_id, prop.payload)
+        : await this.createItem(prop.payload);
+    }
+
+    prop.status = 'approved';
+    prop.decision_note = note;
+    prop.resolved_at = new Date().toISOString();
+
+    if (prop.message_id) {
+      const msgObj = this.messages.find((m) => m.id === prop.message_id);
+      if (msgObj) msgObj.metadata = { ...msgObj.metadata, status: 'approved', resolution };
+    }
+
+    if (isAcp && prop.session_id) {
+      const remaining = Array.from(this.proposals.values()).filter(
+        (p) => p.session_id === prop.session_id && p.status === 'pending' && p.payload?.kind === 'acp_permission'
+      );
+      const s = this.sessions.get(prop.session_id);
+      if (remaining.length === 0 && s && s.status === 'waiting_approval') {
+        s.status = 'running';
+        session = s;
+      }
+    }
+
+    const msgTarget = sourceItem || resultItem;
+    const message = msgTarget
+      ? await this.addMessage({
+          itemId: msgTarget.id,
+          sessionId: prop.session_id,
+          senderType: 'system',
+          senderName: author,
+          kind: 'status_change',
+          content: isAcp
+            ? `Permission granted (${resolution.optionName}): ${prop.title}`
+            : `Approved: ${prop.title}`,
+          metadata: { proposal_id: proposalId, decision: 'approved', resolution },
+        })
+      : null;
+
+    return {
+      ok: true,
+      proposal: prop,
+      item: resultItem,
+      sourceItem,
+      targetItem,
+      dispatchedSession,
+      dispatchedMessage,
+      message,
+      session,
+    };
+  }
+
+  async rejectProposal(proposalId, { note = '', author = 'user', optionId = '' } = {}) {
+    const prop = this.proposals.get(proposalId);
+    if (!prop) throw new Error('Proposal not found');
+    if (prop.status !== 'pending') throw new Error(`Already ${prop.status}`);
+
+    const isAcp = prop.payload?.kind === 'acp_permission';
+    let session = null;
+    if (isAcp) {
+      const resolution = resolveAcpPermissionOption(prop.payload, {
+        decision: 'rejected',
+        optionId,
+        author,
+      });
+      prop.payload = { ...prop.payload, resolution };
+    }
+
+    prop.status = 'rejected';
+    prop.decision_note = note;
+    prop.resolved_at = new Date().toISOString();
+
+    if (isAcp && prop.session_id) {
+      const remaining = Array.from(this.proposals.values()).filter(
+        (p) => p.session_id === prop.session_id && p.status === 'pending' && p.payload?.kind === 'acp_permission'
+      );
+      const s = this.sessions.get(prop.session_id);
+      if (remaining.length === 0 && s && s.status === 'waiting_approval') {
+        s.status = 'running';
+        session = s;
+      }
+    }
+
+    return { ok: true, proposal: prop, message: null, session };
+  }
+
+  // ---- Runners & Settings ----
+
+  async upsertRunnerHeartbeat(data) {
+    const rec = {
+      ...data,
+      max_concurrency: data.maxConcurrency ?? data.max_concurrency ?? 2,
+      is_online: true,
+      last_heartbeat_at: new Date().toISOString(),
+    };
+    this.runners.set(data.id, rec);
+    return rec;
+  }
+
+  async getRunnerDashboard() {
+    const runners = Array.from(this.runners.values());
+    const sessions = Array.from(this.sessions.values()).filter((s) => !s.parent_session_id);
+    return {
+      runners,
+      onlineRunners: runners.filter((r) => r.is_online).length,
+      active: sessions.filter((s) => ['running', 'waiting_approval'].includes(s.status)),
+      queued: sessions.filter((s) => s.status === 'queued'),
+      recent: sessions.filter((s) => ['completed', 'failed', 'cancelled'].includes(s.status)),
+      provisions: Array.from(this.provisions.values()),
+      totals: { runs: sessions.length, todayRuns: sessions.length, totalTokens: 0, todayTokens: 0, cacheReadTokens: 0 },
+    };
+  }
+
+  async getSetting(key, fallback = null) {
+    return this.settings.has(key) ? this.settings.get(key) : fallback;
+  }
+
+  async setSetting(key, value) {
+    this.settings.set(key, value);
+    return value;
+  }
+
+  async getAgentPolicy() {
+    return {
+      defaultDispatchPolicy: this.agentPolicy.defaultDispatchPolicy,
+      byProject: { ...this.agentPolicy.byProject },
+    };
+  }
+
+  async updateAgentPolicy({ defaultDispatchPolicy, project, dispatchPolicy } = {}) {
+    if (defaultDispatchPolicy) this.agentPolicy.defaultDispatchPolicy = defaultDispatchPolicy;
+    if (project) {
+      if (!dispatchPolicy || dispatchPolicy === 'inherit') delete this.agentPolicy.byProject[project];
+      else this.agentPolicy.byProject[project] = dispatchPolicy;
+    }
+    return this.getAgentPolicy();
+  }
+
+  async getEffectiveDispatchPolicy(projectSlug) {
+    return this.agentPolicy.byProject[projectSlug] || this.agentPolicy.defaultDispatchPolicy || 'approval';
+  }
+}
+
+export async function startTestServer(store, customConfig = {}) {
+  const server = createAppServer({ store, customConfig });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  return { server, baseUrl: `http://127.0.0.1:${port}` };
+}
