@@ -49,6 +49,15 @@ export const api = {
   getTerminalReadiness: () => request('./api/auth/terminal-readiness'),
   requestTerminalTicket: (data) =>
     request('./api/auth/terminal-ticket', { method: 'POST', body: data }),
+  getTerminalStatus: () => request('./api/terminal/status'),
+  listTerminalSessions: ({ limit = 30, runnerId = '', status = '' } = {}) => {
+    const params = new URLSearchParams();
+    if (limit) params.set('limit', String(limit));
+    if (runnerId) params.set('runnerId', String(runnerId));
+    if (status) params.set('status', String(status));
+    const qs = params.toString();
+    return request(`./api/terminal/sessions${qs ? `?${qs}` : ''}`);
+  },
   bootstrap: () => request('./api/bootstrap'),
 
   createProject: (data) => request('./api/projects', { method: 'POST', body: data }),

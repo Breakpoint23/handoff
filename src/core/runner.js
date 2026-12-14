@@ -25,6 +25,7 @@ import {
   probeAllHarnessQuotas,
   classifyQuotaError,
 } from './quota.js';
+import { createRunnerTerminalClient } from './runner-terminal-client.js';
 
 export { buildAgyAcpArgs, spawnAcpAgent, buildAgyStreamArgs, spawnStreamingAgent };
 
@@ -266,6 +267,8 @@ export async function startRunnerLoop({
   provisionProjectFn = provisionLocalProject,
   detectGhFn = detectGhCli,
   saveProvisionMapping = true,
+  enableTerminal = undefined,
+  terminalClientOptions = {},
   fetchImpl = fetch,
   logger = console,
 }) {
@@ -316,6 +319,25 @@ export async function startRunnerLoop({
 
   const liveProjectPaths = { ...(config.projectPaths || {}) };
   const provisionedPaths = {};
+  let latestCwdByProject = { ...liveProjectPaths };
+  let latestProjectsDir = searchRoot || getDefaultProjectsDir(config);
+  const terminalEnabledOpt =
+    enableTerminal !== undefined ? Boolean(enableTerminal) : Boolean(config.terminal?.enabled);
+  const terminalClient = createRunnerTerminalClient({
+    serverUrl: config.serverUrl,
+    runnerId,
+    token: config.runnerToken || '',
+    enabled: terminalEnabledOpt,
+    maxSessions: config.terminal?.maxSessions,
+    idleTimeoutMs: config.terminal?.idleTimeoutMs,
+    maxDurationMs: config.terminal?.maxDurationMs,
+    getCwdContext: () => ({
+      cwdByProject: latestCwdByProject,
+      projectsDir: latestProjectsDir,
+    }),
+    logger,
+    ...terminalClientOptions,
+  });
   let ghStatusCache = { installed: false, authenticated: false, version: '' };
   let harnessDetectionCache = {
     defaultHarness: configuredDefaultHarness,
@@ -410,6 +432,8 @@ export async function startRunnerLoop({
     if (!cwdByProject.general) {
       cwdByProject.general = findCommonWorkspaceRoot(cwdByProject, TOOL_ROOT);
     }
+    latestCwdByProject = { ...cwdByProject };
+    latestProjectsDir = liveCfg.projectsDir;
     return { projects: projects || [], cwdByProject, liveCfg };
   }
 
@@ -437,6 +461,7 @@ export async function startRunnerLoop({
             interactivePermissions: effectiveTransport === 'acp',
             hasGh: Boolean(ghStatusCache.installed),
             ghAuthenticated: Boolean(ghStatusCache.authenticated),
+            ...terminalClient.getCapabilities(),
           },
         },
       });
@@ -1060,6 +1085,10 @@ export async function startRunnerLoop({
     logger.error(`[runner] Initial server connection failed: ${err.message}`);
   }
 
+  if (!once && !dryRun && terminalEnabledOpt) {
+    terminalClient.start();
+  }
+
   await pollOnce();
 
   if (once) {
@@ -1093,6 +1122,7 @@ export async function startRunnerLoop({
       clearInterval(pollTimer);
       clearInterval(hbTimer);
       clearInterval(quotaTimer);
+      terminalClient.stop('runner_shutdown');
       logger.log('\n[runner] Stopping…');
       if (inFlightPromises.size > 0) {
         logger.log(`[runner] Waiting for ${inFlightPromises.size} active session(s) to finish…`);

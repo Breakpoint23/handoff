@@ -1,4 +1,5 @@
 import { escapeHtml } from '../markdown-preview.js';
+import { renderTerminalAuditHtml } from '../terminal.js';
 
 /**
  * Settings & Two-Factor Authentication (TOTP) Security UI Module.
@@ -190,8 +191,18 @@ export function createSecuritySettingsController({ api, showToast, openModal, cl
   async function refreshStatus() {
     setError('');
     try {
-      latestStatus = await api.get2faStatus();
+      const [statusRes, auditRes] = await Promise.all([
+        api.get2faStatus(),
+        typeof api.listTerminalSessions === 'function'
+          ? api.listTerminalSessions({ limit: 10 }).catch(() => ({ sessions: [] }))
+          : Promise.resolve({ sessions: [] }),
+      ]);
+      latestStatus = statusRes;
       renderView();
+      const auditSlot = el('settingsTerminalAuditSlot');
+      if (auditSlot) {
+        auditSlot.innerHTML = renderTerminalAuditHtml(auditRes?.sessions || [], { compact: true });
+      }
     } catch (err) {
       setError(err.message || 'Failed to load security settings.');
     }

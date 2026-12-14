@@ -24,6 +24,7 @@ import {
   bindChatQuotaAlertEvents,
 } from './modules/quota-dashboard.js';
 import { createSecuritySettingsController } from './modules/security-settings.js';
+import { createTerminalController, renderTerminalAuditHtml } from './terminal.js';
 
 const STATUS_COLUMNS = [
   { key: 'backlog', label: 'Backlog' },
@@ -156,6 +157,7 @@ const state = {
 
 let globalStream = null;
 let itemStream = null;
+let terminalController = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -1194,10 +1196,26 @@ function renderRunnersView() {
             })
             .join('')}
           ${r.capabilities?.hasGh ? `<span class="label-chip">gh CLI${r.capabilities.ghAuthenticated ? ' ✓' : ''}</span>` : ''}
+          ${
+            r.capabilities?.terminalConnected
+              ? `<span class="label-chip" title="Web Terminal outbound PTY relay connected">terminal ✓ (${Number(r.capabilities.terminalActiveSessions || 0)}/${Number(r.capabilities.terminalMaxSessions || 2)})</span>`
+              : r.capabilities?.terminalEnabled
+                ? `<span class="label-chip">terminal (connecting)</span>`
+                : r.capabilities?.terminalBlockedReason === 'root_forbidden'
+                  ? `<span class="label-chip" title="Refused to run terminal as root">terminal blocked (root)</span>`
+                  : ''
+          }
           ${r.capabilities?.projectsDir ? `<span class="label-chip" title="Default projects root">${escapeHtml(r.capabilities.projectsDir)}</span>` : ''}
           ${(r.capabilities?.projects || []).map((slug) => `<span class="label-chip">${escapeHtml(slug)}</span>`).join('')}
         </div>
-        <div class="muted small">${r.is_online ? 'Online' : 'Offline'} · seen ${formatRelative(r.last_heartbeat_at)}</div>
+        <div class="muted small" style="display:flex;align-items:center;gap:8px;">
+          ${
+            r.capabilities?.terminalConnected
+              ? `<button type="button" class="btn btn-ghost btn-xs" data-open-runner-terminal="${escapeHtml(r.id)}">&gt;_ Terminal</button>`
+              : ''
+          }
+          <span>${r.is_online ? 'Online' : 'Offline'} · seen ${formatRelative(r.last_heartbeat_at)}</span>
+        </div>
       </div>
     `
     )
@@ -1280,7 +1298,18 @@ function renderRunnersView() {
       <h3>Recent Completed Runs</h3>
       ${dash.recent.map((s) => sessionRow(s, false)).join('') || '<div class="muted small">No completed runs yet.</div>'}
     </div>
+
+    <div class="watcher-section">
+      <h3>Recent Web Terminal Sessions (Audit Log)</h3>
+      ${renderTerminalAuditHtml(dash.terminalSessions || [])}
+    </div>
   `;
+
+  $('mainContent').querySelectorAll('[data-open-runner-terminal]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      terminalController?.open({ runnerId: btn.dataset.openRunnerTerminal });
+    });
+  });
 
   $('mainContent').querySelectorAll('[data-open-item]').forEach((el) => {
     el.addEventListener('click', () => openItemDrawer(el.dataset.openItem));
@@ -2585,6 +2614,7 @@ async function refreshRunners() {
     if (state.activeItemId) renderComposerQuotaBanner();
   }
   renderSidebar();
+  terminalController?.syncRunners();
   if (state.view === 'runners') {
     renderTopbar();
     renderRunnersView();
@@ -2607,6 +2637,7 @@ async function refreshData() {
   state.proposals = propRes.proposals || [];
   state.proposalsCount = state.proposals.length;
   renderMain();
+  terminalController?.syncRunners();
   if (state.view === 'usage') {
     refreshQuotaAndUsage().catch(() => {});
   }
@@ -2633,6 +2664,7 @@ function startGlobalEvents() {
     proposal_updated: () => refreshData().catch(() => {}),
     settings_updated: () => refreshData().catch(() => {}),
     runner_updated: () => refreshRunners().catch(() => {}),
+    terminal_updated: () => refreshRunners().catch(() => {}),
     quota_updated: () => refreshQuotaAndUsage().catch(() => {}),
   });
 }
@@ -2891,6 +2923,26 @@ function bindEvents() {
   });
   securitySettings.bindEvents();
 
+  terminalController = createTerminalController({
+    api,
+    getState: () => state,
+    showToast,
+    openModal,
+    closeModal,
+    onOpenSecuritySettings: () => securitySettings.open(),
+  });
+  terminalController.bindEvents();
+
+  $('btnOpenTerminal')?.addEventListener('click', () => {
+    $('sidebar').classList.remove('open');
+    $('sidebarBackdrop').classList.add('hidden');
+    terminalController.open({ project: state.project !== 'all' ? state.project : '' });
+  });
+  $('btnSheetTerminal')?.addEventListener('click', () => {
+    closeModal('projectSheetModal');
+    terminalController.open({ project: state.project !== 'all' ? state.project : '' });
+  });
+
   $('btnSheetAgentPrompt').addEventListener('click', () => {
     closeModal('projectSheetModal');
     $('btnAgentPrompt').click();
@@ -2953,6 +3005,7 @@ function bindEvents() {
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.dataset.theme = next;
     localStorage.setItem('handoff_theme', next);
+    terminalController?.syncTheme();
   });
 
   // Buttons

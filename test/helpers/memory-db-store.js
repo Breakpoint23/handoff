@@ -46,6 +46,7 @@ export class MemoryDbStore {
     this.proposals = new Map();
     this.runners = new Map();
     this.provisions = new Map();
+    this.terminalSessions = new Map();
     this.settings = new Map();
     this.agentPolicy = { defaultDispatchPolicy: 'approval', byProject: {} };
     this._ensureAgentSync('general');
@@ -1262,6 +1263,86 @@ export class MemoryDbStore {
     delete next[key];
     await this.setSetting('auth_totp', next);
     return true;
+  }
+
+  // ---- Web Terminal Audit Log (FEAT-022) ----
+
+  async createTerminalSession({
+    id,
+    username = 'admin',
+    ip = '',
+    runnerId,
+    projectSlug = '',
+    cwd = '',
+    cols = 80,
+    rows = 24,
+    startedAt = null,
+  } = {}) {
+    const cleanId = String(id || '').trim() || crypto.randomUUID();
+    const rec = {
+      id: cleanId,
+      user: String(username || 'admin'),
+      username: String(username || 'admin'),
+      ip: String(ip || ''),
+      runner_id: String(runnerId || ''),
+      project_slug: String(projectSlug || ''),
+      cwd: String(cwd || ''),
+      cols: Number(cols || 80),
+      rows: Number(rows || 24),
+      status: 'active',
+      started_at: startedAt || new Date().toISOString(),
+      ended_at: null,
+      close_reason: '',
+      exit_code: null,
+    };
+    this.terminalSessions.set(cleanId, rec);
+    return structuredClone(rec);
+  }
+
+  async updateTerminalSession(id, { cwd, cols, rows, status } = {}) {
+    const rec = this.terminalSessions.get(String(id));
+    if (!rec) return null;
+    if (cwd !== undefined) rec.cwd = String(cwd || '');
+    if (cols !== undefined) rec.cols = Number(cols || 80);
+    if (rows !== undefined) rec.rows = Number(rows || 24);
+    if (status !== undefined) rec.status = String(status || 'active');
+    return structuredClone(rec);
+  }
+
+  async closeTerminalSession(id, { closeReason = 'closed', exitCode = null, endedAt = null } = {}) {
+    const rec = this.terminalSessions.get(String(id));
+    if (!rec) return null;
+    rec.status = 'closed';
+    if (!rec.ended_at) rec.ended_at = endedAt || new Date().toISOString();
+    if (!rec.close_reason) rec.close_reason = String(closeReason || 'closed');
+    if (rec.exit_code === null && exitCode !== undefined) rec.exit_code = exitCode;
+    return structuredClone(rec);
+  }
+
+  async closeStaleTerminalSessions({ runnerId = '', closeReason = 'runner_disconnected' } = {}) {
+    const cleanRunner = String(runnerId || '').trim();
+    let count = 0;
+    const now = new Date().toISOString();
+    for (const rec of this.terminalSessions.values()) {
+      if (rec.status !== 'active') continue;
+      if (cleanRunner && rec.runner_id !== cleanRunner) continue;
+      rec.status = 'closed';
+      if (!rec.ended_at) rec.ended_at = now;
+      if (!rec.close_reason) rec.close_reason = String(closeReason || 'runner_disconnected');
+      count += 1;
+    }
+    return count;
+  }
+
+  async listTerminalSessions({ limit = 50, runnerId = '', status = '' } = {}) {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(Number(limit) || 50)));
+    const cleanRunner = String(runnerId || '').trim();
+    const cleanStatus = String(status || '').trim();
+    return Array.from(this.terminalSessions.values())
+      .filter((r) => (!cleanRunner || r.runner_id === cleanRunner) && (!cleanStatus || r.status === cleanStatus))
+      .sort((a, b) => Date.parse(b.started_at || 0) - Date.parse(a.started_at || 0))
+      .slice(0, safeLimit)
+      .map((r) => structuredClone(r));
   }
 }
 

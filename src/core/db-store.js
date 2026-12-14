@@ -2746,4 +2746,137 @@ export class DbStore {
     await this.setSetting('auth_totp', next, client);
     return true;
   }
+
+  // ---- Web Terminal Audit Log (FEAT-022) ----
+
+  _mapTerminalSessionRow(r) {
+    if (!r) return null;
+    return {
+      id: r.id,
+      user: r.username,
+      username: r.username,
+      ip: r.ip || '',
+      runner_id: r.runner_id,
+      project_slug: r.project_slug || '',
+      cwd: r.cwd || '',
+      cols: Number(r.cols || 80),
+      rows: Number(r.rows || 24),
+      status: r.status || 'active',
+      started_at: r.started_at instanceof Date ? r.started_at.toISOString() : r.started_at,
+      ended_at: r.ended_at instanceof Date ? r.ended_at.toISOString() : r.ended_at || null,
+      close_reason: r.close_reason || '',
+      exit_code: r.exit_code === undefined ? null : r.exit_code,
+    };
+  }
+
+  async createTerminalSession({
+    id,
+    username = 'admin',
+    ip = '',
+    runnerId,
+    projectSlug = '',
+    cwd = '',
+    cols = 80,
+    rows = 24,
+    startedAt = null,
+  } = {}) {
+    const cleanId = String(id || '').trim() || crypto.randomUUID();
+    const res = await this.pool.query(
+      `INSERT INTO terminal_sessions
+        (id, username, ip, runner_id, project_slug, cwd, cols, rows, status, started_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', COALESCE($9::timestamptz, NOW()))
+       RETURNING *`,
+      [
+        cleanId,
+        String(username || 'admin'),
+        String(ip || ''),
+        String(runnerId || ''),
+        String(projectSlug || ''),
+        String(cwd || ''),
+        Number(cols || 80),
+        Number(rows || 24),
+        startedAt || null,
+      ]
+    );
+    return this._mapTerminalSessionRow(res.rows[0]);
+  }
+
+  async updateTerminalSession(id, { cwd, cols, rows, status } = {}) {
+    const sets = [];
+    const vals = [];
+    let idx = 1;
+    if (cwd !== undefined) {
+      sets.push(`cwd = $${idx++}`);
+      vals.push(String(cwd || ''));
+    }
+    if (cols !== undefined) {
+      sets.push(`cols = $${idx++}`);
+      vals.push(Number(cols || 80));
+    }
+    if (rows !== undefined) {
+      sets.push(`rows = $${idx++}`);
+      vals.push(Number(rows || 24));
+    }
+    if (status !== undefined) {
+      sets.push(`status = $${idx++}`);
+      vals.push(String(status || 'active'));
+    }
+    if (sets.length === 0) return null;
+    vals.push(String(id));
+    const res = await this.pool.query(
+      `UPDATE terminal_sessions SET ${sets.join(', ')} WHERE id = $${idx} RETURNING *`,
+      vals
+    );
+    return this._mapTerminalSessionRow(res.rows[0]);
+  }
+
+  async closeTerminalSession(id, { closeReason = 'closed', exitCode = null, endedAt = null } = {}) {
+    const res = await this.pool.query(
+      `UPDATE terminal_sessions
+       SET status = 'closed',
+           ended_at = COALESCE(ended_at, COALESCE($2::timestamptz, NOW())),
+           close_reason = CASE WHEN close_reason = '' THEN $3 ELSE close_reason END,
+           exit_code = COALESCE(exit_code, $4)
+       WHERE id = $1
+       RETURNING *`,
+      [
+        String(id),
+        endedAt || null,
+        String(closeReason || 'closed'),
+        exitCode === undefined ? null : exitCode,
+      ]
+    );
+    return this._mapTerminalSessionRow(res.rows[0]);
+  }
+
+  async closeStaleTerminalSessions({ runnerId = '', closeReason = 'runner_disconnected' } = {}) {
+    const cleanRunner = String(runnerId || '').trim();
+    const res = await this.pool.query(
+      `UPDATE terminal_sessions
+       SET status = 'closed',
+           ended_at = COALESCE(ended_at, NOW()),
+           close_reason = CASE WHEN close_reason = '' THEN $2 ELSE close_reason END
+       WHERE status = 'active'
+         AND ($1::text = '' OR runner_id = $1)
+       RETURNING id`,
+      [cleanRunner, String(closeReason || 'runner_disconnected')]
+    );
+    return res.rowCount || 0;
+  }
+
+  async listTerminalSessions({ limit = 50, runnerId = '', status = '' } = {}) {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(Number(limit) || 50)));
+    const cleanRunner = String(runnerId || '').trim();
+    const cleanStatus = String(status || '').trim();
+    const res = await this.pool.query(
+      `SELECT *
+       FROM terminal_sessions
+       WHERE ($1::text = '' OR runner_id = $1)
+         AND ($2::text = '' OR status = $2)
+       ORDER BY started_at DESC
+       LIMIT $3`,
+      [cleanRunner, cleanStatus, safeLimit]
+    );
+    return res.rows.map((r) => this._mapTerminalSessionRow(r));
+  }
 }
