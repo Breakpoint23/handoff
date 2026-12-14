@@ -125,11 +125,50 @@ export function extractResetIso(text = '', nowMs = Date.now()) {
     const iso = toIsoString(isoMatch[1]);
     if (iso) return iso;
   }
+  const utcMatch = raw.match(/\b(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s*UTC)\b/i);
+  if (utcMatch) {
+    const iso = toIsoString(utcMatch[1]);
+    if (iso) return iso;
+  }
   const secs = parseRetryAfterSeconds(raw, nowMs);
   if (secs && secs > 0) {
     return new Date(nowMs + secs * 1000).toISOString();
   }
   return '';
+}
+
+function inferBucketWindow(id = '', label = '') {
+  const hay = `${id} ${label}`.toLowerCase();
+  if (/(?:\b5h\b|5[- ]?hour|five[- ]?hour)/.test(hay)) return '5h';
+  if (/weekly|\bweek\b|\b7d\b/.test(hay)) return 'weekly';
+  if (/daily|\bday\b|\b24h\b/.test(hay)) return 'daily';
+  if (/monthly|\bmonth\b|\b30d\b/.test(hay)) return 'monthly';
+  if (/session/.test(hay)) return 'session';
+  return '';
+}
+
+function hasQuotaMetrics(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+  return (
+    obj.used !== undefined ||
+    obj.limit !== undefined ||
+    obj.quota !== undefined ||
+    obj.max !== undefined ||
+    obj.remaining !== undefined ||
+    obj.percentUsed !== undefined ||
+    obj.percent_used !== undefined ||
+    obj.usedPercent !== undefined ||
+    obj.used_percent !== undefined ||
+    obj.percentRemaining !== undefined ||
+    obj.percent_remaining !== undefined ||
+    obj.remainingPercent !== undefined ||
+    obj.remaining_percent !== undefined ||
+    obj.remainingFraction !== undefined ||
+    obj.remaining_fraction !== undefined ||
+    obj.usedFraction !== undefined ||
+    obj.used_fraction !== undefined ||
+    obj.utilization !== undefined
+  );
 }
 
 function deriveBucketStatus(percentUsed, fallback = 'ok') {
@@ -203,9 +242,18 @@ export function normalizeQuotaBucket(raw, { nowMs = Date.now(), fallbackId = 'qu
         ? 'exhausted'
         : deriveBucketStatus(percentUsed, 'unknown');
 
+  const group = String(raw.group || '').trim();
+  const groupDescription = String(raw.groupDescription || raw.group_description || '').trim();
+  const windowName = String(raw.window || inferBucketWindow(id, label)).trim().toLowerCase();
+  const description = String(raw.description || '').trim();
+
   return {
     id,
     label,
+    group,
+    groupDescription,
+    window: windowName,
+    description,
     used,
     limit,
     remaining,
@@ -285,43 +333,81 @@ export function parseAgyUsageOutput(stdout = '', stderr = '', { now = new Date()
       if (Array.isArray(parsedJson)) {
         candidates.push(...parsedJson);
       } else {
-        const listKeys = ['buckets', 'quotas', 'models', 'limits', 'windows', 'tiers', 'items', 'entries'];
-        for (const key of listKeys) {
-          const val = parsedJson[key];
-          if (Array.isArray(val)) {
-            candidates.push(...val);
-          } else if (val && typeof val === 'object') {
-            for (const [k, v] of Object.entries(val)) {
-              if (v && typeof v === 'object') {
-                candidates.push({ id: k, label: v.label || v.name || k, ...v });
-              }
+        // 1. Native `agy usage --json` structure: command.data.groups[].buckets[]
+        const groupSources = [
+          parsedJson.command?.data?.groups,
+          parsedJson.data?.groups,
+          parsedJson.groups,
+        ];
+        for (const groups of groupSources) {
+          if (!Array.isArray(groups)) continue;
+          for (const g of groups) {
+            if (!g || typeof g !== 'object' || !Array.isArray(g.buckets)) continue;
+            const groupName = String(g.name || g.label || g.id || '').trim();
+            const groupDesc = String(g.description || '').trim();
+            for (const b of g.buckets) {
+              if (!b || typeof b !== 'object') continue;
+              candidates.push({
+                ...b,
+                group: b.group || groupName,
+                groupDescription: b.groupDescription || groupDesc,
+                label: b.label || b.name || b.id || groupName,
+              });
             }
           }
         }
-        // Check named window objects like weekly, daily, session, usage
-        for (const winKey of ['weekly', 'daily', 'session', 'monthly', 'usage', 'quota']) {
-          const val = parsedJson[winKey];
-          if (val && typeof val === 'object' && !Array.isArray(val)) {
-            candidates.push({
-              id: winKey,
-              label: winKey.charAt(0).toUpperCase() + winKey.slice(1) + ' Quota',
-              ...val,
-            });
+
+        // 2. Fallback: parse TSV `response` string if command.data.groups wasn't present
+        if (candidates.length === 0 && typeof parsedJson.response === 'string' && parsedJson.response.includes('\t')) {
+          const tsvLines = parsedJson.response.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+          for (const line of tsvLines) {
+            const cols = line.split('\t').map((c) => c.trim());
+            if (cols.length >= 3 && /^\d+(?:\.\d+)?%$/.test(cols[2])) {
+              const pct = Number(cols[2].replace('%', ''));
+              const isUsed = /\bused\b/i.test(cols[1]);
+              candidates.push({
+                id: `${cols[0]}-${cols[1]}`.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+                group: cols[0],
+                label: cols[1],
+                window: inferBucketWindow(cols[1], cols[1]),
+                ...(isUsed ? { percentUsed: pct } : { percentRemaining: pct }),
+                resetAt: cols[3] || '',
+              });
+            }
           }
         }
-        // Top-level flat object with used/limit/percentUsed/remainingFraction
-        if (
-          candidates.length === 0 &&
-          (parsedJson.percentUsed !== undefined ||
-            parsedJson.percent_used !== undefined ||
-            parsedJson.remainingFraction !== undefined ||
-            parsedJson.remaining_fraction !== undefined ||
-            parsedJson.remainingPercent !== undefined ||
-            parsedJson.remaining_percent !== undefined ||
-            parsedJson.used !== undefined ||
-            parsedJson.limit !== undefined)
-        ) {
-          candidates.push({ id: 'primary', label: 'Account Quota', ...parsedJson });
+
+        // 3. Generic JSON quota shapes (buckets, quotas, models, limits, windows, etc.)
+        if (candidates.length === 0) {
+          const listKeys = ['buckets', 'quotas', 'models', 'limits', 'windows', 'tiers', 'items', 'entries'];
+          for (const key of listKeys) {
+            const val = parsedJson[key];
+            if (Array.isArray(val)) {
+              candidates.push(...val);
+            } else if (val && typeof val === 'object') {
+              for (const [k, v] of Object.entries(val)) {
+                if (v && typeof v === 'object') {
+                  candidates.push({ id: k, label: v.label || v.name || k, ...v });
+                }
+              }
+            }
+          }
+          // Check named window objects like weekly, daily, session, usage (only if they carry quota metrics)
+          for (const winKey of ['weekly', 'daily', 'session', 'monthly', 'usage', 'quota']) {
+            const val = parsedJson[winKey];
+            if (val && typeof val === 'object' && !Array.isArray(val) && hasQuotaMetrics(val)) {
+              candidates.push({
+                id: winKey,
+                label: winKey.charAt(0).toUpperCase() + winKey.slice(1) + ' Quota',
+                window: winKey === 'usage' || winKey === 'quota' ? '' : winKey,
+                ...val,
+              });
+            }
+          }
+          // Top-level flat object with used/limit/percentUsed/remainingFraction
+          if (candidates.length === 0 && hasQuotaMetrics(parsedJson)) {
+            candidates.push({ id: 'primary', label: 'Account Quota', ...parsedJson });
+          }
         }
       }
 
@@ -342,13 +428,42 @@ export function parseAgyUsageOutput(stdout = '', stderr = '', { now = new Date()
       const planMatch = rawOut.match(/(?:plan|tier|subscription)\s*[:=]\s*([^\r\n]+)/i);
       if (planMatch) plan = planMatch[1].trim();
 
-      const lines = rawOut.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const lines = rawOut
+        .replace(/\r[^\n]*\r/g, '\n')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
       for (const line of lines) {
+        if (/^quota\s*:?$/i.test(line)) continue;
+        const resetAt = extractResetIso(line, nowMs);
+        const resetText = resetAt ? formatRelativeReset(resetAt, nowMs) : '';
+
+        // Tabular `agy usage` rows: "Gemini Models   Weekly Limit Remaining   94%   2026-12-21 16:30 UTC"
+        const tableCols = line.split(/\t|\s{2,}/).map((c) => c.trim()).filter(Boolean);
+        if (tableCols.length >= 3 && /^\d+(?:\.\d+)?%$/.test(tableCols[2])) {
+          const pct = Number(tableCols[2].replace('%', ''));
+          const isUsed = /\bused\b/i.test(tableCols[1]);
+          const b = normalizeQuotaBucket(
+            {
+              id: `${tableCols[0]}-${tableCols[1]}`.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+              group: tableCols[0],
+              label: tableCols[1],
+              window: inferBucketWindow(tableCols[1], tableCols[1]),
+              ...(isUsed ? { percentUsed: pct } : { percentRemaining: pct }),
+              resetAt: toIsoString(tableCols[3]) || resetAt,
+              resetText,
+            },
+            { nowMs }
+          );
+          if (b) {
+            buckets.push(b);
+            continue;
+          }
+        }
+
         const pctUsedMatch = line.match(/^([^:|\t(]+?)\s*[:|\-]?\s*(\d+(?:\.\d+)?)\s*%\s*(?:used|utilized|consumed)/i);
         const pctRemMatch = line.match(/^([^:|\t(]+?)\s*[:|\-]?\s*(\d+(?:\.\d+)?)\s*%\s*(?:remaining|left|available)/i);
         const ratioMatch = line.match(/^([^:|\t(]+?)\s*[:|\-]?\s*(\d[\d,]*)\s*\/\s*(\d[\d,]*)/);
-        const resetAt = extractResetIso(line, nowMs);
-        const resetText = resetAt ? formatRelativeReset(resetAt, nowMs) : '';
 
         if (pctUsedMatch) {
           const b = normalizeQuotaBucket(
@@ -424,8 +539,20 @@ export function parseAgyUsageOutput(stdout = '', stderr = '', { now = new Date()
     summary = resetText ? `Quota exhausted · resets ${resetText}` : 'Quota exhausted';
   } else if (status === 'rate_limited') {
     summary = resetText ? `Rate limited · retry ${resetText}` : 'Rate limited (429)';
-  } else if (percentUsed !== null) {
-    summary = `${percentUsed}% used (${percentRemaining}% remaining)${resetText ? ` · resets ${resetText}` : ''}`;
+  } else if (buckets.length > 1 && buckets.some((b) => b.window === '5h' || b.window === 'weekly')) {
+    const primaryGroup = primaryBucket?.group || buckets[0]?.group || '';
+    const groupBuckets = primaryGroup ? buckets.filter((b) => b.group === primaryGroup) : buckets;
+    const parts = groupBuckets
+      .filter((b) => b.percentRemaining !== null && b.percentRemaining !== undefined)
+      .map((b) => {
+        const winLabel = b.window === '5h' ? '5h' : b.window === 'weekly' ? 'weekly' : b.label;
+        return `${Math.round(b.percentRemaining)}% ${winLabel} left${b.resetText ? ` (resets ${b.resetText})` : ''}`;
+      });
+    summary = parts.length
+      ? `${primaryGroup ? `${primaryGroup}: ` : ''}${parts.join(' · ')}`
+      : `${percentRemaining}% remaining${resetText ? ` · resets ${resetText}` : ''}`;
+  } else if (percentRemaining !== null) {
+    summary = `${percentRemaining}% remaining (${percentUsed}% used)${resetText ? ` · resets ${resetText}` : ''}`;
   } else if (rawErr) {
     summary = rawErr.slice(0, 140);
   }
@@ -619,9 +746,9 @@ export async function probeAgyQuota({
   const checkedAt = nowDate.toISOString();
 
   try {
-    let res = await execFn(command, ['usage', '--json'], { timeoutMs: 8000, env });
+    let res = await execFn(command, ['usage', '--json'], { timeoutMs: 15000, env });
     if (!res.ok && !res.enoent && /unknown flag|--json/i.test(`${res.stderr} ${res.stdout}`)) {
-      res = await execFn(command, ['usage'], { timeoutMs: 8000, env });
+      res = await execFn(command, ['usage'], { timeoutMs: 15000, env });
     }
     if (res.enoent) {
       return {

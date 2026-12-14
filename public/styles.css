@@ -3011,3 +3011,67 @@ kbd {
   gap: 6px;
   flex-wrap: wrap;
 }
+
+/* Model Group & 5h / Weekly Quota Breakdown Cards */
+.quota-group-box {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.quota-group-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.quota-group-name {
+  font-size: 12.5px;
+  font-weight: 650;
+}
+.quota-group-desc {
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.quota-group-buckets {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.quota-bucket-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.quota-bucket-pct {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.quota-bucket-reset {
+  font-size: 11px;
+  line-height: 1.3;
+}
+.quota-window-pill {
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev);
+  color: var(--text-muted);
+}
+.quota-window-pill.window-5h {
+  background: rgba(56, 189, 248, 0.14);
+  color: #38bdf8;
+  border-color: rgba(56, 189, 248, 0.35);
+}
+.quota-window-pill.window-weekly {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: rgba(99, 102, 241, 0.35);
+}

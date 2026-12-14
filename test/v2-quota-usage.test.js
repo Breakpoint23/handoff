@@ -717,3 +717,126 @@ test('recommendFailoverHarnesses ranks healthy harnesses ahead of rate-limited o
   assert.equal(ordered[0].harness, 'opencode');
   assert.equal(ordered[1].harness, 'gemini');
 });
+
+test('parseAgyUsageOutput & UI dashboard handle real agy usage --json (command.data.groups 5h/weekly) and text table output', () => {
+  const fixedNow = new Date('2026-12-14T18:09:00.000Z');
+  const realJsonStdout = JSON.stringify({
+    conversation_id: '',
+    status: 'SUCCESS',
+    response:
+      'Gemini Models\tWeekly Limit Remaining\t94%\t2026-12-21T16:30:45Z\n' +
+      'Gemini Models\tFive Hour Limit Remaining\t78%\t2026-12-14T21:30:45Z\n' +
+      'Claude and GPT models\tWeekly Limit Remaining\t100%\t\n' +
+      'Claude and GPT models\tFive Hour Limit Remaining\t100%\t\n',
+    duration_seconds: 0,
+    num_turns: 0,
+    usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0 },
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            description: 'Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen',
+            buckets: [
+              {
+                id: 'gemini-weekly',
+                name: 'Weekly Limit Remaining',
+                description: 'You have used some of your weekly limit, it will fully refresh in 6 days, 22 hours.',
+                window: 'weekly',
+                remaining_fraction: 0.9445109367370605,
+                reset_time: '2026-12-21T16:30:45Z',
+              },
+              {
+                id: 'gemini-5h',
+                name: 'Five Hour Limit Remaining',
+                description: 'You have used some of your 5-hour limit, it will fully refresh in 3 hours, 21 minutes.',
+                window: '5h',
+                remaining_fraction: 0.7780437469482422,
+                reset_time: '2026-12-14T21:30:45Z',
+              },
+            ],
+          },
+          {
+            name: 'Claude and GPT models',
+            description: 'Models within this group: Claude Opus 5.5, Claude Sonnet 5.5',
+            buckets: [
+              { id: '3p-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 1 },
+              { id: '3p-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 1 },
+            ],
+          },
+        ],
+      },
+    },
+  });
+
+  const parsed = parseAgyUsageOutput(realJsonStdout, '', { now: fixedNow });
+  assert.equal(parsed.status, 'ok');
+  assert.equal(parsed.buckets.length, 4);
+
+  const geminiWeekly = parsed.buckets.find((b) => b.id === 'gemini-weekly');
+  const gemini5h = parsed.buckets.find((b) => b.id === 'gemini-5h');
+  const claude5h = parsed.buckets.find((b) => b.id === '3p-5h');
+  assert.equal(geminiWeekly.group, 'Gemini Models');
+  assert.equal(geminiWeekly.window, 'weekly');
+  assert.equal(geminiWeekly.percentRemaining, 94.5);
+  assert.equal(geminiWeekly.resetAt, '2026-12-21T16:30:45.000Z');
+  assert.match(geminiWeekly.resetText, /in 6d 22h/);
+
+  assert.equal(gemini5h.group, 'Gemini Models');
+  assert.equal(gemini5h.window, '5h');
+  assert.equal(gemini5h.percentRemaining, 77.8);
+  assert.equal(gemini5h.resetAt, '2026-12-14T21:30:45.000Z');
+  assert.match(gemini5h.resetText, /in 3h 21m/);
+
+  assert.equal(claude5h.group, 'Claude and GPT models');
+  assert.equal(claude5h.percentRemaining, 100);
+  assert.match(parsed.summary, /5h left/);
+  assert.match(parsed.summary, /weekly left/);
+
+  // Real tabular text output fallback
+  const realTextStdout =
+    '\r⠋ Fetching usage...\rQuota:\n' +
+    'Gemini Models          Weekly Limit Remaining     94%   2026-12-21 16:30 UTC\n' +
+    'Gemini Models          Five Hour Limit Remaining  78%   2026-12-14 21:30 UTC\n' +
+    'Claude and GPT models  Weekly Limit Remaining     100%  \n' +
+    'Claude and GPT models  Five Hour Limit Remaining  100%  \n';
+  const parsedText = parseAgyUsageOutput(realTextStdout, '', { now: fixedNow });
+  assert.equal(parsedText.buckets.length, 4);
+  assert.equal(parsedText.buckets[0].group, 'Gemini Models');
+  assert.equal(parsedText.buckets[0].window, 'weekly');
+  assert.equal(parsedText.buckets[0].percentRemaining, 94);
+  assert.equal(parsedText.buckets[0].resetAt, '2026-12-21T16:30:00.000Z');
+  assert.equal(parsedText.buckets[1].window, '5h');
+  assert.equal(parsedText.buckets[1].percentRemaining, 78);
+
+  // Verify buildQuotaStatus preserves group/window/resetAt and UI renders separate 5h + Weekly bars
+  const quota = buildQuotaStatus({
+    defaultHarness: 'agy',
+    now: fixedNow,
+    runners: [
+      {
+        id: 'vps-1',
+        is_online: true,
+        capabilities: {
+          quota: {
+            checkedAt: fixedNow.toISOString(),
+            harnesses: { agy: parsed },
+          },
+        },
+      },
+    ],
+  });
+  assert.equal(quota.byHarness.agy.buckets.length, 4);
+  assert.equal(quota.byHarness.agy.buckets[0].group, 'Gemini Models');
+
+  const html = renderQuotaDashboardHtml({ quota, usageSummary: null, projects: [] });
+  assert.ok(html.includes('Gemini Models'));
+  assert.ok(html.includes('Claude and GPT models'));
+  assert.ok(html.includes('5-Hour Quota'));
+  assert.ok(html.includes('Weekly Quota'));
+  assert.ok(html.includes('77.8% remaining'));
+  assert.ok(html.includes('94.5% remaining'));
+  assert.ok(html.includes('Resets in 3h 21m'));
+  assert.ok(html.includes('Resets in 6d 22h'));
+});
