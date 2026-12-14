@@ -126,7 +126,11 @@ export function getClientIp(req) {
   return req.socket?.remoteAddress || 'unknown';
 }
 
-export function createLoginRateLimiter({ maxAttempts = 10, windowMs = 15 * 60 * 1000 } = {}) {
+export function createLoginRateLimiter({
+  maxAttempts = 10,
+  windowMs = 15 * 60 * 1000,
+  nowFn = () => Date.now(),
+} = {}) {
   const buckets = new Map();
 
   function prune(now) {
@@ -137,7 +141,7 @@ export function createLoginRateLimiter({ maxAttempts = 10, windowMs = 15 * 60 * 
 
   return {
     check(ip) {
-      const now = Date.now();
+      const now = nowFn();
       prune(now);
       const entry = buckets.get(ip);
       if (!entry) return { allowed: true, retryAfterSeconds: 0 };
@@ -150,7 +154,7 @@ export function createLoginRateLimiter({ maxAttempts = 10, windowMs = 15 * 60 * 
       return { allowed: true, retryAfterSeconds: 0 };
     },
     recordFailure(ip) {
-      const now = Date.now();
+      const now = nowFn();
       const entry = buckets.get(ip);
       if (!entry || now >= entry.resetAt) {
         buckets.set(ip, { count: 1, resetAt: now + windowMs });
@@ -162,4 +166,12 @@ export function createLoginRateLimiter({ maxAttempts = 10, windowMs = 15 * 60 * 
       buckets.delete(ip);
     },
   };
+}
+
+export function createStepUpRateLimiter({
+  maxAttempts = 5,
+  windowMs = 5 * 60 * 1000,
+  nowFn = () => Date.now(),
+} = {}) {
+  return createLoginRateLimiter({ maxAttempts, windowMs, nowFn });
 }

@@ -43,6 +43,13 @@ export function getDefaultConfig() {
       password: process.env.HANDOFF_AUTH_PASSWORD || '',
       passwordHash: process.env.HANDOFF_AUTH_PASSWORD_HASH || '',
       sessionSecret: process.env.HANDOFF_SESSION_SECRET || '',
+      allowedOrigins: String(process.env.HANDOFF_ALLOWED_ORIGINS || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    },
+    terminal: {
+      requireHttps: process.env.HANDOFF_TERMINAL_REQUIRE_HTTPS === 'true',
     },
     projectPaths: {},
     runner: {
@@ -108,6 +115,17 @@ export function loadConfig() {
   }
   if (process.env.HANDOFF_SESSION_SECRET) {
     merged.auth.sessionSecret = process.env.HANDOFF_SESSION_SECRET;
+  }
+  if (process.env.HANDOFF_ALLOWED_ORIGINS) {
+    merged.auth.allowedOrigins = process.env.HANDOFF_ALLOWED_ORIGINS.split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  if (process.env.HANDOFF_TERMINAL_REQUIRE_HTTPS !== undefined) {
+    merged.terminal = {
+      ...(merged.terminal || {}),
+      requireHttps: process.env.HANDOFF_TERMINAL_REQUIRE_HTTPS === 'true',
+    };
   }
   if (process.env.HANDOFF_DEFAULT_MODEL !== undefined) {
     merged.runner.model = process.env.HANDOFF_DEFAULT_MODEL;

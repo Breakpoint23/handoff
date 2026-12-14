@@ -35,6 +35,10 @@
           <span>Password</span>
           <input type="password" id="loginPassword" placeholder="Enter server password" autocomplete="current-password" required />
         </label>
+        <label class="field hidden" id="loginTotpField">
+          <span>2FA Code or Recovery Code</span>
+          <input type="text" id="loginTotpCode" placeholder="6-digit code or XXXXX-XXXXX" autocomplete="one-time-code" inputmode="text" />
+        </label>
         <div class="small" id="loginError" style="color:var(--danger);"></div>
         <button type="submit" class="btn btn-primary" id="btnLoginSubmit" style="justify-content:center;padding:10px;">
           Sign In
@@ -108,6 +112,7 @@
         <div class="footer-actions">
           <button class="btn btn-ghost btn-sm" id="btnRefresh" title="Refresh data">↻ Refresh</button>
           <button class="btn btn-ghost btn-sm" id="btnAgentPrompt" title="AI Agent / Runner setup">✦ Agent</button>
+          <button class="btn btn-ghost btn-sm" id="btnSecuritySettings" title="Security &amp; 2FA Settings">⚙</button>
           <button class="btn btn-ghost btn-sm hidden" id="btnLogout" title="Sign out">⏻</button>
         </div>
       </div>
@@ -605,6 +610,110 @@
     </div>
   </div>
 
+  <!-- Security & 2FA Settings Modal -->
+  <div class="modal-backdrop hidden" id="settingsModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>Security &amp; 2FA Settings</h2>
+        <button type="button" class="icon-btn" data-close-modal="settingsModal">✕</button>
+      </div>
+      <div class="modal-body sec-modal-body">
+        <div id="settingsSecuritySummary"></div>
+        <div class="sec-error small" id="settings2faError"></div>
+        <div id="settings2faRecoverySlot" class="hidden"></div>
+
+        <!-- Step 1: Start Enrollment -->
+        <div id="settings2faStartBox" class="sec-card hidden">
+          <div class="sec-card-title">Enroll Authenticator App</div>
+          <p class="muted small">
+            Protect your Handoff login and Web Terminal step-up sessions with any TOTP app (1Password, Google Authenticator, Apple Passwords, Bitwarden, Authy).
+          </p>
+          <form id="form2faStart" class="sec-form">
+            <label class="field">
+              <span>Confirm Current Password</span>
+              <input type="password" id="settings2faEnrollPassword" placeholder="Enter server password" autocomplete="current-password" required />
+            </label>
+            <div class="sec-form-actions">
+              <button type="submit" class="btn btn-primary btn-sm">Generate QR Code</button>
+            </div>
+          </form>
+        </div>
+
+        <!-- Step 2: Scan QR & Verify Code -->
+        <div id="settings2faVerifyBox" class="sec-card hidden">
+          <div class="sec-card-title">Scan QR Code &amp; Verify</div>
+          <p class="muted small">
+            Scan this QR code with your authenticator app, or enter the Base32 secret manually, then enter the 6-digit code to activate 2FA.
+          </p>
+          <div class="sec-qr-layout">
+            <div class="sec-qr-frame" id="settings2faQrSlot"></div>
+            <div class="sec-qr-meta">
+              <div class="muted small">Manual Setup Key</div>
+              <div class="sec-secret-row">
+                <code class="sec-secret-code" id="settings2faSecretText"></code>
+                <button type="button" class="btn btn-ghost btn-xs" id="btnCopy2faSecret">Copy</button>
+              </div>
+              <form id="form2faVerify" class="sec-form">
+                <label class="field">
+                  <span>6-Digit Verification Code</span>
+                  <input type="text" id="settings2faVerifyCode" placeholder="123456" autocomplete="one-time-code" inputmode="numeric" required />
+                </label>
+                <div class="sec-form-actions">
+                  <button type="button" class="btn btn-ghost btn-sm" id="btn2faCancelEnroll">Cancel</button>
+                  <button type="submit" class="btn btn-primary btn-sm">Verify &amp; Enable 2FA</button>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        <!-- Manage Enrolled 2FA -->
+        <div id="settings2faManageBox" class="sec-manage-grid hidden">
+          <div class="sec-card">
+            <div class="sec-card-title">Regenerate Recovery Codes</div>
+            <p class="muted small">Replaces all unused recovery codes with 10 fresh codes.</p>
+            <form id="form2faRegenRecovery" class="sec-form">
+              <label class="field">
+                <span>Password</span>
+                <input type="password" id="settings2faRegenPassword" autocomplete="current-password" required />
+              </label>
+              <label class="field">
+                <span>6-Digit TOTP Code</span>
+                <input type="text" id="settings2faRegenCode" placeholder="123456" inputmode="numeric" required />
+              </label>
+              <div class="sec-form-actions">
+                <button type="submit" class="btn btn-ghost btn-sm">Regenerate Codes</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="sec-card sec-card-danger">
+            <div class="sec-card-title">Disable Two-Factor Auth</div>
+            <p class="muted small">Requires your password and a valid TOTP or recovery code.</p>
+            <form id="form2faDisable" class="sec-form">
+              <label class="field">
+                <span>Password</span>
+                <input type="password" id="settings2faDisablePassword" autocomplete="current-password" required />
+              </label>
+              <label class="field">
+                <span>TOTP or Recovery Code</span>
+                <input type="text" id="settings2faDisableCode" placeholder="123456 or XXXXX-XXXXX" required />
+              </label>
+              <div class="sec-form-actions">
+                <button type="submit" class="btn btn-danger-ghost btn-sm">Disable 2FA</button>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <div class="spacer"></div>
+          <button type="button" class="btn btn-ghost" data-close-modal="settingsModal">Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Mobile Project & Workspace Sheet -->
   <div class="modal-backdrop sheet-backdrop hidden" id="projectSheetModal">
     <div class="bottom-sheet" role="dialog" aria-modal="true" aria-labelledby="projectSheetTitle">
@@ -624,6 +733,7 @@
           <button type="button" class="btn btn-ghost btn-sm" id="btnSheetListView">☰ List View</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btnSheetRefresh">↻ Refresh</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btnSheetAgentPrompt">✦ Agent</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btnSheetSecuritySettings">⚙ Security</button>
           <button type="button" class="btn btn-danger-ghost btn-sm hidden" id="btnSheetLogout">⏻ Sign Out</button>
         </div>
         <div class="sheet-section-header">

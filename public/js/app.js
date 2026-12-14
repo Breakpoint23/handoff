@@ -23,6 +23,7 @@ import {
   bindQuotaDashboardEvents,
   bindChatQuotaAlertEvents,
 } from './modules/quota-dashboard.js';
+import { createSecuritySettingsController } from './modules/security-settings.js';
 
 const STATUS_COLUMNS = [
   { key: 'backlog', label: 'Backlog' },
@@ -2882,9 +2883,24 @@ function bindEvents() {
     closeModal('projectSheetModal');
     refreshData().then(() => showToast('Refreshed'));
   });
+  const securitySettings = createSecuritySettingsController({
+    api,
+    showToast,
+    openModal,
+    closeModal,
+  });
+  securitySettings.bindEvents();
+
   $('btnSheetAgentPrompt').addEventListener('click', () => {
     closeModal('projectSheetModal');
     $('btnAgentPrompt').click();
+  });
+  $('btnSheetSecuritySettings')?.addEventListener('click', () => {
+    closeModal('projectSheetModal');
+    securitySettings.open();
+  });
+  $('btnSecuritySettings')?.addEventListener('click', () => {
+    securitySettings.open();
   });
   $('btnSheetLogout').addEventListener('click', () => {
     closeModal('projectSheetModal');
@@ -3319,18 +3335,36 @@ function bindEvents() {
     }
   });
 
-  // Login Form
+  // Login Form (supports optional TOTP 2FA / recovery code challenge)
   $('loginForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     $('loginError').textContent = '';
+    const totpField = $('loginTotpField');
+    const totpInput = $('loginTotpCode');
+    const rawSecondFactor = String(totpInput?.value || '').trim();
+    const payload = {
+      username: $('loginUsername').value,
+      password: $('loginPassword').value,
+    };
+    if (rawSecondFactor) {
+      const compact = rawSecondFactor.replace(/[\s-]+/g, '');
+      if (/^\d{6}$/.test(compact)) {
+        payload.totpCode = compact;
+      } else {
+        payload.recoveryCode = rawSecondFactor;
+      }
+    }
     try {
-      await api.login({
-        username: $('loginUsername').value,
-        password: $('loginPassword').value,
-      });
+      await api.login(payload);
       $('loginScreen').classList.add('hidden');
+      if (totpInput) totpInput.value = '';
+      if (totpField) totpField.classList.add('hidden');
       await bootWorkspace();
     } catch (err) {
+      if (err.code === 'TOTP_REQUIRED' && totpField) {
+        totpField.classList.remove('hidden');
+        totpInput?.focus();
+      }
       $('loginError').textContent = err.message;
     }
   });
@@ -3355,7 +3389,9 @@ function bindEvents() {
         return;
       }
       closeItemDrawer();
-      ['itemModal', 'projectModal', 'agentModal', 'projectSheetModal'].forEach(closeModal);
+      ['itemModal', 'projectModal', 'agentModal', 'settingsModal', 'projectSheetModal'].forEach(
+        closeModal
+      );
     }
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
     if (e.key === 'n' || e.key === 'N') {

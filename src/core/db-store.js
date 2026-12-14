@@ -2722,4 +2722,28 @@ export class DbStore {
     }
     return next;
   }
+
+  async getAuthTotpRecord(username = 'admin', client = this.pool) {
+    const key = String(username || 'admin').trim().toLowerCase() || 'admin';
+    const map = (await this.getSetting('auth_totp', null, client)) || {};
+    if (!map || typeof map !== 'object') return null;
+    return map[key] || null;
+  }
+
+  async saveAuthTotpRecord(username = 'admin', record, client = this.pool) {
+    const key = String(username || 'admin').trim().toLowerCase() || 'admin';
+    const existing = (await this.getSetting('auth_totp', null, client)) || {};
+    const next = { ...(existing && typeof existing === 'object' ? existing : {}), [key]: record };
+    await this.setSetting('auth_totp', next, client);
+    return record;
+  }
+
+  async deleteAuthTotpRecord(username = 'admin', client = this.pool) {
+    const key = String(username || 'admin').trim().toLowerCase() || 'admin';
+    const existing = (await this.getSetting('auth_totp', null, client)) || {};
+    const next = { ...(existing && typeof existing === 'object' ? existing : {}) };
+    delete next[key];
+    await this.setSetting('auth_totp', next, client);
+    return true;
+  }
 }

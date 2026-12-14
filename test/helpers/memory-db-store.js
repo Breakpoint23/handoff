@@ -1239,10 +1239,34 @@ export class MemoryDbStore {
     }
     return next;
   }
+
+  async getAuthTotpRecord(username = 'admin') {
+    const key = String(username || 'admin').trim().toLowerCase() || 'admin';
+    const map = (await this.getSetting('auth_totp', null)) || {};
+    if (!map || typeof map !== 'object') return null;
+    return map[key] ? structuredClone(map[key]) : null;
+  }
+
+  async saveAuthTotpRecord(username = 'admin', record) {
+    const key = String(username || 'admin').trim().toLowerCase() || 'admin';
+    const existing = (await this.getSetting('auth_totp', null)) || {};
+    const next = { ...(existing && typeof existing === 'object' ? existing : {}), [key]: structuredClone(record) };
+    await this.setSetting('auth_totp', next);
+    return structuredClone(record);
+  }
+
+  async deleteAuthTotpRecord(username = 'admin') {
+    const key = String(username || 'admin').trim().toLowerCase() || 'admin';
+    const existing = (await this.getSetting('auth_totp', null)) || {};
+    const next = { ...(existing && typeof existing === 'object' ? existing : {}) };
+    delete next[key];
+    await this.setSetting('auth_totp', next);
+    return true;
+  }
 }
 
-export async function startTestServer(store, customConfig = {}) {
-  const server = createAppServer({ store, customConfig });
+export async function startTestServer(store, customConfig = {}, serverOptions = {}) {
+  const server = createAppServer({ store, customConfig, ...serverOptions });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   return { server, baseUrl: `http://127.0.0.1:${port}` };

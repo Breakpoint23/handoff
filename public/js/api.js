@@ -39,6 +39,16 @@ export async function initApi() {
 export const api = {
   login: (data) => request('./api/auth/login', { method: 'POST', body: data }),
   logout: () => request('./api/auth/logout', { method: 'POST' }),
+  get2faStatus: () => request('./api/auth/2fa/status'),
+  enroll2fa: (data) => request('./api/auth/2fa/enroll', { method: 'POST', body: data }),
+  verify2faEnrollment: (data) =>
+    request('./api/auth/2fa/verify-enrollment', { method: 'POST', body: data }),
+  regenerate2faRecoveryCodes: (data) =>
+    request('./api/auth/2fa/recovery-codes/regenerate', { method: 'POST', body: data }),
+  disable2fa: (data) => request('./api/auth/2fa/disable', { method: 'POST', body: data }),
+  getTerminalReadiness: () => request('./api/auth/terminal-readiness'),
+  requestTerminalTicket: (data) =>
+    request('./api/auth/terminal-ticket', { method: 'POST', body: data }),
   bootstrap: () => request('./api/bootstrap'),
 
   createProject: (data) => request('./api/projects', { method: 'POST', body: data }),

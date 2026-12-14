@@ -14,17 +14,20 @@ import { buildQuotaStatus, recommendFailoverHarnesses } from './core/quota.js';
 import {
   SESSION_COOKIE_NAME,
   hashPassword,
-  verifyPassword,
-  signSessionToken,
   verifySessionToken,
   parseCookies,
-  buildSessionCookie,
-  buildClearSessionCookie,
   isRequestHttps,
-  getClientIp,
   createLoginRateLimiter,
+  createStepUpRateLimiter,
   generateSessionSecret,
 } from './core/auth.js';
+import { createTerminalTicketStore } from './core/terminal-tickets.js';
+import {
+  buildSecurityHeaders,
+  validateWebSocketOrigin,
+  checkTerminalReadiness,
+} from './core/security.js';
+import { createAuthSecurityHandlers } from './routes/auth-security.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -155,10 +158,33 @@ Requires \`HANDOFF_SERVER_URL\` and \`HANDOFF_RUNNER_TOKEN\` in the environment 
    - Queue provisioning on remote VPS runner: \`node ${cliRef} init-project --name 'My App' --private --remote --json\``;
 }
 
-export function createAppServer({ customConfig = null, store = null, pool = null, sseHub = null } = {}) {
-  const loginLimiter = createLoginRateLimiter();
+export function createAppServer({
+  customConfig = null,
+  store = null,
+  pool = null,
+  sseHub = null,
+  terminalTickets = null,
+  loginLimiter: customLoginLimiter = null,
+  stepUpLimiter: customStepUpLimiter = null,
+  nodeEnv = undefined,
+  nowFn = () => Date.now(),
+  onTerminalUpgrade = null,
+} = {}) {
+  const loginLimiter = customLoginLimiter || createLoginRateLimiter({ nowFn });
+  const stepUpLimiter = customStepUpLimiter || createStepUpRateLimiter({ nowFn });
+  const tickets = terminalTickets || createTerminalTicketStore({ nowFn });
   const ephemeralSecret = generateSessionSecret();
   const hub = sseHub || new SseHub();
+  const authSecurity = createAuthSecurityHandlers({
+    store,
+    loginLimiter,
+    stepUpLimiter,
+    terminalTickets: tickets,
+    sendJson,
+    readJsonBody,
+    nodeEnv,
+    nowFn,
+  });
 
   // In-memory wakeups for long-polling ACP permission decisions
   const permissionWaitersByProposal = new Map(); // proposalId -> Set<() => void>
@@ -254,6 +280,7 @@ export function createAppServer({ customConfig = null, store = null, pool = null
       ...base,
       ...customConfig,
       auth: { ...(base.auth || {}), ...(customConfig.auth || {}) },
+      terminal: { ...(base.terminal || {}), ...(customConfig.terminal || {}) },
       runner: { ...(base.runner || {}), ...(customConfig.runner || {}) },
     };
   };
@@ -310,6 +337,11 @@ export function createAppServer({ customConfig = null, store = null, pool = null
   };
 
   const server = http.createServer(async (req, res) => {
+    const secHeaders = buildSecurityHeaders({ isHttps: isRequestHttps(req) });
+    for (const [headerName, headerValue] of Object.entries(secHeaders)) {
+      res.setHeader(headerName, headerValue);
+    }
+
     const urlObj = new URL(req.url, 'http://localhost');
     const pathname = decodeURIComponent(urlObj.pathname);
     const method = req.method || 'GET';
@@ -338,56 +370,8 @@ export function createAppServer({ customConfig = null, store = null, pool = null
         });
       }
 
-      if (method === 'GET' && pathname === '/api/auth/me') {
-        return sendJson(res, 200, {
-          authEnabled: authState.authEnabled,
-          authenticated: authState.authenticated,
-          username: authState.authenticated ? authState.username : null,
-        });
-      }
-
-      if (method === 'POST' && pathname === '/api/auth/login') {
-        if (!authState.authEnabled) {
-          return sendJson(res, 200, { ok: true, authEnabled: false, authenticated: true });
-        }
-        const ip = getClientIp(req);
-        const rate = loginLimiter.check(ip);
-        if (!rate.allowed) {
-          return sendJson(
-            res,
-            429,
-            { error: `Too many login attempts. Try again in ${rate.retryAfterSeconds}s.` },
-            { 'Retry-After': String(rate.retryAfterSeconds) }
-          );
-        }
-        try {
-          const body = await readJsonBody(req);
-          const expectedUser = cfg.auth?.username || 'admin';
-          const providedUser = String(body.username || expectedUser).trim();
-          const providedPass = String(body.password || '');
-          const userOk = providedUser === expectedUser;
-          const passOk = verifyPassword(providedPass, authState.passwordHash);
-          if (!userOk || !passOk) {
-            loginLimiter.recordFailure(ip);
-            return sendJson(res, 401, { error: 'Invalid username or password.' });
-          }
-          loginLimiter.reset(ip);
-          const token = signSessionToken(authState.secret, { username: expectedUser });
-          const cookie = buildSessionCookie(token, { secure: isRequestHttps(req) });
-          return sendJson(
-            res,
-            200,
-            { ok: true, authenticated: true, username: expectedUser },
-            { 'Set-Cookie': cookie }
-          );
-        } catch (err) {
-          return sendJson(res, 400, { error: err.message || 'Invalid login request.' });
-        }
-      }
-
-      if (method === 'POST' && pathname === '/api/auth/logout') {
-        const cookie = buildClearSessionCookie({ secure: isRequestHttps(req) });
-        return sendJson(res, 200, { ok: true, authenticated: false }, { 'Set-Cookie': cookie });
+      if (await authSecurity.handlePublicAuthRoutes(req, res, { method, pathname, cfg, authState })) {
+        return;
       }
 
       // Runner endpoints strictly check runner token when configured
@@ -407,6 +391,12 @@ export function createAppServer({ customConfig = null, store = null, pool = null
       }
 
       try {
+        if (
+          await authSecurity.handleProtectedAuthRoutes(req, res, { method, pathname, cfg, authState })
+        ) {
+          return;
+        }
+
         // ---- Global SSE Stream ----
         if (method === 'GET' && pathname === '/api/events') {
           hub.subscribeGlobal(req, res);
@@ -1535,6 +1525,82 @@ export function createAppServer({ customConfig = null, store = null, pool = null
     res.end('Method Not Allowed');
   });
 
+  const rejectUpgrade = (socket, statusCode, statusText, bodyText) => {
+    try {
+      socket.end(
+        `HTTP/1.1 ${statusCode} ${statusText}\r\n` +
+          `Connection: close\r\n` +
+          `Content-Type: text/plain; charset=utf-8\r\n` +
+          `X-Content-Type-Options: nosniff\r\n` +
+          `\r\n` +
+          `${bodyText}`
+      );
+      const t = setTimeout(() => socket.destroy(), 250);
+      if (t.unref) t.unref();
+    } catch {
+      socket.destroy();
+    }
+  };
+
+  server.on('upgrade', (req, socket, head) => {
+    const cfg = resolveConfig();
+    const originCheck = validateWebSocketOrigin(req, {
+      allowedOrigins: cfg.auth?.allowedOrigins || [],
+    });
+    if (!originCheck.ok) {
+      return rejectUpgrade(socket, 403, 'Forbidden', originCheck.error);
+    }
+
+    let urlObj;
+    let pathname;
+    try {
+      urlObj = new URL(req.url, 'http://localhost');
+      pathname = decodeURIComponent(urlObj.pathname);
+    } catch {
+      return rejectUpgrade(socket, 400, 'Bad Request', 'Malformed request URL.');
+    }
+
+    if (pathname !== '/api/terminal/ws') {
+      return rejectUpgrade(socket, 404, 'Not Found', 'WebSocket endpoint not found.');
+    }
+
+    const authState = getAuthState(req, cfg);
+    const effectiveNodeEnv = nodeEnv !== undefined ? nodeEnv : process.env.NODE_ENV;
+    const readiness = checkTerminalReadiness(req, cfg, authState, {
+      nodeEnv: effectiveNodeEnv,
+    });
+    if (!readiness.ready) {
+      return rejectUpgrade(socket, readiness.status || 403, 'Forbidden', readiness.reason);
+    }
+
+    // Never grant terminal WebSocket upgrade on the 14-day cookie alone — require single-use ticket
+    const ticket = urlObj.searchParams.get('ticket') || '';
+    const runnerId = urlObj.searchParams.get('runnerId') || '';
+    const consumed = tickets.consume(ticket, { runnerId, origin: originCheck.origin });
+    if (!consumed.ok) {
+      return rejectUpgrade(
+        socket,
+        401,
+        'Unauthorized',
+        `Terminal ticket rejected (${consumed.reason}).`
+      );
+    }
+
+    if (typeof onTerminalUpgrade === 'function') {
+      onTerminalUpgrade({ req, socket, head, ticket: consumed.ticket, origin: originCheck.origin });
+      return;
+    }
+
+    return rejectUpgrade(
+      socket,
+      501,
+      'Not Implemented',
+      'Web Terminal PTY relay is not enabled yet (Phase 1 security foundation verified).'
+    );
+  });
+
+  server.terminalTickets = tickets;
+
   server.on('close', () => {
     for (const set of permissionWaitersByProposal.values()) {
       for (const wake of set) wake();
@@ -1544,6 +1610,7 @@ export function createAppServer({ customConfig = null, store = null, pool = null
       for (const wake of set) wake();
     }
     permissionWaitersBySession.clear();
+    tickets.clear();
     hub.closeAll();
   });
 
