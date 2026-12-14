@@ -287,7 +287,7 @@
 
         <label class="field">
           <div class="field-header">
-            <span>Linked <code>agy</code> Conversation ID</span>
+            <span>Linked Session ID <span class="chat-harness-badge hidden" id="drawerChatHarnessBadge"></span></span>
             <button type="button" class="btn btn-ghost btn-xs hidden" id="btnCopyChatId">Copy Resume</button>
           </div>
           <input type="text" id="drawerChatId" placeholder="Auto-filled on first agent run" />
@@ -331,7 +331,7 @@
 
         <div class="chat-streaming-bubble hidden" id="chatStreamingBubble">
           <div class="chat-msg-header">
-            <span class="chat-sender">✦ agy</span>
+            <span class="chat-sender" id="chatStreamingSender">✦ agy</span>
             <span class="streaming-dot">Streaming live…</span>
           </div>
           <div class="chat-msg-body md-preview" id="chatStreamingContent"></div>
@@ -387,6 +387,17 @@
             <button type="button" class="dispatch-tab" data-chat-action="work">▶ Start Work</button>
             <button type="button" class="dispatch-tab dispatch-tab-orchestrate" data-chat-action="orchestrate">⚡ Orchestrate</button>
             <button type="button" class="dispatch-tab" data-chat-action="merge">✓ Merge</button>
+          </div>
+          <div class="chat-harness-bar" id="chatHarnessBar">
+            <label class="chat-harness-field" title="Select AI harness for this turn">
+              <span class="chat-harness-label">Harness</span>
+              <select id="chatHarnessSelect" class="chat-harness-select" aria-label="Select harness"></select>
+            </label>
+            <label class="chat-harness-field" title="Select model for this turn">
+              <span class="chat-harness-label">Model</span>
+              <select id="chatModelSelect" class="chat-harness-select" aria-label="Select model"></select>
+            </label>
+            <span class="chat-harness-hint hidden" id="chatHarnessSwitchHint"></span>
           </div>
           <div class="chat-input-row">
             <button type="button" class="chat-mode-pill" id="btnChatModePill" aria-haspopup="menu" aria-expanded="false" title="Switch agent mode">
@@ -498,6 +509,17 @@
               <input type="color" id="projectColor" value="#6366f1" />
               <span class="muted small">Indicator dot</span>
             </div>
+          </label>
+        </div>
+
+        <div class="meta-grid-2">
+          <label class="field">
+            <span>Default Harness</span>
+            <select id="projectDefaultHarness"></select>
+          </label>
+          <label class="field">
+            <span>Default Model</span>
+            <select id="projectDefaultModel"></select>
           </label>
         </div>
 

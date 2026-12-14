@@ -1,0 +1,205 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { TOOL_ROOT } from '../config.js';
+import { spawnAcpAgent } from '../acp-client.js';
+import { spawnStreamingAgent } from './stream-exec.js';
+import {
+  HarnessAdapter,
+  probeBinary,
+  defaultExecCommand,
+  normalizeTurnResult,
+  copySkillFile,
+} from './base.js';
+
+export const GEMINI_CLI_DEFAULT_MODELS = [
+  {
+    id: 'gemini-2.5-pro',
+    name: 'Gemini 2.5 Pro',
+    provider: 'google',
+    tier: 'pro',
+    isDefault: true,
+  },
+  {
+    id: 'gemini-2.5-flash',
+    name: 'Gemini 2.5 Flash',
+    provider: 'google',
+    tier: 'fast',
+    isFast: true,
+  },
+  {
+    id: 'gemini-2.5-flash-lite',
+    name: 'Gemini 2.5 Flash Lite',
+    provider: 'google',
+    tier: 'fast',
+    isFast: true,
+  },
+];
+
+/**
+ * Build CLI args for Gemini CLI ACP mode (`gemini --experimental-acp`).
+ */
+export function buildGeminiAcpArgs({ model = '', sandbox = false, mode = 'auto' } = {}) {
+  const args = ['--experimental-acp'];
+  if (model) args.push('-m', model);
+  if (sandbox) args.push('-s');
+  if (mode === 'plan') {
+    args.push('--approval-mode', 'plan');
+  }
+  return args;
+}
+
+/**
+ * Build CLI args for Gemini CLI NDJSON streaming mode (`gemini -p ... --output-format stream-json`).
+ */
+export function buildGeminiStreamArgs({
+  prompt,
+  model = '',
+  resumeSessionId = '',
+  resumeChatId = '',
+  mode = 'auto',
+  sandbox = false,
+} = {}) {
+  const resumeId = String(resumeSessionId || resumeChatId || '').trim();
+  const args = ['-p', String(prompt || ''), '--output-format', 'stream-json'];
+  if (model) args.push('-m', model);
+  if (resumeId) args.push('--resume', resumeId);
+  if (sandbox) {
+    args.push('-s');
+  }
+  if (mode === 'plan' || sandbox) {
+    args.push('--approval-mode', 'plan');
+  } else if (mode === 'auto') {
+    args.push('--approval-mode', 'yolo');
+  }
+  return args;
+}
+
+export class GeminiCliAdapter extends HarnessAdapter {
+  constructor(options = {}) {
+    super({
+      id: 'gemini',
+      name: 'Gemini CLI',
+      defaultCommand: options.command || process.env.HANDOFF_GEMINI_COMMAND || 'gemini',
+      transports: ['stream-json', 'acp'],
+      defaultTransport: options.transport || 'stream-json',
+      defaultModels: GEMINI_CLI_DEFAULT_MODELS,
+    });
+  }
+
+  getResumeCommandHint(sessionId) {
+    const id = String(sessionId || '').trim();
+    return id ? `gemini --resume ${id}` : '';
+  }
+
+  async detect({ command, execFn = defaultExecCommand, env = {}, fsImpl = fs } = {}) {
+    const cmd = this.getCommand(command);
+    const probe = await probeBinary({ command: cmd, versionArgs: ['--version'], execFn, env });
+    const mergedEnv = { ...process.env, ...env };
+    const home = mergedEnv.HOME || os.homedir();
+    const hasOauthCreds =
+      fsImpl.existsSync(path.join(home, '.gemini', 'oauth_creds.json')) ||
+      fsImpl.existsSync(path.join(home, '.gemini', 'google_accounts.json'));
+    const hasApiEnv = Boolean(
+      mergedEnv.GEMINI_API_KEY || mergedEnv.GOOGLE_API_KEY || mergedEnv.GOOGLE_CLOUD_PROJECT
+    );
+    const models = await this.listModels();
+
+    return {
+      id: this.id,
+      name: this.name,
+      command: cmd,
+      installed: probe.installed,
+      authenticated: Boolean(probe.installed && (hasOauthCreds || hasApiEnv)),
+      version: probe.version,
+      transports: [...this.transports],
+      defaultTransport: this.defaultTransport,
+      interactivePermissions: this.defaultTransport === 'acp',
+      fastModel: this.getFastModel(models),
+      models,
+      error: probe.installed ? '' : probe.stderr || '',
+    };
+  }
+
+  async listModels() {
+    return this.defaultModels.map((m) => ({ ...m }));
+  }
+
+  async runTurn({
+    command,
+    transport = this.defaultTransport,
+    cwd,
+    env = {},
+    logFile,
+    prompt,
+    mode = 'auto',
+    model = '',
+    resumeSessionId = '',
+    resumeChatId = '',
+    sandbox = false,
+    timeoutSeconds = 0,
+    onSpawn,
+    onEvents,
+    onPermissionRequest,
+    acpSpawnFn = spawnAcpAgent,
+    streamSpawnFn = spawnStreamingAgent,
+  }) {
+    const cmd = this.getCommand(command);
+    const resumeId = String(resumeSessionId || resumeChatId || '').trim();
+    const useAcp = String(transport || this.defaultTransport).toLowerCase() === 'acp';
+
+    const rawRes = useAcp
+      ? await acpSpawnFn({
+          harness: this.id,
+          command: cmd,
+          args: buildGeminiAcpArgs({ model, sandbox, mode: sandbox ? 'plan' : mode }),
+          cwd,
+          logFile,
+          env,
+          prompt,
+          mode: sandbox ? 'plan' : mode,
+          model,
+          resumeChatId: resumeId,
+          resumeSessionId: resumeId,
+          sandbox,
+          timeoutSeconds,
+          onSpawn,
+          onEvents,
+          onPermissionRequest,
+        })
+      : await streamSpawnFn({
+          harness: this.id,
+          command: cmd,
+          args: buildGeminiStreamArgs({
+            prompt,
+            model,
+            resumeSessionId: resumeId,
+            mode: sandbox ? 'plan' : mode,
+            sandbox,
+          }),
+          cwd,
+          logFile,
+          env,
+          timeoutSeconds,
+          onSpawn,
+          onEvents,
+        });
+
+    return normalizeTurnResult(rawRes, this.id);
+  }
+
+  async installSkill({
+    sourcePath = path.join(TOOL_ROOT, 'skills', 'handoff', 'SKILL.md'),
+    targetDir = path.join(os.homedir(), '.gemini', 'skills', 'handoff'),
+    content = '',
+    fsImpl = fs,
+  } = {}) {
+    return copySkillFile({
+      sourcePath,
+      targetPath: path.join(targetDir, 'SKILL.md'),
+      content,
+      fsImpl,
+      harnessId: this.id,
+    });
+  }
+}

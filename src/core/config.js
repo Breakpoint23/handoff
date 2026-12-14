@@ -49,12 +49,14 @@ export function getDefaultConfig() {
       pollIntervalMs: Number(process.env.HANDOFF_POLL_MS || 2500),
       heartbeatIntervalMs: Number(process.env.HANDOFF_HEARTBEAT_MS || 20000),
       maxConcurrency: Number(process.env.HANDOFF_CONCURRENCY || 2),
+      harness: process.env.HANDOFF_HARNESS || 'agy',
       transport: process.env.HANDOFF_RUNNER_TRANSPORT || 'acp',
       mode: process.env.HANDOFF_AGENT_MODE || 'auto',
       model: process.env.HANDOFF_DEFAULT_MODEL || '',
       researchModel: process.env.HANDOFF_RESEARCH_MODEL || 'flash',
       reviewModel: process.env.HANDOFF_REVIEW_MODEL || 'flash',
       timeoutSeconds: Number(process.env.HANDOFF_TIMEOUT_SECONDS || 0),
+      harnesses: {},
     },
   };
 }
@@ -119,6 +121,9 @@ export function loadConfig() {
   if (process.env.HANDOFF_CONCURRENCY) {
     merged.runner.maxConcurrency = Number(process.env.HANDOFF_CONCURRENCY);
   }
+  if (process.env.HANDOFF_HARNESS) {
+    merged.runner.harness = process.env.HANDOFF_HARNESS;
+  }
   if (process.env.HANDOFF_RUNNER_TRANSPORT) {
     merged.runner.transport = process.env.HANDOFF_RUNNER_TRANSPORT;
   }
@@ -177,6 +182,7 @@ export function sanitizeConfigForClient(cfg) {
     hasRunnerToken: Boolean(cfg.runnerToken),
     runner: {
       maxConcurrency: cfg.runner?.maxConcurrency || 2,
+      harness: cfg.runner?.harness || 'agy',
       transport: cfg.runner?.transport || 'acp',
       mode: cfg.runner?.mode || 'auto',
       model: cfg.runner?.model || '',

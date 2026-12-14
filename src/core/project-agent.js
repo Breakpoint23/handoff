@@ -248,6 +248,7 @@ export function buildProjectAgentPrompt({
   workspaceSnapshots = [],
   cliPath,
   dispatchPolicy = 'approval',
+  resumeChatId,
 }) {
   const isWorkspace = item.project === 'general';
   const resolvedCli = cliPath || path.join(TOOL_ROOT, 'bin/handoff.js');
@@ -293,8 +294,9 @@ You act as a persistent tech lead and coordinator for this repository and its Ha
      node ${cliRef} propose-dispatch <ITEM-ID> --action plan|work|orchestrate|merge --from-item ${item.id} --message '<concise rationale & instructions>' --author agent:project
    - Do NOT call \`handoff dispatch\` directly unless the user enables Direct Dispatch in this agent's settings.`;
 
+  const hasResumeContext = resumeChatId !== undefined ? Boolean(resumeChatId) : Boolean(item.chat_id);
   let historyBlock = '';
-  if (!item.chat_id && Array.isArray(recentMessages) && recentMessages.length > 1) {
+  if (!hasResumeContext && Array.isArray(recentMessages) && recentMessages.length > 1) {
     const lines = recentMessages
       .slice(-8)
       .filter((m) => m.kind === 'text' || m.kind === 'plan' || m.kind === 'approval_request')

@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
 import { TOOL_ROOT, expandHome, loadConfig, getDefaultProjectsDir } from './config.js';
 import { slugify, ITEM_AGENT_TYPE } from './markdown.js';
 import { buildOrchestratorPrompt } from './orchestrator.js';
@@ -12,10 +11,17 @@ import {
   findCommonWorkspaceRoot,
 } from './project-agent.js';
 import { detectGhCli, provisionLocalProject } from './project-provisioner.js';
-import { AgyStreamParser, formatCompactNumber, formatDuration } from './stream-parser.js';
+import { formatCompactNumber, formatDuration } from './stream-parser.js';
 import { spawnAcpAgent, buildAgyAcpArgs } from './acp-client.js';
+import {
+  DEFAULT_HARNESS_ID,
+  normalizeHarnessId,
+  createDefaultHarnessRegistry,
+  buildAgyStreamArgs,
+  spawnStreamingAgent,
+} from './harnesses/index.js';
 
-export { buildAgyAcpArgs, spawnAcpAgent };
+export { buildAgyAcpArgs, spawnAcpAgent, buildAgyStreamArgs, spawnStreamingAgent };
 
 export function getDefaultRunnerLogsDir() {
   return path.join(TOOL_ROOT, '.handoff-logs');
@@ -82,6 +88,7 @@ export function buildRunnerPrompt({
   cliPath,
   researchModel = 'flash',
   reviewModel = 'flash',
+  resumeChatId,
 }) {
   if (item?.type === ITEM_AGENT_TYPE) {
     return buildProjectAgentPrompt({
@@ -94,6 +101,7 @@ export function buildRunnerPrompt({
       workspaceSnapshots,
       dispatchPolicy,
       cliPath,
+      resumeChatId,
     });
   }
 
@@ -107,14 +115,19 @@ export function buildRunnerPrompt({
       cliPath,
       researchModel,
       reviewModel,
+      resumeChatId,
     });
   }
 
   const resolvedCli = cliPath || path.join(TOOL_ROOT, 'bin/handoff.js');
   const cliRef = /\s/.test(resolvedCli) ? `"${resolvedCli}"` : resolvedCli;
+  const harnessName = normalizeHarnessId(session?.harness, DEFAULT_HARNESS_ID);
+  const authorTag = `agent:${harnessName}`;
+  const effectiveChatId =
+    resumeChatId !== undefined ? String(resumeChatId || '').trim() : String(item.chat_id || '').trim();
   const branchInfo = item.code_branch ? `\n- Code branch: ${item.code_branch}` : '';
   const prInfo = item.code_pr ? `\n- Code PR: ${item.code_pr}` : '';
-  const chatInfo = item.chat_id ? `\n- Linked Chat ID: ${item.chat_id}` : '';
+  const chatInfo = effectiveChatId ? `\n- Linked Chat ID: ${effectiveChatId}` : '';
   const repoInfo = project?.repo ? `\n- Project repo: ${project.repo}` : '';
   const userMsg =
     session?.user_message ||
@@ -124,11 +137,11 @@ export function buildRunnerPrompt({
         ? 'Approved by user in Handoff — please verify and merge this branch.'
         : 'Approved to start working on this item.');
 
-  const chatIdFlag = item.chat_id ? `--chat-id ${item.chat_id}` : '';
+  const chatIdFlag = effectiveChatId ? `--chat-id ${effectiveChatId}` : '';
   const blockerRule = `If you run into an ambiguity, risky/destructive choice, or anything requiring user approval before proceeding:
 - STOP cleanly without guessing.
 - Submit an interactive approval card into the Handoff chat:
-  node ${cliRef} propose-update ${item.id} --mode approval --status in_progress${chatIdFlag ? ` ${chatIdFlag}` : ''} --append-note 'NEEDS APPROVAL: <exact question, trade-offs, and recommended option>' --author agent:agy`;
+  node ${cliRef} propose-update ${item.id} --mode approval --status in_progress${chatIdFlag ? ` ${chatIdFlag}` : ''} --append-note 'NEEDS APPROVAL: <exact question, trade-offs, and recommended option>' --author ${authorTag}`;
 
   let actionInstructions = '';
   if (action === 'plan') {
@@ -148,11 +161,11 @@ The user wants a clear plan and options for approval before you modify any code:
 2. Verify tests pass and there are no unintended uncommitted changes.
 3. Merge the approved branch into the repository's default branch (never force-push main) and push to origin.
 4. Submit completion to Handoff (use single quotes around --append-note, avoid backticks/shell expansions):
-   node ${cliRef} propose-update ${item.id} --status done${chatIdFlag ? ` ${chatIdFlag}` : ''} --append-note 'Merged ${item.code_branch || 'branch'} into default branch (commit <sha>) and pushed. Verified with <tests>.' --author agent:agy`;
+   node ${cliRef} propose-update ${item.id} --status done${chatIdFlag ? ` ${chatIdFlag}` : ''} --append-note 'Merged ${item.code_branch || 'branch'} into default branch (commit <sha>) and pushed. Verified with <tests>.' --author ${authorTag}`;
   } else if (action === 'message') {
     actionInstructions = `Action requested: CHAT MESSAGE / FOLLOW-UP
 Respond directly to the user's message below. If you make code changes or want to update item status/branch, submit a proposal via:
-   node ${cliRef} propose-update ${item.id}${chatIdFlag ? ` ${chatIdFlag}` : ''}${item.code_branch ? ` --branch ${item.code_branch}` : ''} --append-note '<concise summary>' --author agent:agy`;
+   node ${cliRef} propose-update ${item.id}${chatIdFlag ? ` ${chatIdFlag}` : ''}${item.code_branch ? ` --branch ${item.code_branch}` : ''} --append-note '<concise summary>' --author ${authorTag}`;
   } else {
     actionInstructions = `Action requested: START WORK (APPROVED TO IMPLEMENT)
 Implement the bug fix or feature described in this Handoff item (following any approved plan in the chat history):
@@ -160,12 +173,13 @@ Implement the bug fix or feature described in this Handoff item (following any a
 2. Run relevant tests/checks to verify your changes.
 3. Commit your work and push the feature/fix branch (do NOT force-push main).
 4. Submit completion back to Handoff (use single quotes around --append-note, avoid backticks/shell expansions):
-   node ${cliRef} propose-update ${item.id} --status done --branch <your-branch>${chatIdFlag ? ` ${chatIdFlag}` : ''} --append-note 'Implemented in commit <sha> on branch <branch>. Verified with <tests>.' --author agent:agy`;
+   node ${cliRef} propose-update ${item.id} --status done --branch <your-branch>${chatIdFlag ? ` ${chatIdFlag}` : ''} --append-note 'Implemented in commit <sha> on branch <branch>. Verified with <tests>.' --author ${authorTag}`;
   }
 
-  // Include recent chat context if starting a fresh conversation without --resume
+  // Include recent chat context if starting a fresh conversation without --resume (or after switching harnesses)
+  const hasResumeContext = resumeChatId !== undefined ? Boolean(resumeChatId) : Boolean(item.chat_id);
   let historyBlock = '';
-  if (!item.chat_id && Array.isArray(recentMessages) && recentMessages.length > 1) {
+  if (!hasResumeContext && Array.isArray(recentMessages) && recentMessages.length > 1) {
     const lines = recentMessages
       .slice(-8)
       .filter((m) => m.kind === 'text' || m.kind === 'plan' || m.kind === 'approval_request')
@@ -192,38 +206,6 @@ ${item.body || '(no description)'}${historyBlock}
 ${actionInstructions}
 
 ${blockerRule}`;
-}
-
-export function buildAgyStreamArgs({
-  prompt,
-  mode = 'auto',
-  model = '',
-  timeoutSeconds = 0,
-  addDir = TOOL_ROOT,
-  addDirs = [],
-  resumeChatId = '',
-  sandbox = false,
-}) {
-  const args = ['-p', prompt];
-  if (resumeChatId) args.push('--resume', resumeChatId);
-  if (mode) args.push('--mode', mode);
-  if (sandbox) args.push('--sandbox');
-  if (model) args.push('--model', model);
-  args.push('--output-format', 'stream-json');
-  if (timeoutSeconds && Number(timeoutSeconds) > 0) {
-    args.push('--print-timeout', `${Number(timeoutSeconds)}s`);
-  }
-  const dirs = [];
-  if (addDir) dirs.push(addDir);
-  if (Array.isArray(addDirs)) {
-    for (const d of addDirs) {
-      if (d && !dirs.includes(d)) dirs.push(d);
-    }
-  }
-  for (const dir of dirs) {
-    args.push('--add-dir', dir);
-  }
-  return args;
 }
 
 export class HandoffApiClient {
@@ -254,91 +236,6 @@ export class HandoffApiClient {
   }
 }
 
-export function spawnStreamingAgent({
-  command = 'agy',
-  args,
-  cwd,
-  env = {},
-  logFile,
-  onSpawn,
-  onEvents,
-}) {
-  return new Promise((resolve) => {
-    const startedAt = Date.now();
-    fs.mkdirSync(path.dirname(logFile), { recursive: true });
-    const stream = fs.createWriteStream(logFile, { flags: 'a' });
-    stream.write(
-      `# Handoff v2 Runner Session\n# Time: ${new Date(startedAt).toISOString()}\n# CWD: ${cwd}\n# Command: ${command}\n\n`
-    );
-
-    const parser = new AgyStreamParser();
-    const child = spawn(command, args, {
-      cwd,
-      env: { ...process.env, ...env },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-
-    if (onSpawn) {
-      try {
-        onSpawn(child);
-      } catch {
-        // Ignore callback errors
-      }
-    }
-
-    child.stdout.on('data', (chunk) => {
-      stream.write(chunk);
-      const events = parser.pushChunk(chunk.toString('utf8'));
-      if (events.length > 0 && onEvents) {
-        onEvents(events);
-      }
-    });
-
-    let stderrBuf = '';
-    child.stderr.on('data', (chunk) => {
-      stream.write(chunk);
-      if (stderrBuf.length < 16 * 1024) stderrBuf += chunk.toString('utf8');
-    });
-
-    child.on('error', (err) => {
-      stream.write(`\n[runner error] ${err.message}\n`);
-      stream.end();
-      const summary = parser.getSummary();
-      resolve({
-        ok: false,
-        code: -1,
-        error: err.message,
-        stderr: stderrBuf.trim(),
-        ...summary,
-        durationMs: Date.now() - startedAt,
-        logFile,
-      });
-    });
-
-    child.on('close', (code, signal) => {
-      const tailEvents = parser.flush();
-      if (tailEvents.length > 0 && onEvents) {
-        onEvents(tailEvents);
-      }
-      const durationMs = Date.now() - startedAt;
-      const summary = parser.getSummary();
-      stream.write(
-        `\n# Exit code: ${code ?? -1}${signal ? ` (signal: ${signal})` : ''} (${durationMs}ms)${summary.conversationId ? ` | chat_id: ${summary.conversationId}` : ''}\n`
-      );
-      stream.end();
-      resolve({
-        ok: code === 0 && !signal,
-        code: code ?? -1,
-        signal: signal || null,
-        stderr: stderrBuf.trim(),
-        ...summary,
-        durationMs,
-        logFile,
-      });
-    });
-  });
-}
-
 export async function startRunnerLoop({
   config,
   reloadConfig = false,
@@ -346,12 +243,15 @@ export async function startRunnerLoop({
   dryRun = false,
   maxConcurrency,
   pollIntervalMs,
+  harness,
   transport,
   mode,
   model,
   timeoutSeconds,
   permissionWaitMs = 20000,
   agentCommand = 'agy',
+  harnessRegistry = null,
+  detectHarnessesFn = null,
   logsDir = getDefaultRunnerLogsDir(),
   searchRoot = null,
   spawnFn,
@@ -373,6 +273,10 @@ export async function startRunnerLoop({
   const concurrency = Math.max(1, Number(maxConcurrency || config.runner?.maxConcurrency || 2));
   const pollMs = Math.max(1000, Number(pollIntervalMs || config.runner?.pollIntervalMs || 2500));
   const heartbeatMs = Math.max(5000, Number(config.runner?.heartbeatIntervalMs || 20000));
+  const configuredDefaultHarness = normalizeHarnessId(
+    harness || config.runner?.harness,
+    DEFAULT_HARNESS_ID
+  );
   const configuredTransport = String(transport || config.runner?.transport || 'acp').toLowerCase();
   const effectiveTransport =
     spawnFn && !transport ? 'stream-json' : configuredTransport === 'stream-json' ? 'stream-json' : 'acp';
@@ -382,10 +286,41 @@ export async function startRunnerLoop({
   const effectiveTimeout =
     timeoutSeconds !== undefined ? timeoutSeconds : config.runner?.timeoutSeconds || 0;
 
+  const explicitTransportArg = transport ? String(transport).trim().toLowerCase() : '';
+  const harnessOverrides = {
+    ...(config.runner?.harnesses || {}),
+    agy: {
+      ...(config.runner?.harnesses?.agy || {}),
+      command: agentCommand || config.runner?.harnesses?.agy?.command || 'agy',
+      transport: effectiveTransport,
+    },
+  };
+  if (explicitTransportArg && configuredDefaultHarness !== DEFAULT_HARNESS_ID) {
+    harnessOverrides[configuredDefaultHarness] = {
+      ...(harnessOverrides[configuredDefaultHarness] || {}),
+      transport: explicitTransportArg === 'stream-json' ? 'stream-json' : 'acp',
+    };
+  }
+  const registry = harnessRegistry || createDefaultHarnessRegistry({ overrides: harnessOverrides });
+
   const liveProjectPaths = { ...(config.projectPaths || {}) };
   const provisionedPaths = {};
   let ghStatusCache = { installed: false, authenticated: false, version: '' };
+  let harnessDetectionCache = {
+    defaultHarness: configuredDefaultHarness,
+    harnesses: registry.getStaticCatalog(),
+    installedIds: [],
+  };
   let provisioningBusy = false;
+
+  const getClaimableHarnesses = () => {
+    // If tests injected mock spawnFn / acpSpawnFn without live binaries, ensure configured default is claimable
+    const ids = new Set(harnessDetectionCache.installedIds || []);
+    if (ids.size === 0 || spawnFn || acpSpawnFn !== spawnAcpAgent) {
+      ids.add(configuredDefaultHarness);
+    }
+    return Array.from(ids);
+  };
 
   const getLiveConfig = () => {
     if (!reloadConfig) {
@@ -464,6 +399,9 @@ export async function startRunnerLoop({
             projectPaths: cwdByProject,
             projectsDir: effectiveCfg.projectsDir,
             agent: agentCommand,
+            defaultHarness: harnessDetectionCache.defaultHarness || configuredDefaultHarness,
+            harnesses: harnessDetectionCache.harnesses || [],
+            installedHarnesses: harnessDetectionCache.installedIds || [],
             transport: effectiveTransport,
             interactivePermissions: effectiveTransport === 'acp',
             hasGh: Boolean(ghStatusCache.installed),
@@ -603,6 +541,26 @@ export async function startRunnerLoop({
     const gitSnapshot = isAgent && !isWorkspaceAgent ? collectLocalGitSnapshot(cwd) : null;
     const workspaceSnapshots = isWorkspaceAgent ? collectWorkspaceGitSnapshots(cwdByProject) : [];
 
+    const sessionHarness = normalizeHarnessId(
+      session.harness || configuredDefaultHarness,
+      DEFAULT_HARNESS_ID
+    );
+    const adapter = registry.get(sessionHarness);
+    const detectedHarnessInfo = (harnessDetectionCache.harnesses || []).find(
+      (h) => h.id === sessionHarness
+    );
+    const harnessOverride = harnessOverrides[sessionHarness] || {};
+
+    // Per-harness resume safety: never pass another harness's conversation/session ID
+    const itemChatHarness = normalizeHarnessId(
+      item.chat_harness || (item.chat_id ? DEFAULT_HARNESS_ID : '')
+    );
+    const resumeChatId =
+      session.external_session_id ||
+      (sessionHarness === DEFAULT_HARNESS_ID ? session.agy_conversation_id : '') ||
+      (item.chat_id && itemChatHarness === sessionHarness ? item.chat_id : '') ||
+      '';
+
     const prompt = buildRunnerPrompt({
       item,
       project,
@@ -615,44 +573,55 @@ export async function startRunnerLoop({
       cliPath: path.join(TOOL_ROOT, 'bin/handoff.js'),
       researchModel: config.runner?.researchModel || 'flash',
       reviewModel: config.runner?.reviewModel || 'flash',
+      resumeChatId,
     });
 
     const sessionMode = isPlan || isAgentReadOnly ? 'plan' : session.mode || effectiveMode;
-    const sessionModel = session.model || effectiveModel;
+    // Only fall back to runner-level effectiveModel when running on the runner's default harness
+    const sessionModel =
+      session.model ||
+      harnessOverride.model ||
+      (sessionHarness === configuredDefaultHarness ? effectiveModel : '');
     const sessionAddDir = isPlan && !isAgent ? '' : TOOL_ROOT;
     const sessionAddDirs = isWorkspaceAgent
       ? Object.entries(cwdByProject)
           .filter(([slug, dir]) => slug !== 'general' && dir && dir !== cwd)
           .map(([, dir]) => dir)
       : [];
-    const resumeChatId = session.agy_conversation_id || item.chat_id || '';
     const sessionSandbox = isPlan || Boolean(session.sandbox);
-    const useAcp = effectiveTransport === 'acp';
-
-    const args = useAcp
-      ? buildAgyAcpArgs({
-          addDir: sessionAddDir,
-          addDirs: sessionAddDirs,
-          sandbox: sessionSandbox,
-        })
-      : buildAgyStreamArgs({
-          prompt,
-          mode: sessionMode,
-          model: sessionModel,
-          timeoutSeconds: effectiveTimeout,
-          addDir: sessionAddDir,
-          addDirs: sessionAddDirs,
-          resumeChatId,
-          sandbox: sessionSandbox,
-        });
+    const sessionTransport =
+      harnessOverride.transport ||
+      (sessionHarness === DEFAULT_HARNESS_ID ? effectiveTransport : '') ||
+      detectedHarnessInfo?.defaultTransport ||
+      adapter?.defaultTransport ||
+      'stream-json';
+    const sessionCommand =
+      harnessOverride.command ||
+      (sessionHarness === DEFAULT_HARNESS_ID ? agentCommand : '') ||
+      adapter?.defaultCommand ||
+      sessionHarness;
 
     const logFile = path.join(logsDir, `${session.id}.log`);
     logger.log(
-      `[runner] Executing ${item.id} (${item.project} · ${session.action} · ${effectiveTransport}${sessionSandbox ? ', sandbox' : ''}) in ${cwd}`
+      `[runner] Executing ${item.id} (${item.project} · ${session.action} · ${sessionHarness}/${sessionTransport}${sessionModel ? ` · ${sessionModel}` : ''}${sessionSandbox ? ', sandbox' : ''}) in ${cwd}`
     );
 
     if (dryRun) {
-      logger.log(`[runner][dry-run] Would execute: ${agentCommand} in ${cwd}`);
+      logger.log(`[runner][dry-run] Would execute: ${sessionCommand} (${sessionHarness}) in ${cwd}`);
+      return;
+    }
+
+    if (!adapter) {
+      await client.request(`/api/runner/sessions/${session.id}/complete`, {
+        method: 'POST',
+        body: {
+          status: 'failed',
+          exitCode: 1,
+          harness: sessionHarness,
+          finalMessage: `Unsupported harness "${sessionHarness}" on runner "${runnerName}".`,
+          author: sessionHarness,
+        },
+      });
       return;
     }
 
@@ -732,7 +701,9 @@ export async function startRunnerLoop({
     const handlePermissionRequest = async (reqInfo, { signal } = {}) => {
       await flushEvents();
       const permAuthor =
-        session.action === 'orchestrate' ? 'agent:agy-orchestrator' : 'agent:agy';
+        session.action === 'orchestrate'
+          ? `agent:${sessionHarness}-orchestrator`
+          : `agent:${sessionHarness}`;
       const created = await client.request(
         `/api/runner/sessions/${session.id}/permission-request`,
         {
@@ -787,34 +758,27 @@ export async function startRunnerLoop({
       return { outcome: 'cancelled' };
     };
 
-    const runRes = useAcp
-      ? await acpSpawnFn({
-          command: agentCommand,
-          args,
-          cwd,
-          logFile,
-          env: runEnv,
-          prompt,
-          mode: sessionMode,
-          model: sessionModel,
-          resumeChatId,
-          addDir: sessionAddDir,
-          addDirs: sessionAddDirs,
-          sandbox: sessionSandbox,
-          timeoutSeconds: effectiveTimeout,
-          onSpawn: handleSpawn,
-          onEvents: handleEvents,
-          onPermissionRequest: handlePermissionRequest,
-        })
-      : await effectiveSpawnFn({
-          command: agentCommand,
-          args,
-          cwd,
-          logFile,
-          env: runEnv,
-          onSpawn: handleSpawn,
-          onEvents: handleEvents,
-        });
+    const runRes = await adapter.runTurn({
+      command: sessionCommand,
+      transport: sessionTransport,
+      cwd,
+      logFile,
+      env: runEnv,
+      prompt,
+      mode: sessionMode,
+      model: sessionModel,
+      resumeSessionId: resumeChatId,
+      resumeChatId,
+      addDir: sessionAddDir,
+      addDirs: sessionAddDirs,
+      sandbox: sessionSandbox,
+      timeoutSeconds: effectiveTimeout,
+      onSpawn: handleSpawn,
+      onEvents: handleEvents,
+      onPermissionRequest: handlePermissionRequest,
+      acpSpawnFn,
+      streamSpawnFn: effectiveSpawnFn,
+    });
 
     clearInterval(flushTimer);
     await flushEvents();
@@ -858,8 +822,16 @@ export async function startRunnerLoop({
         ? 'Workspace Agent'
         : `${project?.name || item.project} Agent`
       : session.action === 'orchestrate'
-        ? 'agy-orchestrator'
-        : 'agy';
+        ? `${sessionHarness}-orchestrator`
+        : sessionHarness;
+    const agentAuthorTag =
+      session.action === 'orchestrate'
+        ? `agent:${sessionHarness}-orchestrator`
+        : `agent:${sessionHarness}`;
+
+    const resolvedExternalSessionId = runRes.externalSessionId || runRes.conversationId || '';
+    const resolvedAgyConversationId =
+      sessionHarness === DEFAULT_HARNESS_ID ? resolvedExternalSessionId : '';
 
     let createProposal = null;
     if (isPlan && !isAgent && runRes.ok && hasRealResponse && deniedList.length === 0 && !wasCancelled) {
@@ -867,10 +839,10 @@ export async function startRunnerLoop({
         mode: 'plan',
         title: `Proposed Plan for ${item.id}`,
         summary: responseText.slice(0, 800),
-        author: 'agent:agy',
+        author: agentAuthorTag,
         payload: {
           append_note: `#### Proposed Plan\n\n${responseText}`,
-          chat_id: runRes.conversationId || undefined,
+          chat_id: resolvedExternalSessionId || undefined,
         },
         postChatMessage: true,
       };
@@ -881,10 +853,10 @@ export async function startRunnerLoop({
         summary: deniedNames
           ? `Headless permission denied for: ${deniedNames}. Fix Ubuntu AppArmor userns (\`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0\`) or allow rules in \`settings.json\`.`
           : responseText.slice(0, 600),
-        author: session.action === 'orchestrate' ? 'agent:agy-orchestrator' : 'agent:agy',
+        author: agentAuthorTag,
         payload: {
           status: 'in_progress',
-          chat_id: runRes.conversationId || undefined,
+          chat_id: resolvedExternalSessionId || undefined,
         },
         postChatMessage: true,
       };
@@ -895,7 +867,9 @@ export async function startRunnerLoop({
       body: {
         status: finalStatus,
         exitCode: runRes.code,
-        agyConversationId: runRes.conversationId || '',
+        harness: sessionHarness,
+        externalSessionId: resolvedExternalSessionId,
+        agyConversationId: resolvedAgyConversationId,
         usage: runRes.usage || null,
         numTurns: runRes.numTurns || 0,
         durationMs: runRes.durationMs || 0,
@@ -939,6 +913,7 @@ export async function startRunnerLoop({
           body: {
             runnerId,
             projects: mappedSlugs,
+            harnesses: getClaimableHarnesses(),
             cwdByProject,
           },
         });
@@ -970,12 +945,34 @@ export async function startRunnerLoop({
     ghStatusCache = { installed: false, authenticated: false, version: '' };
   }
 
+  try {
+    harnessDetectionCache = detectHarnessesFn
+      ? await detectHarnessesFn({ registry, overrides: harnessOverrides, defaultHarness: configuredDefaultHarness })
+      : await registry.detectAll({
+          overrides: harnessOverrides,
+          defaultHarness: configuredDefaultHarness,
+        });
+  } catch {
+    harnessDetectionCache = {
+      defaultHarness: configuredDefaultHarness,
+      harnesses: registry.getStaticCatalog(),
+      installedIds: [],
+    };
+  }
+
   // Initial heartbeat + poll
   try {
     const { cwdByProject, liveCfg } = await discoverMappedProjects();
+    const harnessSummary = (harnessDetectionCache.harnesses || [])
+      .map(
+        (h) =>
+          `${h.id} (${h.installed ? `${h.authenticated ? 'ready' : 'installed'}, ${h.defaultTransport}, ${(h.models || []).length} models` : 'not found'})`
+      )
+      .join(', ');
     logger.log(
       `[runner] Projects root: ${liveCfg.projectsDir} | gh CLI: ${ghStatusCache.installed ? (ghStatusCache.authenticated ? 'ready' : 'installed (unauthenticated)') : 'not found'}`
     );
+    logger.log(`[runner] Harnesses: ${harnessSummary || configuredDefaultHarness}`);
     logger.log(
       `[runner] Mapped local projects (${Object.keys(cwdByProject).length}): ${Object.keys(cwdByProject).join(', ') || '(none — run handoff map-project <slug> <path>)'}`
     );

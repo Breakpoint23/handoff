@@ -2450,6 +2450,58 @@ kbd {
   margin-left: auto;
 }
 
+/* Harness & Model Picker Bar */
+.chat-harness-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.chat-harness-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.chat-harness-label {
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+.chat-harness-select {
+  height: 26px;
+  font-size: 11.5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  max-width: 210px;
+}
+.chat-harness-select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.chat-harness-hint {
+  font-size: 11px;
+  color: var(--warn);
+  background: var(--warn-soft);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  border-radius: 999px;
+  padding: 2px 8px;
+}
+.chat-harness-badge {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 /* Dispatch Proposal Card Override Select */
 .dispatch-override-select {
   height: 28px;
