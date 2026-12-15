@@ -276,11 +276,23 @@ export function createRunnerTerminalClient({
       socket.addEventListener('message', onMessage);
       socket.addEventListener('close', onClose);
       socket.addEventListener('error', onError);
+      socket._handoffDetach = () => {
+        socket.removeEventListener?.('open', onOpen);
+        socket.removeEventListener?.('message', onMessage);
+        socket.removeEventListener?.('close', onClose);
+        socket.removeEventListener?.('error', onError);
+      };
     } else if (typeof socket.on === 'function') {
       socket.on('open', onOpen);
       socket.on('message', onMessage);
       socket.on('close', onClose);
       socket.on('error', onError);
+      socket._handoffDetach = () => {
+        socket.off?.('open', onOpen) ?? socket.removeListener?.('open', onOpen);
+        socket.off?.('message', onMessage) ?? socket.removeListener?.('message', onMessage);
+        socket.off?.('close', onClose) ?? socket.removeListener?.('close', onClose);
+        socket.off?.('error', onError) ?? socket.removeListener?.('error', onError);
+      };
     }
   };
 
@@ -304,12 +316,39 @@ export function createRunnerTerminalClient({
       clearTimers();
       ptyManager.closeAll(reason);
       if (ws) {
+        const closingSocket = ws;
+        ws = null;
         try {
-          ws.close(1001, 'Runner shutting down');
+          closingSocket._handoffDetach?.();
         } catch {
           // Ignore
         }
-        ws = null;
+        // Keep a no-op error listener on EventEmitter sockets so close()/terminate() never triggers an unhandled 'error' crash
+        if (typeof closingSocket.on === 'function') {
+          try {
+            closingSocket.on('error', () => {});
+          } catch {
+            // Ignore
+          }
+        }
+        try {
+          closingSocket.close?.(1001, 'Runner shutting down');
+        } catch {
+          // Ignore
+        }
+        // Fallback hard-terminate so a half-open socket never keeps the Node event loop alive
+        const killTimer = setTimeout(() => {
+          try {
+            if (typeof closingSocket.terminate === 'function') {
+              closingSocket.terminate();
+            } else if (typeof closingSocket.abort === 'function') {
+              closingSocket.abort();
+            }
+          } catch {
+            // Ignore
+          }
+        }, 250);
+        if (killTimer.unref) killTimer.unref();
       }
     },
 

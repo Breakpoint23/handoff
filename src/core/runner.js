@@ -332,6 +332,7 @@ export async function startRunnerLoop({
   updateRunnerFn = runSafeRunnerSelfUpdate,
   onRestartFn = null,
   completeRetryOptions = {},
+  forceDrainTimeoutMs = 5000,
   fetchImpl = fetch,
   logger = console,
 }) {
@@ -389,7 +390,10 @@ export async function startRunnerLoop({
   let restartInProgress = null;
   let restartPromise = null;
   let triggerLoopExit = null;
+  let forceDrainTrigger = null;
   const completingSessionIds = new Set();
+  const claimedSessionIds = new Set();
+  let pollingBusy = false;
   const terminalEnabledOpt =
     enableTerminal !== undefined ? Boolean(enableTerminal) : Boolean(config.terminal?.enabled);
   const terminalClient = createRunnerTerminalClient({
@@ -473,9 +477,19 @@ export async function startRunnerLoop({
   const activeChildren = new Map(); // sessionId -> { child, cancelled, cancel }
   const inFlightPromises = new Set();
 
-  const cancelActiveEntry = (sessionId) => {
+  const cancelActiveEntry = (sessionId, { signal = 'SIGTERM' } = {}) => {
     const entry = activeChildren.get(sessionId);
-    if (entry && !entry.cancelled) {
+    if (!entry) return;
+    if (signal === 'SIGKILL') {
+      entry.cancelled = true;
+      try {
+        entry.child?.kill?.('SIGKILL');
+      } catch {
+        // Ignore
+      }
+      return;
+    }
+    if (!entry.cancelled) {
       entry.cancelled = true;
       try {
         if (typeof entry.cancel === 'function') {
@@ -506,11 +520,11 @@ export async function startRunnerLoop({
     return { projects: projects || [], cwdByProject, liveCfg };
   }
 
-  async function sendHeartbeat(cwdByProject, liveCfg = null, { commandAck = null } = {}) {
+  async function sendHeartbeat(cwdByProject, liveCfg = null, { commandAck = null, retry = false } = {}) {
     const effectiveCfg = liveCfg || getLiveConfig();
     try {
       const activeSessionIds = Array.from(
-        new Set([...activeChildren.keys(), ...completingSessionIds])
+        new Set([...claimedSessionIds, ...activeChildren.keys(), ...completingSessionIds])
       );
       const payload = {
         id: runnerId,
@@ -542,10 +556,18 @@ export async function startRunnerLoop({
         },
       };
       if (commandAck) payload.commandAck = commandAck;
-      const res = await client.request('/api/runner/heartbeat', {
-        method: 'POST',
-        body: payload,
-      });
+      const doHeartbeat = () =>
+        client.request('/api/runner/heartbeat', {
+          method: 'POST',
+          body: payload,
+        });
+      const res = retry
+        ? await requestWithRetry(doHeartbeat, {
+            maxAttempts: 3,
+            baseDelayMs: 300,
+            maxDelayMs: 1500,
+          })
+        : await doHeartbeat();
       // Honor any cancellation requests immediately (and reconcile orphaned sessions no longer running here)
       for (const sid of res.cancelSessionIds || []) {
         const entry = activeChildren.get(sid);
@@ -554,6 +576,9 @@ export async function startRunnerLoop({
             logger.log(`[runner] Cancelling active session ${sid} as requested by user.`);
             cancelActiveEntry(sid);
           }
+        } else if (claimedSessionIds.has(sid)) {
+          // Session was just claimed and is still spawning; wait for onSpawn before cancelling/reconciling
+          logger.log(`[runner] Deferring cancel for newly claimed session ${sid} until spawn completes.`);
         } else if (!completingSessionIds.has(sid)) {
           logger.log(`[runner] Reconciling orphaned cancelled session ${sid} (no active process on runner).`);
           completingSessionIds.add(sid);
@@ -581,9 +606,17 @@ export async function startRunnerLoop({
           restartInProgress.mode !== 'force'
         ) {
           logger.log('[runner] Upgrading draining restart to force-restart; cancelling active sessions.');
-          restartInProgress = res.pendingCommand;
+          const mergedUpdate = Boolean(res.pendingCommand.update || restartInProgress.update);
+          restartInProgress = { ...res.pendingCommand, update: mergedUpdate };
           for (const [sid, entry] of activeChildren.entries()) {
             if (entry && !entry.cancelled) cancelActiveEntry(sid);
+          }
+          // ACK the new force-restart command immediately so the server stops re-delivering it as pending
+          sendHeartbeat(cwdByProject, effectiveCfg, {
+            commandAck: { id: restartInProgress.id, status: 'draining', bootId },
+          }).catch(() => {});
+          if (typeof forceDrainTrigger === 'function') {
+            forceDrainTrigger();
           }
         } else if (!restartInProgress) {
           handleRestartCommand(res.pendingCommand, cwdByProject, effectiveCfg).catch((err) => {
@@ -600,15 +633,14 @@ export async function startRunnerLoop({
 
   function handleRestartCommand(command, cwdByProject = latestCwdByProject, liveCfg = null) {
     if (!command || restartInProgress) return restartPromise || Promise.resolve();
-    restartInProgress = command;
+    restartInProgress = { ...command };
     restartPromise = (async () => {
-      const mode = command.mode === 'force' ? 'force' : 'graceful';
-      const shouldUpdate = Boolean(command.update);
+      const initialMode = command.mode === 'force' ? 'force' : 'graceful';
       logger.log(
-        `[runner] Remote restart requested (id=${command.id.slice(0, 8)}, mode=${mode}, update=${shouldUpdate}, by=${command.requestedBy || 'user'}).`
+        `[runner] Remote restart requested (id=${command.id.slice(0, 8)}, mode=${initialMode}, update=${Boolean(command.update)}, by=${command.requestedBy || 'user'}).`
       );
 
-      if (mode === 'force' && activeChildren.size > 0) {
+      if (initialMode === 'force' && activeChildren.size > 0) {
         for (const [sid, entry] of activeChildren.entries()) {
           if (entry && !entry.cancelled) {
             logger.log(`[runner] Force-cancelling active session ${sid} for restart.`);
@@ -623,8 +655,50 @@ export async function startRunnerLoop({
           commandAck: { id: command.id, status: 'draining', bootId },
         });
         logger.log(`[runner] Draining ${inFlightPromises.size} active session(s) before restart…`);
-        await Promise.allSettled(Array.from(inFlightPromises));
+
+        // Wait for active sessions to settle, with a bounded timeout + SIGKILL escalation if force-restarting
+        const allSettled = Promise.allSettled(Array.from(inFlightPromises));
+        const waitWithForceDeadline = new Promise((resolve) => {
+          let done = false;
+          let killTimer = null;
+          let graceTimer = null;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            if (killTimer) clearTimeout(killTimer);
+            if (graceTimer) clearTimeout(graceTimer);
+            forceDrainTrigger = null;
+            resolve();
+          };
+          const armForceTimeout = () => {
+            if (done || killTimer) return;
+            const deadlineMs = Math.max(200, Number(forceDrainTimeoutMs || 5000));
+            killTimer = setTimeout(() => {
+              if (done) return;
+              if (activeChildren.size > 0) {
+                logger.error(
+                  `[runner] Force-drain timeout (${deadlineMs}ms) reached; sending SIGKILL to ${activeChildren.size} stubborn child process(es).`
+                );
+                for (const sid of activeChildren.keys()) {
+                  cancelActiveEntry(sid, { signal: 'SIGKILL' });
+                }
+              }
+              graceTimer = setTimeout(finish, 400);
+              if (graceTimer.unref) graceTimer.unref();
+            }, deadlineMs);
+            if (killTimer.unref) killTimer.unref();
+          };
+          forceDrainTrigger = armForceTimeout;
+          allSettled.then(finish);
+          if ((restartInProgress || command).mode === 'force') {
+            armForceTimeout();
+          }
+        });
+        await waitWithForceDeadline;
       }
+
+      const activeCmd = restartInProgress || command;
+      const shouldUpdate = Boolean(activeCmd.update);
 
       if (shouldUpdate && !dryRun) {
         try {
@@ -639,40 +713,48 @@ export async function startRunnerLoop({
           restartInProgress = null;
           restartPromise = null;
           await sendHeartbeat(cwdByProject, liveCfg, {
-            commandAck: { id: command.id, status: 'failed', bootId, error: err.message },
+            commandAck: { id: activeCmd.id, status: 'failed', bootId, error: err.message },
+            retry: true,
           });
           return;
         }
       }
 
-      const activeCmd = restartInProgress || command;
       runnerStatus = 'restarting';
       await sendHeartbeat(cwdByProject, liveCfg, {
         commandAck: { id: activeCmd.id, status: 'restarting', bootId },
+        retry: true,
       });
       terminalClient.stop('runner_restarting');
 
-      if (typeof onRestartFn === 'function') {
-        await onRestartFn({ command: activeCmd, bootId, supervisor });
-      } else if (!once && !dryRun && supervisor === 'manual') {
-        try {
-          logger.log('[runner] Spawning detached replacement runner process…');
-          const replacement = nodeSpawn(process.execPath, process.argv.slice(1), {
-            cwd: process.cwd(),
-            env: process.env,
-            detached: true,
-            stdio: 'inherit',
-          });
-          replacement.unref();
-        } catch (err) {
-          logger.error(`[runner] Failed to spawn replacement process: ${err.message}`);
+      try {
+        if (typeof onRestartFn === 'function') {
+          await onRestartFn({ command: activeCmd, bootId, supervisor });
+        } else if (!once && !dryRun && supervisor === 'manual') {
+          try {
+            logger.log('[runner] Spawning detached replacement runner process…');
+            const replacement = nodeSpawn(process.execPath, process.argv.slice(1), {
+              cwd: process.cwd(),
+              env: process.env,
+              detached: true,
+              stdio: 'ignore',
+            });
+            replacement.on('error', (err) => {
+              logger.error(`[runner] Detached replacement runner failed to spawn: ${err.message}`);
+            });
+            replacement.unref();
+          } catch (err) {
+            logger.error(`[runner] Failed to spawn replacement process: ${err.message}`);
+          }
+        } else {
+          logger.log(`[runner] Exiting cleanly so ${supervisor} restarts the runner…`);
         }
-      } else {
-        logger.log(`[runner] Exiting cleanly so ${supervisor} restarts the runner…`);
-      }
-
-      if (typeof triggerLoopExit === 'function') {
-        triggerLoopExit({ restarted: true, command });
+      } catch (err) {
+        logger.error(`[runner] Restart hook error: ${err.message}`);
+      } finally {
+        if (typeof triggerLoopExit === 'function') {
+          triggerLoopExit({ restarted: true, command: activeCmd });
+        }
       }
     })();
     return restartPromise;
@@ -912,15 +994,16 @@ export async function startRunnerLoop({
       }
     };
     const flushEvents = async () => {
-      if (flushInFlight) {
-        await flushInFlight;
-        if (pendingEvents.length === 0) return;
+      while (flushInFlight || pendingEvents.length > 0) {
+        if (flushInFlight) {
+          await flushInFlight;
+        } else if (pendingEvents.length > 0) {
+          flushInFlight = drainEvents().finally(() => {
+            flushInFlight = null;
+          });
+          await flushInFlight;
+        }
       }
-      if (pendingEvents.length === 0) return;
-      flushInFlight = drainEvents().finally(() => {
-        flushInFlight = null;
-      });
-      await flushInFlight;
     };
 
     const flushTimer = setInterval(flushEvents, 250);
@@ -1014,36 +1097,48 @@ export async function startRunnerLoop({
       return { outcome: 'cancelled' };
     };
 
-    const runRes = await adapter.runTurn({
-      command: sessionCommand,
-      transport: sessionTransport,
-      cwd,
-      logFile,
-      env: runEnv,
-      prompt,
-      mode: sessionMode,
-      model: sessionModel,
-      resumeSessionId: resumeChatId,
-      resumeChatId,
-      addDir: sessionAddDir,
-      addDirs: sessionAddDirs,
-      sandbox: sessionSandbox,
-      timeoutSeconds: effectiveTimeout,
-      onSpawn: handleSpawn,
-      onEvents: handleEvents,
-      onPermissionRequest: handlePermissionRequest,
-      acpSpawnFn,
-      streamSpawnFn: effectiveSpawnFn,
-    });
-
-    clearInterval(flushTimer);
-    await flushEvents();
-
-    const wasCancelled = Boolean(activeChildren.get(session.id)?.cancelled);
-    completingSessionIds.add(session.id);
-    activeChildren.delete(session.id);
-
+    let runRes;
+    let wasCancelled = false;
     try {
+      try {
+        runRes = await adapter.runTurn({
+          command: sessionCommand,
+          transport: sessionTransport,
+          cwd,
+          logFile,
+          env: runEnv,
+          prompt,
+          mode: sessionMode,
+          model: sessionModel,
+          resumeSessionId: resumeChatId,
+          resumeChatId,
+          addDir: sessionAddDir,
+          addDirs: sessionAddDirs,
+          sandbox: sessionSandbox,
+          timeoutSeconds: effectiveTimeout,
+          onSpawn: handleSpawn,
+          onEvents: handleEvents,
+          onPermissionRequest: handlePermissionRequest,
+          acpSpawnFn,
+          streamSpawnFn: effectiveSpawnFn,
+        });
+      } catch (err) {
+        logger.error(`[runner] Adapter runTurn threw for ${item.id} (${session.id.slice(0, 8)}): ${err.message}`);
+        runRes = {
+          ok: false,
+          code: 1,
+          error: err.message || 'Runner execution error',
+          response: '',
+          stderr: '',
+          durationMs: 0,
+        };
+      } finally {
+        clearInterval(flushTimer);
+        await flushEvents();
+        wasCancelled = Boolean(activeChildren.get(session.id)?.cancelled);
+        completingSessionIds.add(session.id);
+        activeChildren.delete(session.id);
+      }
 
     const deniedList = Array.isArray(runRes.deniedActions) ? runRes.deniedActions : [];
     const deniedNames = deniedList.map((d) => d.display_name || d.action || 'action').join(', ');
@@ -1205,60 +1300,79 @@ export async function startRunnerLoop({
     );
     } finally {
       completingSessionIds.delete(session.id);
+      claimedSessionIds.delete(session.id);
     }
   }
 
   async function pollOnce() {
-    if (restartInProgress) return;
-    await pollProjectProvisions();
-
-    if (restartInProgress || inFlightPromises.size >= concurrency) return;
-    let cwdByProject;
+    if (pollingBusy) return;
+    pollingBusy = true;
     try {
-      const mapped = await discoverMappedProjects();
-      cwdByProject = mapped.cwdByProject;
-    } catch (err) {
-      logger.error(`[runner] Cannot reach ${config.serverUrl}: ${err.message}`);
-      return;
-    }
+      if (restartInProgress) {
+        // While gracefully draining, send a heartbeat on poll ticks so a Force Restart upgrade is picked up within ~2.5s
+        if (runnerStatus === 'draining' && restartInProgress.mode !== 'force') {
+          await sendHeartbeat(latestCwdByProject);
+        }
+        return;
+      }
+      await pollProjectProvisions();
 
-    const mappedSlugs = Object.keys(cwdByProject);
-    if (mappedSlugs.length === 0) return;
-
-    while (!restartInProgress && inFlightPromises.size < concurrency) {
-      let claimRes;
+      if (restartInProgress || inFlightPromises.size >= concurrency) return;
+      let cwdByProject;
       try {
-        claimRes = await client.request('/api/runner/claim', {
-          method: 'POST',
-          body: {
-            runnerId,
-            projects: mappedSlugs,
-            harnesses: getClaimableHarnesses(),
-            cwdByProject,
-          },
-        });
+        const mapped = await discoverMappedProjects();
+        cwdByProject = mapped.cwdByProject;
       } catch (err) {
-        logger.error(`[runner] Claim failed: ${err.message}`);
-        break;
+        logger.error(`[runner] Cannot reach ${config.serverUrl}: ${err.message}`);
+        return;
       }
 
-      if (claimRes?.pendingCommand && claimRes.pendingCommand.action === 'restart') {
-        handleRestartCommand(claimRes.pendingCommand, cwdByProject).catch((err) => {
-          logger.error(`[runner] Restart handler error: ${err.message}`);
-        });
-        break;
+      const mappedSlugs = Object.keys(cwdByProject);
+      if (mappedSlugs.length === 0) return;
+
+      while (!restartInProgress && inFlightPromises.size < concurrency) {
+        let claimRes;
+        try {
+          claimRes = await client.request('/api/runner/claim', {
+            method: 'POST',
+            body: {
+              runnerId,
+              projects: mappedSlugs,
+              harnesses: getClaimableHarnesses(),
+              cwdByProject,
+            },
+          });
+        } catch (err) {
+          logger.error(`[runner] Claim failed: ${err.message}`);
+          break;
+        }
+
+        if (claimRes?.pendingCommand && claimRes.pendingCommand.action === 'restart') {
+          handleRestartCommand(claimRes.pendingCommand, cwdByProject).catch((err) => {
+            logger.error(`[runner] Restart handler error: ${err.message}`);
+          });
+          break;
+        }
+
+        if (!claimRes.claimed) break;
+
+        const claimedSid = claimRes.claimed?.session?.id;
+        if (claimedSid) claimedSessionIds.add(claimedSid);
+
+        const p = executeClaimedSession(claimRes.claimed, cwdByProject)
+          .catch((err) => {
+            logger.error(`[runner] Session execution error: ${err.message}`);
+          })
+          .finally(() => {
+            if (claimedSid) claimedSessionIds.delete(claimedSid);
+            inFlightPromises.delete(p);
+          });
+        inFlightPromises.add(p);
+
+        if (restartInProgress) break;
       }
-
-      if (!claimRes.claimed) break;
-
-      const p = executeClaimedSession(claimRes.claimed, cwdByProject)
-        .catch((err) => {
-          logger.error(`[runner] Session execution error: ${err.message}`);
-        })
-        .finally(() => {
-          inFlightPromises.delete(p);
-        });
-      inFlightPromises.add(p);
+    } finally {
+      pollingBusy = false;
     }
   }
 
@@ -1344,10 +1458,12 @@ export async function startRunnerLoop({
     }
   }, heartbeatMs);
   const quotaTimer = setInterval(async () => {
-    if (restartInProgress) return;
+    if (restartInProgress || runnerStatus === 'restarting') return;
     try {
       await refreshQuotaProbes();
+      if (restartInProgress || runnerStatus === 'restarting') return;
       const { cwdByProject, liveCfg } = await discoverMappedProjects();
+      if (restartInProgress || runnerStatus === 'restarting') return;
       await sendHeartbeat(cwdByProject, liveCfg);
     } catch {
       // Handled in quota probe/heartbeat

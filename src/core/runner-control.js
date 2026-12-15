@@ -6,7 +6,9 @@ import { TOOL_ROOT } from './config.js';
 const execFileAsync = promisify(execFile);
 
 export const RUNNER_CONTROL_SETTING_KEY = 'runner_control';
-export const DEFAULT_COMMAND_TTL_MS = 5 * 60 * 1000; // 5 minutes
+export const DEFAULT_COMMAND_TTL_MS = 5 * 60 * 1000; // 5 minutes for pending pickup
+export const DEFAULT_RESTARTING_TTL_MS = 2 * 60 * 1000; // 2 minutes for process exit + boot back online
+export const DEFAULT_DRAINING_TTL_MS = 30 * 60 * 1000; // 30 minutes max graceful drain
 export const VALID_RESTART_MODES = ['graceful', 'force'];
 
 export function normalizeRestartMode(mode) {
@@ -52,10 +54,25 @@ export function createRestartCommand({
 }
 
 export function isCommandExpired(cmd, now = Date.now(), ttlMs = DEFAULT_COMMAND_TTL_MS) {
-  if (!cmd || cmd.status !== 'pending') return false;
-  const reqMs = Date.parse(cmd.requestedAt || '');
-  if (!Number.isFinite(reqMs)) return false;
-  return now - reqMs > ttlMs;
+  if (!cmd) return false;
+  if (cmd.status === 'pending') {
+    const reqMs = Date.parse(cmd.requestedAt || '');
+    if (!Number.isFinite(reqMs)) return false;
+    return now - reqMs > ttlMs;
+  }
+  if (cmd.status === 'restarting') {
+    const refMs = Date.parse(cmd.updatedAt || cmd.acknowledgedAt || cmd.requestedAt || '');
+    if (!Number.isFinite(refMs)) return false;
+    const effectiveTtl = ttlMs !== DEFAULT_COMMAND_TTL_MS ? ttlMs : DEFAULT_RESTARTING_TTL_MS;
+    return now - refMs > effectiveTtl;
+  }
+  if (cmd.status === 'draining') {
+    const refMs = Date.parse(cmd.updatedAt || cmd.acknowledgedAt || cmd.requestedAt || '');
+    if (!Number.isFinite(refMs)) return false;
+    const effectiveTtl = ttlMs !== DEFAULT_COMMAND_TTL_MS ? ttlMs : DEFAULT_DRAINING_TTL_MS;
+    return now - refMs > effectiveTtl;
+  }
+  return false;
 }
 
 export function getActivePendingCommand(state, runnerId, now = Date.now(), ttlMs = DEFAULT_COMMAND_TTL_MS) {
@@ -79,10 +96,16 @@ export function reconcileRunnerHeartbeatControl(
   let changed = false;
 
   if (existing && isCommandExpired(existing, now, ttlMs)) {
+    const expiredMsg =
+      existing.status === 'restarting'
+        ? 'Runner did not come back online before restart timeout.'
+        : existing.status === 'draining'
+          ? 'Runner drain timed out before restart completed.'
+          : 'Restart request expired before runner picked it up.';
     next.byRunner[runnerId] = {
       ...existing,
       status: 'expired',
-      error: 'Restart request expired before runner picked it up.',
+      error: existing.error || expiredMsg,
       updatedAt: nowIso,
     };
     changed = true;
@@ -113,16 +136,22 @@ export function reconcileRunnerHeartbeatControl(
   // Auto-complete restart when a new runner process (different bootId) heartbeats online
   if (
     current &&
-    current.status === 'restarting' &&
+    (current.status === 'restarting' || current.status === 'draining') &&
     String(status || 'online').toLowerCase() === 'online'
   ) {
     const cleanBootId = String(bootId || '').trim();
     const prevBootId = String(current.previousBootId || '').trim();
     const ackMs = Date.parse(current.acknowledgedAt || current.updatedAt || '');
-    const isFreshBoot =
-      (cleanBootId && prevBootId && cleanBootId !== prevBootId) ||
-      (cleanBootId && !prevBootId) ||
-      (Number.isFinite(ackMs) && now - ackMs >= 2000);
+    let isFreshBoot = false;
+    if (cleanBootId && prevBootId) {
+      // Both bootIds known: ONLY complete if a genuinely new process booted
+      isFreshBoot = cleanBootId !== prevBootId;
+    } else if (cleanBootId && !prevBootId) {
+      isFreshBoot = true;
+    } else if (current.status === 'restarting' && Number.isFinite(ackMs) && now - ackMs >= 2000) {
+      // Legacy fallback only when runner does not send bootId
+      isFreshBoot = true;
+    }
     if (isFreshBoot) {
       current = {
         ...current,
@@ -145,12 +174,36 @@ export function reconcileRunnerHeartbeatControl(
   return { state: next, changed, command: current ? { ...current } : null, pendingCommand };
 }
 
-export function getRunnerRestartView(state, runnerId, now = Date.now(), ttlMs = DEFAULT_COMMAND_TTL_MS) {
+export function getRunnerRestartView(
+  state,
+  runnerId,
+  now = Date.now(),
+  ttlMs = DEFAULT_COMMAND_TTL_MS,
+  options = {}
+) {
   const normalized = normalizeRunnerControlState(state);
   const cmd = normalized.byRunner[runnerId];
   if (!cmd) return null;
-  if (isCommandExpired(cmd, now, ttlMs)) {
-    return { ...cmd, status: 'expired' };
+  const effectiveTtl = typeof ttlMs === 'number' ? ttlMs : DEFAULT_COMMAND_TTL_MS;
+  const opts = typeof ttlMs === 'object' && ttlMs !== null ? ttlMs : options || {};
+  if (isCommandExpired(cmd, now, effectiveTtl)) {
+    const expiredMsg =
+      cmd.status === 'restarting'
+        ? 'Runner did not come back online after restart. Restart the service on the host.'
+        : cmd.status === 'draining'
+          ? 'Runner drain timed out before restart completed.'
+          : 'Restart request expired before runner picked it up.';
+    return { ...cmd, status: 'expired', error: cmd.error || expiredMsg };
+  }
+  if (cmd.status === 'draining' && opts.isOnline === false) {
+    const refMs = Date.parse(cmd.updatedAt || cmd.acknowledgedAt || cmd.requestedAt || '');
+    if (Number.isFinite(refMs) && now - refMs > DEFAULT_RESTARTING_TTL_MS) {
+      return {
+        ...cmd,
+        status: 'expired',
+        error: cmd.error || 'Runner went offline while draining before completing restart.',
+      };
+    }
   }
   return { ...cmd };
 }
@@ -183,7 +236,16 @@ export async function runSafeRunnerSelfUpdate({
 
   const beforeSha = await runGit(['rev-parse', 'HEAD']);
   const branch = await runGit(['rev-parse', '--abbrev-ref', 'HEAD']);
-  await runGit(['pull', '--ff-only']);
+  try {
+    await runGit(['pull', '--ff-only']);
+  } catch (err) {
+    const msg = String(err?.stderr || err?.message || '');
+    if (branch && branch !== 'HEAD' && /no tracking information|upstream/i.test(msg)) {
+      await runGit(['pull', '--ff-only', 'origin', branch]);
+    } else {
+      throw err;
+    }
+  }
   const afterSha = await runGit(['rev-parse', 'HEAD']);
 
   let depsInstalled = false;

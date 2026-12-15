@@ -71,7 +71,9 @@ export function getTerminalEligibleRunners(runnersDash) {
       id: r.id,
       name: r.name || r.id,
       hostname: r.hostname || '',
+      status: r.status || (r.is_online ? 'online' : 'offline'),
       isOnline: Boolean(r.is_online),
+      restartState: r.restartState || null,
       terminalEnabled: enabled,
       terminalConnected: connected,
       terminalBlockedReason: caps.terminalBlockedReason || '',
@@ -248,6 +250,7 @@ export function createTerminalController({
   let activeProject = '';
   let latestReadiness = null;
   let pendingStepUpTarget = null;
+  let lastRunnerOptionsSig = '';
 
   function setStatus(label, stateClass = 'idle') {
     const pill = el('terminalStatusPill');
@@ -277,8 +280,16 @@ export function createTerminalController({
     if (!banner) return;
     const state = getState();
     const projectSlug = el('terminalProjectSelect')?.value || activeProject || '';
+    const selectedRunnerId = activeRunnerId || el('terminalRunnerSelect')?.value || '';
+    const selectedRunner = getTerminalEligibleRunners(state?.runners).find((r) => r.id === selectedRunnerId);
+    const rsStatus = selectedRunner?.restartState?.status || '';
+    const restartWarning =
+      selectedRunner && (rsStatus === 'draining' || rsStatus === 'restarting')
+        ? `<span class="term-busy-icon">↻</span><span>Runner <strong>${escapeHtml(selectedRunner.name)}</strong> is ${rsStatus === 'draining' ? 'draining for restart' : 'restarting'} — active terminal sessions will disconnect briefly.</span>`
+        : '';
     const activeAgents = detectActiveProjectAgents(state?.runners, projectSlug);
-    const html = renderTerminalBusyBannerHtml(activeAgents, projectSlug);
+    const agentHtml = renderTerminalBusyBannerHtml(activeAgents, projectSlug);
+    const html = restartWarning || agentHtml;
     if (html) {
       banner.innerHTML = html;
       banner.classList.remove('hidden');
@@ -332,30 +343,47 @@ export function createTerminalController({
     const prev = preferredRunnerId || runnerSel.value;
 
     if (runners.length === 0) {
-      runnerSel.innerHTML = '<option value="">No runners connected</option>';
+      if (lastRunnerOptionsSig !== '__empty__') {
+        runnerSel.innerHTML = '<option value="">No runners connected</option>';
+        lastRunnerOptionsSig = '__empty__';
+      }
       populateProjectOptions('');
       return;
     }
 
-    runnerSel.innerHTML = runners
-      .map((r) => {
-        const tag = r.terminalConnected
-          ? `terminal ready (${r.activeSessions}/${r.maxSessions})`
-          : r.terminalBlockedReason === 'root_forbidden'
-            ? 'blocked: running as root'
-            : r.terminalEnabled
-              ? 'relay connecting…'
-              : 'terminal disabled';
-        return `<option value="${escapeHtml(r.id)}">${escapeHtml(r.name)} (${escapeHtml(tag)})</option>`;
-      })
-      .join('');
+    const optionItems = runners.map((r) => {
+      const rsStatus = r.restartState?.status || '';
+      const tag = !r.isOnline
+        ? 'offline'
+        : rsStatus === 'restarting' || rsStatus === 'draining'
+          ? rsStatus === 'draining'
+            ? 'draining…'
+            : 'restarting…'
+          : r.terminalConnected
+            ? `terminal ready (${r.activeSessions}/${r.maxSessions})`
+            : r.terminalBlockedReason === 'root_forbidden'
+              ? 'blocked: running as root'
+              : r.terminalEnabled
+                ? 'relay connecting…'
+                : 'terminal disabled';
+      return { id: r.id, label: `${r.name} (${tag})` };
+    });
+
+    const sig = optionItems.map((o) => `${o.id}::${o.label}`).join('|');
+    const changed = sig !== lastRunnerOptionsSig;
+    if (changed) {
+      runnerSel.innerHTML = optionItems
+        .map((o) => `<option value="${escapeHtml(o.id)}">${escapeHtml(o.label)}</option>`)
+        .join('');
+      lastRunnerOptionsSig = sig;
+    }
 
     const best =
       (prev && runners.find((r) => r.id === prev)) ||
-      runners.find((r) => r.terminalConnected) ||
+      runners.find((r) => r.isOnline && r.terminalConnected) ||
       runners.find((r) => r.isOnline) ||
       runners[0];
-    if (best) {
+    if (best && (changed || preferredRunnerId || runnerSel.value !== best.id)) {
       runnerSel.value = best.id;
       populateProjectOptions(best.id);
     }
@@ -448,11 +476,21 @@ export function createTerminalController({
 
     const state = getState();
     const runner = getTerminalEligibleRunners(state?.runners).find((r) => r.id === runnerId);
+    if (runner && !runner.isOnline) {
+      showToast(`Runner "${runner.name}" is currently offline.`, 'error');
+      return;
+    }
+    if (runner && ['draining', 'restarting'].includes(runner.restartState?.status)) {
+      showToast(`Runner "${runner.name}" is restarting — wait a few seconds and try again.`, 'info');
+      return;
+    }
     if (runner && !runner.terminalConnected) {
       const hint =
         runner.terminalBlockedReason === 'root_forbidden'
           ? 'Runner refused Web Terminal because it is running as root.'
-          : 'Enable HANDOFF_ENABLE_TERMINAL=true on the host runner and restart it.';
+          : runner.terminalEnabled
+            ? 'Web Terminal relay is still connecting — wait a few seconds and retry.'
+            : 'Enable HANDOFF_ENABLE_TERMINAL=true on the host runner and restart it.';
       showToast(hint, 'error');
       return;
     }
@@ -653,6 +691,7 @@ export function createTerminalController({
     isOpen = true;
     isCollapsed = false;
     populateRunnerOptions(runnerId);
+    populateProjectOptions(el('terminalRunnerSelect')?.value || runnerId || '', project);
     if (project) {
       const sel = el('terminalProjectSelect');
       if (sel && Array.from(sel.options).some((o) => o.value === project)) {
