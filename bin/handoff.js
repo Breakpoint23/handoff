@@ -682,7 +682,7 @@ async function main() {
 
     case 'runner':
     case 'watch': {
-      await startRunnerLoop({
+      const loopResult = await startRunnerLoop({
         config: cfg,
         reloadConfig: true,
         once: Boolean(flags.once),
@@ -696,6 +696,11 @@ async function main() {
         timeoutSeconds:
           flags.timeout !== undefined ? Number(flags.timeout) : cfg.runner?.timeoutSeconds || 0,
       });
+      // Always exit explicitly once the daemon loop terminates (e.g. remote restart or SIGTERM)
+      // so lingering keep-alive HTTP/WebSocket handles cannot turn the runner into a zombie under systemd.
+      if (!flags.once || loopResult?.restarted) {
+        process.exit(0);
+      }
       return;
     }
 

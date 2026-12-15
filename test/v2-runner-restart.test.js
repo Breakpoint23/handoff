@@ -9,9 +9,13 @@ import {
   createRestartCommand,
   reconcileRunnerHeartbeatControl,
   getActivePendingCommand,
+  getRunnerRestartView,
   detectRunnerSupervisor,
   runSafeRunnerSelfUpdate,
+  DEFAULT_RESTARTING_TTL_MS,
 } from '../src/core/runner-control.js';
+import { SseHub } from '../src/core/sse-hub.js';
+import { createRunnerTerminalClient } from '../src/core/runner-terminal-client.js';
 import { MemoryDbStore, startTestServer } from './helpers/memory-db-store.js';
 
 test('runner-control state transitions, expiry, supervisor detection, and safe self-update', async () => {
@@ -539,5 +543,438 @@ test('Orphaned sessions auto-reconcile on heartbeat and force-cancel on second S
     assert.equal((await store.getSession(s3.id)).status, 'cancelled');
   } finally {
     server.close();
+  }
+});
+
+test('runner-control prevents same-bootId false completion, expires stuck restarts, preserves update on force upgrade, and falls back to origin/<branch>', async () => {
+  const t0 = 1_700_000_000_000;
+  const cmd = createRestartCommand({
+    runnerId: 'vps-1',
+    mode: 'graceful',
+    update: true,
+    requestedBy: 'admin',
+    previousBootId: 'boot-same',
+    now: t0,
+  });
+  let state = { byRunner: { 'vps-1': cmd } };
+
+  // Acknowledge restarting with boot-same
+  const ackRes = reconcileRunnerHeartbeatControl(
+    state,
+    'vps-1',
+    { bootId: 'boot-same', status: 'restarting', commandAck: { id: cmd.id, status: 'restarting', bootId: 'boot-same' } },
+    t0 + 1000
+  );
+  assert.equal(ackRes.command.status, 'restarting');
+  state = ackRes.state;
+
+  // Same process heartbeating online >2s later MUST NOT falsely complete the restart
+  const sameBootHb = reconcileRunnerHeartbeatControl(
+    state,
+    'vps-1',
+    { bootId: 'boot-same', status: 'online' },
+    t0 + 10_000
+  );
+  assert.equal(sameBootHb.command.status, 'restarting');
+
+  // Stuck restarting expires cleanly after DEFAULT_RESTARTING_TTL_MS
+  const expiredView = getRunnerRestartView(
+    state,
+    'vps-1',
+    t0 + 1000 + DEFAULT_RESTARTING_TTL_MS + 1000,
+    { isOnline: false }
+  );
+  assert.equal(expiredView.status, 'expired');
+  assert.match(expiredView.error, /did not come back online/i);
+
+  // Draining auto-completes if a genuinely new bootId comes online
+  const drainCmd = createRestartCommand({
+    runnerId: 'vps-2',
+    mode: 'graceful',
+    update: false,
+    previousBootId: 'boot-old',
+    now: t0,
+  });
+  const drainState = reconcileRunnerHeartbeatControl(
+    { byRunner: { 'vps-2': drainCmd } },
+    'vps-2',
+    { bootId: 'boot-old', status: 'draining', commandAck: { id: drainCmd.id, status: 'draining', bootId: 'boot-old' } },
+    t0 + 1000
+  ).state;
+  const completedFromDrain = reconcileRunnerHeartbeatControl(
+    drainState,
+    'vps-2',
+    { bootId: 'boot-brand-new', status: 'online' },
+    t0 + 5000
+  );
+  assert.equal(completedFromDrain.command.status, 'completed');
+  assert.equal(completedFromDrain.command.newBootId, 'boot-brand-new');
+
+  // Offline runner stuck in draining expires in view after restart timeout
+  const offlineDrainView = getRunnerRestartView(
+    drainState,
+    'vps-2',
+    t0 + 1000 + DEFAULT_RESTARTING_TTL_MS + 500,
+    { isOnline: false }
+  );
+  assert.equal(offlineDrainView.status, 'expired');
+
+  // Duplicate non-force restart while draining does not overwrite active command; force upgrade preserves update=true
+  const store = new MemoryDbStore();
+  await store.upsertRunnerHeartbeat({
+    id: 'vps-dup',
+    name: 'VPS Dup',
+    status: 'online',
+    capabilities: { bootId: 'boot-dup-1' },
+  });
+  const first = await store.requestRunnerRestart('vps-dup', { mode: 'graceful', update: true });
+  await store.reconcileRunnerControlOnHeartbeat('vps-dup', {
+    bootId: 'boot-dup-1',
+    status: 'draining',
+    commandAck: { id: first.command.id, status: 'draining', bootId: 'boot-dup-1' },
+  });
+  const duplicateGraceful = await store.requestRunnerRestart('vps-dup', { mode: 'graceful', update: false });
+  assert.equal(duplicateGraceful.alreadyInProgress, true);
+  assert.equal(duplicateGraceful.command.id, first.command.id);
+  assert.equal(duplicateGraceful.command.status, 'draining');
+
+  const forceUpgrade = await store.requestRunnerRestart('vps-dup', { mode: 'force', update: false });
+  assert.equal(forceUpgrade.command.mode, 'force');
+  assert.equal(forceUpgrade.command.update, true, 'Force upgrade must preserve pending update flag');
+  assert.equal(forceUpgrade.command.previousBootId, 'boot-dup-1');
+
+  // runSafeRunnerSelfUpdate falls back to git pull --ff-only origin <branch> when upstream is unset
+  const gitCalls = [];
+  let revCount = 0;
+  const upd = await runSafeRunnerSelfUpdate({
+    repoRoot: '/tmp/fake-repo-no-upstream',
+    execFileFn: async (bin, args) => {
+      gitCalls.push([bin, ...args]);
+      if (bin === 'git' && args[0] === 'status') return { stdout: '' };
+      if (bin === 'git' && args[0] === 'rev-parse' && args[1] === 'HEAD') {
+        revCount += 1;
+        return { stdout: revCount === 1 ? 'aaaa111\n' : 'bbbb222\n' };
+      }
+      if (bin === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return { stdout: 'v2\n' };
+      if (bin === 'git' && args[0] === 'pull' && args.length === 2) {
+        const err = new Error('There is no tracking information for the current branch.');
+        throw err;
+      }
+      if (bin === 'git' && args[0] === 'diff') return { stdout: 'src/server.js\n' };
+      return { stdout: '' };
+    },
+    logger: { log() {}, error() {} },
+  });
+  assert.equal(upd.updated, true);
+  assert.ok(gitCalls.some((c) => c.join(' ') === 'git pull --ff-only origin v2'));
+});
+
+test('POST /api/runner/sessions/:id/complete is idempotent on retry and never overwrites cancelled sessions', async () => {
+  const store = new MemoryDbStore();
+  const runnerToken = 'runner-tok-idempotent';
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken,
+    auth: { password: '', passwordHash: '' },
+  });
+
+  try {
+    await store.createProject({ name: 'Demo', slug: 'demo' });
+    const item = await store.createItem({ project: 'demo', type: 'feature', title: 'Idempotent complete' });
+
+    // Case 1: Retried /complete does not duplicate messages or proposals
+    const enq1 = await store.enqueueSession({ itemId: item.id, action: 'plan', message: 'Make plan' });
+    store.sessions.get(enq1.session.id).status = 'running';
+
+    const payload = {
+      status: 'completed',
+      exitCode: 0,
+      finalMessage: 'Here is the exact plan.',
+      createProposal: { mode: 'plan', title: 'Plan 1', summary: 'Summary', payload: { append_note: 'Note' } },
+    };
+    const res1 = await (
+      await fetch(`${baseUrl}/api/runner/sessions/${enq1.session.id}/complete`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${runnerToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+    ).json();
+    assert.equal(res1.ok, true);
+    assert.ok(res1.proposal);
+
+    const res2 = await (
+      await fetch(`${baseUrl}/api/runner/sessions/${enq1.session.id}/complete`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${runnerToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+    ).json();
+    assert.equal(res2.ok, true);
+    assert.equal(res2.alreadyFinal, true);
+    assert.equal(res2.proposal, null);
+
+    const agentMsgs = store.messages.filter(
+      (m) => m.session_id === enq1.session.id && m.content === 'Here is the exact plan.'
+    );
+    assert.equal(agentMsgs.length, 1, 'Final message must not be duplicated on retry');
+    const props = (await store.listProposals({ status: 'all', itemId: item.id })).filter(
+      (p) => p.session_id === enq1.session.id
+    );
+    assert.equal(props.length, 1, 'Proposal must not be duplicated on retry');
+
+    // Case 2: Force-cancelled session is NOT overwritten back to completed by a late runner /complete
+    const enq2 = await store.enqueueSession({ itemId: item.id, action: 'work', message: 'Cancel me' });
+    store.sessions.get(enq2.session.id).status = 'running';
+    await store.requestCancelSession(enq2.session.id, { force: true });
+    assert.equal((await store.getSession(enq2.session.id)).status, 'cancelled');
+
+    const lateRes = await (
+      await fetch(`${baseUrl}/api/runner/sessions/${enq2.session.id}/complete`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${runnerToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'completed', exitCode: 0, finalMessage: 'Late ghost response' }),
+      })
+    ).json();
+    assert.equal(lateRes.alreadyFinal, true);
+    assert.equal((await store.getSession(enq2.session.id)).status, 'cancelled');
+    assert.equal(
+      store.messages.some((m) => m.content === 'Late ghost response'),
+      false,
+      'Late completion after force-stop must not post ghost assistant message'
+    );
+  } finally {
+    server.close();
+  }
+});
+
+test('Server handles malformed URLs, blocks claim while draining/restarting, prunes dead SSE clients, and detects runner offline transitions', async () => {
+  const store = new MemoryDbStore();
+  const runnerToken = 'runner-tok-hardening';
+  const hub = new SseHub({ keepaliveMs: 60_000 });
+  const emittedEvents = [];
+  const origEmitGlobal = hub.emitGlobal.bind(hub);
+  hub.emitGlobal = (event, data) => {
+    emittedEvents.push({ event, data });
+    return origEmitGlobal(event, data);
+  };
+
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken,
+    sseHub: hub,
+    runnerLivenessIntervalMs: 1000,
+    auth: { password: '', passwordHash: '' },
+  });
+
+  try {
+    // Malformed URL encoding returns 400 JSON instead of crashing the request handler
+    const badUrlRes = await fetch(`${baseUrl}/%E0%A4%A`);
+    assert.equal(badUrlRes.status, 400);
+
+    // Claim is blocked when runner is in draining state (not just pending)
+    await store.createProject({ name: 'Demo', slug: 'demo' });
+    const item = await store.createItem({ project: 'demo', type: 'bug', title: 'Do not claim while draining' });
+    await store.enqueueSession({ itemId: item.id, action: 'work', message: 'Wait' });
+    await store.upsertRunnerHeartbeat({
+      id: 'vps-drain-block',
+      name: 'VPS Drain Block',
+      status: 'online',
+      capabilities: { bootId: 'boot-a' },
+    });
+    const req = await store.requestRunnerRestart('vps-drain-block', { mode: 'graceful' });
+    await store.reconcileRunnerControlOnHeartbeat('vps-drain-block', {
+      bootId: 'boot-a',
+      status: 'draining',
+      commandAck: { id: req.command.id, status: 'draining', bootId: 'boot-a' },
+    });
+
+    const claimRes = await (
+      await fetch(`${baseUrl}/api/runner/claim`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${runnerToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ runnerId: 'vps-drain-block', projects: ['demo'] }),
+      })
+    ).json();
+    assert.equal(claimRes.claimed, null, 'Draining runner must not claim new sessions');
+
+    // SseHub prunes dead/throwing clients cleanly on emit and keepalive
+    const fakeReq = { on() {} };
+    let failWrites = false;
+    const fakeRes = {
+      writableEnded: false,
+      destroyed: false,
+      writeHead() {},
+      write() {
+        if (failWrites) throw new Error('EPIPE');
+      },
+      on() {},
+      end() {},
+    };
+    hub.subscribeGlobal(fakeReq, fakeRes);
+    assert.equal(hub.globalClients.size, 1);
+    failWrites = true;
+    hub.emitGlobal('runner_updated', { test: true });
+    assert.equal(hub.globalClients.size, 0, 'Dead SSE client must be pruned on write failure');
+
+    // Runner terminal client stop() detaches listeners and closes cleanly
+    let closedCode = null;
+    let listenersRemoved = 0;
+    const fakeWs = {
+      readyState: 1,
+      addEventListener() {},
+      removeEventListener() {
+        listenersRemoved += 1;
+      },
+      send() {},
+      close(code) {
+        closedCode = code;
+      },
+    };
+    const termClient = createRunnerTerminalClient({
+      serverUrl: baseUrl,
+      runnerId: 'vps-term-stop',
+      token: runnerToken,
+      enabled: true,
+      WebSocketClass: class {
+        constructor() {
+          return fakeWs;
+        }
+      },
+      logger: { log() {}, error() {} },
+    });
+    termClient.start();
+    termClient.stop('runner_restarting');
+    assert.equal(closedCode, 1001);
+    assert.ok(listenersRemoved >= 4, 'Socket event listeners should be detached on stop()');
+  } finally {
+    server.close();
+  }
+});
+
+test('Runner catches unexpected adapter errors and completes session as failed without hanging', async () => {
+  const store = new MemoryDbStore();
+  const runnerToken = 'runner-tok-throw';
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken,
+    auth: { password: '', passwordHash: '' },
+  });
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-throw-'));
+  const projDir = path.join(tmpRoot, 'demo');
+  fs.mkdirSync(projDir, { recursive: true });
+
+  try {
+    await store.createProject({ name: 'Demo', slug: 'demo' });
+    const item = await store.createItem({ project: 'demo', type: 'bug', title: 'Throw test' });
+    const enq = await store.enqueueSession({ itemId: item.id, action: 'work', message: 'Boom' });
+
+    await startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerToken,
+        runnerId: 'vps-throw',
+        runnerName: 'VPS Throw',
+        projectPaths: { demo: projDir },
+        projectsDir: tmpRoot,
+      },
+      once: true,
+      transport: 'stream-json',
+      detectGhFn: async () => ({ installed: false, authenticated: false, version: '' }),
+      detectHarnessesFn: async () => ({ defaultHarness: 'agy', harnesses: [], installedIds: ['agy'] }),
+      probeQuotasFn: async () => null,
+      logsDir: path.join(tmpRoot, 'logs'),
+      spawnFn: async () => {
+        throw new Error('Synthetic adapter explosion');
+      },
+      logger: { log() {}, error() {} },
+    });
+
+    const s = await store.getSession(enq.session.id);
+    assert.equal(s.status, 'failed');
+  } finally {
+    server.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Force restart escalates SIGKILL and exits cleanly when a stubborn child refuses to exit during drain', async () => {
+  const store = new MemoryDbStore();
+  const runnerToken = 'runner-tok-force-drain';
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken,
+    auth: { password: '', passwordHash: '' },
+  });
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-force-drain-'));
+  const projDir = path.join(tmpRoot, 'demo');
+  fs.mkdirSync(projDir, { recursive: true });
+
+  try {
+    await store.createProject({ name: 'Demo', slug: 'demo' });
+    const item = await store.createItem({ project: 'demo', type: 'bug', title: 'Stubborn process' });
+    await store.enqueueSession({ itemId: item.id, action: 'work', message: 'Ignore SIGTERM' });
+
+    const signalsReceived = [];
+    let startedResolve;
+    const started = new Promise((r) => {
+      startedResolve = r;
+    });
+    let releaseStubborn;
+    const restartCalls = [];
+
+    const loopPromise = startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerToken,
+        runnerId: 'vps-stubborn',
+        runnerName: 'VPS Stubborn',
+        projectPaths: { demo: projDir },
+        projectsDir: tmpRoot,
+        runner: { heartbeatIntervalMs: 5000, pollIntervalMs: 1000 },
+      },
+      transport: 'stream-json',
+      pollIntervalMs: 1000,
+      forceDrainTimeoutMs: 250,
+      bootId: 'boot-stub-1',
+      supervisor: 'systemd',
+      detectGhFn: async () => ({ installed: false, authenticated: false, version: '' }),
+      detectHarnessesFn: async () => ({ defaultHarness: 'agy', harnesses: [], installedIds: ['agy'] }),
+      probeQuotasFn: async () => null,
+      logsDir: path.join(tmpRoot, 'logs'),
+      spawnFn: async ({ onSpawn }) => {
+        const fakeChild = {
+          pid: 99999,
+          kill(sig) {
+            signalsReceived.push(sig);
+            if (sig === 'SIGKILL') releaseStubborn?.();
+          },
+        };
+        onSpawn?.(fakeChild);
+        startedResolve();
+        await new Promise((r) => {
+          releaseStubborn = r;
+        });
+        return { ok: false, code: 137, response: '', durationMs: 250 };
+      },
+      onRestartFn: async (info) => {
+        restartCalls.push(info);
+      },
+      logger: { log() {}, error() {} },
+    });
+
+    await started;
+
+    // Request force restart with update=false -> runner should send SIGTERM, hit 250ms timeout, escalate to SIGKILL, and exit cleanly
+    const reqRes = await fetch(`${baseUrl}/api/runners/vps-stubborn/restart`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'force', update: false }),
+    });
+    assert.equal(reqRes.status, 202);
+
+    const loopRes = await loopPromise;
+    assert.equal(loopRes.restarted, true);
+    assert.equal(restartCalls.length, 1);
+    assert.ok(signalsReceived.includes('SIGTERM'), 'Expected SIGTERM first');
+    assert.ok(signalsReceived.includes('SIGKILL'), 'Expected SIGKILL escalation after forceDrainTimeoutMs');
+  } finally {
+    server.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

@@ -604,12 +604,16 @@ export class MemoryDbStore {
     return { item: await this.getItem(item.id), session, message: msg };
   }
 
-  async listSessions({ itemId, status } = {}) {
-    return Array.from(this.sessions.values()).filter((s) => {
-      if (itemId && s.item_id.toLowerCase() !== itemId.toLowerCase()) return false;
-      if (status && s.status !== status) return false;
-      return true;
-    });
+  async listSessions({ itemId, status, runnerId, parentOnly = false, limit = 50 } = {}) {
+    return Array.from(this.sessions.values())
+      .filter((s) => {
+        if (itemId && s.item_id.toLowerCase() !== itemId.toLowerCase()) return false;
+        if (status && s.status !== status) return false;
+        if (runnerId && s.runner_id !== String(runnerId)) return false;
+        if (parentOnly && s.parent_session_id) return false;
+        return true;
+      })
+      .slice(0, Math.min(200, Math.max(1, Number(limit || 50))));
   }
 
   async getSession(id) {
@@ -845,6 +849,9 @@ export class MemoryDbStore {
   ) {
     const s = this.sessions.get(sessionId);
     if (!s) return null;
+    if (['completed', 'failed', 'cancelled'].includes(s.status)) {
+      return { ...s, alreadyFinal: true };
+    }
     const effectiveHarness = normalizeHarnessId(s.harness, DEFAULT_HARNESS_ID);
     const extId = String(externalSessionId || agyConversationId || '').trim();
     s.status = status;
@@ -1140,6 +1147,34 @@ export class MemoryDbStore {
     return rec;
   }
 
+  async getRunner(runnerId) {
+    const cleanId = String(runnerId || '').trim();
+    const r = this.runners.get(cleanId);
+    return r ? { ...r } : null;
+  }
+
+  async listRunners() {
+    const controlState = await this.getRunnerControlState();
+    const now = Date.now();
+    return Array.from(this.runners.values()).map((r) => {
+      const isOnline = Boolean(r.is_online);
+      const restartState = getRunnerRestartView(controlState, r.id, now, { isOnline });
+      let effectiveStatus = isOnline ? 'online' : 'offline';
+      if (isOnline) {
+        if (restartState?.status === 'restarting' || r.status === 'restarting') {
+          effectiveStatus = 'restarting';
+        } else if (restartState?.status === 'draining' || r.status === 'draining') {
+          effectiveStatus = 'draining';
+        }
+      }
+      return {
+        ...r,
+        status: effectiveStatus,
+        restartState,
+      };
+    });
+  }
+
   async getRunnerControlState() {
     const raw = await this.getSetting(RUNNER_CONTROL_SETTING_KEY, { byRunner: {} });
     return normalizeRunnerControlState(raw);
@@ -1148,6 +1183,16 @@ export class MemoryDbStore {
   async getPendingRunnerCommand(runnerId) {
     const state = await this.getRunnerControlState();
     return getActivePendingCommand(state, String(runnerId || '').trim());
+  }
+
+  async getActiveRunnerCommand(runnerId) {
+    const cleanId = String(runnerId || '').trim();
+    if (!cleanId) return { pendingCommand: null, restartState: null };
+    const state = await this.getRunnerControlState();
+    const restartState = getRunnerRestartView(state, cleanId);
+    const pendingCommand =
+      restartState && restartState.status === 'pending' ? { ...restartState } : null;
+    return { pendingCommand, restartState };
   }
 
   async requestRunnerRestart(
@@ -1168,12 +1213,24 @@ export class MemoryDbStore {
       throw err;
     }
     const state = await this.getRunnerControlState();
+    const existing = getRunnerRestartView(state, cleanId, Date.now(), { isOnline: Boolean(runner.is_online) });
+    const normalizedMode = String(mode || 'graceful').trim().toLowerCase() === 'force' ? 'force' : 'graceful';
+    if (
+      existing &&
+      (existing.status === 'draining' || existing.status === 'restarting') &&
+      !(existing.status === 'draining' && normalizedMode === 'force')
+    ) {
+      return { runner, command: existing, alreadyInProgress: true };
+    }
     const command = createRestartCommand({
       runnerId: cleanId,
-      mode,
-      update,
+      mode: normalizedMode,
+      update: Boolean(update || (['pending', 'draining'].includes(existing?.status) && existing.update)),
       requestedBy,
-      previousBootId: runner.capabilities?.bootId || '',
+      previousBootId:
+        (['pending', 'draining'].includes(existing?.status) ? existing.previousBootId : '') ||
+        runner.capabilities?.bootId ||
+        '',
     });
     state.byRunner[cleanId] = command;
     await this.setSetting(RUNNER_CONTROL_SETTING_KEY, state);
@@ -1192,24 +1249,7 @@ export class MemoryDbStore {
   }
 
   async getRunnerDashboard() {
-    const controlState = await this.getRunnerControlState();
-    const runners = Array.from(this.runners.values()).map((r) => {
-      const isOnline = Boolean(r.is_online);
-      const restartState = getRunnerRestartView(controlState, r.id);
-      let effectiveStatus = isOnline ? 'online' : 'offline';
-      if (isOnline) {
-        if (restartState?.status === 'restarting' || r.status === 'restarting') {
-          effectiveStatus = 'restarting';
-        } else if (restartState?.status === 'draining' || r.status === 'draining') {
-          effectiveStatus = 'draining';
-        }
-      }
-      return {
-        ...r,
-        status: effectiveStatus,
-        restartState,
-      };
-    });
+    const runners = await this.listRunners();
     const sessions = Array.from(this.sessions.values()).filter((s) => !s.parent_session_id);
     const todayKey = new Date().toISOString().slice(0, 10);
     let totalTokens = 0;

@@ -2,6 +2,7 @@ import {
   api,
   initApi,
   getServerHealth,
+  setUnauthorizedHandler,
   connectGlobalStream,
   connectItemStream,
 } from './api.js';
@@ -158,6 +159,13 @@ const state = {
 let globalStream = null;
 let itemStream = null;
 let terminalController = null;
+let liveSyncTimer = null;
+let refreshRunnersInFlight = null;
+let refreshRunnersQueued = false;
+let refreshRunnersQueuedIncludeQuota = false;
+let refreshRunnersSeq = 0;
+let lastQuotaFetchAt = 0;
+const announcedRestartResults = new Set(); // `${runnerId}:${commandId}:${status}`
 
 const $ = (id) => document.getElementById(id);
 
@@ -171,7 +179,9 @@ function showToast(message, kind = 'info') {
 
 function formatRelative(iso) {
   if (!iso) return '';
-  const diffSec = Math.floor((Date.now() - new Date(iso).getTime()) / 1000);
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
   if (diffSec < 60) return 'just now';
   if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
   if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
@@ -191,6 +201,17 @@ function formatDuration(ms) {
   const m = Math.floor(sec / 60);
   const s = sec % 60;
   return s ? `${m}m ${s}s` : `${m}m`;
+}
+
+function formatSessionDuration(s) {
+  if (!s) return '0s';
+  if ((s.status === 'running' || s.status === 'waiting_approval') && s.started_at && !s.finished_at) {
+    const startMs = Date.parse(s.started_at);
+    if (Number.isFinite(startMs)) {
+      return formatDuration(Math.max(0, Date.now() - startMs));
+    }
+  }
+  return formatDuration(s.duration_ms);
 }
 
 function actionLabel(action) {
@@ -545,15 +566,32 @@ function renderSidebar() {
   const moreBtn = $('btnMobileMore');
   if (moreBtn) moreBtn.classList.toggle('active', state.view === 'list' || state.view === 'usage');
 
+  const runnersList = state.runners?.runners || [];
   const online = state.runners?.onlineRunners || 0;
+  const restartingCount = runnersList.filter((r) =>
+    ['pending', 'draining', 'restarting'].includes(r.restartState?.status)
+  ).length;
   const dot = $('runnerStatusDot');
   const txt = $('runnerStatusText');
   const mDot = $('mobileRunnerStatusDot');
   const mTxt = $('mobileRunnerStatusText');
   dot.className = 'dot';
   if (mDot) mDot.className = 'dot';
-  if (online > 0) {
-    const label = `${online} runner${online === 1 ? '' : 's'} online`;
+  if (restartingCount > 0 && online === 0) {
+    dot.classList.add('warn');
+    if (mDot) mDot.classList.add('warn');
+    const label = `${restartingCount} runner${restartingCount === 1 ? '' : 's'} restarting…`;
+    txt.textContent = label;
+    if (mTxt) mTxt.textContent = label;
+  } else if (online > 0) {
+    if (restartingCount > 0) {
+      dot.classList.add('warn');
+      if (mDot) mDot.classList.add('warn');
+    }
+    const label =
+      restartingCount > 0
+        ? `${online} online · restarting…`
+        : `${online} runner${online === 1 ? '' : 's'} online`;
     txt.textContent = label;
     if (mTxt) mTxt.textContent = label;
   } else {
@@ -1168,9 +1206,14 @@ function renderRunnersView() {
       const rs = r.restartState || null;
       const rsStatus = rs?.status || '';
       const isRestartBusy = ['pending', 'draining', 'restarting'].includes(rsStatus);
-      const dotClass = !r.is_online ? 'offline' : isRestartBusy ? 'warn' : '';
+      const completedAgeMs =
+        rsStatus === 'completed' && rs?.completedAt ? Date.now() - Date.parse(rs.completedAt) : Infinity;
+      const showRecentRestarted = rsStatus === 'completed' && Number.isFinite(completedAgeMs) && completedAgeMs < 60_000;
+      const dotClass = !r.is_online ? (rsStatus === 'restarting' ? 'warn' : 'offline') : isRestartBusy ? 'warn' : '';
       const statusText = !r.is_online
-        ? 'Offline'
+        ? rsStatus === 'restarting'
+          ? 'Restarting (offline)…'
+          : 'Offline'
         : rsStatus === 'restarting' || r.status === 'restarting'
           ? 'Restarting…'
           : rsStatus === 'draining' || r.status === 'draining'
@@ -1179,15 +1222,19 @@ function renderRunnersView() {
               ? 'Restart queued'
               : 'Online';
       const restartChip =
-        rsStatus === 'pending'
+        rsStatus === 'pending' && r.is_online
           ? `<span class="vps-status-chip provisioning" title="${escapeHtml(rs.update ? 'Update & restart queued' : 'Restart queued')}">↻ ${rs.update ? 'Update &amp; restart queued…' : 'Restart queued…'}</span>`
-          : rsStatus === 'draining'
+          : rsStatus === 'draining' && r.is_online
             ? `<span class="vps-status-chip provisioning">⏳ Draining runs…</span>`
             : rsStatus === 'restarting'
-              ? `<span class="vps-status-chip provisioning">↻ Restarting…</span>`
+              ? `<span class="vps-status-chip provisioning">${r.is_online ? '↻ Restarting…' : '↻ Waiting for runner to reconnect…'}</span>`
               : rsStatus === 'failed'
                 ? `<span class="vps-status-chip failed" title="${escapeHtml(rs.error || 'Restart failed')}">Restart failed${rs.error ? `: ${escapeHtml(rs.error.slice(0, 80))}` : ''}</span>`
-                : '';
+                : rsStatus === 'expired'
+                  ? `<span class="vps-status-chip failed" title="${escapeHtml(rs.error || 'Restart timed out')}">⚠ Restart timed out${rs.error ? `: ${escapeHtml(rs.error.slice(0, 70))}` : ''}</span>`
+                  : showRecentRestarted
+                    ? `<span class="vps-status-chip mapped">✓ Restarted ${formatRelative(rs.completedAt)}</span>`
+                    : '';
       return `
       <div class="watcher-run-row">
         <div>
@@ -1243,8 +1290,8 @@ function renderRunnersView() {
             r.is_online
               ? `<button type="button" class="btn btn-ghost btn-xs" data-restart-runner="${escapeHtml(r.id)}" ${isRestartBusy ? 'disabled' : ''} title="Gracefully drain active runs and restart this runner process">${isRestartBusy ? '↻ Restarting…' : '↻ Restart'}</button>
                  <button type="button" class="btn btn-ghost btn-xs" data-update-restart-runner="${escapeHtml(r.id)}" ${isRestartBusy ? 'disabled' : ''} title="Pull latest Handoff code (git pull --ff-only), refresh deps if changed, and restart runner">⬆ Update &amp; Restart</button>${
-                   rsStatus === 'draining'
-                     ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-force-restart-runner="${escapeHtml(r.id)}" title="Cancel active runs immediately and force restart">■ Force Restart</button>`
+                   rsStatus === 'draining' || rsStatus === 'pending'
+                     ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-force-restart-runner="${escapeHtml(r.id)}" data-force-restart-update="${rs?.update ? 'true' : 'false'}" title="Cancel active runs immediately and force restart">■ Force Restart</button>`
                      : ''
                  }`
               : ''
@@ -1294,7 +1341,7 @@ function renderRunnersView() {
         <span class="label-chip">${escapeHtml(s.status)}</span>
       </div>
       <div>
-        <span class="muted small">${formatDuration(s.duration_ms)} · ${formatCompact(s.usage?.total_tokens || 0)} tok</span>
+        <span class="muted small">${formatSessionDuration(s)} · ${formatCompact(s.usage?.total_tokens || 0)} tok</span>
         <button class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(s.item_id)}">Chat</button>
         ${allowCancel ? `<button class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(s.id)}">${s.cancel_requested ? 'Force Stop' : 'Stop'}</button>` : ''}
       </div>
@@ -1389,7 +1436,10 @@ function renderRunnersView() {
   });
   $('mainContent').querySelectorAll('[data-force-restart-runner]').forEach((btn) => {
     btn.addEventListener('click', () =>
-      triggerRunnerRestart(btn, btn.dataset.forceRestartRunner, { mode: 'force', update: false })
+      triggerRunnerRestart(btn, btn.dataset.forceRestartRunner, {
+        mode: 'force',
+        update: btn.dataset.forceRestartUpdate === 'true',
+      })
     );
   });
 
@@ -1398,11 +1448,14 @@ function renderRunnersView() {
   });
   $('mainContent').querySelectorAll('[data-cancel-session]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
+      btn.disabled = true;
       try {
         const res = await api.cancelSession(btn.dataset.cancelSession);
         showToast(res?.forced ? 'Session force-stopped' : 'Stop signal sent', 'info');
         await refreshRunners();
       } catch (err) {
+        btn.disabled = false;
         showToast(err.message, 'error');
       }
     });
@@ -2683,52 +2736,81 @@ async function refreshQuotaAndUsage() {
   }
 }
 
-async function refreshRunners() {
-  const prevById = new Map(
-    (state.runners?.runners || []).map((r) => [r.id, r.restartState?.status || ''])
-  );
-  const [res, harnessRes, quotaRes] = await Promise.all([
-    api.getRunnerDashboard(),
-    api.getHarnesses().catch(() => null),
-    api.getQuota().catch(() => null),
-  ]);
-  state.runners = res.runners;
-  for (const r of state.runners?.runners || []) {
-    const prevStatus = prevById.get(r.id);
-    const nextStatus = r.restartState?.status || '';
-    if (
-      ['pending', 'draining', 'restarting'].includes(prevStatus) &&
-      nextStatus === 'completed' &&
-      r.is_online
-    ) {
-      showToast(`Runner "${r.name}" restarted and is back online!`, 'success');
-    } else if (
-      ['pending', 'draining', 'restarting'].includes(prevStatus) &&
-      nextStatus === 'failed'
-    ) {
-      showToast(
-        `Runner "${r.name}" restart failed${r.restartState?.error ? `: ${r.restartState.error}` : ''}`,
-        'error'
-      );
+async function refreshRunners({ includeQuota = true } = {}) {
+  if (refreshRunnersInFlight) {
+    refreshRunnersQueued = true;
+    refreshRunnersQueuedIncludeQuota = refreshRunnersQueuedIncludeQuota || Boolean(includeQuota);
+    return refreshRunnersInFlight;
+  }
+  const runOnce = async () => {
+    const seq = ++refreshRunnersSeq;
+    const prevById = new Map(
+      (state.runners?.runners || []).map((r) => [r.id, r.restartState?.status || ''])
+    );
+    const shouldFetchQuota = includeQuota && Date.now() - lastQuotaFetchAt > 8000;
+    const [res, harnessRes, quotaRes] = await Promise.all([
+      api.getRunnerDashboard(),
+      includeQuota ? api.getHarnesses().catch(() => null) : Promise.resolve(null),
+      shouldFetchQuota ? api.getQuota().catch(() => null) : Promise.resolve(null),
+    ]);
+    if (seq !== refreshRunnersSeq) return;
+    if (quotaRes) lastQuotaFetchAt = Date.now();
+    state.runners = res.runners;
+    for (const r of state.runners?.runners || []) {
+      const prevStatus = prevById.get(r.id);
+      const nextStatus = r.restartState?.status || '';
+      const announceKey = `${r.id}:${r.restartState?.id || ''}:${nextStatus}`;
+      if (
+        ['pending', 'draining', 'restarting'].includes(prevStatus) &&
+        nextStatus === 'completed' &&
+        r.is_online &&
+        !announcedRestartResults.has(announceKey)
+      ) {
+        announcedRestartResults.add(announceKey);
+        showToast(`Runner "${r.name}" restarted and is back online!`, 'success');
+      } else if (
+        ['pending', 'draining', 'restarting'].includes(prevStatus) &&
+        (nextStatus === 'failed' || nextStatus === 'expired') &&
+        !announcedRestartResults.has(announceKey)
+      ) {
+        announcedRestartResults.add(announceKey);
+        showToast(
+          nextStatus === 'expired'
+            ? `Runner "${r.name}" restart timed out${r.restartState?.error ? `: ${r.restartState.error}` : ''}`
+            : `Runner "${r.name}" restart failed${r.restartState?.error ? `: ${r.restartState.error}` : ''}`,
+          'error'
+        );
+      }
     }
-  }
-  if (harnessRes) {
-    state.harnesses = harnessRes;
-    if (harnessRes.harnessSettings) state.harnessSettings = harnessRes.harnessSettings;
-    if (state.activeItemId) syncChatHarnessPicker({ resetSelection: false });
-  }
-  if (quotaRes) {
-    state.quota = quotaRes;
-    if (state.activeItemId) renderComposerQuotaBanner();
-  }
-  renderSidebar();
-  terminalController?.syncRunners();
-  if (state.view === 'runners') {
-    renderTopbar();
-    renderRunnersView();
-  } else if (state.view === 'usage') {
-    refreshQuotaAndUsage().catch(() => {});
-  }
+    if (harnessRes) {
+      state.harnesses = harnessRes;
+      if (harnessRes.harnessSettings) state.harnessSettings = harnessRes.harnessSettings;
+      if (state.activeItemId) syncChatHarnessPicker({ resetSelection: false });
+    }
+    if (quotaRes) {
+      state.quota = quotaRes;
+      if (state.activeItemId) renderComposerQuotaBanner();
+    }
+    renderSidebar();
+    terminalController?.syncRunners();
+    if (state.view === 'runners') {
+      renderTopbar();
+      renderRunnersView();
+    } else if (state.view === 'usage' && includeQuota) {
+      refreshQuotaAndUsage().catch(() => {});
+    }
+  };
+
+  refreshRunnersInFlight = runOnce().finally(() => {
+    refreshRunnersInFlight = null;
+    if (refreshRunnersQueued) {
+      const nextIncludeQuota = refreshRunnersQueuedIncludeQuota;
+      refreshRunnersQueued = false;
+      refreshRunnersQueuedIncludeQuota = false;
+      refreshRunners({ includeQuota: nextIncludeQuota }).catch(() => {});
+    }
+  });
+  return refreshRunnersInFlight;
 }
 
 async function refreshData() {
@@ -2942,7 +3024,9 @@ function bindEvents() {
     $('sidebarBackdrop').classList.add('hidden');
     closeModal('projectSheetModal');
     renderMain();
-    if (view === 'usage') {
+    if (view === 'runners') {
+      refreshRunners({ includeQuota: true }).catch(() => {});
+    } else if (view === 'usage') {
       refreshQuotaAndUsage().catch(() => {});
     }
     $('mainContent').scrollTop = 0;
@@ -3019,9 +3103,16 @@ function bindEvents() {
   });
   $('btnSheetUsageView')?.addEventListener('click', () => switchView('usage'));
   $('btnSheetListView').addEventListener('click', () => switchView('list'));
+  $('runnerStatusPill')?.addEventListener('click', () => switchView('runners'));
+  if ($('runnerStatusPill')) $('runnerStatusPill').style.cursor = 'pointer';
+  $('mobileRunnerStatusPill')?.addEventListener('click', () => switchView('runners'));
+  if ($('mobileRunnerStatusPill')) $('mobileRunnerStatusPill').style.cursor = 'pointer';
+
   $('btnSheetRefresh').addEventListener('click', () => {
     closeModal('projectSheetModal');
-    refreshData().then(() => showToast('Refreshed'));
+    refreshData()
+      .then(() => showToast('Refreshed'))
+      .catch((err) => showToast(err.message || 'Refresh failed', 'error'));
   });
   const securitySettings = createSecuritySettingsController({
     api,
@@ -3119,7 +3210,11 @@ function bindEvents() {
   // Buttons
   $('btnNewItem').addEventListener('click', openCreateItemModal);
   $('btnNewProject').addEventListener('click', () => openProjectModal(null));
-  $('btnRefresh').addEventListener('click', () => refreshData().then(() => showToast('Refreshed')));
+  $('btnRefresh').addEventListener('click', () =>
+    refreshData()
+      .then(() => showToast('Refreshed'))
+      .catch((err) => showToast(err.message || 'Refresh failed', 'error'))
+  );
   $('btnAgentPrompt').addEventListener('click', async () => {
     openModal('agentModal');
     try {
@@ -3486,14 +3581,18 @@ function bindEvents() {
   });
 
   $('btnStopSession').addEventListener('click', async () => {
-    const sid = $('btnStopSession').dataset.sessionId;
-    if (!sid) return;
+    const stopBtn = $('btnStopSession');
+    const sid = stopBtn.dataset.sessionId;
+    if (!sid || stopBtn.disabled) return;
+    stopBtn.disabled = true;
     try {
       const res = await api.cancelSession(sid);
       showToast(res?.forced ? 'Session force-stopped' : 'Stop signal sent to runner', 'info');
       if (state.activeItemId) loadItemChat(state.activeItemId).catch(() => {});
     } catch (err) {
       showToast(err.message, 'error');
+    } finally {
+      stopBtn.disabled = false;
     }
   });
 
@@ -3531,8 +3630,14 @@ function bindEvents() {
     }
   });
 
-  // Re-sync board and active chat when returning to the tab or regaining network
+  // Re-sync board, streams, and active chat when returning to the tab or regaining network
   const syncOnResume = () => {
+    if (globalStream?.isClosed?.()) {
+      globalStream.reconnect();
+    }
+    if (itemStream?.isClosed?.()) {
+      itemStream.reconnect();
+    }
     refreshData().catch(() => {});
     if (state.activeItemId) {
       loadItemChat(state.activeItemId).catch(() => {});
@@ -3570,14 +3675,46 @@ function bindEvents() {
   });
 }
 
+function startLiveSyncLoop() {
+  if (liveSyncTimer) clearInterval(liveSyncTimer);
+  liveSyncTimer = setInterval(() => {
+    if (document.hidden) return;
+    const runners = state.runners?.runners || [];
+    const hasBusyRestart = runners.some((r) =>
+      ['pending', 'draining', 'restarting'].includes(r.restartState?.status)
+    );
+    const hasActiveSessions = (state.runners?.active || []).length > 0;
+    if (state.view === 'runners' || hasBusyRestart || hasActiveSessions) {
+      refreshRunners({ includeQuota: false }).catch(() => {});
+    }
+  }, 15_000);
+}
+
 async function bootWorkspace() {
   await refreshData();
   startGlobalEvents();
+  startLiveSyncLoop();
+  if (state.activeItemId) {
+    openItemDrawer(state.activeItemId, state.mobilePane).catch(() => {});
+  }
 }
 
 async function main() {
   const savedTheme = localStorage.getItem('handoff_theme');
   if (savedTheme) document.documentElement.dataset.theme = savedTheme;
+
+  setUnauthorizedHandler(() => {
+    if (globalStream) globalStream.close();
+    disconnectItemStream();
+    if (liveSyncTimer) {
+      clearInterval(liveSyncTimer);
+      liveSyncTimer = null;
+    }
+    if ($('loginScreen')?.classList.contains('hidden')) {
+      $('loginScreen').classList.remove('hidden');
+      showToast('Session expired — please sign in again.', 'error');
+    }
+  });
 
   bindEvents();
   setChatAction(state.chatAction);

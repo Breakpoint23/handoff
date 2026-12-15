@@ -29,29 +29,51 @@ export class SseHub {
     const set = this.itemClients.get(key);
     set.add(res);
 
+    let cleaned = false;
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       set.delete(res);
       if (set.size === 0) this.itemClients.delete(key);
     };
     req.on('close', cleanup);
+    req.on('error', cleanup);
     res.on('close', cleanup);
+    res.on('finish', cleanup);
+    res.on('error', cleanup);
   }
 
   subscribeGlobal(req, res) {
     this._initHeaders(res);
     this.globalClients.add(res);
+    let cleaned = false;
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       this.globalClients.delete(res);
     };
     req.on('close', cleanup);
+    req.on('error', cleanup);
     res.on('close', cleanup);
+    res.on('finish', cleanup);
+    res.on('error', cleanup);
   }
 
-  _writeEvent(res, event, data) {
+  _isDead(res) {
+    return Boolean(!res || res.writableEnded || res.destroyed);
+  }
+
+  _writeEvent(res, event, data, onDead = null) {
+    if (this._isDead(res)) {
+      onDead?.();
+      return false;
+    }
     try {
       res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      return true;
     } catch {
-      // Ignore closed sockets
+      onDead?.();
+      return false;
     }
   }
 
@@ -59,32 +81,46 @@ export class SseHub {
     const key = String(itemId || '').toUpperCase();
     const set = this.itemClients.get(key);
     if (!set) return;
-    for (const res of set) {
-      this._writeEvent(res, event, data);
+    for (const res of Array.from(set)) {
+      this._writeEvent(res, event, data, () => {
+        set.delete(res);
+        if (set.size === 0) this.itemClients.delete(key);
+      });
     }
   }
 
   emitGlobal(event, data) {
-    for (const res of this.globalClients) {
-      this._writeEvent(res, event, data);
+    for (const res of Array.from(this.globalClients)) {
+      this._writeEvent(res, event, data, () => {
+        this.globalClients.delete(res);
+      });
     }
   }
 
   sendKeepalive() {
-    for (const set of this.itemClients.values()) {
-      for (const res of set) {
+    for (const [key, set] of Array.from(this.itemClients.entries())) {
+      for (const res of Array.from(set)) {
+        if (this._isDead(res)) {
+          set.delete(res);
+          continue;
+        }
         try {
           res.write(': ping\n\n');
         } catch {
-          // Ignore
+          set.delete(res);
         }
       }
+      if (set.size === 0) this.itemClients.delete(key);
     }
-    for (const res of this.globalClients) {
+    for (const res of Array.from(this.globalClients)) {
+      if (this._isDead(res)) {
+        this.globalClients.delete(res);
+        continue;
+      }
       try {
         res.write(': ping\n\n');
       } catch {
-        // Ignore
+        this.globalClients.delete(res);
       }
     }
   }

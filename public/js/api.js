@@ -1,15 +1,25 @@
 /**
  * Handoff v2 Server API + SSE Client
  */
+let unauthorizedHandler = null;
+
+export function setUnauthorizedHandler(fn) {
+  unauthorizedHandler = typeof fn === 'function' ? fn : null;
+}
+
 async function request(path, options = {}) {
   const res = await fetch(path, {
     method: options.method || 'GET',
+    cache: 'no-store',
     credentials: 'same-origin',
     headers: options.body ? { 'Content-Type': 'application/json' } : undefined,
     body: options.body ? JSON.stringify(options.body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 401 && data.code === 'AUTH_REQUIRED' && !path.includes('/api/auth/login')) {
+      unauthorizedHandler?.(data);
+    }
     const err = new Error(data.error || `Request failed (${res.status})`);
     err.status = res.status;
     err.code = data.code || '';
@@ -135,46 +145,99 @@ export const api = {
   getAgentPrompt: () => request('./api/agent-prompt'),
 };
 
-export function connectGlobalStream(handlers = {}) {
-  const es = new EventSource('./api/events');
+function createResilientEventSource(url, handlers = {}) {
+  let es = null;
+  let closedByUser = false;
   let openedOnce = false;
-  es.addEventListener('open', () => {
-    if (openedOnce && typeof handlers.onReconnect === 'function') {
-      handlers.onReconnect();
+  let reconnectTimer = null;
+  let backoffMs = 1500;
+
+  const clearReconnectTimer = () => {
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
     }
-    openedOnce = true;
-  });
-  for (const [ev, fn] of Object.entries(handlers)) {
-    if (ev === 'onReconnect' || typeof fn !== 'function') continue;
-    es.addEventListener(ev, (e) => {
+  };
+
+  const connect = () => {
+    if (closedByUser) return;
+    clearReconnectTimer();
+    if (es) {
       try {
-        fn(JSON.parse(e.data));
+        es.close();
       } catch {
-        // Ignore malformed SSE payload
+        // Ignore
+      }
+    }
+    const current = new EventSource(url);
+    es = current;
+
+    current.addEventListener('open', () => {
+      if (es !== current) return;
+      backoffMs = 1500;
+      if (openedOnce && typeof handlers.onReconnect === 'function') {
+        handlers.onReconnect();
+      }
+      openedOnce = true;
+    });
+
+    current.addEventListener('error', () => {
+      if (es !== current || closedByUser) return;
+      // Browser auto-retries when readyState === CONNECTING, but stops permanently on CLOSED (e.g. 502/503/401)
+      if (current.readyState === EventSource.CLOSED) {
+        clearReconnectTimer();
+        const delay = backoffMs;
+        backoffMs = Math.min(20_000, Math.round(backoffMs * 1.8));
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          connect();
+        }, delay);
       }
     });
-  }
-  return es;
+
+    for (const [ev, fn] of Object.entries(handlers)) {
+      if (ev === 'onReconnect' || typeof fn !== 'function') continue;
+      current.addEventListener(ev, (e) => {
+        if (es !== current) return;
+        try {
+          fn(JSON.parse(e.data));
+        } catch {
+          // Ignore malformed SSE payload
+        }
+      });
+    }
+  };
+
+  connect();
+
+  return {
+    close() {
+      closedByUser = true;
+      clearReconnectTimer();
+      if (es) {
+        try {
+          es.close();
+        } catch {
+          // Ignore
+        }
+        es = null;
+      }
+    },
+    isClosed() {
+      return closedByUser || !es || es.readyState === EventSource.CLOSED;
+    },
+    reconnect() {
+      if (closedByUser) return;
+      backoffMs = 1500;
+      connect();
+    },
+  };
+}
+
+export function connectGlobalStream(handlers = {}) {
+  return createResilientEventSource('./api/events', handlers);
 }
 
 export function connectItemStream(itemId, handlers = {}) {
-  const es = new EventSource(`./api/items/${encodeURIComponent(itemId)}/stream`);
-  let openedOnce = false;
-  es.addEventListener('open', () => {
-    if (openedOnce && typeof handlers.onReconnect === 'function') {
-      handlers.onReconnect();
-    }
-    openedOnce = true;
-  });
-  for (const [ev, fn] of Object.entries(handlers)) {
-    if (ev === 'onReconnect' || typeof fn !== 'function') continue;
-    es.addEventListener(ev, (e) => {
-      try {
-        fn(JSON.parse(e.data));
-      } catch {
-        // Ignore malformed SSE payload
-      }
-    });
-  }
-  return es;
+  return createResilientEventSource(`./api/items/${encodeURIComponent(itemId)}/stream`, handlers);
 }

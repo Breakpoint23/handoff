@@ -1358,7 +1358,7 @@ export class DbStore {
     return withTransaction(this.pool, (client) => this._enqueueSessionWithClient(client, options));
   }
 
-  async listSessions({ itemId, status, limit = 50 } = {}) {
+  async listSessions({ itemId, status, runnerId, parentOnly = false, limit = 50 } = {}) {
     const clauses = [];
     const params = [];
     if (itemId) {
@@ -1368,6 +1368,13 @@ export class DbStore {
     if (status) {
       params.push(status);
       clauses.push(`status = $${params.length}`);
+    }
+    if (runnerId) {
+      params.push(String(runnerId));
+      clauses.push(`runner_id = $${params.length}`);
+    }
+    if (parentOnly) {
+      clauses.push('parent_session_id IS NULL');
     }
     params.push(Math.min(200, Math.max(1, Number(limit || 50))));
     const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -1899,7 +1906,18 @@ export class DbStore {
         sessionId,
       ]);
       const prev = prevRes.rows[0];
-      if (!prev) throw new Error(`Session "${sessionId}" not found.`);
+      if (!prev) {
+        const err = new Error(`Session "${sessionId}" not found.`);
+        err.status = 404;
+        throw err;
+      }
+
+      // Idempotency & cancel-protection guard: never overwrite an already-terminal session
+      if (['completed', 'failed', 'cancelled'].includes(prev.status)) {
+        const mappedExisting = mapSessionRow(prev);
+        mappedExisting.alreadyFinal = true;
+        return mappedExisting;
+      }
 
       const effectiveHarness = normalizeHarnessId(prev.harness, DEFAULT_HARNESS_ID);
       const extId = String(externalSessionId || agyConversationId || '').trim();
@@ -2515,6 +2533,31 @@ export class DbStore {
     return res.rows[0];
   }
 
+  async getRunner(runnerId, client = this.pool) {
+    const cleanId = String(runnerId || '').trim();
+    if (!cleanId) return null;
+    const res = await client.query(
+      `SELECT *,
+        (NOW() - last_heartbeat_at) < INTERVAL '90 seconds' AS is_online
+       FROM runners
+       WHERE id = $1`,
+      [cleanId]
+    );
+    const r = res.rows[0];
+    if (!r) return null;
+    return {
+      id: r.id,
+      name: r.name,
+      hostname: r.hostname,
+      capabilities: r.capabilities || {},
+      max_concurrency: Number(r.max_concurrency || 2),
+      status: r.status || 'online',
+      is_online: Boolean(r.is_online),
+      last_heartbeat_at:
+        r.last_heartbeat_at instanceof Date ? r.last_heartbeat_at.toISOString() : r.last_heartbeat_at,
+    };
+  }
+
   async listRunners() {
     const [res, controlState] = await Promise.all([
       this.pool.query(
@@ -2525,9 +2568,10 @@ export class DbStore {
       ),
       this.getRunnerControlState(),
     ]);
+    const now = Date.now();
     return res.rows.map((r) => {
       const isOnline = Boolean(r.is_online);
-      const restartState = getRunnerRestartView(controlState, r.id);
+      const restartState = getRunnerRestartView(controlState, r.id, now, { isOnline });
       let effectiveStatus = isOnline ? 'online' : 'offline';
       if (isOnline) {
         if (restartState?.status === 'restarting' || r.status === 'restarting') {
@@ -2556,9 +2600,34 @@ export class DbStore {
     return normalizeRunnerControlState(raw);
   }
 
+  async _getRunnerControlStateForUpdate(client) {
+    // Ensure the row exists before locking so concurrent first-time requests serialize cleanly
+    await client.query(
+      `INSERT INTO app_settings (key, value, updated_at)
+       VALUES ($1, $2::jsonb, NOW())
+       ON CONFLICT (key) DO NOTHING`,
+      [RUNNER_CONTROL_SETTING_KEY, JSON.stringify({ byRunner: {} })]
+    );
+    const res = await client.query(
+      'SELECT value FROM app_settings WHERE key = $1 FOR UPDATE',
+      [RUNNER_CONTROL_SETTING_KEY]
+    );
+    return normalizeRunnerControlState(res.rows[0]?.value);
+  }
+
   async getPendingRunnerCommand(runnerId) {
     const state = await this.getRunnerControlState();
     return getActivePendingCommand(state, String(runnerId || '').trim());
+  }
+
+  async getActiveRunnerCommand(runnerId) {
+    const cleanId = String(runnerId || '').trim();
+    if (!cleanId) return { pendingCommand: null, restartState: null };
+    const state = await this.getRunnerControlState();
+    const restartState = getRunnerRestartView(state, cleanId);
+    const pendingCommand =
+      restartState && restartState.status === 'pending' ? { ...restartState } : null;
+    return { pendingCommand, restartState };
   }
 
   async requestRunnerRestart(
@@ -2567,40 +2636,58 @@ export class DbStore {
   ) {
     const cleanId = String(runnerId || '').trim();
     if (!cleanId) throw new Error('Runner ID is required.');
-    const runners = await this.listRunners();
-    const runner = runners.find((r) => r.id === cleanId);
-    if (!runner) {
-      const err = new Error(`Runner "${cleanId}" not found.`);
-      err.status = 404;
-      throw err;
-    }
-    if (!runner.is_online) {
-      const err = new Error(`Runner "${runner.name || cleanId}" is currently offline.`);
-      err.status = 409;
-      throw err;
-    }
-    const state = await this.getRunnerControlState();
-    const command = createRestartCommand({
-      runnerId: cleanId,
-      mode,
-      update,
-      requestedBy,
-      previousBootId: runner.capabilities?.bootId || '',
+    return withTransaction(this.pool, async (client) => {
+      const runner = await this.getRunner(cleanId, client);
+      if (!runner) {
+        const err = new Error(`Runner "${cleanId}" not found.`);
+        err.status = 404;
+        throw err;
+      }
+      if (!runner.is_online) {
+        const err = new Error(`Runner "${runner.name || cleanId}" is currently offline.`);
+        err.status = 409;
+        throw err;
+      }
+      const state = await this._getRunnerControlStateForUpdate(client);
+      const existing = getRunnerRestartView(state, cleanId, Date.now(), { isOnline: runner.is_online });
+      const normalizedMode = String(mode || 'graceful').trim().toLowerCase() === 'force' ? 'force' : 'graceful';
+
+      // Avoid overwriting an already-active draining/restarting command with a redundant non-force request
+      if (
+        existing &&
+        (existing.status === 'draining' || existing.status === 'restarting') &&
+        !(existing.status === 'draining' && normalizedMode === 'force')
+      ) {
+        return { runner, command: existing, alreadyInProgress: true };
+      }
+
+      const command = createRestartCommand({
+        runnerId: cleanId,
+        mode: normalizedMode,
+        update: Boolean(update || (['pending', 'draining'].includes(existing?.status) && existing.update)),
+        requestedBy,
+        previousBootId:
+          (['pending', 'draining'].includes(existing?.status) ? existing.previousBootId : '') ||
+          runner.capabilities?.bootId ||
+          '',
+      });
+      state.byRunner[cleanId] = command;
+      await this.setSetting(RUNNER_CONTROL_SETTING_KEY, state, client);
+      return { runner, command };
     });
-    state.byRunner[cleanId] = command;
-    await this.setSetting(RUNNER_CONTROL_SETTING_KEY, state);
-    return { runner, command };
   }
 
   async reconcileRunnerControlOnHeartbeat(runnerId, { bootId = '', status = 'online', commandAck = null } = {}) {
     const cleanId = String(runnerId || '').trim();
     if (!cleanId) return { command: null, pendingCommand: null };
-    const state = await this.getRunnerControlState();
-    const res = reconcileRunnerHeartbeatControl(state, cleanId, { bootId, status, commandAck });
-    if (res.changed) {
-      await this.setSetting(RUNNER_CONTROL_SETTING_KEY, res.state);
-    }
-    return { command: res.command, pendingCommand: res.pendingCommand };
+    return withTransaction(this.pool, async (client) => {
+      const state = await this._getRunnerControlStateForUpdate(client);
+      const res = reconcileRunnerHeartbeatControl(state, cleanId, { bootId, status, commandAck });
+      if (res.changed) {
+        await this.setSetting(RUNNER_CONTROL_SETTING_KEY, res.state, client);
+      }
+      return { command: res.command, pendingCommand: res.pendingCommand };
+    });
   }
 
   async getRunnerDashboard() {

@@ -173,6 +173,7 @@ export function createAppServer({
   nowFn = () => Date.now(),
   onTerminalUpgrade = null,
   terminalRelayOptions = {},
+  runnerLivenessIntervalMs = 30_000,
 } = {}) {
   const loginLimiter = customLoginLimiter || createLoginRateLimiter({ nowFn });
   const stepUpLimiter = customStepUpLimiter || createStepUpRateLimiter({ nowFn });
@@ -349,60 +350,66 @@ export function createAppServer({
   };
 
   const server = http.createServer(async (req, res) => {
-    const secHeaders = buildSecurityHeaders({ isHttps: isRequestHttps(req) });
-    for (const [headerName, headerValue] of Object.entries(secHeaders)) {
-      res.setHeader(headerName, headerValue);
-    }
-
-    const urlObj = new URL(req.url, 'http://localhost');
-    const pathname = decodeURIComponent(urlObj.pathname);
-    const method = req.method || 'GET';
-
-    if (pathname.startsWith('/api/')) {
-      const cfg = resolveConfig();
-      const authState = getAuthState(req, cfg);
-
-      // Health endpoint (used by Docker / Coolify healthchecks)
-      if (method === 'GET' && pathname === '/api/health') {
-        let dbOk = true;
-        if (pool) {
-          try {
-            await pool.query('SELECT 1');
-          } catch {
-            dbOk = false;
-          }
-        }
-        return sendJson(res, dbOk ? 200 : 503, {
-          ok: dbOk,
-          mode: 'db',
-          version: '2.0.0',
-          authEnabled: authState.authEnabled,
-          authenticated: authState.authenticated,
-          username: authState.authEnabled ? cfg.auth?.username || 'admin' : undefined,
-        });
+    try {
+      const secHeaders = buildSecurityHeaders({ isHttps: isRequestHttps(req) });
+      for (const [headerName, headerValue] of Object.entries(secHeaders)) {
+        res.setHeader(headerName, headerValue);
       }
 
-      if (await authSecurity.handlePublicAuthRoutes(req, res, { method, pathname, cfg, authState })) {
-        return;
-      }
-
-      // Runner endpoints strictly check runner token when configured
-      if (pathname.startsWith('/api/runner/')) {
-        if (cfg.runnerToken && !authState.isRunner) {
-          return sendJson(res, 401, { error: 'Valid runner Bearer token required.' });
-        }
-      } else if (authState.authEnabled && !authState.authenticated) {
-        return sendJson(res, 401, {
-          error: 'Authentication required.',
-          code: 'AUTH_REQUIRED',
-        });
-      }
-
-      if (!store) {
-        return sendJson(res, 503, { error: 'Database store is not initialized.' });
-      }
-
+      const urlObj = new URL(req.url || '/', 'http://localhost');
+      let pathname;
       try {
+        pathname = decodeURIComponent(urlObj.pathname);
+      } catch {
+        return sendJson(res, 400, { error: 'Malformed URL encoding.' });
+      }
+      const method = req.method || 'GET';
+
+      if (pathname.startsWith('/api/')) {
+        const cfg = resolveConfig();
+        const authState = getAuthState(req, cfg);
+
+        // Health endpoint (used by Docker / Coolify healthchecks)
+        if (method === 'GET' && pathname === '/api/health') {
+          let dbOk = true;
+          if (pool) {
+            try {
+              await pool.query('SELECT 1');
+            } catch {
+              dbOk = false;
+            }
+          }
+          return sendJson(res, dbOk ? 200 : 503, {
+            ok: dbOk,
+            mode: 'db',
+            version: '2.0.0',
+            authEnabled: authState.authEnabled,
+            authenticated: authState.authenticated,
+            username: authState.authEnabled ? cfg.auth?.username || 'admin' : undefined,
+          });
+        }
+
+        if (await authSecurity.handlePublicAuthRoutes(req, res, { method, pathname, cfg, authState })) {
+          return;
+        }
+
+        // Runner endpoints strictly check runner token when configured
+        if (pathname.startsWith('/api/runner/')) {
+          if (cfg.runnerToken && !authState.isRunner) {
+            return sendJson(res, 401, { error: 'Valid runner Bearer token required.' });
+          }
+        } else if (authState.authEnabled && !authState.authenticated) {
+          return sendJson(res, 401, {
+            error: 'Authentication required.',
+            code: 'AUTH_REQUIRED',
+          });
+        }
+
+        if (!store) {
+          return sendJson(res, 503, { error: 'Database store is not initialized.' });
+        }
+
+        try {
         if (
           await authSecurity.handleProtectedAuthRoutes(req, res, { method, pathname, cfg, authState })
         ) {
@@ -1026,6 +1033,7 @@ export function createAppServer({
             });
             hub.emitItem(result.item.id, 'message', { message: followUp.message });
             hub.emitItem(result.item.id, 'session_update', { session: followUp.session });
+            hub.emitGlobal('runner_updated', { sessionId: followUp.session.id });
           }
           const notifyChannelItem = result.sourceItem || result.item;
           if (notifyChannelItem) {
@@ -1190,6 +1198,13 @@ export function createAppServer({
 
         if (method === 'POST' && pathname === '/api/runner/heartbeat') {
           const body = await readJsonBody(req);
+          const runnerLookupId = String(body.id || body.hostname || 'default-runner').trim();
+          const prevRunner =
+            typeof store.getRunner === 'function' ? await store.getRunner(runnerLookupId) : null;
+          const prevBootId =
+            String(prevRunner?.capabilities?.bootId || '').trim() ||
+            runnerBootIds.get(runnerLookupId) ||
+            '';
           const runner = await store.upsertRunnerHeartbeat({
             id: body.id,
             name: body.name,
@@ -1198,14 +1213,13 @@ export function createAppServer({
             maxConcurrency: body.maxConcurrency || 2,
             status: body.status || 'online',
           });
-          const prevBootId = runnerBootIds.get(runner.id) || '';
           const currBootId = String(body.capabilities?.bootId || '').trim();
           const bootChanged = Boolean(prevBootId && currBootId && prevBootId !== currBootId);
           if (currBootId) runnerBootIds.set(runner.id, currBootId);
 
           const [running, waiting, controlRes] = await Promise.all([
-            store.listSessions({ status: 'running', limit: 50 }),
-            store.listSessions({ status: 'waiting_approval', limit: 50 }),
+            store.listSessions({ status: 'running', runnerId: runner.id, parentOnly: true, limit: 100 }),
+            store.listSessions({ status: 'waiting_approval', runnerId: runner.id, parentOnly: true, limit: 100 }),
             typeof store.reconcileRunnerControlOnHeartbeat === 'function'
               ? store.reconcileRunnerControlOnHeartbeat(runner.id, {
                   bootId: currBootId,
@@ -1243,6 +1257,7 @@ export function createAppServer({
                     metadata: { orphan_reconciled: true },
                   });
                   reconciledIds.add(s.id);
+                  if (closed?.alreadyFinal) continue;
                   notifyPermissionWaiters(null, s.id);
                   const msg = await store.addMessage({
                     itemId: s.item_id,
@@ -1286,10 +1301,24 @@ export function createAppServer({
 
         if (method === 'POST' && pathname === '/api/runner/claim') {
           const body = await readJsonBody(req);
-          if (body.runnerId && typeof store.getPendingRunnerCommand === 'function') {
-            const pendingCommand = await store.getPendingRunnerCommand(body.runnerId);
-            if (pendingCommand && pendingCommand.action === 'restart') {
-              return sendJson(res, 200, { claimed: null, pendingCommand });
+          if (body.runnerId) {
+            if (typeof store.getActiveRunnerCommand === 'function') {
+              const { pendingCommand, restartState } = await store.getActiveRunnerCommand(body.runnerId);
+              if (
+                restartState &&
+                restartState.action === 'restart' &&
+                ['pending', 'draining', 'restarting'].includes(restartState.status)
+              ) {
+                return sendJson(res, 200, {
+                  claimed: null,
+                  pendingCommand: pendingCommand || null,
+                });
+              }
+            } else if (typeof store.getPendingRunnerCommand === 'function') {
+              const pendingCommand = await store.getPendingRunnerCommand(body.runnerId);
+              if (pendingCommand && pendingCommand.action === 'restart') {
+                return sendJson(res, 200, { claimed: null, pendingCommand });
+              }
             }
           }
           const claimed = await store.claimNextSession({
@@ -1361,6 +1390,9 @@ export function createAppServer({
             metadata: body.metadata,
           });
           hub.emitItem(session.item_id, 'session_update', { session });
+          if (body.externalSessionId || body.external_session_id || body.agyConversationId) {
+            hub.emitGlobal('item_updated', { itemId: session.item_id });
+          }
           return sendJson(res, 200, { session });
         }
 
@@ -1407,6 +1439,7 @@ export function createAppServer({
                 agyConversationId: session.harness === DEFAULT_HARNESS_ID ? extId : '',
               });
               hub.emitItem(session.item_id, 'session_update', { session: updated });
+              hub.emitGlobal('item_updated', { itemId: session.item_id });
               continue;
             }
 
@@ -1595,6 +1628,17 @@ export function createAppServer({
             durationMs: body.durationMs || 0,
             metadata: completeMeta,
           });
+          if (!session) {
+            return sendJson(res, 404, { error: 'Session not found.' });
+          }
+
+          // Idempotent retry / late completion guard: never duplicate final messages or proposals
+          if (session.alreadyFinal) {
+            notifyPermissionWaiters(null, session.id);
+            hub.emitItem(session.item_id, 'session_update', { session });
+            hub.emitGlobal('runner_updated', { sessionId: session.id });
+            return sendJson(res, 200, { ok: true, session, proposal: null, alreadyFinal: true });
+          }
 
           const harnessLabel = session.harness || DEFAULT_HARNESS_ID;
           let failoverOptions = [];
@@ -1719,8 +1763,11 @@ export function createAppServer({
 
         return sendJson(res, 404, { error: 'API route not found' });
       } catch (err) {
-        const status = err.status && err.status >= 400 && err.status < 600 ? err.status : 400;
-        return sendJson(res, status, { error: err.message || 'Unexpected error' });
+        if (!res.headersSent) {
+          const status = err.status && err.status >= 400 && err.status < 600 ? err.status : 400;
+          return sendJson(res, status, { error: err.message || 'Unexpected error' });
+        }
+        return;
       }
     }
 
@@ -1730,6 +1777,12 @@ export function createAppServer({
 
     res.writeHead(405);
     res.end('Method Not Allowed');
+    } catch (err) {
+      if (!res.headersSent) {
+        const status = err?.status && err.status >= 400 && err.status < 600 ? err.status : 500;
+        sendJson(res, status, { error: err?.message || 'Internal server error' });
+      }
+    }
   });
 
   const rejectUpgrade = (socket, statusCode, statusText, bodyText) => {
@@ -1845,11 +1898,43 @@ export function createAppServer({
     });
   });
 
+  // Watch for runners crossing the 90s offline threshold or restart timeout so browsers update promptly
+  let runnerLivenessTimer = null;
+  let lastRunnerStateSig = new Map(); // runnerId -> `${is_online}:${status}:${restartState?.status || ''}`
+  if (store && runnerLivenessIntervalMs > 0 && typeof store.listRunners === 'function') {
+    const checkRunnerLiveness = async () => {
+      try {
+        const runners = await store.listRunners();
+        let changed = false;
+        const nextSig = new Map();
+        for (const r of runners || []) {
+          const sig = `${Boolean(r.is_online)}:${r.status || ''}:${r.restartState?.status || ''}`;
+          nextSig.set(r.id, sig);
+          if (lastRunnerStateSig.has(r.id) && lastRunnerStateSig.get(r.id) !== sig) {
+            changed = true;
+          }
+        }
+        lastRunnerStateSig = nextSig;
+        if (changed) {
+          hub.emitGlobal('runner_updated', { reason: 'liveness_check' });
+        }
+      } catch {
+        // Non-fatal background liveness check
+      }
+    };
+    runnerLivenessTimer = setInterval(checkRunnerLiveness, Math.max(1000, Number(runnerLivenessIntervalMs)));
+    if (runnerLivenessTimer.unref) runnerLivenessTimer.unref();
+  }
+
   server.terminalTickets = tickets;
   server.terminalRelay = terminalRelay;
 
   const originalClose = server.close.bind(server);
   server.close = (cb) => {
+    if (runnerLivenessTimer) {
+      clearInterval(runnerLivenessTimer);
+      runnerLivenessTimer = null;
+    }
     terminalRelay.closeAll();
     hub.closeAll();
     const result = originalClose(cb);
@@ -1860,6 +1945,10 @@ export function createAppServer({
   };
 
   server.on('close', () => {
+    if (runnerLivenessTimer) {
+      clearInterval(runnerLivenessTimer);
+      runnerLivenessTimer = null;
+    }
     for (const set of permissionWaitersByProposal.values()) {
       for (const wake of set) wake();
     }
@@ -1883,6 +1972,10 @@ if (isMain) {
   const pool = createPool(cfg.databaseUrl);
   await runMigrations(pool);
   const store = new DbStore(pool);
+  // Close any phantom active terminal sessions left over from a prior server instance
+  if (typeof store.closeStaleTerminalSessions === 'function') {
+    await store.closeStaleTerminalSessions({ closeReason: 'server_restarted' }).catch(() => {});
+  }
   const server = createAppServer({ store, pool });
 
   server.listen(cfg.port, cfg.host, () => {
@@ -1895,7 +1988,10 @@ if (isMain) {
 
   const shutdown = async () => {
     console.log('\n[server] Shutting down…');
-    server.close();
+    await Promise.race([
+      new Promise((resolve) => server.close(resolve)),
+      new Promise((resolve) => setTimeout(resolve, 3000)),
+    ]);
     await pool.end().catch(() => {});
     process.exit(0);
   };
