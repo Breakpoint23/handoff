@@ -1,6 +1,12 @@
 import crypto from 'node:crypto';
 import { createAppServer } from '../../src/server.js';
-import { applyPayloadToItem, resolveAcpPermissionOption } from '../../src/core/db-store.js';
+import {
+  applyPayloadToItem,
+  resolveAcpPermissionOption,
+  CLOSED_ITEM_STATUSES,
+  AUTO_SUPERSEDE_PROPOSAL_MODES,
+  AUTO_SUPERSEDE_DISPATCH_ACTIONS,
+} from '../../src/core/db-store.js';
 import {
   ITEM_AGENT_TYPE,
   VALID_DISPATCH_ACTIONS,
@@ -405,7 +411,12 @@ export class MemoryDbStore {
     return this._hydrateItem(item);
   }
 
-  async updateItem(id, updates) {
+  async updateItem(
+    id,
+    updates,
+    _client = null,
+    { supersededOut = null, excludeProposalIds = [] } = {}
+  ) {
     const existing = await this.getItem(id);
     if (!existing) throw new Error(`Item "${id}" not found.`);
     const merged = applyPayloadToItem(existing, updates);
@@ -422,6 +433,16 @@ export class MemoryDbStore {
         : existing.chat_harness || '';
     merged.updated_at = new Date().toISOString();
     this.items.set(existing.id, merged);
+    if (CLOSED_ITEM_STATUSES.includes(merged.status)) {
+      const superseded = await this.supersedeStaleProposals(existing.id, {
+        reason: `Superseded: item marked ${merged.status}`,
+        author: updates.author || 'system',
+        excludeProposalIds,
+      });
+      if (Array.isArray(supersededOut) && superseded.length > 0) {
+        supersededOut.push(...superseded);
+      }
+    }
     return this._hydrateItem(merged);
   }
 
@@ -480,6 +501,8 @@ export class MemoryDbStore {
     kind = 'text',
     content = '',
     metadata = {},
+    skipSupersede = false,
+    supersededOut = null,
   }) {
     const msg = {
       id: ++this.msgSeq,
@@ -493,6 +516,15 @@ export class MemoryDbStore {
       created_at: new Date().toISOString(),
     };
     this.messages.push(msg);
+    if (senderType === 'user' && kind === 'text' && !metadata?.action && !skipSupersede) {
+      const superseded = await this.supersedeStaleProposals(itemId, {
+        reason: 'Superseded: user sent a follow-up message',
+        author: senderName || 'user',
+      });
+      if (Array.isArray(supersededOut) && superseded.length > 0) {
+        supersededOut.push(...superseded);
+      }
+    }
     return msg;
   }
 
@@ -510,6 +542,7 @@ export class MemoryDbStore {
     model = '',
     sandbox,
     author = 'user',
+    excludeProposalIds = [],
   }) {
     const item = await this.getItem(itemId);
     if (!item) throw new Error(`Item "${itemId}" not found.`);
@@ -587,6 +620,17 @@ export class MemoryDbStore {
       updated_at: now,
     };
     this.sessions.set(session.id, session);
+    let supersededProposals = [];
+    if (AUTO_SUPERSEDE_DISPATCH_ACTIONS.includes(action)) {
+      supersededProposals = await this.supersedeStaleProposals(item.id, {
+        reason:
+          action === 'message'
+            ? 'Superseded: user sent a follow-up message'
+            : `Superseded: user dispatched ${action}`,
+        author: author || 'user',
+        excludeProposalIds,
+      });
+    }
     const msg = await this.addMessage({
       itemId: item.id,
       sessionId: session.id,
@@ -600,8 +644,9 @@ export class MemoryDbStore {
         sandbox: isSandbox || undefined,
         model: effectiveModel || undefined,
       },
+      skipSupersede: true,
     });
-    return { item: await this.getItem(item.id), session, message: msg };
+    return { item: await this.getItem(item.id), session, message: msg, supersededProposals };
   }
 
   async listSessions({ itemId, status, runnerId, parentOnly = false, limit = 50 } = {}) {
@@ -988,20 +1033,163 @@ export class MemoryDbStore {
     return { proposal, message, session };
   }
 
+  async supersedeStaleProposals(
+    itemId,
+    {
+      reason = 'Superseded automatically',
+      author = 'system',
+      excludeProposalIds = [],
+      modes = AUTO_SUPERSEDE_PROPOSAL_MODES,
+    } = {}
+  ) {
+    if (!itemId) return [];
+    const targetLower = String(itemId).toLowerCase();
+    const safeModes = new Set(
+      Array.isArray(modes) && modes.length > 0 ? modes : AUTO_SUPERSEDE_PROPOSAL_MODES
+    );
+    const excludeSet = new Set(
+      (Array.isArray(excludeProposalIds) ? excludeProposalIds : [])
+        .map((v) => String(v || '').trim())
+        .filter(Boolean)
+    );
+    const now = new Date().toISOString();
+    const resolution = {
+      outcome: 'superseded',
+      reason: String(reason || 'Superseded automatically').trim(),
+      decidedBy: String(author || 'system'),
+      decidedAt: now,
+    };
+    const superseded = [];
+    for (const prop of this.proposals.values()) {
+      if (prop.status !== 'pending') continue;
+      if (!prop.item_id || prop.item_id.toLowerCase() !== targetLower) continue;
+      if (!safeModes.has(prop.mode)) continue;
+      if (prop.payload?.kind === 'acp_permission') continue;
+      if (excludeSet.has(prop.id)) continue;
+
+      prop.status = 'rejected';
+      prop.payload = { ...(prop.payload || {}), resolution };
+      prop.decision_note = resolution.reason;
+      prop.resolved_at = now;
+      if (prop.message_id) {
+        const msgObj = this.messages.find((m) => m.id === prop.message_id);
+        if (msgObj) msgObj.metadata = { ...msgObj.metadata, status: 'rejected', resolution };
+      }
+      superseded.push(prop);
+    }
+    return superseded;
+  }
+
+  async dismissStaleProposals({ itemId = null, staleHours = 24, author = 'user' } = {}) {
+    const nowMs = Date.now();
+    const staleThresholdMs =
+      Number.isFinite(Number(staleHours)) && Number(staleHours) > 0
+        ? Number(staleHours) * 3600 * 1000
+        : 0;
+    const targetLower = itemId ? String(itemId).toLowerCase() : null;
+    const dismissed = [];
+
+    for (const prop of this.proposals.values()) {
+      if (prop.status !== 'pending') continue;
+      if (targetLower && String(prop.item_id || '').toLowerCase() !== targetLower) continue;
+
+      const payload = prop.payload || {};
+      const isAcp = payload.kind === 'acp_permission';
+      const item = prop.item_id ? this.items.get(prop.item_id) : null;
+      const sess = prop.session_id ? this.sessions.get(prop.session_id) : null;
+      const sessionLive = Boolean(sess && ['running', 'waiting_approval'].includes(sess.status));
+      const itemClosed = Boolean(item && CLOSED_ITEM_STATUSES.includes(item.status));
+      const createdMs = Date.parse(prop.created_at || '');
+      const ageMs = Number.isFinite(createdMs) ? Math.max(0, nowMs - createdMs) : 0;
+
+      let hasNewerSession = false;
+      let hasNewerUserMsg = false;
+      if (prop.item_id && Number.isFinite(createdMs)) {
+        const pItemLower = prop.item_id.toLowerCase();
+        hasNewerSession = Array.from(this.sessions.values()).some(
+          (s) =>
+            s.item_id.toLowerCase() === pItemLower &&
+            !s.parent_session_id &&
+            Date.parse(s.created_at || '') > createdMs
+        );
+        hasNewerUserMsg = this.messages.some(
+          (m) =>
+            m.item_id.toLowerCase() === pItemLower &&
+            m.sender_type === 'user' &&
+            m.kind === 'text' &&
+            Date.parse(m.created_at || '') > createdMs
+        );
+      }
+
+      let staleReason = '';
+      if (isAcp) {
+        if (prop.session_id && sess && !sessionLive) {
+          staleReason = `session ${sess.status}`;
+        } else if (itemClosed && !sessionLive) {
+          staleReason = `item ${item.status}`;
+        }
+      } else if (prop.mode !== 'create' && itemClosed) {
+        staleReason = `item ${item.status}`;
+      } else if (
+        AUTO_SUPERSEDE_PROPOSAL_MODES.includes(prop.mode) &&
+        (hasNewerSession || hasNewerUserMsg)
+      ) {
+        staleReason = 'newer activity on item';
+      } else if (staleThresholdMs > 0 && ageMs >= staleThresholdMs) {
+        staleReason = `older than ${Number(staleHours)}h`;
+      }
+
+      if (!staleReason) continue;
+
+      const now = new Date().toISOString();
+      const reason = `Dismissed as stale (${staleReason})`;
+      const resolution = {
+        outcome: 'superseded',
+        reason,
+        decidedBy: String(author || 'user'),
+        decidedAt: now,
+      };
+      prop.status = 'rejected';
+      prop.payload = { ...payload, resolution };
+      prop.decision_note = reason;
+      prop.resolved_at = now;
+      if (prop.message_id) {
+        const msgObj = this.messages.find((m) => m.id === prop.message_id);
+        if (msgObj) msgObj.metadata = { ...msgObj.metadata, status: 'rejected', resolution };
+      }
+      dismissed.push(prop);
+    }
+
+    return { ok: true, dismissedCount: dismissed.length, proposals: dismissed };
+  }
+
   async approveProposal(
     proposalId,
-    { note = '', author = 'user', optionId = '', overrideAction = '', overrideMessage } = {}
+    {
+      note = '',
+      author = 'user',
+      optionId = '',
+      overrideAction = '',
+      overrideMessage,
+      continueAgent,
+      followUpAction = '',
+      harness = '',
+      model = '',
+    } = {}
   ) {
     const prop = this.proposals.get(proposalId);
     if (!prop) throw new Error('Proposal not found');
     if (prop.status !== 'pending') throw new Error(`Already ${prop.status}`);
 
     const isAcp = prop.payload?.kind === 'acp_permission';
+    const trimmedNote = String(note || '').trim();
     let resultItem = null;
     const sourceItem = prop.item_id ? await this.getItem(prop.item_id) : null;
     let targetItem = null;
     let dispatchedSession = null;
     let dispatchedMessage = null;
+    let followUp = null;
+    const supersededProposals = [];
     let resolution = null;
     let session = null;
 
@@ -1028,36 +1216,116 @@ export class MemoryDbStore {
         harness: prop.payload.harness || '',
         model: prop.payload.model || '',
         author,
+        excludeProposalIds: [proposalId],
       });
       targetItem = dispatched.item;
       dispatchedSession = dispatched.session;
       dispatchedMessage = dispatched.message;
+      if (dispatched.supersededProposals?.length) {
+        supersededProposals.push(...dispatched.supersededProposals);
+      }
       resolution = {
         target_item_id: targetItem.id,
         action: effectiveAction,
         requested_action: reqAction,
         overridden: effectiveAction !== reqAction,
         dispatched_session_id: dispatchedSession.id,
+        decidedBy: String(author || 'user'),
+        decidedAt: new Date().toISOString(),
       };
       prop.payload = { ...prop.payload, resolution };
       resultItem = sourceItem || targetItem;
     } else if (prop.mode === 'create') {
       resultItem = await this.createItem({ ...prop.payload, author: prop.author });
-      resolution = { created_item_id: resultItem.id };
+      resolution = {
+        created_item_id: resultItem.id,
+        decidedBy: String(author || 'user'),
+        decidedAt: new Date().toISOString(),
+      };
       prop.payload = { ...prop.payload, resolution };
     } else {
       resultItem = prop.item_id
-        ? await this.updateItem(prop.item_id, prop.payload)
+        ? await this.updateItem(
+            prop.item_id,
+            { ...prop.payload, author: prop.author || 'agent' },
+            null,
+            {
+              supersededOut: supersededProposals,
+              excludeProposalIds: [proposalId],
+            }
+          )
         : await this.createItem(prop.payload);
     }
 
+    if (!isAcp && prop.mode === 'approval' && resultItem) {
+      const shouldContinue = continueAgent !== false;
+      if (shouldContinue) {
+        let effectiveFollowUpAction = VALID_DISPATCH_ACTIONS.includes(followUpAction)
+          ? followUpAction
+          : 'message';
+        if (
+          !VALID_DISPATCH_ACTIONS.includes(followUpAction) &&
+          resultItem.type === ITEM_AGENT_TYPE &&
+          prop.session_id
+        ) {
+          const origSess = this.sessions.get(prop.session_id);
+          if (origSess && (!origSess.sandbox || origSess.action === 'work')) {
+            effectiveFollowUpAction = 'work';
+          }
+        }
+        const continueMessage = trimmedNote
+          ? `Approved (${prop.title}): ${trimmedNote}`
+          : `Approved (${prop.title}). Please continue.`;
+        const continued = await this.enqueueSession({
+          itemId: resultItem.id,
+          action: effectiveFollowUpAction,
+          message: continueMessage,
+          harness: harness || resultItem.chat_harness || '',
+          model: model || '',
+          author,
+          excludeProposalIds: [proposalId],
+        });
+        resultItem = continued.item;
+        followUp = {
+          item: continued.item,
+          session: continued.session,
+          message: continued.message,
+        };
+        if (continued.supersededProposals?.length) {
+          supersededProposals.push(...continued.supersededProposals);
+        }
+        resolution = {
+          continued: true,
+          action: effectiveFollowUpAction,
+          dispatched_session_id: continued.session.id,
+          decidedBy: String(author || 'user'),
+          decidedAt: new Date().toISOString(),
+        };
+        prop.payload = { ...prop.payload, resolution };
+      } else {
+        resolution = {
+          continued: false,
+          note_only: true,
+          decidedBy: String(author || 'user'),
+          decidedAt: new Date().toISOString(),
+        };
+        prop.payload = { ...prop.payload, resolution };
+      }
+    }
+
     prop.status = 'approved';
-    prop.decision_note = note;
+    prop.decision_note = trimmedNote;
     prop.resolved_at = new Date().toISOString();
 
     if (prop.message_id) {
       const msgObj = this.messages.find((m) => m.id === prop.message_id);
-      if (msgObj) msgObj.metadata = { ...msgObj.metadata, status: 'approved', resolution };
+      if (msgObj) {
+        msgObj.metadata = {
+          ...msgObj.metadata,
+          status: 'approved',
+          ...(resolution ? { resolution } : {}),
+        };
+      }
     }
 
     if (isAcp && prop.session_id) {
@@ -1072,6 +1340,14 @@ export class MemoryDbStore {
     }
 
     const msgTarget = sourceItem || resultItem;
+    let sysContent = `Approved: ${prop.title}`;
+    if (isAcp) {
+      sysContent = `Permission granted (${resolution.optionName}): ${prop.title}`;
+    } else if (prop.mode === 'approval' && resolution?.continued) {
+      sysContent = `Approved & continued agent: ${prop.title}${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
+    } else if (prop.mode === 'approval' && resolution?.note_only) {
+      sysContent = `Approved note only (agent not resumed): ${prop.title}${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
+    }
     const message = msgTarget
       ? await this.addMessage({
           itemId: msgTarget.id,
@@ -1079,9 +1355,7 @@ export class MemoryDbStore {
           senderType: 'system',
           senderName: author,
           kind: 'status_change',
-          content: isAcp
-            ? `Permission granted (${resolution.optionName}): ${prop.title}`
-            : `Approved: ${prop.title}`,
+          content: sysContent,
           metadata: { proposal_id: proposalId, decision: 'approved', resolution },
         })
       : null;
@@ -1094,30 +1368,56 @@ export class MemoryDbStore {
       targetItem,
       dispatchedSession,
       dispatchedMessage,
+      followUp,
+      supersededProposals,
       message,
       session,
     };
   }
 
-  async rejectProposal(proposalId, { note = '', author = 'user', optionId = '' } = {}) {
+  async rejectProposal(
+    proposalId,
+    { note = '', author = 'user', optionId = '', dismiss = false } = {}
+  ) {
     const prop = this.proposals.get(proposalId);
     if (!prop) throw new Error('Proposal not found');
     if (prop.status !== 'pending') throw new Error(`Already ${prop.status}`);
 
     const isAcp = prop.payload?.kind === 'acp_permission';
+    const trimmedNote = String(note || '').trim();
     let session = null;
+    let resolution = null;
     if (isAcp) {
-      const resolution = resolveAcpPermissionOption(prop.payload, {
+      resolution = resolveAcpPermissionOption(prop.payload, {
         decision: 'rejected',
         optionId,
         author,
       });
       prop.payload = { ...prop.payload, resolution };
+    } else if (dismiss) {
+      resolution = {
+        outcome: 'dismissed',
+        reason: trimmedNote || 'Dismissed by user',
+        decidedBy: String(author || 'user'),
+        decidedAt: new Date().toISOString(),
+      };
+      prop.payload = { ...prop.payload, resolution };
     }
 
     prop.status = 'rejected';
-    prop.decision_note = note;
+    prop.decision_note = dismiss ? trimmedNote || 'Dismissed' : trimmedNote;
     prop.resolved_at = new Date().toISOString();
+
+    if (prop.message_id) {
+      const msgObj = this.messages.find((m) => m.id === prop.message_id);
+      if (msgObj) {
+        msgObj.metadata = {
+          ...msgObj.metadata,
+          status: 'rejected',
+          ...(resolution ? { resolution } : {}),
+        };
+      }
+    }
 
     if (isAcp && prop.session_id) {
       const remaining = Array.from(this.proposals.values()).filter(
@@ -1130,7 +1430,27 @@ export class MemoryDbStore {
       }
     }
 
-    return { ok: true, proposal: prop, message: null, session };
+    const message = prop.item_id
+      ? await this.addMessage({
+          itemId: prop.item_id,
+          sessionId: prop.session_id,
+          senderType: 'system',
+          senderName: author,
+          kind: 'status_change',
+          content: isAcp
+            ? `Permission denied (${resolution?.optionName || 'Rejected'}): ${prop.title}${trimmedNote ? `\n\nFeedback: ${trimmedNote}` : ''}`
+            : dismiss
+              ? `Dismissed proposal: ${prop.title}`
+              : `Rejected proposal: ${prop.title}${trimmedNote ? `\n\nFeedback: ${trimmedNote}` : ''}`,
+          metadata: {
+            proposal_id: proposalId,
+            decision: dismiss ? 'dismissed' : 'rejected',
+            ...(resolution ? { resolution } : {}),
+          },
+        })
+      : null;
+
+    return { ok: true, proposal: prop, message, session };
   }
 
   // ---- Runners & Settings ----

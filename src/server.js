@@ -809,22 +809,32 @@ export function createAppServer({
               });
               hub.emitItem(result.item.id, 'message', { message: result.message });
               hub.emitItem(result.item.id, 'session_update', { session: result.session });
+              for (const sp of result.supersededProposals || []) {
+                if (sp.item_id) hub.emitItem(sp.item_id, 'proposal_update', { proposal: sp });
+                hub.emitGlobal('proposal_updated', { proposal: sp });
+              }
               hub.emitGlobal('item_updated', { item: result.item });
               hub.emitGlobal('runner_updated', { sessionId: result.session.id });
               return sendJson(res, 201, result);
             }
             const item = await store.getItem(itemId);
             if (!item) return sendJson(res, 404, { error: `Item "${itemId}" not found.` });
+            const supersededProposals = [];
             const msg = await store.addMessage({
               itemId: item.id,
               senderType: 'user',
               senderName: authState.username || 'user',
               kind: 'text',
               content: String(body.content ?? body.message ?? '').trim(),
+              supersededOut: supersededProposals,
             });
             hub.emitItem(item.id, 'message', { message: msg });
+            for (const sp of supersededProposals) {
+              if (sp.item_id) hub.emitItem(sp.item_id, 'proposal_update', { proposal: sp });
+              hub.emitGlobal('proposal_updated', { proposal: sp });
+            }
             hub.emitGlobal('item_updated', { itemId: item.id });
-            return sendJson(res, 201, { item, message: msg });
+            return sendJson(res, 201, { item, message: msg, supersededProposals });
           }
         }
 
@@ -858,6 +868,10 @@ export function createAppServer({
           });
           hub.emitItem(result.item.id, 'message', { message: result.message });
           hub.emitItem(result.item.id, 'session_update', { session: result.session });
+          for (const sp of result.supersededProposals || []) {
+            if (sp.item_id) hub.emitItem(sp.item_id, 'proposal_update', { proposal: sp });
+            hub.emitGlobal('proposal_updated', { proposal: sp });
+          }
           hub.emitGlobal('item_updated', { item: result.item });
           hub.emitGlobal('runner_updated', { sessionId: result.session.id });
 
@@ -904,9 +918,16 @@ export function createAppServer({
           }
           if (method === 'PATCH') {
             const body = await readJsonBody(req);
-            const item = await store.updateItem(id, body);
+            const supersededProposals = [];
+            const item = await store.updateItem(id, body, null, {
+              supersededOut: supersededProposals,
+            });
+            for (const sp of supersededProposals) {
+              if (sp.item_id) hub.emitItem(sp.item_id, 'proposal_update', { proposal: sp });
+              hub.emitGlobal('proposal_updated', { proposal: sp });
+            }
             hub.emitGlobal('item_updated', { item });
-            return sendJson(res, 200, { item });
+            return sendJson(res, 200, { item, supersededProposals });
           }
           if (method === 'DELETE') {
             const result = await store.deleteItem(id);
@@ -1010,19 +1031,59 @@ export function createAppServer({
           return sendJson(res, 201, result);
         }
 
+        if (method === 'POST' && pathname === '/api/proposals/dismiss-stale') {
+          const body = await readJsonBody(req);
+          const result = await store.dismissStaleProposals({
+            itemId: body.itemId || body.item_id || null,
+            staleHours: body.staleHours ?? body.stale_hours ?? 24,
+            author: authState.username || 'user',
+          });
+          const touchedItems = new Set();
+          for (const sp of result.proposals || []) {
+            if (sp.item_id) {
+              touchedItems.add(sp.item_id);
+              hub.emitItem(sp.item_id, 'proposal_update', { proposal: sp });
+            }
+            hub.emitGlobal('proposal_updated', { proposal: sp });
+          }
+          for (const touchedItemId of touchedItems) {
+            hub.emitGlobal('item_updated', { itemId: touchedItemId });
+          }
+          return sendJson(res, 200, result);
+        }
+
         const approveMatch = pathname.match(/^\/api\/proposals\/([^/]+)\/approve$/);
         if (approveMatch && method === 'POST') {
           const body = await readJsonBody(req);
+          const continueAgent =
+            body.continueAgent !== undefined
+              ? Boolean(body.continueAgent)
+              : body.continue_agent !== undefined
+                ? Boolean(body.continue_agent)
+                : body.startWork
+                  ? true
+                  : undefined;
           const result = await store.approveProposal(approveMatch[1], {
             note: body.note || '',
             author: authState.username || 'user',
             optionId: body.optionId ?? body.option_id ?? '',
             overrideAction: body.overrideAction ?? body.override_action ?? '',
             overrideMessage: body.overrideMessage ?? body.override_message,
+            continueAgent,
+            followUpAction:
+              body.followUpAction ?? body.follow_up_action ?? (body.startWork ? 'work' : ''),
+            harness: body.harness || '',
+            model: body.model || '',
           });
           notifyPermissionWaiters(result.proposal.id, result.proposal.session_id);
-          let followUp = null;
-          if (body.startWork && result.item) {
+          let followUp = result.followUp || null;
+          if (followUp && followUp.item && followUp.session) {
+            if (followUp.message) {
+              hub.emitItem(followUp.item.id, 'message', { message: followUp.message });
+            }
+            hub.emitItem(followUp.item.id, 'session_update', { session: followUp.session });
+            hub.emitGlobal('runner_updated', { sessionId: followUp.session.id });
+          } else if (body.startWork && result.item) {
             followUp = await store.enqueueSession({
               itemId: result.item.id,
               action: body.followUpAction || 'work',
@@ -1033,7 +1094,15 @@ export function createAppServer({
             });
             hub.emitItem(result.item.id, 'message', { message: followUp.message });
             hub.emitItem(result.item.id, 'session_update', { session: followUp.session });
+            for (const sp of followUp.supersededProposals || []) {
+              if (sp.item_id) hub.emitItem(sp.item_id, 'proposal_update', { proposal: sp });
+              hub.emitGlobal('proposal_updated', { proposal: sp });
+            }
             hub.emitGlobal('runner_updated', { sessionId: followUp.session.id });
+          }
+          for (const sp of result.supersededProposals || []) {
+            if (sp.item_id) hub.emitItem(sp.item_id, 'proposal_update', { proposal: sp });
+            hub.emitGlobal('proposal_updated', { proposal: sp });
           }
           const notifyChannelItem = result.sourceItem || result.item;
           if (notifyChannelItem) {
@@ -1073,6 +1142,7 @@ export function createAppServer({
             note: body.note || body.comment || '',
             author: authState.username || 'user',
             optionId: body.optionId ?? body.option_id ?? '',
+            dismiss: Boolean(body.dismiss),
           });
           notifyPermissionWaiters(result.proposal.id, result.proposal.session_id);
           if (result.proposal.item_id) {

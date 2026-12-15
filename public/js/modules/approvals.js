@@ -1,0 +1,356 @@
+/**
+ * Actionable Approvals UI helpers (FEAT-027):
+ * - Explicit side-effect action buttons per proposal mode
+ * - Live Blockers (Needs You Now) vs Suggested Changes classification & grouping
+ * - Stale card detection & Dismiss Stale toolbar support
+ * - Resolved card status labels (superseded, dismissed, continued, note-only)
+ *
+ * Pure ESM with zero DOM dependencies so it stays directly unit-testable
+ * and strictly CSP-compliant (zero inline on* handlers).
+ */
+
+import { escapeHtml } from './minimal-views.js';
+
+export const DEFAULT_STALE_HOURS = 24;
+const CLOSED_STATUSES = new Set(['done', 'wont_fix']);
+const AUTO_SUPERSEDE_MODES = new Set(['plan', 'approval']);
+
+export function isAcpPermissionProposal(prop) {
+  return prop?.payload?.kind === 'acp_permission';
+}
+
+export function formatAcpOptionLabel(opt) {
+  const rawName = String(opt?.name || '').trim();
+  const kind = String(opt?.kind || '').toLowerCase();
+  if (rawName) {
+    if (/^allow\s+once$/i.test(rawName)) return 'Allow Once';
+    if (/^(always\s+allow|allow\s+always)$/i.test(rawName)) return 'Allow Always';
+    if (/^(reject|reject\s+once|deny)$/i.test(rawName)) return 'Deny';
+    return rawName;
+  }
+  if (kind === 'allow_once') return 'Allow Once';
+  if (kind === 'allow_always') return 'Allow Always';
+  if (kind.startsWith('reject')) return 'Deny';
+  return 'Allow Once';
+}
+
+export function formatDispatchActionName(action) {
+  const key = String(action || 'plan').toLowerCase();
+  if (key === 'work') return 'Work';
+  if (key === 'orchestrate') return 'Orchestrate';
+  if (key === 'merge') return 'Merge';
+  if (key === 'message') return 'Message';
+  return 'Plan';
+}
+
+export function getDispatchButtonLabel(action, targetId = '') {
+  const actLabel = formatDispatchActionName(action);
+  const cleanTarget = String(targetId || '').trim();
+  return cleanTarget ? `Run ${actLabel} on ${cleanTarget}` : `Run ${actLabel}`;
+}
+
+export function isProposalLiveBlocker(prop) {
+  if (!prop) return false;
+  if (isAcpPermissionProposal(prop)) return true;
+  return prop.mode === 'approval';
+}
+
+export function isProposalStale(
+  prop,
+  { itemMap = null, activeSessionIds = null, nowMs = Date.now(), staleHours = DEFAULT_STALE_HOURS } = {}
+) {
+  if (!prop || prop.status !== 'pending') return false;
+  const isAcp = isAcpPermissionProposal(prop);
+  const item = prop.item_id && itemMap ? itemMap.get(prop.item_id) || null : null;
+  const itemClosed = Boolean(item && CLOSED_STATUSES.has(item.status));
+  const hasActiveSessionSet = activeSessionIds instanceof Set;
+  const sessionLive = Boolean(
+    prop.session_id &&
+      (hasActiveSessionSet
+        ? activeSessionIds.has(prop.session_id)
+        : item?.active_session?.id === prop.session_id &&
+          ['running', 'waiting_approval'].includes(item.active_session?.status || ''))
+  );
+
+  if (isAcp) {
+    if (prop.session_id && hasActiveSessionSet && !sessionLive) return true;
+    if (itemClosed && !sessionLive) return true;
+    return false;
+  }
+
+  if (prop.mode !== 'create' && itemClosed) return true;
+
+  const createdMs = Date.parse(prop.created_at || '');
+  if (AUTO_SUPERSEDE_MODES.has(prop.mode) && item && Number.isFinite(createdMs)) {
+    const lastMsgMs = Date.parse(item.last_message?.created_at || '');
+    if (
+      item.last_message?.sender_type === 'user' &&
+      item.last_message?.kind === 'text' &&
+      Number.isFinite(lastMsgMs) &&
+      lastMsgMs > createdMs
+    ) {
+      return true;
+    }
+    const activeSessMs = Date.parse(item.active_session?.created_at || item.active_session?.started_at || '');
+    if (
+      item.active_session &&
+      item.active_session.id !== prop.session_id &&
+      Number.isFinite(activeSessMs) &&
+      activeSessMs > createdMs
+    ) {
+      return true;
+    }
+  }
+
+  if (Number(staleHours) > 0 && Number.isFinite(createdMs)) {
+    const thresholdMs = Number(staleHours) * 3600 * 1000;
+    if (nowMs - createdMs >= thresholdMs) return true;
+  }
+
+  return false;
+}
+
+export function partitionProposals(
+  proposals = [],
+  { itemMap = null, activeSessionIds = null, nowMs = Date.now(), staleHours = DEFAULT_STALE_HOURS } = {}
+) {
+  const liveBlockers = [];
+  const suggestedChanges = [];
+  const staleProposals = [];
+
+  for (const prop of proposals || []) {
+    if (!prop) continue;
+    const stale = isProposalStale(prop, { itemMap, activeSessionIds, nowMs, staleHours });
+    if (stale) staleProposals.push(prop);
+    if (isProposalLiveBlocker(prop) && !stale) {
+      liveBlockers.push(prop);
+    } else {
+      suggestedChanges.push(prop);
+    }
+  }
+
+  const byBlockerPriority = (a, b) => {
+    const aAcp = isAcpPermissionProposal(a) ? 0 : 1;
+    const bAcp = isAcpPermissionProposal(b) ? 0 : 1;
+    if (aAcp !== bAcp) return aAcp - bAcp;
+    return (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0);
+  };
+  const byNewest = (a, b) =>
+    (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0);
+
+  liveBlockers.sort(byBlockerPriority);
+  suggestedChanges.sort(byNewest);
+
+  return { liveBlockers, suggestedChanges, staleProposals };
+}
+
+export function pickPrimaryProposalForItem(proposals = [], ctx = {}) {
+  if (!Array.isArray(proposals) || proposals.length === 0) return null;
+  const { liveBlockers, suggestedChanges } = partitionProposals(proposals, ctx);
+  return liveBlockers[0] || suggestedChanges[0] || proposals[0];
+}
+
+export function classifyInboxItemAttention(item, proposalsByItem = new Map(), ctx = {}) {
+  if (!item) return 'idle';
+  const props = proposalsByItem.get(item.id) || [];
+  const { liveBlockers, suggestedChanges } = partitionProposals(props, ctx);
+
+  if (item.active_session?.status === 'waiting_approval' || liveBlockers.length > 0) {
+    return 'blocker';
+  }
+  if (suggestedChanges.length > 0 || Number(item.pending_proposals_count || 0) > 0) {
+    return 'suggestion';
+  }
+  if (item.active_session?.status === 'running' || item.active_session?.status === 'queued') {
+    return 'live';
+  }
+  return 'idle';
+}
+
+export function renderProposalActionButtonsHtml(
+  prop,
+  { sizeClass = 'btn-xs', openItemId = '', showNoteInput = false } = {}
+) {
+  if (!prop?.id) return '';
+  const propId = escapeHtml(prop.id);
+  const payload = prop.payload || {};
+  const isAcpPerm = isAcpPermissionProposal(prop);
+  const options = Array.isArray(payload.options) ? payload.options : [];
+  const openBtn = openItemId
+    ? `<button type="button" class="btn btn-ghost ${sizeClass}" data-open-item="${escapeHtml(openItemId)}">Open Chat</button>`
+    : '';
+
+  if (isAcpPerm) {
+    if (options.length > 0) {
+      const optBtns = options
+        .map((opt) => {
+          const kind = String(opt.kind || '').toLowerCase();
+          const isReject = kind.startsWith('reject');
+          const label = formatAcpOptionLabel(opt);
+          const btnClass =
+            kind === 'allow_once'
+              ? 'btn-primary'
+              : kind === 'allow_always'
+                ? 'btn-secondary'
+                : isReject
+                  ? 'btn-danger-ghost'
+                  : 'btn-ghost';
+          const attr = isReject ? 'data-perm-reject' : 'data-perm-approve';
+          return `<button type="button" class="btn ${btnClass} ${sizeClass}" ${attr}="${propId}" data-option-id="${escapeHtml(opt.optionId)}" data-option-name="${escapeHtml(label)}">${escapeHtml(label)}</button>`;
+        })
+        .join('');
+      return `${optBtns}${openBtn}`;
+    }
+    return `<button type="button" class="btn btn-primary ${sizeClass}" data-perm-approve="${propId}" data-option-id="" data-option-name="Allow Once">Allow Once</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-perm-reject="${propId}" data-option-id="" data-option-name="Deny">Deny</button>${openBtn}`;
+  }
+
+  if (prop.mode === 'dispatch') {
+    const targetId = String(payload.target_item_id || '').trim();
+    const reqAction = payload.action || 'plan';
+    const actions = [
+      { value: 'plan', label: '📋 Plan' },
+      { value: 'work', label: '▶ Work' },
+      { value: 'orchestrate', label: '⚡ Orchestrate' },
+      { value: 'merge', label: '✓ Merge' },
+      { value: 'message', label: '✉ Message' },
+    ];
+    const selectHtml = `
+      <select class="select-sm dispatch-override-select" data-dispatch-override="${propId}" data-dispatch-target="${escapeHtml(targetId)}" title="Override dispatch action before running">
+        ${actions
+          .map(
+            (a) =>
+              `<option value="${a.value}" ${a.value === reqAction ? 'selected' : ''}>${a.label}</option>`
+          )
+          .join('')}
+      </select>
+    `;
+    const runLabel = getDispatchButtonLabel(reqAction, targetId);
+    const targetBtn = targetId
+      ? `<button type="button" class="btn btn-ghost ${sizeClass}" data-open-item="${escapeHtml(targetId)}">Open ${escapeHtml(targetId)}</button>`
+      : '';
+    return `${selectHtml}<button type="button" class="btn btn-primary ${sizeClass}" data-approve-dispatch="${propId}" data-dispatch-target="${escapeHtml(targetId)}">${escapeHtml(runLabel)}</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-dismiss="${propId}">Dismiss</button>${targetBtn}`;
+  }
+
+  if (prop.mode === 'plan') {
+    return `<button type="button" class="btn btn-primary ${sizeClass}" data-approve-work="${propId}">Start Work</button><button type="button" class="btn btn-ghost ${sizeClass}" data-approve="${propId}" data-approve-kind="plan">Save Plan Only</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-dismiss="${propId}">Dismiss</button>${openBtn}`;
+  }
+
+  if (prop.mode === 'approval') {
+    const noteInputHtml = showNoteInput
+      ? `<input type="text" class="approval-note-input" data-approval-note="${propId}" placeholder="Optional answer or guidance for the agent…" aria-label="Optional approval note" />`
+      : '';
+    return `${noteInputHtml}<button type="button" class="btn btn-primary ${sizeClass}" data-approve-continue="${propId}">Approve &amp; Continue</button><button type="button" class="btn btn-ghost ${sizeClass}" data-approve-note-only="${propId}">Approve Note Only</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-reject="${propId}">Reject</button>${openBtn}`;
+  }
+
+  if (prop.mode === 'create') {
+    return `<button type="button" class="btn btn-primary ${sizeClass}" data-approve="${propId}" data-approve-kind="create">Create Ticket</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-dismiss="${propId}">Dismiss</button>${openBtn}`;
+  }
+
+  return `<button type="button" class="btn btn-primary ${sizeClass}" data-approve="${propId}" data-approve-kind="update">Apply Changes</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-dismiss="${propId}">Dismiss</button>${openBtn}`;
+}
+
+export function formatProposalStatusLabel(prop, msg = null) {
+  const status = prop?.status || msg?.metadata?.status || 'pending';
+  const mode = prop?.mode || msg?.metadata?.mode || 'update';
+  const payload = prop?.payload || msg?.metadata?.payload || {};
+  const resolution = payload.resolution || msg?.metadata?.resolution || null;
+
+  if (status === 'pending') return 'pending';
+  if (resolution?.outcome === 'superseded') {
+    return resolution.reason ? `superseded · ${resolution.reason}` : 'superseded';
+  }
+  if (resolution?.outcome === 'dismissed') {
+    return 'dismissed';
+  }
+  if (resolution?.optionName) {
+    return `${status} · ${resolution.optionName}`;
+  }
+  if (resolution?.continued) {
+    return `${status} · continued`;
+  }
+  if (resolution?.note_only) {
+    return `${status} · note only`;
+  }
+  if (mode === 'dispatch' && resolution?.action) {
+    return `${status} · ${resolution.action}${resolution.overridden ? ' (overridden)' : ''}`;
+  }
+  if (resolution?.created_item_id) {
+    return `${status} · ${resolution.created_item_id}`;
+  }
+  return status;
+}
+
+export function getProposalCardStatusClass(prop, msg = null) {
+  const status = prop?.status || msg?.metadata?.status || 'pending';
+  const payload = prop?.payload || msg?.metadata?.payload || {};
+  const resolution = payload.resolution || msg?.metadata?.resolution || null;
+  if (status === 'rejected' && resolution?.outcome === 'superseded') return 'status-superseded';
+  if (status === 'rejected' && resolution?.outcome === 'dismissed') return 'status-dismissed';
+  return `status-${status}`;
+}
+
+export function renderApprovalsSectionsHtml({
+  liveBlockers = [],
+  suggestedChanges = [],
+  staleProposals = [],
+  renderCardHtml,
+}) {
+  const staleSet = new Set((staleProposals || []).map((p) => p.id));
+  const dismissStaleBtn =
+    staleProposals.length > 0
+      ? `<button type="button" class="btn btn-ghost btn-sm" data-dismiss-stale="true">Dismiss Stale (${staleProposals.length})</button>`
+      : '';
+
+  const toolbarHtml = `
+    <div class="approvals-toolbar">
+      <div class="approvals-summary-pills">
+        <span class="approvals-summary-pill ${liveBlockers.length > 0 ? 'is-blocker' : ''}">
+          ✋ Live Blockers <strong>${liveBlockers.length}</strong>
+        </span>
+        <span class="approvals-summary-pill is-suggestion">
+          ✦ Suggested Changes <strong>${suggestedChanges.length}</strong>
+        </span>
+      </div>
+      <div class="approvals-toolbar-actions">
+        ${dismissStaleBtn}
+      </div>
+    </div>
+  `;
+
+  let sectionsHtml = '';
+  if (liveBlockers.length > 0) {
+    sectionsHtml += `
+      <section class="approvals-section is-blockers" aria-label="Live Blockers">
+        <div class="approvals-section-header">
+          <div class="approvals-section-title-group">
+            <span class="approvals-section-title">✋ Live Blockers (Needs You Now)</span>
+            <span class="column-count is-blocker">${liveBlockers.length}</span>
+          </div>
+          <span class="muted small">Paused agents waiting for your permission or decision before continuing.</span>
+        </div>
+        <div class="proposals-list">
+          ${liveBlockers.map((p) => renderCardHtml(p, { isBlocker: true, isStale: staleSet.has(p.id) })).join('')}
+        </div>
+      </section>
+    `;
+  }
+
+  if (suggestedChanges.length > 0) {
+    sectionsHtml += `
+      <section class="approvals-section is-suggestions" aria-label="Suggested Changes">
+        <div class="approvals-section-header">
+          <div class="approvals-section-title-group">
+            <span class="approvals-section-title">✦ Suggested Changes</span>
+            <span class="column-count">${suggestedChanges.length}</span>
+          </div>
+          <span class="muted small">Proposed plans, ticket edits, new items, and agent dispatches — nothing is blocked.</span>
+        </div>
+        <div class="proposals-list">
+          ${suggestedChanges.map((p) => renderCardHtml(p, { isBlocker: false, isStale: staleSet.has(p.id) })).join('')}
+        </div>
+      </section>
+    `;
+  }
+
+  return `<div class="approvals-view">${toolbarHtml}${sectionsHtml}</div>`;
+}
