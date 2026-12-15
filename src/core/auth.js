@@ -116,8 +116,22 @@ export function buildClearSessionCookie({ secure = false } = {}) {
 }
 
 export function isRequestHttps(req) {
-  const forwarded = String(req.headers?.['x-forwarded-proto'] || '').toLowerCase();
-  return Boolean(req.socket?.encrypted || forwarded.split(',')[0].trim() === 'https');
+  if (req?.socket?.encrypted) return true;
+  const forwardedProto = String(req?.headers?.['x-forwarded-proto'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (forwardedProto === 'https' || forwardedProto === 'wss') return true;
+  const forwardedScheme = String(req?.headers?.['x-forwarded-scheme'] || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  if (forwardedScheme === 'https' || forwardedScheme === 'wss') return true;
+  const forwardedSsl = String(req?.headers?.['x-forwarded-ssl'] || '')
+    .trim()
+    .toLowerCase();
+  if (forwardedSsl === 'on' || forwardedSsl === 'true') return true;
+  return false;
 }
 
 export function getClientIp(req) {

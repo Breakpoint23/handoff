@@ -18,6 +18,7 @@ import {
   MOBILE_TERMINAL_KEYS,
   encodeTerminalKeySequence,
   buildTerminalWsUrl,
+  clampTerminalDrawerHeight,
   detectActiveProjectAgents,
   renderTerminalBusyBannerHtml,
   renderTerminalAuditHtml,
@@ -517,10 +518,14 @@ test('Host runner advertises terminalEnabled=false by default and blocks root op
 });
 
 test('Vendored xterm.js assets are served locally with strict CSP and UI terminal helpers work safely', async () => {
-  // Verify zero external CDN links in index.html
+  // Verify zero external CDN links in index.html + draggable resize handle present
   const indexHtml = fs.readFileSync(path.resolve('public/index.html'), 'utf8');
   assert.ok(indexHtml.includes('./vendor/xterm.css'));
+  assert.ok(indexHtml.includes('id="terminalResizeHandle"'));
   assert.ok(!/https?:\/\/[^\s"']*(cdn|unpkg|jsdelivr|cloudflare)/i.test(indexHtml));
+  assert.equal(clampTerminalDrawerHeight(100, 1000), 200);
+  assert.equal(clampTerminalDrawerHeight(600, 1000), 600);
+  assert.equal(clampTerminalDrawerHeight(1500, 1000), 920);
 
   // Verify static server serves vendored ESM modules + CSS with strict CSP
   const store = new MemoryDbStore();

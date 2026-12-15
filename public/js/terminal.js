@@ -18,6 +18,19 @@ export const MOBILE_TERMINAL_KEYS = Object.freeze([
 ]);
 
 const KEY_SEQ_MAP = new Map(MOBILE_TERMINAL_KEYS.map((k) => [k.id, k.seq]));
+const TERMINAL_HEIGHT_STORAGE_KEY = 'handoff_terminal_height_px';
+
+export function clampTerminalDrawerHeight(
+  heightPx,
+  viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 900
+) {
+  const vh = Math.max(320, Number(viewportHeight) || 900);
+  const minPx = Math.min(200, Math.floor(vh * 0.35));
+  const maxPx = Math.max(minPx, Math.floor(vh * 0.92));
+  const raw = Number(heightPx);
+  if (!Number.isFinite(raw)) return Math.round(vh * 0.44);
+  return Math.round(Math.max(minPx, Math.min(maxPx, raw)));
+}
 
 export function escapeHtml(str) {
   return String(str ?? '')
@@ -215,6 +228,15 @@ export function createTerminalController({
   let isOpen = false;
   let isCollapsed = false;
   let isMaximized = false;
+  let customHeightPx = null;
+  try {
+    const savedHeight = Number(localStorage.getItem(TERMINAL_HEIGHT_STORAGE_KEY));
+    if (Number.isFinite(savedHeight) && savedHeight >= 180) {
+      customHeightPx = savedHeight;
+    }
+  } catch {
+    // Ignore storage errors
+  }
   let term = null;
   let fitAddon = null;
   let resizeObserver = null;
@@ -609,6 +631,11 @@ export function createTerminalController({
     drawer.classList.toggle('collapsed', isCollapsed);
     drawer.classList.toggle('maximized', isMaximized && !isCollapsed);
     drawer.setAttribute('aria-hidden', String(!isOpen));
+    if (!isCollapsed && !isMaximized && customHeightPx !== null) {
+      drawer.style.height = `${clampTerminalDrawerHeight(customHeightPx, window.innerHeight)}px`;
+    } else {
+      drawer.style.height = '';
+    }
     if (collapseBtn) {
       collapseBtn.textContent = isCollapsed ? '▲' : '▼';
       collapseBtn.title = isCollapsed ? 'Expand terminal' : 'Collapse terminal';
@@ -695,6 +722,88 @@ export function createTerminalController({
     el('btnTerminalClose')?.addEventListener('click', () => {
       close();
     });
+
+    // Drag-to-resize terminal drawer height (desktop mouse + mobile touch)
+    const resizeHandle = el('terminalResizeHandle');
+    if (resizeHandle) {
+      let dragging = false;
+      let dragStartY = 0;
+      let dragStartHeight = 0;
+      let dragRafId = null;
+
+      const scheduleFit = () => {
+        if (dragRafId !== null) return;
+        dragRafId = requestAnimationFrame(() => {
+          dragRafId = null;
+          fitAndSendResize();
+        });
+      };
+
+      const finishDrag = (e) => {
+        if (!dragging) return;
+        dragging = false;
+        const drawer = el('terminalDrawer');
+        drawer?.classList.remove('resizing');
+        try {
+          if (e?.pointerId !== undefined && resizeHandle.hasPointerCapture?.(e.pointerId)) {
+            resizeHandle.releasePointerCapture(e.pointerId);
+          }
+        } catch {
+          // Ignore pointer capture errors
+        }
+        if (customHeightPx !== null) {
+          try {
+            localStorage.setItem(TERMINAL_HEIGHT_STORAGE_KEY, String(customHeightPx));
+          } catch {
+            // Ignore storage errors
+          }
+        }
+        fitAndSendResize();
+      };
+
+      resizeHandle.addEventListener('pointerdown', (e) => {
+        if (e.button !== undefined && e.button !== 0) return;
+        const drawer = el('terminalDrawer');
+        if (!drawer || isCollapsed) return;
+        e.preventDefault();
+        dragging = true;
+        dragStartY = e.clientY;
+        dragStartHeight = drawer.getBoundingClientRect().height;
+        isMaximized = false;
+        drawer.classList.remove('maximized');
+        drawer.classList.add('resizing');
+        try {
+          resizeHandle.setPointerCapture?.(e.pointerId);
+        } catch {
+          // Ignore
+        }
+      });
+
+      resizeHandle.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        const drawer = el('terminalDrawer');
+        if (!drawer) return;
+        const deltaY = dragStartY - e.clientY;
+        const nextHeight = clampTerminalDrawerHeight(dragStartHeight + deltaY, window.innerHeight);
+        customHeightPx = nextHeight;
+        drawer.style.height = `${nextHeight}px`;
+        scheduleFit();
+      });
+
+      resizeHandle.addEventListener('pointerup', finishDrag);
+      resizeHandle.addEventListener('pointercancel', finishDrag);
+
+      resizeHandle.addEventListener('dblclick', () => {
+        customHeightPx = null;
+        isMaximized = false;
+        try {
+          localStorage.removeItem(TERMINAL_HEIGHT_STORAGE_KEY);
+        } catch {
+          // Ignore
+        }
+        renderDrawerState();
+      });
+    }
 
     el('btnTerminalStepUpSecurity')?.addEventListener('click', () => {
       closeModal('terminalStepUpModal');

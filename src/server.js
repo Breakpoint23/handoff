@@ -1732,6 +1732,11 @@ export function createAppServer({
       allowedOrigins: cfg.auth?.allowedOrigins || [],
     });
     if (!originCheck.ok) {
+      if (pathname === '/api/terminal/ws') {
+        console.warn(
+          `[terminal] Rejected WS upgrade (${originCheck.reason}): origin=${originCheck.origin || req.headers?.origin || 'none'} expected=${originCheck.expectedOrigin || 'none'} proto=${req.headers?.['x-forwarded-proto'] || 'none'}`
+        );
+      }
       return rejectUpgrade(socket, 403, 'Forbidden', originCheck.error);
     }
 
@@ -1745,6 +1750,9 @@ export function createAppServer({
       nodeEnv: effectiveNodeEnv,
     });
     if (!readiness.ready) {
+      console.warn(
+        `[terminal] Rejected WS upgrade (${readiness.code}): isHttps=${readiness.isHttps} proto=${req.headers?.['x-forwarded-proto'] || 'none'}`
+      );
       return rejectUpgrade(socket, readiness.status || 403, 'Forbidden', readiness.reason);
     }
 
@@ -1753,6 +1761,7 @@ export function createAppServer({
     const runnerId = urlObj.searchParams.get('runnerId') || '';
     const consumed = tickets.consume(ticket, { runnerId, origin: originCheck.origin });
     if (!consumed.ok) {
+      console.warn(`[terminal] Rejected WS ticket (${consumed.reason}) for runner=${runnerId || 'none'}`);
       return rejectUpgrade(
         socket,
         401,
