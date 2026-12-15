@@ -63,6 +63,13 @@ import {
   getProposalCardStatusClass,
   renderApprovalsSectionsHtml,
 } from './modules/approvals.js';
+import {
+  createActivityExpandState,
+  resetActivityExpandState,
+  groupTimelineEntries,
+  renderActivityGroupHtml,
+  bindChatActivityEvents,
+} from './modules/chat-activity.js';
 
 const STATUS_COLUMNS = [
   { key: 'backlog', label: 'Backlog' },
@@ -171,6 +178,7 @@ const state = {
     loadingEarlier: false,
   },
   streamingText: '',
+  streamingAfterTool: false,
   chatAction: 'message',
   chatHarness: 'agy',
   chatModel: '',
@@ -180,6 +188,7 @@ const state = {
   dragItemId: null,
   inspectorOpen: false,
   runnersPanel: createRunnersPanelState(),
+  chatActivityExpandState: createActivityExpandState(),
 };
 
 let globalStream = null;
@@ -2102,21 +2111,31 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
       `
       : '';
 
-    const messagesHtml = messages
-      .map((m) => {
-        if (m.kind === 'tool_call' || m.kind === 'tool_result') {
-          const icon = m.kind === 'tool_call' ? '🔧' : '↳';
-          const label =
-            m.kind === 'tool_call'
-              ? `${icon} ${escapeHtml(m.sender_name || 'tool')}`
-              : `${icon} tool output`;
-          return `
-            <details class="chat-tool-details">
-              <summary>${label} <span class="muted">${formatRelative(m.created_at)}</span></summary>
-              <pre>${escapeHtml(m.content)}</pre>
-            </details>
-          `;
+    const activeSessionIds = new Set(
+      sessions
+        .filter((s) => s.status === 'running' || s.status === 'waiting_approval')
+        .map((s) => s.id)
+    );
+    const timelineEntries = groupTimelineEntries(messages, {
+      activeSessionIds,
+      hasActiveSession: Boolean(
+        activeCoord && (activeCoord.status === 'running' || activeCoord.status === 'waiting_approval')
+      ),
+      isStreamingText: Boolean(state.streamingText && state.streamingAfterTool),
+    });
+
+    const messagesHtml = timelineEntries
+      .map((entry) => {
+        if (entry.type === 'activity_group') {
+          return renderActivityGroupHtml(entry, {
+            expandState: state.chatActivityExpandState,
+            escapeHtml,
+            formatRelative,
+            formatDuration,
+          });
         }
+
+        const m = entry.message;
 
         if (m.kind === 'approval_request') {
           const propId = m.metadata?.proposal_id;
@@ -2195,6 +2214,10 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
       loadMoreBtn.addEventListener('click', loadEarlierMessages);
     }
     bindProposalActionButtons(timeline);
+    bindChatActivityEvents(timeline, {
+      expandState: state.chatActivityExpandState,
+      onCopy: (ok) => showToast(ok ? 'Command copied' : 'Unable to copy command', ok ? 'info' : 'error'),
+    });
     bindChatQuotaAlertEvents(timeline, {
       onFailover: (opts) => handleQuotaFailover(opts),
       onSetDefaultHarness: (h, m) => handleSetDefaultHarness(h, m),
@@ -2743,8 +2766,10 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
     loadingEarlier: false,
   };
   state.streamingText = '';
+  state.streamingAfterTool = false;
   state.previewMode = false;
   state.chatAutoScroll = true;
+  resetActivityExpandState(state.chatActivityExpandState);
   const initialInspectorOpen = resolveInitialInspectorOpen({
     initialPane,
     isCompactViewport: isCompactWorkbenchViewport(),
@@ -2772,7 +2797,20 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
     },
     delta: (data) => {
       if (state.activeItemId !== itemId) return;
-      state.streamingText += data.text || '';
+      const wasStreamingAfterTool = Boolean(state.streamingAfterTool);
+      const chunk = data.text || '';
+      state.streamingText += chunk;
+      if (chunk) {
+        state.streamingAfterTool = true;
+      }
+      if (
+        !wasStreamingAfterTool &&
+        state.streamingAfterTool &&
+        $('chatTimeline')?.querySelector('.chat-activity-drawer.is-live')
+      ) {
+        renderChatPane();
+        return;
+      }
       const streamBox = $('chatStreamingBubble');
       streamBox.classList.remove('hidden');
       $('chatStreamingContent').innerHTML = renderMarkdown(state.streamingText);
@@ -2790,6 +2828,9 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
         (data.message.kind === 'text' || data.message.kind === 'plan')
       ) {
         state.streamingText = '';
+        state.streamingAfterTool = false;
+      } else if (data.message.kind === 'tool_call' || data.message.kind === 'tool_result') {
+        state.streamingAfterTool = false;
       }
       upsertChatMessage(data.message);
       renderChatPane();
@@ -2805,6 +2846,7 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
         data.session.status === 'cancelled'
       ) {
         state.streamingText = '';
+        state.streamingAfterTool = false;
       }
       renderChatPane();
     },
@@ -2849,6 +2891,8 @@ function closeItemDrawer() {
   state.chatHarness = state.harnessSettings?.defaultHarness || 'agy';
   state.chatModel = '';
   state.streamingText = '';
+  state.streamingAfterTool = false;
+  resetActivityExpandState(state.chatActivityExpandState);
   closeComposerPopovers();
   $('drawerBackdrop').classList.add('hidden');
   $('itemDrawer').classList.add('hidden');
