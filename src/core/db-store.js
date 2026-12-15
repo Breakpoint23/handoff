@@ -12,6 +12,14 @@ import {
 } from './markdown.js';
 import { DEFAULT_HARNESS_ID, normalizeHarnessId } from './harnesses/base.js';
 import { aggregateUsageSessions } from './quota.js';
+import {
+  RUNNER_CONTROL_SETTING_KEY,
+  normalizeRunnerControlState,
+  createRestartCommand,
+  getActivePendingCommand,
+  reconcileRunnerHeartbeatControl,
+  getRunnerRestartView,
+} from './runner-control.js';
 
 const VALID_PROPOSAL_MODES = ['create', 'update', 'plan', 'approval', 'merge', 'dispatch'];
 const VALID_DISPATCH_POLICIES = ['approval', 'direct'];
@@ -2497,23 +2505,91 @@ export class DbStore {
   }
 
   async listRunners() {
-    const res = await this.pool.query(
-      `SELECT *,
-        (NOW() - last_heartbeat_at) < INTERVAL '90 seconds' AS is_online
-       FROM runners
-       ORDER BY last_heartbeat_at DESC`
-    );
-    return res.rows.map((r) => ({
-      id: r.id,
-      name: r.name,
-      hostname: r.hostname,
-      capabilities: r.capabilities || {},
-      max_concurrency: Number(r.max_concurrency || 2),
-      status: r.is_online ? 'online' : 'offline',
-      is_online: Boolean(r.is_online),
-      last_heartbeat_at:
-        r.last_heartbeat_at instanceof Date ? r.last_heartbeat_at.toISOString() : r.last_heartbeat_at,
-    }));
+    const [res, controlState] = await Promise.all([
+      this.pool.query(
+        `SELECT *,
+          (NOW() - last_heartbeat_at) < INTERVAL '90 seconds' AS is_online
+         FROM runners
+         ORDER BY last_heartbeat_at DESC`
+      ),
+      this.getRunnerControlState(),
+    ]);
+    return res.rows.map((r) => {
+      const isOnline = Boolean(r.is_online);
+      const restartState = getRunnerRestartView(controlState, r.id);
+      let effectiveStatus = isOnline ? 'online' : 'offline';
+      if (isOnline) {
+        if (restartState?.status === 'restarting' || r.status === 'restarting') {
+          effectiveStatus = 'restarting';
+        } else if (restartState?.status === 'draining' || r.status === 'draining') {
+          effectiveStatus = 'draining';
+        }
+      }
+      return {
+        id: r.id,
+        name: r.name,
+        hostname: r.hostname,
+        capabilities: r.capabilities || {},
+        max_concurrency: Number(r.max_concurrency || 2),
+        status: effectiveStatus,
+        is_online: isOnline,
+        restartState,
+        last_heartbeat_at:
+          r.last_heartbeat_at instanceof Date ? r.last_heartbeat_at.toISOString() : r.last_heartbeat_at,
+      };
+    });
+  }
+
+  async getRunnerControlState(client = this.pool) {
+    const raw = await this.getSetting(RUNNER_CONTROL_SETTING_KEY, { byRunner: {} }, client);
+    return normalizeRunnerControlState(raw);
+  }
+
+  async getPendingRunnerCommand(runnerId) {
+    const state = await this.getRunnerControlState();
+    return getActivePendingCommand(state, String(runnerId || '').trim());
+  }
+
+  async requestRunnerRestart(
+    runnerId,
+    { mode = 'graceful', update = false, requestedBy = 'user' } = {}
+  ) {
+    const cleanId = String(runnerId || '').trim();
+    if (!cleanId) throw new Error('Runner ID is required.');
+    const runners = await this.listRunners();
+    const runner = runners.find((r) => r.id === cleanId);
+    if (!runner) {
+      const err = new Error(`Runner "${cleanId}" not found.`);
+      err.status = 404;
+      throw err;
+    }
+    if (!runner.is_online) {
+      const err = new Error(`Runner "${runner.name || cleanId}" is currently offline.`);
+      err.status = 409;
+      throw err;
+    }
+    const state = await this.getRunnerControlState();
+    const command = createRestartCommand({
+      runnerId: cleanId,
+      mode,
+      update,
+      requestedBy,
+      previousBootId: runner.capabilities?.bootId || '',
+    });
+    state.byRunner[cleanId] = command;
+    await this.setSetting(RUNNER_CONTROL_SETTING_KEY, state);
+    return { runner, command };
+  }
+
+  async reconcileRunnerControlOnHeartbeat(runnerId, { bootId = '', status = 'online', commandAck = null } = {}) {
+    const cleanId = String(runnerId || '').trim();
+    if (!cleanId) return { command: null, pendingCommand: null };
+    const state = await this.getRunnerControlState();
+    const res = reconcileRunnerHeartbeatControl(state, cleanId, { bootId, status, commandAck });
+    if (res.changed) {
+      await this.setSetting(RUNNER_CONTROL_SETTING_KEY, res.state);
+    }
+    return { command: res.command, pendingCommand: res.pendingCommand };
   }
 
   async getRunnerDashboard() {
@@ -2721,5 +2797,162 @@ export class DbStore {
       });
     }
     return next;
+  }
+
+  async getAuthTotpRecord(username = 'admin', client = this.pool) {
+    const key = String(username || 'admin').trim().toLowerCase() || 'admin';
+    const map = (await this.getSetting('auth_totp', null, client)) || {};
+    if (!map || typeof map !== 'object') return null;
+    return map[key] || null;
+  }
+
+  async saveAuthTotpRecord(username = 'admin', record, client = this.pool) {
+    const key = String(username || 'admin').trim().toLowerCase() || 'admin';
+    const existing = (await this.getSetting('auth_totp', null, client)) || {};
+    const next = { ...(existing && typeof existing === 'object' ? existing : {}), [key]: record };
+    await this.setSetting('auth_totp', next, client);
+    return record;
+  }
+
+  async deleteAuthTotpRecord(username = 'admin', client = this.pool) {
+    const key = String(username || 'admin').trim().toLowerCase() || 'admin';
+    const existing = (await this.getSetting('auth_totp', null, client)) || {};
+    const next = { ...(existing && typeof existing === 'object' ? existing : {}) };
+    delete next[key];
+    await this.setSetting('auth_totp', next, client);
+    return true;
+  }
+
+  // ---- Web Terminal Audit Log (FEAT-022) ----
+
+  _mapTerminalSessionRow(r) {
+    if (!r) return null;
+    return {
+      id: r.id,
+      user: r.username,
+      username: r.username,
+      ip: r.ip || '',
+      runner_id: r.runner_id,
+      project_slug: r.project_slug || '',
+      cwd: r.cwd || '',
+      cols: Number(r.cols || 80),
+      rows: Number(r.rows || 24),
+      status: r.status || 'active',
+      started_at: r.started_at instanceof Date ? r.started_at.toISOString() : r.started_at,
+      ended_at: r.ended_at instanceof Date ? r.ended_at.toISOString() : r.ended_at || null,
+      close_reason: r.close_reason || '',
+      exit_code: r.exit_code === undefined ? null : r.exit_code,
+    };
+  }
+
+  async createTerminalSession({
+    id,
+    username = 'admin',
+    ip = '',
+    runnerId,
+    projectSlug = '',
+    cwd = '',
+    cols = 80,
+    rows = 24,
+    startedAt = null,
+  } = {}) {
+    const cleanId = String(id || '').trim() || crypto.randomUUID();
+    const res = await this.pool.query(
+      `INSERT INTO terminal_sessions
+        (id, username, ip, runner_id, project_slug, cwd, cols, rows, status, started_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', COALESCE($9::timestamptz, NOW()))
+       RETURNING *`,
+      [
+        cleanId,
+        String(username || 'admin'),
+        String(ip || ''),
+        String(runnerId || ''),
+        String(projectSlug || ''),
+        String(cwd || ''),
+        Number(cols || 80),
+        Number(rows || 24),
+        startedAt || null,
+      ]
+    );
+    return this._mapTerminalSessionRow(res.rows[0]);
+  }
+
+  async updateTerminalSession(id, { cwd, cols, rows, status } = {}) {
+    const sets = [];
+    const vals = [];
+    let idx = 1;
+    if (cwd !== undefined) {
+      sets.push(`cwd = $${idx++}`);
+      vals.push(String(cwd || ''));
+    }
+    if (cols !== undefined) {
+      sets.push(`cols = $${idx++}`);
+      vals.push(Number(cols || 80));
+    }
+    if (rows !== undefined) {
+      sets.push(`rows = $${idx++}`);
+      vals.push(Number(rows || 24));
+    }
+    if (status !== undefined) {
+      sets.push(`status = $${idx++}`);
+      vals.push(String(status || 'active'));
+    }
+    if (sets.length === 0) return null;
+    vals.push(String(id));
+    const res = await this.pool.query(
+      `UPDATE terminal_sessions SET ${sets.join(', ')} WHERE id = $${idx} RETURNING *`,
+      vals
+    );
+    return this._mapTerminalSessionRow(res.rows[0]);
+  }
+
+  async closeTerminalSession(id, { closeReason = 'closed', exitCode = null, endedAt = null } = {}) {
+    const res = await this.pool.query(
+      `UPDATE terminal_sessions
+       SET status = 'closed',
+           ended_at = COALESCE(ended_at, COALESCE($2::timestamptz, NOW())),
+           close_reason = CASE WHEN close_reason = '' THEN $3 ELSE close_reason END,
+           exit_code = COALESCE(exit_code, $4)
+       WHERE id = $1
+       RETURNING *`,
+      [
+        String(id),
+        endedAt || null,
+        String(closeReason || 'closed'),
+        exitCode === undefined ? null : exitCode,
+      ]
+    );
+    return this._mapTerminalSessionRow(res.rows[0]);
+  }
+
+  async closeStaleTerminalSessions({ runnerId = '', closeReason = 'runner_disconnected' } = {}) {
+    const cleanRunner = String(runnerId || '').trim();
+    const res = await this.pool.query(
+      `UPDATE terminal_sessions
+       SET status = 'closed',
+           ended_at = COALESCE(ended_at, NOW()),
+           close_reason = CASE WHEN close_reason = '' THEN $2 ELSE close_reason END
+       WHERE status = 'active'
+         AND ($1::text = '' OR runner_id = $1)
+       RETURNING id`,
+      [cleanRunner, String(closeReason || 'runner_disconnected')]
+    );
+    return res.rowCount || 0;
+  }
+
+  async listTerminalSessions({ limit = 50, runnerId = '', status = '' } = {}) {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(Number(limit) || 50)));
+    const cleanRunner = String(runnerId || '').trim();
+    const cleanStatus = String(status || '').trim();
+    const res = await this.pool.query(
+      `SELECT *
+       FROM terminal_sessions
+       WHERE ($1::text = '' OR runner_id = $1)
+         AND ($2::text = '' OR status = $2)
+       ORDER BY started_at DESC
+       LIMIT $3`,
+      [cleanRunner, cleanStatus, safeLimit]
+    );
+    return res.rows.map((r) => this._mapTerminalSessionRow(r));
   }
 }

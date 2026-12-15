@@ -10,6 +10,14 @@ import {
 } from '../../src/core/markdown.js';
 import { DEFAULT_HARNESS_ID, normalizeHarnessId } from '../../src/core/harnesses/base.js';
 import { aggregateUsageSessions } from '../../src/core/quota.js';
+import {
+  RUNNER_CONTROL_SETTING_KEY,
+  normalizeRunnerControlState,
+  createRestartCommand,
+  getActivePendingCommand,
+  reconcileRunnerHeartbeatControl,
+  getRunnerRestartView,
+} from '../../src/core/runner-control.js';
 
 /**
  * Shared in-memory Store conforming to DbStore's full v2 contract for fast,
@@ -46,6 +54,7 @@ export class MemoryDbStore {
     this.proposals = new Map();
     this.runners = new Map();
     this.provisions = new Map();
+    this.terminalSessions = new Map();
     this.settings = new Map();
     this.agentPolicy = { defaultDispatchPolicy: 'approval', byProject: {} };
     this._ensureAgentSync('general');
@@ -1105,6 +1114,7 @@ export class MemoryDbStore {
     const rec = {
       ...data,
       max_concurrency: data.maxConcurrency ?? data.max_concurrency ?? 2,
+      status: data.status || 'online',
       is_online: true,
       last_heartbeat_at: new Date().toISOString(),
     };
@@ -1112,8 +1122,76 @@ export class MemoryDbStore {
     return rec;
   }
 
+  async getRunnerControlState() {
+    const raw = await this.getSetting(RUNNER_CONTROL_SETTING_KEY, { byRunner: {} });
+    return normalizeRunnerControlState(raw);
+  }
+
+  async getPendingRunnerCommand(runnerId) {
+    const state = await this.getRunnerControlState();
+    return getActivePendingCommand(state, String(runnerId || '').trim());
+  }
+
+  async requestRunnerRestart(
+    runnerId,
+    { mode = 'graceful', update = false, requestedBy = 'user' } = {}
+  ) {
+    const cleanId = String(runnerId || '').trim();
+    if (!cleanId) throw new Error('Runner ID is required.');
+    const runner = this.runners.get(cleanId);
+    if (!runner) {
+      const err = new Error(`Runner "${cleanId}" not found.`);
+      err.status = 404;
+      throw err;
+    }
+    if (!runner.is_online) {
+      const err = new Error(`Runner "${runner.name || cleanId}" is currently offline.`);
+      err.status = 409;
+      throw err;
+    }
+    const state = await this.getRunnerControlState();
+    const command = createRestartCommand({
+      runnerId: cleanId,
+      mode,
+      update,
+      requestedBy,
+      previousBootId: runner.capabilities?.bootId || '',
+    });
+    state.byRunner[cleanId] = command;
+    await this.setSetting(RUNNER_CONTROL_SETTING_KEY, state);
+    return { runner, command };
+  }
+
+  async reconcileRunnerControlOnHeartbeat(runnerId, { bootId = '', status = 'online', commandAck = null } = {}) {
+    const cleanId = String(runnerId || '').trim();
+    if (!cleanId) return { command: null, pendingCommand: null };
+    const state = await this.getRunnerControlState();
+    const res = reconcileRunnerHeartbeatControl(state, cleanId, { bootId, status, commandAck });
+    if (res.changed) {
+      await this.setSetting(RUNNER_CONTROL_SETTING_KEY, res.state);
+    }
+    return { command: res.command, pendingCommand: res.pendingCommand };
+  }
+
   async getRunnerDashboard() {
-    const runners = Array.from(this.runners.values());
+    const controlState = await this.getRunnerControlState();
+    const runners = Array.from(this.runners.values()).map((r) => {
+      const isOnline = Boolean(r.is_online);
+      const restartState = getRunnerRestartView(controlState, r.id);
+      let effectiveStatus = isOnline ? 'online' : 'offline';
+      if (isOnline) {
+        if (restartState?.status === 'restarting' || r.status === 'restarting') {
+          effectiveStatus = 'restarting';
+        } else if (restartState?.status === 'draining' || r.status === 'draining') {
+          effectiveStatus = 'draining';
+        }
+      }
+      return {
+        ...r,
+        status: effectiveStatus,
+        restartState,
+      };
+    });
     const sessions = Array.from(this.sessions.values()).filter((s) => !s.parent_session_id);
     const todayKey = new Date().toISOString().slice(0, 10);
     let totalTokens = 0;
@@ -1239,10 +1317,114 @@ export class MemoryDbStore {
     }
     return next;
   }
+
+  async getAuthTotpRecord(username = 'admin') {
+    const key = String(username || 'admin').trim().toLowerCase() || 'admin';
+    const map = (await this.getSetting('auth_totp', null)) || {};
+    if (!map || typeof map !== 'object') return null;
+    return map[key] ? structuredClone(map[key]) : null;
+  }
+
+  async saveAuthTotpRecord(username = 'admin', record) {
+    const key = String(username || 'admin').trim().toLowerCase() || 'admin';
+    const existing = (await this.getSetting('auth_totp', null)) || {};
+    const next = { ...(existing && typeof existing === 'object' ? existing : {}), [key]: structuredClone(record) };
+    await this.setSetting('auth_totp', next);
+    return structuredClone(record);
+  }
+
+  async deleteAuthTotpRecord(username = 'admin') {
+    const key = String(username || 'admin').trim().toLowerCase() || 'admin';
+    const existing = (await this.getSetting('auth_totp', null)) || {};
+    const next = { ...(existing && typeof existing === 'object' ? existing : {}) };
+    delete next[key];
+    await this.setSetting('auth_totp', next);
+    return true;
+  }
+
+  // ---- Web Terminal Audit Log (FEAT-022) ----
+
+  async createTerminalSession({
+    id,
+    username = 'admin',
+    ip = '',
+    runnerId,
+    projectSlug = '',
+    cwd = '',
+    cols = 80,
+    rows = 24,
+    startedAt = null,
+  } = {}) {
+    const cleanId = String(id || '').trim() || crypto.randomUUID();
+    const rec = {
+      id: cleanId,
+      user: String(username || 'admin'),
+      username: String(username || 'admin'),
+      ip: String(ip || ''),
+      runner_id: String(runnerId || ''),
+      project_slug: String(projectSlug || ''),
+      cwd: String(cwd || ''),
+      cols: Number(cols || 80),
+      rows: Number(rows || 24),
+      status: 'active',
+      started_at: startedAt || new Date().toISOString(),
+      ended_at: null,
+      close_reason: '',
+      exit_code: null,
+    };
+    this.terminalSessions.set(cleanId, rec);
+    return structuredClone(rec);
+  }
+
+  async updateTerminalSession(id, { cwd, cols, rows, status } = {}) {
+    const rec = this.terminalSessions.get(String(id));
+    if (!rec) return null;
+    if (cwd !== undefined) rec.cwd = String(cwd || '');
+    if (cols !== undefined) rec.cols = Number(cols || 80);
+    if (rows !== undefined) rec.rows = Number(rows || 24);
+    if (status !== undefined) rec.status = String(status || 'active');
+    return structuredClone(rec);
+  }
+
+  async closeTerminalSession(id, { closeReason = 'closed', exitCode = null, endedAt = null } = {}) {
+    const rec = this.terminalSessions.get(String(id));
+    if (!rec) return null;
+    rec.status = 'closed';
+    if (!rec.ended_at) rec.ended_at = endedAt || new Date().toISOString();
+    if (!rec.close_reason) rec.close_reason = String(closeReason || 'closed');
+    if (rec.exit_code === null && exitCode !== undefined) rec.exit_code = exitCode;
+    return structuredClone(rec);
+  }
+
+  async closeStaleTerminalSessions({ runnerId = '', closeReason = 'runner_disconnected' } = {}) {
+    const cleanRunner = String(runnerId || '').trim();
+    let count = 0;
+    const now = new Date().toISOString();
+    for (const rec of this.terminalSessions.values()) {
+      if (rec.status !== 'active') continue;
+      if (cleanRunner && rec.runner_id !== cleanRunner) continue;
+      rec.status = 'closed';
+      if (!rec.ended_at) rec.ended_at = now;
+      if (!rec.close_reason) rec.close_reason = String(closeReason || 'runner_disconnected');
+      count += 1;
+    }
+    return count;
+  }
+
+  async listTerminalSessions({ limit = 50, runnerId = '', status = '' } = {}) {
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(Number(limit) || 50)));
+    const cleanRunner = String(runnerId || '').trim();
+    const cleanStatus = String(status || '').trim();
+    return Array.from(this.terminalSessions.values())
+      .filter((r) => (!cleanRunner || r.runner_id === cleanRunner) && (!cleanStatus || r.status === cleanStatus))
+      .sort((a, b) => Date.parse(b.started_at || 0) - Date.parse(a.started_at || 0))
+      .slice(0, safeLimit)
+      .map((r) => structuredClone(r));
+  }
 }
 
-export async function startTestServer(store, customConfig = {}) {
-  const server = createAppServer({ store, customConfig });
+export async function startTestServer(store, customConfig = {}, serverOptions = {}) {
+  const server = createAppServer({ store, customConfig, ...serverOptions });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   return { server, baseUrl: `http://127.0.0.1:${port}` };

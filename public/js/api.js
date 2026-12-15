@@ -39,6 +39,25 @@ export async function initApi() {
 export const api = {
   login: (data) => request('./api/auth/login', { method: 'POST', body: data }),
   logout: () => request('./api/auth/logout', { method: 'POST' }),
+  get2faStatus: () => request('./api/auth/2fa/status'),
+  enroll2fa: (data) => request('./api/auth/2fa/enroll', { method: 'POST', body: data }),
+  verify2faEnrollment: (data) =>
+    request('./api/auth/2fa/verify-enrollment', { method: 'POST', body: data }),
+  regenerate2faRecoveryCodes: (data) =>
+    request('./api/auth/2fa/recovery-codes/regenerate', { method: 'POST', body: data }),
+  disable2fa: (data) => request('./api/auth/2fa/disable', { method: 'POST', body: data }),
+  getTerminalReadiness: () => request('./api/auth/terminal-readiness'),
+  requestTerminalTicket: (data) =>
+    request('./api/auth/terminal-ticket', { method: 'POST', body: data }),
+  getTerminalStatus: () => request('./api/terminal/status'),
+  listTerminalSessions: ({ limit = 30, runnerId = '', status = '' } = {}) => {
+    const params = new URLSearchParams();
+    if (limit) params.set('limit', String(limit));
+    if (runnerId) params.set('runnerId', String(runnerId));
+    if (status) params.set('status', String(status));
+    const qs = params.toString();
+    return request(`./api/terminal/sessions${qs ? `?${qs}` : ''}`);
+  },
   bootstrap: () => request('./api/bootstrap'),
 
   createProject: (data) => request('./api/projects', { method: 'POST', body: data }),
@@ -100,6 +119,8 @@ export const api = {
 
   // Runners, Quota & Telemetry
   getRunnerDashboard: () => request('./api/runners/dashboard'),
+  restartRunner: (id, data = {}) =>
+    request(`./api/runners/${encodeURIComponent(id)}/restart`, { method: 'POST', body: data }),
   getQuota: () => request('./api/quota'),
   getUsageSummary: ({ days = 7, range = '', project = '', harness = '', includeSubagents = false } = {}) => {
     const params = new URLSearchParams();

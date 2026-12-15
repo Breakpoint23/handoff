@@ -23,6 +23,8 @@ import {
   bindQuotaDashboardEvents,
   bindChatQuotaAlertEvents,
 } from './modules/quota-dashboard.js';
+import { createSecuritySettingsController } from './modules/security-settings.js';
+import { createTerminalController, renderTerminalAuditHtml } from './terminal.js';
 
 const STATUS_COLUMNS = [
   { key: 'backlog', label: 'Backlog' },
@@ -155,6 +157,7 @@ const state = {
 
 let globalStream = null;
 let itemStream = null;
+let terminalController = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -1161,15 +1164,40 @@ function renderRunnersView() {
   }
 
   const runnersHtml = (dash.runners || [])
-    .map(
-      (r) => `
+    .map((r) => {
+      const rs = r.restartState || null;
+      const rsStatus = rs?.status || '';
+      const isRestartBusy = ['pending', 'draining', 'restarting'].includes(rsStatus);
+      const dotClass = !r.is_online ? 'offline' : isRestartBusy ? 'warn' : '';
+      const statusText = !r.is_online
+        ? 'Offline'
+        : rsStatus === 'restarting' || r.status === 'restarting'
+          ? 'Restarting…'
+          : rsStatus === 'draining' || r.status === 'draining'
+            ? 'Draining…'
+            : rsStatus === 'pending'
+              ? 'Restart queued'
+              : 'Online';
+      const restartChip =
+        rsStatus === 'pending'
+          ? `<span class="vps-status-chip provisioning" title="${escapeHtml(rs.update ? 'Update & restart queued' : 'Restart queued')}">↻ ${rs.update ? 'Update &amp; restart queued…' : 'Restart queued…'}</span>`
+          : rsStatus === 'draining'
+            ? `<span class="vps-status-chip provisioning">⏳ Draining runs…</span>`
+            : rsStatus === 'restarting'
+              ? `<span class="vps-status-chip provisioning">↻ Restarting…</span>`
+              : rsStatus === 'failed'
+                ? `<span class="vps-status-chip failed" title="${escapeHtml(rs.error || 'Restart failed')}">Restart failed${rs.error ? `: ${escapeHtml(rs.error.slice(0, 80))}` : ''}</span>`
+                : '';
+      return `
       <div class="watcher-run-row">
         <div>
-          <span class="dot ${r.is_online ? '' : 'offline'}" style="display:inline-block;width:8px;height:8px;border-radius:50%;"></span>
+          <span class="dot ${dotClass}" style="display:inline-block;width:8px;height:8px;border-radius:50%;"></span>
           <strong>${escapeHtml(r.name)}</strong>
           <span class="muted small">(${escapeHtml(r.hostname)})</span>
           <span class="label-chip">concurrency: ${r.max_concurrency}</span>
           ${r.capabilities?.transport ? `<span class="label-chip">${escapeHtml(r.capabilities.transport)}</span>` : ''}
+          ${r.capabilities?.managedBy ? `<span class="label-chip" title="${escapeHtml(r.capabilities.startedAt ? `Started ${formatRelative(r.capabilities.startedAt)}` : 'Runner supervisor')}">${escapeHtml(r.capabilities.managedBy)}</span>` : ''}
+          ${restartChip}
           ${(Array.isArray(r.capabilities?.harnesses) ? r.capabilities.harnesses : [])
             .filter((h) => h && h.installed)
             .map((h) => {
@@ -1193,13 +1221,39 @@ function renderRunnersView() {
             })
             .join('')}
           ${r.capabilities?.hasGh ? `<span class="label-chip">gh CLI${r.capabilities.ghAuthenticated ? ' ✓' : ''}</span>` : ''}
+          ${
+            r.capabilities?.terminalConnected
+              ? `<span class="label-chip" title="Web Terminal outbound PTY relay connected">terminal ✓ (${Number(r.capabilities.terminalActiveSessions || 0)}/${Number(r.capabilities.terminalMaxSessions || 2)})</span>`
+              : r.capabilities?.terminalEnabled
+                ? `<span class="label-chip">terminal (connecting)</span>`
+                : r.capabilities?.terminalBlockedReason === 'root_forbidden'
+                  ? `<span class="label-chip" title="Refused to run terminal as root">terminal blocked (root)</span>`
+                  : ''
+          }
           ${r.capabilities?.projectsDir ? `<span class="label-chip" title="Default projects root">${escapeHtml(r.capabilities.projectsDir)}</span>` : ''}
           ${(r.capabilities?.projects || []).map((slug) => `<span class="label-chip">${escapeHtml(slug)}</span>`).join('')}
         </div>
-        <div class="muted small">${r.is_online ? 'Online' : 'Offline'} · seen ${formatRelative(r.last_heartbeat_at)}</div>
+        <div class="muted small" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
+          ${
+            r.capabilities?.terminalConnected
+              ? `<button type="button" class="btn btn-ghost btn-xs" data-open-runner-terminal="${escapeHtml(r.id)}">&gt;_ Terminal</button>`
+              : ''
+          }
+          ${
+            r.is_online
+              ? `<button type="button" class="btn btn-ghost btn-xs" data-restart-runner="${escapeHtml(r.id)}" ${isRestartBusy ? 'disabled' : ''} title="Gracefully drain active runs and restart this runner process">${isRestartBusy ? '↻ Restarting…' : '↻ Restart'}</button>
+                 <button type="button" class="btn btn-ghost btn-xs" data-update-restart-runner="${escapeHtml(r.id)}" ${isRestartBusy ? 'disabled' : ''} title="Pull latest Handoff code (git pull --ff-only), refresh deps if changed, and restart runner">⬆ Update &amp; Restart</button>${
+                   rsStatus === 'draining'
+                     ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-force-restart-runner="${escapeHtml(r.id)}" title="Cancel active runs immediately and force restart">■ Force Restart</button>`
+                     : ''
+                 }`
+              : ''
+          }
+          <span>${statusText} · seen ${formatRelative(r.last_heartbeat_at)}</span>
+        </div>
       </div>
-    `
-    )
+    `;
+    })
     .join('');
 
   const nonGeneralProjects = state.projects.filter((p) => p.slug !== 'general');
@@ -1279,7 +1333,65 @@ function renderRunnersView() {
       <h3>Recent Completed Runs</h3>
       ${dash.recent.map((s) => sessionRow(s, false)).join('') || '<div class="muted small">No completed runs yet.</div>'}
     </div>
+
+    <div class="watcher-section">
+      <h3>Recent Web Terminal Sessions (Audit Log)</h3>
+      ${renderTerminalAuditHtml(dash.terminalSessions || [])}
+    </div>
   `;
+
+  $('mainContent').querySelectorAll('[data-open-runner-terminal]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      terminalController?.open({ runnerId: btn.dataset.openRunnerTerminal });
+    });
+  });
+
+  const triggerRunnerRestart = async (btn, runnerId, { mode = 'graceful', update = false } = {}) => {
+    const runner = (dash.runners || []).find((r) => r.id === runnerId);
+    const runnerLabel = runner?.name || runnerId;
+    const activeOnRunner = (dash.active || []).filter((s) => s.runner_id === runnerId).length;
+    const promptMsg =
+      mode === 'force'
+        ? `Force restart runner "${runnerLabel}" now? This will cancel ${activeOnRunner || 'any'} active run(s) immediately.`
+        : update
+          ? `Pull latest Handoff code (git pull --ff-only) and restart runner "${runnerLabel}"?${activeOnRunner ? ` It will wait for ${activeOnRunner} active run(s) to finish first.` : ''}`
+          : activeOnRunner
+            ? `Runner "${runnerLabel}" has ${activeOnRunner} active run(s). Drain gracefully and restart once they finish?`
+            : `Restart runner "${runnerLabel}" now?`;
+    if (!window.confirm(promptMsg)) return;
+    btn.disabled = true;
+    try {
+      await api.restartRunner(runnerId, { mode, update });
+      showToast(
+        update
+          ? `Update & restart requested for "${runnerLabel}"`
+          : mode === 'force'
+            ? `Force restart requested for "${runnerLabel}"`
+            : `Restart requested for "${runnerLabel}"`,
+        'info'
+      );
+      await refreshRunners();
+    } catch (err) {
+      showToast(err.message, 'error');
+      btn.disabled = false;
+    }
+  };
+
+  $('mainContent').querySelectorAll('[data-restart-runner]').forEach((btn) => {
+    btn.addEventListener('click', () =>
+      triggerRunnerRestart(btn, btn.dataset.restartRunner, { mode: 'graceful', update: false })
+    );
+  });
+  $('mainContent').querySelectorAll('[data-update-restart-runner]').forEach((btn) => {
+    btn.addEventListener('click', () =>
+      triggerRunnerRestart(btn, btn.dataset.updateRestartRunner, { mode: 'graceful', update: true })
+    );
+  });
+  $('mainContent').querySelectorAll('[data-force-restart-runner]').forEach((btn) => {
+    btn.addEventListener('click', () =>
+      triggerRunnerRestart(btn, btn.dataset.forceRestartRunner, { mode: 'force', update: false })
+    );
+  });
 
   $('mainContent').querySelectorAll('[data-open-item]').forEach((el) => {
     el.addEventListener('click', () => openItemDrawer(el.dataset.openItem));
@@ -2568,12 +2680,34 @@ async function refreshQuotaAndUsage() {
 }
 
 async function refreshRunners() {
+  const prevById = new Map(
+    (state.runners?.runners || []).map((r) => [r.id, r.restartState?.status || ''])
+  );
   const [res, harnessRes, quotaRes] = await Promise.all([
     api.getRunnerDashboard(),
     api.getHarnesses().catch(() => null),
     api.getQuota().catch(() => null),
   ]);
   state.runners = res.runners;
+  for (const r of state.runners?.runners || []) {
+    const prevStatus = prevById.get(r.id);
+    const nextStatus = r.restartState?.status || '';
+    if (
+      ['pending', 'draining', 'restarting'].includes(prevStatus) &&
+      nextStatus === 'completed' &&
+      r.is_online
+    ) {
+      showToast(`Runner "${r.name}" restarted and is back online!`, 'success');
+    } else if (
+      ['pending', 'draining', 'restarting'].includes(prevStatus) &&
+      nextStatus === 'failed'
+    ) {
+      showToast(
+        `Runner "${r.name}" restart failed${r.restartState?.error ? `: ${r.restartState.error}` : ''}`,
+        'error'
+      );
+    }
+  }
   if (harnessRes) {
     state.harnesses = harnessRes;
     if (harnessRes.harnessSettings) state.harnessSettings = harnessRes.harnessSettings;
@@ -2584,6 +2718,7 @@ async function refreshRunners() {
     if (state.activeItemId) renderComposerQuotaBanner();
   }
   renderSidebar();
+  terminalController?.syncRunners();
   if (state.view === 'runners') {
     renderTopbar();
     renderRunnersView();
@@ -2606,6 +2741,7 @@ async function refreshData() {
   state.proposals = propRes.proposals || [];
   state.proposalsCount = state.proposals.length;
   renderMain();
+  terminalController?.syncRunners();
   if (state.view === 'usage') {
     refreshQuotaAndUsage().catch(() => {});
   }
@@ -2632,6 +2768,7 @@ function startGlobalEvents() {
     proposal_updated: () => refreshData().catch(() => {}),
     settings_updated: () => refreshData().catch(() => {}),
     runner_updated: () => refreshRunners().catch(() => {}),
+    terminal_updated: () => refreshRunners().catch(() => {}),
     quota_updated: () => refreshQuotaAndUsage().catch(() => {}),
   });
 }
@@ -2882,9 +3019,44 @@ function bindEvents() {
     closeModal('projectSheetModal');
     refreshData().then(() => showToast('Refreshed'));
   });
+  const securitySettings = createSecuritySettingsController({
+    api,
+    showToast,
+    openModal,
+    closeModal,
+  });
+  securitySettings.bindEvents();
+
+  terminalController = createTerminalController({
+    api,
+    getState: () => state,
+    showToast,
+    openModal,
+    closeModal,
+    onOpenSecuritySettings: () => securitySettings.open(),
+  });
+  terminalController.bindEvents();
+
+  $('btnOpenTerminal')?.addEventListener('click', () => {
+    $('sidebar').classList.remove('open');
+    $('sidebarBackdrop').classList.add('hidden');
+    terminalController.open({ project: state.project !== 'all' ? state.project : '' });
+  });
+  $('btnSheetTerminal')?.addEventListener('click', () => {
+    closeModal('projectSheetModal');
+    terminalController.open({ project: state.project !== 'all' ? state.project : '' });
+  });
+
   $('btnSheetAgentPrompt').addEventListener('click', () => {
     closeModal('projectSheetModal');
     $('btnAgentPrompt').click();
+  });
+  $('btnSheetSecuritySettings')?.addEventListener('click', () => {
+    closeModal('projectSheetModal');
+    securitySettings.open();
+  });
+  $('btnSecuritySettings')?.addEventListener('click', () => {
+    securitySettings.open();
   });
   $('btnSheetLogout').addEventListener('click', () => {
     closeModal('projectSheetModal');
@@ -2937,6 +3109,7 @@ function bindEvents() {
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.dataset.theme = next;
     localStorage.setItem('handoff_theme', next);
+    terminalController?.syncTheme();
   });
 
   // Buttons
@@ -3319,18 +3492,36 @@ function bindEvents() {
     }
   });
 
-  // Login Form
+  // Login Form (supports optional TOTP 2FA / recovery code challenge)
   $('loginForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     $('loginError').textContent = '';
+    const totpField = $('loginTotpField');
+    const totpInput = $('loginTotpCode');
+    const rawSecondFactor = String(totpInput?.value || '').trim();
+    const payload = {
+      username: $('loginUsername').value,
+      password: $('loginPassword').value,
+    };
+    if (rawSecondFactor) {
+      const compact = rawSecondFactor.replace(/[\s-]+/g, '');
+      if (/^\d{6}$/.test(compact)) {
+        payload.totpCode = compact;
+      } else {
+        payload.recoveryCode = rawSecondFactor;
+      }
+    }
     try {
-      await api.login({
-        username: $('loginUsername').value,
-        password: $('loginPassword').value,
-      });
+      await api.login(payload);
       $('loginScreen').classList.add('hidden');
+      if (totpInput) totpInput.value = '';
+      if (totpField) totpField.classList.add('hidden');
       await bootWorkspace();
     } catch (err) {
+      if (err.code === 'TOTP_REQUIRED' && totpField) {
+        totpField.classList.remove('hidden');
+        totpInput?.focus();
+      }
       $('loginError').textContent = err.message;
     }
   });
@@ -3355,7 +3546,9 @@ function bindEvents() {
         return;
       }
       closeItemDrawer();
-      ['itemModal', 'projectModal', 'agentModal', 'projectSheetModal'].forEach(closeModal);
+      ['itemModal', 'projectModal', 'agentModal', 'settingsModal', 'projectSheetModal'].forEach(
+        closeModal
+      );
     }
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
     if (e.key === 'n' || e.key === 'N') {

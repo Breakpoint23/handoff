@@ -43,6 +43,17 @@ export function getDefaultConfig() {
       password: process.env.HANDOFF_AUTH_PASSWORD || '',
       passwordHash: process.env.HANDOFF_AUTH_PASSWORD_HASH || '',
       sessionSecret: process.env.HANDOFF_SESSION_SECRET || '',
+      allowedOrigins: String(process.env.HANDOFF_ALLOWED_ORIGINS || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    },
+    terminal: {
+      enabled: process.env.HANDOFF_ENABLE_TERMINAL === 'true',
+      requireHttps: process.env.HANDOFF_TERMINAL_REQUIRE_HTTPS === 'true',
+      idleTimeoutMs: Number(process.env.HANDOFF_TERMINAL_IDLE_TIMEOUT_MS || 15 * 60 * 1000),
+      maxDurationMs: Number(process.env.HANDOFF_TERMINAL_MAX_DURATION_MS || 60 * 60 * 1000),
+      maxSessions: Number(process.env.HANDOFF_TERMINAL_MAX_SESSIONS || 2),
     },
     projectPaths: {},
     runner: {
@@ -80,6 +91,10 @@ export function loadConfig() {
       ...(defaults.auth || {}),
       ...(fileCfg.auth || {}),
     },
+    terminal: {
+      ...(defaults.terminal || {}),
+      ...(fileCfg.terminal || {}),
+    },
     projectPaths: {
       ...(defaults.projectPaths || {}),
       ...(fileCfg.projectPaths || {}),
@@ -108,6 +123,41 @@ export function loadConfig() {
   }
   if (process.env.HANDOFF_SESSION_SECRET) {
     merged.auth.sessionSecret = process.env.HANDOFF_SESSION_SECRET;
+  }
+  if (process.env.HANDOFF_ALLOWED_ORIGINS) {
+    merged.auth.allowedOrigins = process.env.HANDOFF_ALLOWED_ORIGINS.split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  if (process.env.HANDOFF_ENABLE_TERMINAL !== undefined) {
+    merged.terminal = {
+      ...(merged.terminal || {}),
+      enabled: process.env.HANDOFF_ENABLE_TERMINAL === 'true',
+    };
+  }
+  if (process.env.HANDOFF_TERMINAL_REQUIRE_HTTPS !== undefined) {
+    merged.terminal = {
+      ...(merged.terminal || {}),
+      requireHttps: process.env.HANDOFF_TERMINAL_REQUIRE_HTTPS === 'true',
+    };
+  }
+  if (process.env.HANDOFF_TERMINAL_IDLE_TIMEOUT_MS !== undefined) {
+    merged.terminal = {
+      ...(merged.terminal || {}),
+      idleTimeoutMs: Number(process.env.HANDOFF_TERMINAL_IDLE_TIMEOUT_MS),
+    };
+  }
+  if (process.env.HANDOFF_TERMINAL_MAX_DURATION_MS !== undefined) {
+    merged.terminal = {
+      ...(merged.terminal || {}),
+      maxDurationMs: Number(process.env.HANDOFF_TERMINAL_MAX_DURATION_MS),
+    };
+  }
+  if (process.env.HANDOFF_TERMINAL_MAX_SESSIONS !== undefined) {
+    merged.terminal = {
+      ...(merged.terminal || {}),
+      maxSessions: Number(process.env.HANDOFF_TERMINAL_MAX_SESSIONS),
+    };
   }
   if (process.env.HANDOFF_DEFAULT_MODEL !== undefined) {
     merged.runner.model = process.env.HANDOFF_DEFAULT_MODEL;
@@ -145,6 +195,10 @@ export function saveConfig(partial) {
       partial.auth !== undefined
         ? { ...(current.auth || {}), ...(partial.auth || {}) }
         : { ...(current.auth || {}) },
+    terminal:
+      partial.terminal !== undefined
+        ? { ...(current.terminal || {}), ...(partial.terminal || {}) }
+        : { ...(current.terminal || {}) },
     projectPaths:
       partial.projectPaths !== undefined
         ? { ...(partial.projectPaths || {}) }

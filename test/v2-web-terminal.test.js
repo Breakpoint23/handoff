@@ -1,0 +1,595 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { hashPassword } from '../src/core/auth.js';
+import {
+  buildSafeTerminalEnv,
+  resolveSafeTerminalCwd,
+  spawnPtySession,
+  createPtySessionManager,
+} from '../src/core/pty-bridge.js';
+import { validateBrowserTerminalFrame } from '../src/core/terminal-relay.js';
+import { createRunnerTerminalClient } from '../src/core/runner-terminal-client.js';
+import { startRunnerLoop } from '../src/core/runner.js';
+import { MemoryDbStore, startTestServer } from './helpers/memory-db-store.js';
+import {
+  MOBILE_TERMINAL_KEYS,
+  encodeTerminalKeySequence,
+  buildTerminalWsUrl,
+  detectActiveProjectAgents,
+  renderTerminalBusyBannerHtml,
+  renderTerminalAuditHtml,
+} from '../public/js/terminal.js';
+
+function waitFor(predicate, { timeoutMs = 5000, intervalMs = 20 } = {}) {
+  return new Promise((resolve, reject) => {
+    const start = Date.now();
+    const check = async () => {
+      try {
+        const res = await predicate();
+        if (res) return resolve(res);
+      } catch (err) {
+        return reject(err);
+      }
+      if (Date.now() - start > timeoutMs) {
+        return reject(new Error('Timed out waiting for condition'));
+      }
+      setTimeout(check, intervalMs);
+    };
+    check();
+  });
+}
+
+test('Migration 005_terminal_audit.sql is idempotent and defines terminal_sessions audit schema', () => {
+  const sql = fs.readFileSync(
+    path.resolve('src/db/migrations/005_terminal_audit.sql'),
+    'utf8'
+  );
+  assert.match(sql, /CREATE TABLE IF NOT EXISTS terminal_sessions/i);
+  for (const col of [
+    'username',
+    'ip',
+    'runner_id',
+    'cwd',
+    'started_at',
+    'ended_at',
+    'close_reason',
+  ]) {
+    assert.match(sql, new RegExp(`\\b${col}\\b`, 'i'), `Missing column ${col}`);
+  }
+  assert.match(sql, /CREATE INDEX IF NOT EXISTS idx_terminal_sessions_started_at/i);
+});
+
+test('PTY bridge scrubs Handoff secrets, refuses root, supports live TIOCSWINSZ resize & Ctrl+C', async () => {
+  // 1. Secret scrubbing unit check
+  const safeEnv = buildSafeTerminalEnv({
+    PATH: '/usr/bin:/bin',
+    HOME: '/home/dev',
+    HANDOFF_RUNNER_TOKEN: 'secret-runner-tok',
+    DATABASE_URL: 'postgres://user:pass@host/db',
+    HANDOFF_SESSION_SECRET: 'secret-session-key',
+    HANDOFF_AUTH_PASSWORD: 'secret-password',
+    HANDOFF_AUTH_PASSWORD_HASH: 'scrypt$salt$hash',
+    PGPASSWORD: 'pg-secret',
+    NORMAL_VAR: 'keep-me',
+  });
+  assert.equal(safeEnv.HANDOFF_RUNNER_TOKEN, undefined);
+  assert.equal(safeEnv.DATABASE_URL, undefined);
+  assert.equal(safeEnv.HANDOFF_SESSION_SECRET, undefined);
+  assert.equal(safeEnv.HANDOFF_AUTH_PASSWORD, undefined);
+  assert.equal(safeEnv.HANDOFF_AUTH_PASSWORD_HASH, undefined);
+  assert.equal(safeEnv.PGPASSWORD, undefined);
+  assert.equal(safeEnv.NORMAL_VAR, 'keep-me');
+  assert.equal(safeEnv.TERM, 'xterm-256color');
+
+  // 2. Root refusal
+  assert.throws(
+    () => spawnPtySession({ getUidFn: () => 0, getEuidFn: () => 0 }),
+    (err) => err.code === 'ROOT_FORBIDDEN'
+  );
+
+  // 3. Safe CWD resolution rejects unmapped paths outside allowed roots
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-term-cwd-'));
+  try {
+    const resolvedMapped = resolveSafeTerminalCwd({
+      project: 'demo',
+      cwdByProject: { demo: tmpDir },
+      projectsDir: tmpDir,
+    });
+    assert.equal(resolvedMapped, path.resolve(tmpDir));
+
+    const blockedEtc = resolveSafeTerminalCwd({
+      project: '',
+      requestedCwd: '/etc',
+      cwdByProject: { general: tmpDir },
+      projectsDir: tmpDir,
+    });
+    assert.equal(blockedEtc, path.resolve(tmpDir));
+
+    // 4. Real interactive python3 PTY test (TIOCSWINSZ + Ctrl+C + secret scrub)
+    let readyInfo = null;
+    let output = '';
+    let exitInfo = null;
+
+    const pty = spawnPtySession({
+      cwd: tmpDir,
+      cols: 90,
+      rows: 25,
+      env: {
+        ...process.env,
+        HANDOFF_RUNNER_TOKEN: 'SHOULD_NOT_LEAK_TOKEN',
+        DATABASE_URL: 'SHOULD_NOT_LEAK_DB',
+        HANDOFF_SESSION_SECRET: 'SHOULD_NOT_LEAK_SECRET',
+      },
+      onReady: (info) => {
+        readyInfo = info;
+      },
+      onOutput: (chunk) => {
+        output += chunk;
+      },
+      onExit: (info) => {
+        exitInfo = info;
+      },
+    });
+
+    await waitFor(() => Boolean(readyInfo));
+    assert.equal(readyInfo.cols, 90);
+    assert.equal(readyInfo.rows, 25);
+
+    // Resize via TIOCSWINSZ and check stty size + scrubbed env + Ctrl+C on sleep
+    pty.resize(132, 41);
+    pty.write('sleep 30\n');
+    await new Promise((r) => setTimeout(r, 120));
+    pty.write('\x03'); // Ctrl+C interrupts sleep without killing shell
+    pty.write('stty size\n');
+    pty.write('printf "LEAK=%s|%s|%s:DONE\\n" "$HANDOFF_RUNNER_TOKEN" "$DATABASE_URL" "$HANDOFF_SESSION_SECRET"\n');
+    pty.write('exit 0\n');
+
+    await waitFor(() => Boolean(exitInfo), { timeoutMs: 5000 });
+    assert.match(output, /41 132/, `Expected resized stty output "41 132", got: ${output}`);
+    assert.ok(output.includes('LEAK=||:DONE'), `Expected scrubbed env marker, got: ${output}`);
+    assert.ok(!output.includes('SHOULD_NOT_LEAK_TOKEN'));
+    assert.ok(!output.includes('SHOULD_NOT_LEAK_DB'));
+    assert.ok(!output.includes('SHOULD_NOT_LEAK_SECRET'));
+    assert.equal(exitInfo.code, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('PTY session manager enforces opt-in, max 2 concurrent sessions, idle timeout, and hard max duration', async () => {
+  // Disabled by default
+  const disabledMgr = createPtySessionManager({ enabled: false });
+  assert.throws(
+    () => disabledMgr.openSession({ sessionId: 's1', cwd: process.cwd() }),
+    (err) => err.code === 'TERMINAL_DISABLED'
+  );
+
+  // Mock PTY factory for deterministic concurrency + timeout tests
+  const createMockPty = ({ cwd, onReady, onExit }) => {
+    let closed = false;
+    setImmediate(() => onReady?.({ cwd, cols: 80, rows: 24, pid: 1234 }));
+    return {
+      cwd,
+      write: () => !closed,
+      resize: () => !closed,
+      close(reason) {
+        if (closed) return;
+        closed = true;
+        onExit?.({ code: 0, signal: '', reason });
+      },
+    };
+  };
+
+  // Max 2 concurrent sessions
+  const exits = new Map();
+  const mgr = createPtySessionManager({
+    enabled: true,
+    maxSessions: 2,
+    idleTimeoutMs: 120,
+    maxDurationMs: 260,
+    ptySpawnFn: createMockPty,
+    getUidFn: () => 1000,
+    getEuidFn: () => 1000,
+  });
+
+  mgr.openSession({
+    sessionId: 's1',
+    cwd: '/tmp',
+    onExit: (info) => exits.set('s1', info),
+  });
+  mgr.openSession({
+    sessionId: 's2',
+    cwd: '/tmp',
+    onExit: (info) => exits.set('s2', info),
+  });
+  assert.equal(mgr.activeCount(), 2);
+
+  assert.throws(
+    () => mgr.openSession({ sessionId: 's3', cwd: '/tmp' }),
+    (err) => err.code === 'MAX_SESSIONS_REACHED'
+  );
+
+  // Keep s2 busy past s1's idle timeout so s1 hits idle_timeout while s2 hits max_duration_exceeded
+  const keepAlive = setInterval(() => {
+    if (mgr.hasSession('s2')) mgr.writeInput('s2', 'a');
+  }, 50);
+
+  try {
+    await waitFor(() => exits.has('s1'), { timeoutMs: 2000 });
+    assert.equal(exits.get('s1').reason, 'idle_timeout');
+
+    await waitFor(() => exits.has('s2'), { timeoutMs: 2000 });
+    assert.equal(exits.get('s2').reason, 'max_duration_exceeded');
+    assert.equal(mgr.activeCount(), 0);
+  } finally {
+    clearInterval(keepAlive);
+  }
+});
+
+test('Structured browser terminal JSON frame validation enforces schema and size limits', () => {
+  assert.equal(validateBrowserTerminalFrame('not-json').code, 'INVALID_JSON');
+  assert.equal(validateBrowserTerminalFrame('{"type":"exec"}').code, 'UNKNOWN_FRAME_TYPE');
+  assert.equal(validateBrowserTerminalFrame('{"type":"input","data":123}').code, 'INVALID_INPUT');
+  assert.equal(validateBrowserTerminalFrame('{"type":"resize","cols":"bad"}').code, 'INVALID_RESIZE');
+  assert.equal(
+    validateBrowserTerminalFrame(JSON.stringify({ type: 'input', data: 'x'.repeat(20) }), {
+      maxInputBytes: 10,
+    }).code,
+    'FRAME_TOO_LARGE'
+  );
+
+  const okResize = validateBrowserTerminalFrame('{"type":"resize","cols":999,"rows":1}');
+  assert.equal(okResize.ok, true);
+  assert.equal(okResize.frame.cols, 400);
+  assert.equal(okResize.frame.rows, 5);
+});
+
+test('End-to-end outbound WS relay, Node 22 runner client, step-up ticket, rate limits, concurrency cap & audit log', async () => {
+  const store = new MemoryDbStore();
+  const password = 'terminal-strong-password-123';
+  const runnerToken = 'runner-secret-token-xyz';
+  const tmpProjectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-term-e2e-'));
+
+  await store.createProject({ name: 'Demo App', slug: 'demo-app' });
+  await store.upsertRunnerHeartbeat({
+    id: 'vps-prod',
+    name: 'VPS Prod',
+    hostname: 'vps.local',
+    capabilities: {
+      projects: ['general', 'demo-app'],
+      projectPaths: { general: tmpProjectDir, 'demo-app': tmpProjectDir },
+      terminalEnabled: true,
+    },
+  });
+
+  const { server, baseUrl } = await startTestServer(
+    store,
+    {
+      runnerToken,
+      auth: {
+        username: 'admin',
+        passwordHash: hashPassword(password),
+        sessionSecret: 'a'.repeat(64),
+      },
+    },
+    {
+      nodeEnv: 'development',
+      terminalRelayOptions: {
+        maxInputMsgsPerSec: 10,
+        maxInputBytes: 1024,
+        maxSessionsPerRunner: 2,
+      },
+    }
+  );
+
+  const wsBaseUrl = baseUrl.replace(/^http:/, 'ws:');
+
+  // 1. Runner tunnel must reject invalid/missing Bearer token
+  const badRunnerWs = new WebSocket(`${wsBaseUrl}/api/runner/terminal/ws?runnerId=vps-prod`, {
+    headers: { Authorization: 'Bearer wrong-token' },
+  });
+  await new Promise((resolve) => {
+    badRunnerWs.addEventListener('error', () => resolve());
+    badRunnerWs.addEventListener('close', () => resolve());
+  });
+  assert.equal(server.terminalRelay.getConnectedRunnerIds().length, 0);
+
+  // 2. Start outbound Runner Terminal Client (Node 22 built-in WebSocket)
+  const runnerClient = createRunnerTerminalClient({
+    serverUrl: baseUrl,
+    runnerId: 'vps-prod',
+    token: runnerToken,
+    enabled: true,
+    getCwdContext: () => ({
+      cwdByProject: { general: tmpProjectDir, 'demo-app': tmpProjectDir },
+      projectsDir: tmpProjectDir,
+    }),
+    ptyOptions: {
+      env: {
+        ...process.env,
+        HANDOFF_RUNNER_TOKEN: runnerToken,
+        DATABASE_URL: 'postgres://leaked:no@db/handoff',
+        HANDOFF_SESSION_SECRET: 'super-secret-session',
+      },
+    },
+    logger: { log() {}, error() {} },
+  });
+  assert.equal(runnerClient.start(), true);
+
+  try {
+    await waitFor(() => runnerClient.isConnected() && server.terminalRelay.getConnectedRunnerIds().includes('vps-prod'));
+
+    // 3. Login as browser operator
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookie = loginRes.headers.get('set-cookie').split(';')[0];
+
+    // Check /api/terminal/status reports runner connected
+    const statusRes = await fetch(`${baseUrl}/api/terminal/status`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(statusRes.status, 200);
+    const statusData = await statusRes.json();
+    assert.equal(statusData.readiness.ready, true);
+    const prodRunner = statusData.runners.find((r) => r.id === 'vps-prod');
+    assert.equal(prodRunner.terminalConnected, true);
+
+    // Helper to mint a step-up ticket
+    const mintTicket = async () => {
+      const tRes = await fetch(`${baseUrl}/api/auth/terminal-ticket`, {
+        method: 'POST',
+        headers: {
+          Cookie: cookie,
+          Origin: baseUrl,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ runnerId: 'vps-prod', project: 'demo-app', password }),
+      });
+      assert.equal(tRes.status, 201);
+      return (await tRes.json()).ticket;
+    };
+
+    // 4. Open Browser Terminal WebSocket #1
+    const ticket1 = await mintTicket();
+    const b1Messages = [];
+    const b1Output = [];
+    const b1 = new WebSocket(
+      `${wsBaseUrl}/api/terminal/ws?runnerId=vps-prod&project=demo-app&cols=100&rows=28&ticket=${encodeURIComponent(ticket1)}`,
+      { headers: { Origin: baseUrl } }
+    );
+    b1.addEventListener('message', (ev) => {
+      const msg = JSON.parse(ev.data);
+      b1Messages.push(msg);
+      if (msg.type === 'output') b1Output.push(msg.data);
+    });
+
+    await waitFor(() => b1Messages.some((m) => m.type === 'ready'));
+    const readyMsg = b1Messages.find((m) => m.type === 'ready');
+    assert.equal(readyMsg.runnerId, 'vps-prod');
+    assert.equal(readyMsg.cwd, path.resolve(tmpProjectDir));
+
+    // Ping/pong works
+    b1.send(JSON.stringify({ type: 'ping', ts: 12345 }));
+    await waitFor(() => b1Messages.some((m) => m.type === 'pong' && m.ts === 12345));
+
+    // Execute command via live PTY over WS relay and confirm scrubbed env + cwd
+    b1.send(JSON.stringify({ type: 'resize', cols: 115, rows: 35 }));
+    b1.send(
+      JSON.stringify({
+        type: 'input',
+        data: 'pwd && stty size && printf "SEC=%s:%s\\n" "$HANDOFF_RUNNER_TOKEN" "$DATABASE_URL"\n',
+      })
+    );
+    await waitFor(() => b1Output.join('').includes('SEC=:'), { timeoutMs: 5000 });
+    const joined = b1Output.join('');
+    assert.ok(joined.includes(path.resolve(tmpProjectDir)));
+    assert.ok(joined.includes('35 115'));
+    assert.ok(!joined.includes(runnerToken));
+    assert.ok(!joined.includes('postgres://leaked'));
+
+    // 5. Open Browser Terminal WebSocket #2 (allowed: max 2)
+    const ticket2 = await mintTicket();
+    const b2Messages = [];
+    const b2 = new WebSocket(
+      `${wsBaseUrl}/api/terminal/ws?runnerId=vps-prod&project=demo-app&ticket=${encodeURIComponent(ticket2)}`,
+      { headers: { Origin: baseUrl } }
+    );
+    b2.addEventListener('message', (ev) => b2Messages.push(JSON.parse(ev.data)));
+    await waitFor(() => b2Messages.some((m) => m.type === 'ready'));
+
+    // 6. Browser Terminal WebSocket #3 must be rejected (max 2 concurrent sessions)
+    const ticket3 = await mintTicket();
+    const b3Messages = [];
+    let b3ClosedCode = null;
+    const b3 = new WebSocket(
+      `${wsBaseUrl}/api/terminal/ws?runnerId=vps-prod&project=demo-app&ticket=${encodeURIComponent(ticket3)}`,
+      { headers: { Origin: baseUrl } }
+    );
+    b3.addEventListener('message', (ev) => b3Messages.push(JSON.parse(ev.data)));
+    b3.addEventListener('close', (ev) => {
+      b3ClosedCode = ev.code;
+    });
+    await waitFor(() => b3ClosedCode !== null);
+    assert.equal(b3ClosedCode, 4429);
+    assert.ok(b3Messages.some((m) => m.type === 'error' && m.code === 'MAX_SESSIONS_REACHED'));
+
+    // 7. Rate limit enforcement on b2 (>10 input msgs/sec)
+    for (let i = 0; i < 14; i++) {
+      b2.send(JSON.stringify({ type: 'input', data: 'a' }));
+    }
+    await waitFor(() => b2Messages.some((m) => m.type === 'error' && m.code === 'RATE_LIMITED'));
+
+    // 8. Clean close of b1 and verify audit log records started_at, ended_at, close_reason
+    b1.send(JSON.stringify({ type: 'close', reason: 'operator_done' }));
+    await waitFor(() => b1.readyState === 3);
+
+    b2.close(1000, 'test_end');
+    await waitFor(() => b2.readyState === 3);
+
+    await waitFor(async () => {
+      const list = await store.listTerminalSessions({ limit: 10 });
+      return list.length >= 2 && list.every((s) => s.status === 'closed' && s.ended_at);
+    });
+
+    const auditRes = await fetch(`${baseUrl}/api/terminal/sessions?limit=10`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(auditRes.status, 200);
+    const auditData = await auditRes.json();
+    assert.equal(auditData.sessions.length, 2);
+    const s1Audit = auditData.sessions.find((s) => s.id === readyMsg.sessionId);
+    assert.ok(s1Audit);
+    assert.equal(s1Audit.username, 'admin');
+    assert.equal(s1Audit.runner_id, 'vps-prod');
+    assert.equal(s1Audit.cwd, path.resolve(tmpProjectDir));
+    assert.ok(s1Audit.started_at);
+    assert.ok(s1Audit.ended_at);
+    assert.equal(s1Audit.close_reason, 'operator_done');
+  } finally {
+    runnerClient.stop('test_cleanup');
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpProjectDir, { recursive: true, force: true });
+  }
+});
+
+test('Host runner advertises terminalEnabled=false by default and blocks root opt-in in heartbeat capabilities', async () => {
+  const store = new MemoryDbStore();
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken: '',
+    auth: { password: '', passwordHash: '' },
+  });
+  try {
+    // Default (opt-out)
+    await startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerId: 'runner-default',
+        runnerName: 'Default Runner',
+        projectPaths: {},
+        terminal: { enabled: false },
+        runner: {},
+      },
+      once: true,
+      dryRun: true,
+      reloadConfig: false,
+      detectHarnessesFn: async () => ({ defaultHarness: 'agy', harnesses: [], installedIds: [] }),
+      probeQuotasFn: async () => null,
+      detectGhFn: async () => ({ installed: false, authenticated: false, version: '' }),
+      logger: { log() {}, error() {} },
+    });
+
+    // Root opt-in must refuse
+    await startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerId: 'runner-root',
+        runnerName: 'Root Runner',
+        projectPaths: {},
+        terminal: { enabled: true },
+        runner: {},
+      },
+      once: true,
+      dryRun: true,
+      reloadConfig: false,
+      terminalClientOptions: { getUidFn: () => 0, getEuidFn: () => 0 },
+      detectHarnessesFn: async () => ({ defaultHarness: 'agy', harnesses: [], installedIds: [] }),
+      probeQuotasFn: async () => null,
+      detectGhFn: async () => ({ installed: false, authenticated: false, version: '' }),
+      logger: { log() {}, error() {} },
+    });
+
+    const dash = await store.getRunnerDashboard();
+    const defRunner = dash.runners.find((r) => r.id === 'runner-default');
+    const rootRunner = dash.runners.find((r) => r.id === 'runner-root');
+    assert.equal(defRunner.capabilities.terminalEnabled, false);
+    assert.equal(rootRunner.capabilities.terminalEnabled, false);
+    assert.equal(rootRunner.capabilities.terminalBlockedReason, 'root_forbidden');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('Vendored xterm.js assets are served locally with strict CSP and UI terminal helpers work safely', async () => {
+  // Verify zero external CDN links in index.html
+  const indexHtml = fs.readFileSync(path.resolve('public/index.html'), 'utf8');
+  assert.ok(indexHtml.includes('./vendor/xterm.css'));
+  assert.ok(!/https?:\/\/[^\s"']*(cdn|unpkg|jsdelivr|cloudflare)/i.test(indexHtml));
+
+  // Verify static server serves vendored ESM modules + CSS with strict CSP
+  const store = new MemoryDbStore();
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken: '',
+    auth: { password: '', passwordHash: '' },
+  });
+  try {
+    for (const [asset, expectedType] of [
+      ['/vendor/xterm.mjs', 'application/javascript'],
+      ['/vendor/addon-fit.mjs', 'application/javascript'],
+      ['/vendor/xterm.css', 'text/css'],
+    ]) {
+      const res = await fetch(`${baseUrl}${asset}`);
+      assert.equal(res.status, 200, `Expected 200 for ${asset}`);
+      assert.ok(res.headers.get('content-type').includes(expectedType));
+      assert.ok(res.headers.get('content-security-policy').includes("script-src 'self'"));
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+
+  // Pure UI helper checks
+  assert.ok(MOBILE_TERMINAL_KEYS.length >= 7);
+  assert.equal(encodeTerminalKeySequence('ctrl_c'), '\x03');
+  assert.equal(encodeTerminalKeySequence('tab'), '\t');
+  assert.equal(encodeTerminalKeySequence('esc'), '\x1b');
+  assert.equal(encodeTerminalKeySequence('up'), '\x1b[A');
+  assert.equal(encodeTerminalKeySequence('down'), '\x1b[B');
+  assert.equal(encodeTerminalKeySequence('left'), '\x1b[D');
+  assert.equal(encodeTerminalKeySequence('right'), '\x1b[C');
+
+  const wsUrl = buildTerminalWsUrl(
+    { protocol: 'https:', host: 'handoff.example.com' },
+    { runnerId: 'vps-1', ticket: 'tok-abc', project: 'handoff', cols: 120, rows: 36 }
+  );
+  assert.ok(wsUrl.startsWith('wss://handoff.example.com/api/terminal/ws?'));
+  assert.ok(wsUrl.includes('runnerId=vps-1'));
+  assert.ok(wsUrl.includes('ticket=tok-abc'));
+
+  const busy = detectActiveProjectAgents(
+    {
+      active: [
+        { id: 's1', item_id: 'FEAT-022', project: 'handoff', action: 'orchestrate', harness: 'agy', status: 'running' },
+        { id: 's2', item_id: 'BUG-001', project: 'other', action: 'implement', harness: 'agy', status: 'running' },
+      ],
+    },
+    'handoff'
+  );
+  assert.equal(busy.length, 1);
+  const bannerHtml = renderTerminalBusyBannerHtml(busy, '<script>x</script>');
+  assert.ok(bannerHtml.includes('FEAT-022'));
+  assert.ok(!bannerHtml.includes('<script>x</script>'));
+
+  const auditHtml = renderTerminalAuditHtml([
+    {
+      id: 'ts-1',
+      username: '<img src=x onerror=1>',
+      ip: '203.0.113.5',
+      runner_id: 'vps-1',
+      cwd: '/home/dev/github/handoff',
+      status: 'closed',
+      started_at: '2026-12-14T18:00:00Z',
+      ended_at: '2026-12-14T18:05:00Z',
+      close_reason: 'client_closed',
+      exit_code: 0,
+    },
+  ]);
+  assert.ok(auditHtml.includes('203.0.113.5'));
+  assert.ok(auditHtml.includes('client_closed'));
+  assert.ok(!auditHtml.includes('<img src=x onerror=1>'));
+});

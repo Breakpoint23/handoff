@@ -1,6 +1,8 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn as nodeSpawn } from 'node:child_process';
 import { TOOL_ROOT, expandHome, loadConfig, getDefaultProjectsDir } from './config.js';
 import { slugify, ITEM_AGENT_TYPE } from './markdown.js';
 import { buildOrchestratorPrompt } from './orchestrator.js';
@@ -25,6 +27,8 @@ import {
   probeAllHarnessQuotas,
   classifyQuotaError,
 } from './quota.js';
+import { createRunnerTerminalClient } from './runner-terminal-client.js';
+import { detectRunnerSupervisor, runSafeRunnerSelfUpdate } from './runner-control.js';
 
 export { buildAgyAcpArgs, spawnAcpAgent, buildAgyStreamArgs, spawnStreamingAgent };
 
@@ -266,6 +270,12 @@ export async function startRunnerLoop({
   provisionProjectFn = provisionLocalProject,
   detectGhFn = detectGhCli,
   saveProvisionMapping = true,
+  enableTerminal = undefined,
+  terminalClientOptions = {},
+  bootId = crypto.randomUUID(),
+  supervisor = detectRunnerSupervisor(),
+  updateRunnerFn = runSafeRunnerSelfUpdate,
+  onRestartFn = null,
   fetchImpl = fetch,
   logger = console,
 }) {
@@ -316,6 +326,30 @@ export async function startRunnerLoop({
 
   const liveProjectPaths = { ...(config.projectPaths || {}) };
   const provisionedPaths = {};
+  const startedAt = new Date().toISOString();
+  let latestCwdByProject = { ...liveProjectPaths };
+  let latestProjectsDir = searchRoot || getDefaultProjectsDir(config);
+  let runnerStatus = 'online';
+  let restartInProgress = null;
+  let restartPromise = null;
+  let triggerLoopExit = null;
+  const terminalEnabledOpt =
+    enableTerminal !== undefined ? Boolean(enableTerminal) : Boolean(config.terminal?.enabled);
+  const terminalClient = createRunnerTerminalClient({
+    serverUrl: config.serverUrl,
+    runnerId,
+    token: config.runnerToken || '',
+    enabled: terminalEnabledOpt,
+    maxSessions: config.terminal?.maxSessions,
+    idleTimeoutMs: config.terminal?.idleTimeoutMs,
+    maxDurationMs: config.terminal?.maxDurationMs,
+    getCwdContext: () => ({
+      cwdByProject: latestCwdByProject,
+      projectsDir: latestProjectsDir,
+    }),
+    logger,
+    ...terminalClientOptions,
+  });
   let ghStatusCache = { installed: false, authenticated: false, version: '' };
   let harnessDetectionCache = {
     defaultHarness: configuredDefaultHarness,
@@ -410,35 +444,45 @@ export async function startRunnerLoop({
     if (!cwdByProject.general) {
       cwdByProject.general = findCommonWorkspaceRoot(cwdByProject, TOOL_ROOT);
     }
+    latestCwdByProject = { ...cwdByProject };
+    latestProjectsDir = liveCfg.projectsDir;
     return { projects: projects || [], cwdByProject, liveCfg };
   }
 
-  async function sendHeartbeat(cwdByProject, liveCfg = null) {
+  async function sendHeartbeat(cwdByProject, liveCfg = null, { commandAck = null } = {}) {
     const effectiveCfg = liveCfg || getLiveConfig();
     try {
+      const payload = {
+        id: runnerId,
+        name: runnerName,
+        hostname: os.hostname(),
+        maxConcurrency: concurrency,
+        status: runnerStatus,
+        capabilities: {
+          projects: Object.keys(cwdByProject),
+          projectPaths: cwdByProject,
+          projectsDir: effectiveCfg.projectsDir,
+          agent: agentCommand,
+          defaultHarness: harnessDetectionCache.defaultHarness || configuredDefaultHarness,
+          harnesses: harnessDetectionCache.harnesses || [],
+          installedHarnesses: harnessDetectionCache.installedIds || [],
+          quota: quotaProbeCache || null,
+          transport: effectiveTransport,
+          interactivePermissions: effectiveTransport === 'acp',
+          hasGh: Boolean(ghStatusCache.installed),
+          ghAuthenticated: Boolean(ghStatusCache.authenticated),
+          bootId,
+          pid: process.pid,
+          startedAt,
+          managedBy: supervisor,
+          canRestart: true,
+          ...terminalClient.getCapabilities(),
+        },
+      };
+      if (commandAck) payload.commandAck = commandAck;
       const res = await client.request('/api/runner/heartbeat', {
         method: 'POST',
-        body: {
-          id: runnerId,
-          name: runnerName,
-          hostname: os.hostname(),
-          maxConcurrency: concurrency,
-          status: 'online',
-          capabilities: {
-            projects: Object.keys(cwdByProject),
-            projectPaths: cwdByProject,
-            projectsDir: effectiveCfg.projectsDir,
-            agent: agentCommand,
-            defaultHarness: harnessDetectionCache.defaultHarness || configuredDefaultHarness,
-            harnesses: harnessDetectionCache.harnesses || [],
-            installedHarnesses: harnessDetectionCache.installedIds || [],
-            quota: quotaProbeCache || null,
-            transport: effectiveTransport,
-            interactivePermissions: effectiveTransport === 'acp',
-            hasGh: Boolean(ghStatusCache.installed),
-            ghAuthenticated: Boolean(ghStatusCache.authenticated),
-          },
-        },
+        body: payload,
       });
       // Honor any cancellation requests immediately
       for (const sid of res.cancelSessionIds || []) {
@@ -448,9 +492,108 @@ export async function startRunnerLoop({
           cancelActiveEntry(sid);
         }
       }
+      if (!commandAck && res.pendingCommand && res.pendingCommand.action === 'restart') {
+        if (
+          restartInProgress &&
+          res.pendingCommand.mode === 'force' &&
+          restartInProgress.mode !== 'force'
+        ) {
+          logger.log('[runner] Upgrading draining restart to force-restart; cancelling active sessions.');
+          restartInProgress = res.pendingCommand;
+          for (const [sid, entry] of activeChildren.entries()) {
+            if (entry && !entry.cancelled) cancelActiveEntry(sid);
+          }
+        } else if (!restartInProgress) {
+          handleRestartCommand(res.pendingCommand, cwdByProject, effectiveCfg).catch((err) => {
+            logger.error(`[runner] Restart handler error: ${err.message}`);
+          });
+        }
+      }
+      return res;
     } catch (err) {
       logger.error(`[runner] Heartbeat failed: ${err.message}`);
+      return null;
     }
+  }
+
+  function handleRestartCommand(command, cwdByProject = latestCwdByProject, liveCfg = null) {
+    if (!command || restartInProgress) return restartPromise || Promise.resolve();
+    restartInProgress = command;
+    restartPromise = (async () => {
+      const mode = command.mode === 'force' ? 'force' : 'graceful';
+      const shouldUpdate = Boolean(command.update);
+      logger.log(
+        `[runner] Remote restart requested (id=${command.id.slice(0, 8)}, mode=${mode}, update=${shouldUpdate}, by=${command.requestedBy || 'user'}).`
+      );
+
+      if (mode === 'force' && activeChildren.size > 0) {
+        for (const [sid, entry] of activeChildren.entries()) {
+          if (entry && !entry.cancelled) {
+            logger.log(`[runner] Force-cancelling active session ${sid} for restart.`);
+            cancelActiveEntry(sid);
+          }
+        }
+      }
+
+      if (inFlightPromises.size > 0) {
+        runnerStatus = 'draining';
+        await sendHeartbeat(cwdByProject, liveCfg, {
+          commandAck: { id: command.id, status: 'draining', bootId },
+        });
+        logger.log(`[runner] Draining ${inFlightPromises.size} active session(s) before restart…`);
+        await Promise.allSettled(Array.from(inFlightPromises));
+      }
+
+      if (shouldUpdate && !dryRun) {
+        try {
+          logger.log('[runner] Pulling latest Handoff code before restart…');
+          const upd = await updateRunnerFn({ repoRoot: TOOL_ROOT, logger });
+          logger.log(
+            `[runner] Update check complete: ${upd?.updated ? `${upd.beforeSha} -> ${upd.afterSha}` : 'already up to date'}${upd?.depsInstalled ? ' (deps updated)' : ''}.`
+          );
+        } catch (err) {
+          logger.error(`[runner] Auto-update failed; aborting restart: ${err.message}`);
+          runnerStatus = 'online';
+          restartInProgress = null;
+          restartPromise = null;
+          await sendHeartbeat(cwdByProject, liveCfg, {
+            commandAck: { id: command.id, status: 'failed', bootId, error: err.message },
+          });
+          return;
+        }
+      }
+
+      const activeCmd = restartInProgress || command;
+      runnerStatus = 'restarting';
+      await sendHeartbeat(cwdByProject, liveCfg, {
+        commandAck: { id: activeCmd.id, status: 'restarting', bootId },
+      });
+      terminalClient.stop('runner_restarting');
+
+      if (typeof onRestartFn === 'function') {
+        await onRestartFn({ command: activeCmd, bootId, supervisor });
+      } else if (!once && !dryRun && supervisor === 'manual') {
+        try {
+          logger.log('[runner] Spawning detached replacement runner process…');
+          const replacement = nodeSpawn(process.execPath, process.argv.slice(1), {
+            cwd: process.cwd(),
+            env: process.env,
+            detached: true,
+            stdio: 'inherit',
+          });
+          replacement.unref();
+        } catch (err) {
+          logger.error(`[runner] Failed to spawn replacement process: ${err.message}`);
+        }
+      } else {
+        logger.log(`[runner] Exiting cleanly so ${supervisor} restarts the runner…`);
+      }
+
+      if (typeof triggerLoopExit === 'function') {
+        triggerLoopExit({ restarted: true, command });
+      }
+    })();
+    return restartPromise;
   }
 
   async function pollProjectProvisions() {
@@ -967,9 +1110,10 @@ export async function startRunnerLoop({
   }
 
   async function pollOnce() {
+    if (restartInProgress) return;
     await pollProjectProvisions();
 
-    if (inFlightPromises.size >= concurrency) return;
+    if (restartInProgress || inFlightPromises.size >= concurrency) return;
     let cwdByProject;
     try {
       const mapped = await discoverMappedProjects();
@@ -982,7 +1126,7 @@ export async function startRunnerLoop({
     const mappedSlugs = Object.keys(cwdByProject);
     if (mappedSlugs.length === 0) return;
 
-    while (inFlightPromises.size < concurrency) {
+    while (!restartInProgress && inFlightPromises.size < concurrency) {
       let claimRes;
       try {
         claimRes = await client.request('/api/runner/claim', {
@@ -996,6 +1140,13 @@ export async function startRunnerLoop({
         });
       } catch (err) {
         logger.error(`[runner] Claim failed: ${err.message}`);
+        break;
+      }
+
+      if (claimRes?.pendingCommand && claimRes.pendingCommand.action === 'restart') {
+        handleRestartCommand(claimRes.pendingCommand, cwdByProject).catch((err) => {
+          logger.error(`[runner] Restart handler error: ${err.message}`);
+        });
         break;
       }
 
@@ -1060,17 +1211,32 @@ export async function startRunnerLoop({
     logger.error(`[runner] Initial server connection failed: ${err.message}`);
   }
 
+  if (!once && !dryRun && terminalEnabledOpt) {
+    terminalClient.start();
+  }
+
   await pollOnce();
 
   if (once) {
     if (inFlightPromises.size > 0) {
       await Promise.allSettled(Array.from(inFlightPromises));
     }
-    return;
+    if (restartPromise) {
+      await restartPromise;
+    }
+    return { restarted: Boolean(restartInProgress) };
+  }
+
+  if (restartPromise) {
+    await restartPromise;
+    if (restartInProgress) {
+      return { restarted: true, command: restartInProgress };
+    }
   }
 
   const pollTimer = setInterval(pollOnce, pollMs);
   const hbTimer = setInterval(async () => {
+    if (runnerStatus === 'restarting') return;
     try {
       const { cwdByProject, liveCfg } = await discoverMappedProjects();
       await sendHeartbeat(cwdByProject, liveCfg);
@@ -1079,6 +1245,7 @@ export async function startRunnerLoop({
     }
   }, heartbeatMs);
   const quotaTimer = setInterval(async () => {
+    if (restartInProgress) return;
     try {
       await refreshQuotaProbes();
       const { cwdByProject, liveCfg } = await discoverMappedProjects();
@@ -1088,18 +1255,33 @@ export async function startRunnerLoop({
     }
   }, quotaIntervalMs);
 
-  await new Promise((resolve) => {
+  return await new Promise((resolve) => {
+    let settled = false;
+    const cleanupAndResolve = (result = { restarted: false }) => {
+      if (settled) return;
+      settled = true;
+      clearInterval(pollTimer);
+      clearInterval(hbTimer);
+      clearInterval(quotaTimer);
+      process.removeListener('SIGINT', shutdown);
+      process.removeListener('SIGTERM', shutdown);
+      resolve(result);
+    };
+    triggerLoopExit = (result) => {
+      cleanupAndResolve(result);
+    };
     const shutdown = async () => {
       clearInterval(pollTimer);
       clearInterval(hbTimer);
       clearInterval(quotaTimer);
+      terminalClient.stop('runner_shutdown');
       logger.log('\n[runner] Stopping…');
       if (inFlightPromises.size > 0) {
         logger.log(`[runner] Waiting for ${inFlightPromises.size} active session(s) to finish…`);
         await Promise.allSettled(Array.from(inFlightPromises));
       }
       logger.log('[runner] Stopped.');
-      resolve();
+      cleanupAndResolve({ restarted: false });
     };
     process.once('SIGINT', shutdown);
     process.once('SIGTERM', shutdown);
