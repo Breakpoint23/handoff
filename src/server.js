@@ -805,6 +805,8 @@ export function createAppServer({
                 model: body.model || '',
                 mode: body.mode || cfg.runner?.mode || 'auto',
                 sandbox: body.sandbox,
+                deliveryPolicy: body.deliveryPolicy ?? body.delivery_policy,
+                metadata: body.metadata && typeof body.metadata === 'object' ? body.metadata : undefined,
                 author: authState.username || 'user',
               });
               hub.emitItem(result.item.id, 'message', { message: result.message });
@@ -864,6 +866,8 @@ export function createAppServer({
             model: body.model || '',
             mode: body.mode || cfg.runner?.mode || 'auto',
             sandbox: body.sandbox,
+            deliveryPolicy: body.deliveryPolicy ?? body.delivery_policy,
+            metadata: body.metadata && typeof body.metadata === 'object' ? body.metadata : undefined,
             author: body.author || authState.username || 'user',
           });
           hub.emitItem(result.item.id, 'message', { message: result.message });
@@ -994,8 +998,9 @@ export function createAppServer({
             status: body.status,
             priority: body.priority,
             labels: body.labels,
-            code_branch: body.codeBranch ?? body.code_branch,
-            code_pr: body.codePr ?? body.code_pr,
+            code_branch: body.codeBranch ?? body.code_branch ?? body.branch,
+            target_branch: body.targetBranch ?? body.target_branch ?? body.target,
+            code_pr: body.codePr ?? body.code_pr ?? body.pr,
             chat_id: body.chatId ?? body.chat_id,
             body: body.body,
             append_note: body.appendNote ?? body.append_note,
@@ -1004,6 +1009,9 @@ export function createAppServer({
             message: body.message,
             harness: body.harness,
             model: body.model,
+            batch_items: body.batchItems ?? body.batch_items,
+            verification: body.verification ?? body.verdict,
+            delivery_policy: body.deliveryPolicy ?? body.delivery_policy,
           };
           const result = await store.createProposal({
             mode: body.mode || 'update',
@@ -1025,7 +1033,10 @@ export function createAppServer({
             if (result.session) {
               hub.emitItem(result.proposal.item_id, 'session_update', { session: result.session });
             }
-            hub.emitGlobal('item_updated', { itemId: result.proposal.item_id });
+            hub.emitGlobal(
+              'item_updated',
+              result.item ? { item: result.item } : { itemId: result.proposal.item_id }
+            );
           }
           hub.emitGlobal('proposal_updated', { proposal: result.proposal });
           return sendJson(res, 201, result);
@@ -1083,7 +1094,7 @@ export function createAppServer({
             }
             hub.emitItem(followUp.item.id, 'session_update', { session: followUp.session });
             hub.emitGlobal('runner_updated', { sessionId: followUp.session.id });
-          } else if (body.startWork && result.item) {
+          } else if (body.startWork && result.item && !result.dispatchedSession) {
             followUp = await store.enqueueSession({
               itemId: result.item.id,
               action: body.followUpAction || 'work',
@@ -1143,8 +1154,26 @@ export function createAppServer({
             author: authState.username || 'user',
             optionId: body.optionId ?? body.option_id ?? '',
             dismiss: Boolean(body.dismiss),
+            requestChanges: Boolean(body.requestChanges ?? body.request_changes),
+            followUpAction: body.followUpAction ?? body.follow_up_action ?? '',
+            harness: body.harness || '',
+            model: body.model || '',
           });
           notifyPermissionWaiters(result.proposal.id, result.proposal.session_id);
+          for (const sp of result.supersededProposals || []) {
+            if (sp.item_id) hub.emitItem(sp.item_id, 'proposal_update', { proposal: sp });
+            hub.emitGlobal('proposal_updated', { proposal: sp });
+          }
+          if (result.followUp && result.followUp.item && result.followUp.session) {
+            if (result.followUp.message) {
+              hub.emitItem(result.followUp.item.id, 'message', { message: result.followUp.message });
+            }
+            hub.emitItem(result.followUp.item.id, 'session_update', {
+              session: result.followUp.session,
+            });
+            hub.emitGlobal('item_updated', { item: result.followUp.item });
+            hub.emitGlobal('runner_updated', { sessionId: result.followUp.session.id });
+          }
           if (result.proposal.item_id) {
             hub.emitItem(result.proposal.item_id, 'proposal_update', {
               proposal: result.proposal,

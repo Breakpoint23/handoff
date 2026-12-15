@@ -58,6 +58,7 @@ import {
   getDispatchButtonLabel,
   partitionProposals,
   classifyInboxItemAttention,
+  renderMergeProposalMetaHtml,
   renderProposalActionButtonsHtml,
   formatProposalStatusLabel,
   getProposalCardStatusClass,
@@ -1183,7 +1184,9 @@ function renderProposalsView() {
 
   const renderCardHtml = (p, { isBlocker = false, isStale = false } = {}) => {
     const isAcp = isAcpPermissionProposal(p);
-    const modeLabel = isAcp ? 'permission' : p.mode;
+    const isMerge = p.mode === 'merge';
+    const modeLabel = isAcp ? 'permission' : isMerge ? 'merge approval' : p.mode;
+    const mergeMetaHtml = isMerge ? renderMergeProposalMetaHtml(p) : '';
     const diffsHtml = (p.itemDiffs || [])
       .map((d) => {
         const rows = (d.changes || [])
@@ -1199,11 +1202,11 @@ function renderProposalsView() {
       .join('');
 
     return `
-      <article class="proposal-card ${isBlocker ? 'is-blocker' : 'is-suggestion'} ${isStale ? 'is-stale' : ''}" data-proposal-id="${escapeHtml(p.id)}">
+      <article class="proposal-card ${isBlocker ? 'is-blocker' : 'is-suggestion'} ${isMerge ? 'is-merge-proposal' : ''} ${isStale ? 'is-stale' : ''}" data-proposal-id="${escapeHtml(p.id)}">
         <div class="proposal-header">
           <div>
             <span class="item-id-chip">${escapeHtml(p.item_id || 'NEW')}</span>
-            <span class="type-pill ${isBlocker ? 'is-blocker' : ''}">${escapeHtml(modeLabel)}</span>
+            <span class="type-pill ${isBlocker ? 'is-blocker' : ''} ${isMerge ? 'is-merge' : ''}">${escapeHtml(modeLabel)}</span>
             ${isStale ? '<span class="stale-chip">Stale</span>' : ''}
             <strong>${escapeHtml(p.title)}</strong>
             <div class="muted small">by ${escapeHtml(p.author)} · ${formatRelative(p.created_at)}</div>
@@ -1212,10 +1215,11 @@ function renderProposalsView() {
             ${renderProposalActionButtons(p, {
               sizeClass: 'btn-sm',
               openItemId: p.item_id || '',
-              showNoteInput: p.mode === 'approval' && !isAcp,
+              showNoteInput: (p.mode === 'approval' || p.mode === 'merge') && !isAcp,
             })}
           </div>
         </div>
+        ${mergeMetaHtml}
         ${p.summary ? `<div class="md-preview">${renderMarkdown(p.summary)}</div>` : ''}
         ${diffsHtml}
       </article>
@@ -1688,6 +1692,61 @@ function bindProposalActionButtons(container) {
       }
     });
   });
+  container.querySelectorAll('[data-approve-merge]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const propId = btn.dataset.approveMerge;
+      const note = readApprovalNote(propId);
+      setGroupDisabled(btn, true);
+      try {
+        const opts = { note };
+        if (state.activeItemId) {
+          opts.harness = state.chatHarness || '';
+          opts.model = state.chatModel || '';
+        }
+        const res = await api.approveProposal(propId, opts);
+        const targetId = res?.targetItem?.id || res?.item?.id || 'item';
+        showToast(`Merge approved — merge agent dispatched on ${targetId}!`, 'success');
+        await refreshData();
+        if (state.activeItemId) await loadItemChat(state.activeItemId);
+      } catch (err) {
+        setGroupDisabled(btn, false);
+        showToast(err.message, 'error');
+      }
+    });
+  });
+  container.querySelectorAll('[data-request-changes]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const propId = btn.dataset.requestChanges;
+      const inlineNote = readApprovalNote(propId);
+      let note = inlineNote;
+      if (!note) {
+        const prompted = prompt('Describe the changes you want the agent to make:');
+        if (prompted === null) return;
+        note = String(prompted).trim();
+      }
+      setGroupDisabled(btn, true);
+      try {
+        const opts = { requestChanges: true, note };
+        if (state.activeItemId) {
+          opts.harness = state.chatHarness || '';
+          opts.model = state.chatModel || '';
+        }
+        const res = await api.rejectProposal(propId, opts);
+        const targetId = res?.followUp?.item?.id || res?.proposal?.item_id || 'item';
+        showToast(
+          res?.followUp?.session
+            ? `Changes requested — follow-up work dispatched on ${targetId}`
+            : 'Changes requested',
+          'info'
+        );
+        await refreshData();
+        if (state.activeItemId) await loadItemChat(state.activeItemId);
+      } catch (err) {
+        setGroupDisabled(btn, false);
+        showToast(err.message, 'error');
+      }
+    });
+  });
   container.querySelectorAll('[data-approve-continue]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const propId = btn.dataset.approveContinue;
@@ -1909,6 +1968,7 @@ function renderApprovalCardHtml(prop, msg = null) {
   const payload = prop?.payload || msg?.metadata?.payload || {};
   const isAcpPerm = payload.kind === 'acp_permission';
   const isDispatch = mode === 'dispatch';
+  const isMerge = mode === 'merge';
   const isBlocker = isProposalLiveBlocker({ mode, payload });
   const resolution = payload.resolution || msg?.metadata?.resolution || null;
   const statusLabel = formatProposalStatusLabel(prop, msg);
@@ -1916,9 +1976,13 @@ function renderApprovalCardHtml(prop, msg = null) {
   const effectiveProp = prop || { id: propId, mode, payload };
   const title = prop?.title || msg?.metadata?.title || 'Proposal';
   const content = msg?.content || prop?.summary || payload?.description || title;
+  const mergeMetaHtml = isMerge ? renderMergeProposalMetaHtml(effectiveProp) : '';
 
   let postActionHtml = '';
-  if (status === 'approved' && resolution?.target_item_id) {
+  if (
+    (status === 'approved' || resolution?.outcome === 'changes_requested') &&
+    resolution?.target_item_id
+  ) {
     const liveSess = findActiveSessionById(resolution.dispatched_session_id);
     postActionHtml = `
       <div class="chat-approval-actions">
@@ -1948,18 +2012,19 @@ function renderApprovalCardHtml(prop, msg = null) {
   }
 
   return `
-    <div class="chat-approval-card ${escapeHtml(statusClass)} ${isAcpPerm ? 'is-acp-permission' : ''} ${isBlocker ? 'is-live-blocker' : ''} ${isDispatch ? 'is-dispatch-proposal' : ''}">
+    <div class="chat-approval-card ${escapeHtml(statusClass)} ${isAcpPerm ? 'is-acp-permission' : ''} ${isBlocker ? 'is-live-blocker' : ''} ${isMerge ? 'is-merge-proposal' : ''} ${isDispatch ? 'is-dispatch-proposal' : ''}">
       <div class="chat-msg-header">
-        <span class="chat-sender">${isAcpPerm ? '🔐' : isDispatch ? '🚀' : isBlocker ? '✋' : '✦'} ${escapeHtml(title)}</span>
+        <span class="chat-sender">${isAcpPerm ? '🔐' : isMerge ? '🔀' : isDispatch ? '🚀' : isBlocker ? '✋' : '✦'} ${escapeHtml(title)}</span>
         <span class="chat-action-tag">${escapeHtml(statusLabel)}</span>
       </div>
+      ${mergeMetaHtml}
       <div class="chat-msg-body md-preview">${renderMarkdown(content || '')}</div>
       ${
         status === 'pending' && propId
           ? `<div class="chat-approval-actions">
               ${renderProposalActionButtons(effectiveProp, {
                 sizeClass: 'btn-xs',
-                showNoteInput: mode === 'approval' && !isAcpPerm,
+                showNoteInput: (mode === 'approval' || mode === 'merge') && !isAcpPerm,
               })}
             </div>`
           : postActionHtml

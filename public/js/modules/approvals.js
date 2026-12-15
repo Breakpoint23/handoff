@@ -52,7 +52,50 @@ export function getDispatchButtonLabel(action, targetId = '') {
 export function isProposalLiveBlocker(prop) {
   if (!prop) return false;
   if (isAcpPermissionProposal(prop)) return true;
-  return prop.mode === 'approval';
+  return prop.mode === 'approval' || prop.mode === 'merge';
+}
+
+export function sanitizeExternalUrl(url) {
+  const clean = String(url || '').trim();
+  if (!clean) return '';
+  if (/^https?:\/\//i.test(clean)) return clean;
+  return '';
+}
+
+export function formatPrLinkLabel(prUrl) {
+  const clean = String(prUrl || '').trim();
+  const m = clean.match(/\/pull\/(\d+)/i) || clean.match(/\/merge_requests\/(\d+)/i);
+  if (m) return `PR #${m[1]}`;
+  return 'Open PR';
+}
+
+export function renderMergeProposalMetaHtml(prop) {
+  if (!prop || prop.mode !== 'merge') return '';
+  const payload = prop.payload || {};
+  const branch = String(payload.code_branch || payload.branch || '').trim();
+  const target = String(payload.target_branch || payload.target || 'main').trim() || 'main';
+  const safePrUrl = sanitizeExternalUrl(payload.code_pr || payload.pr || '');
+  const batchItems = Array.isArray(payload.batch_items) ? payload.batch_items.filter(Boolean) : [];
+  const verification = String(payload.verification || '').trim();
+
+  const branchPill = `<span class="merge-branch-pill"><code>${escapeHtml(branch || 'feature-branch')}</code> <span class="merge-arrow" aria-hidden="true">→</span> <code>${escapeHtml(target)}</code></span>`;
+  const prLink = safePrUrl
+    ? `<a class="merge-pr-link" href="${escapeHtml(safePrUrl)}" target="_blank" rel="noopener noreferrer">↗ ${escapeHtml(formatPrLinkLabel(safePrUrl))}</a>`
+    : '';
+  const batchPill =
+    batchItems.length > 1
+      ? `<span class="merge-batch-pill" title="Tickets closed after merge">Batch: ${escapeHtml(batchItems.join(', '))}</span>`
+      : '';
+  const verificationHtml = verification
+    ? `<div class="merge-verification-note">✓ ${escapeHtml(verification)}</div>`
+    : '';
+
+  return `
+    <div class="merge-proposal-meta">
+      <div class="merge-proposal-pills">${branchPill}${prLink}${batchPill}</div>
+      ${verificationHtml}
+    </div>
+  `;
 }
 
 export function isProposalStale(
@@ -235,6 +278,13 @@ export function renderProposalActionButtonsHtml(
     return `<button type="button" class="btn btn-primary ${sizeClass}" data-approve-work="${propId}">Start Work</button><button type="button" class="btn btn-ghost ${sizeClass}" data-approve="${propId}" data-approve-kind="plan">Save Plan Only</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-dismiss="${propId}">Dismiss</button>${openBtn}`;
   }
 
+  if (prop.mode === 'merge') {
+    const noteInputHtml = showNoteInput
+      ? `<input type="text" class="approval-note-input merge-feedback-input" data-approval-note="${propId}" placeholder="Feedback for Request Changes (or merge note)…" aria-label="Merge feedback note" />`
+      : '';
+    return `${noteInputHtml}<button type="button" class="btn btn-primary ${sizeClass}" data-approve-merge="${propId}">Approve &amp; Merge</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-request-changes="${propId}">Request Changes</button>${openBtn}`;
+  }
+
   if (prop.mode === 'approval') {
     const noteInputHtml = showNoteInput
       ? `<input type="text" class="approval-note-input" data-approval-note="${propId}" placeholder="Optional answer or guidance for the agent…" aria-label="Optional approval note" />`
@@ -261,6 +311,12 @@ export function formatProposalStatusLabel(prop, msg = null) {
   }
   if (resolution?.outcome === 'dismissed') {
     return 'dismissed';
+  }
+  if (resolution?.outcome === 'merge_dispatched') {
+    return 'approved · merge dispatched';
+  }
+  if (resolution?.outcome === 'changes_requested') {
+    return 'changes requested';
   }
   if (resolution?.optionName) {
     return `${status} · ${resolution.optionName}`;

@@ -51,14 +51,15 @@ Usage:
   handoff list [--project <slug>] [--type bug|feature] [--status <status>] [--priority <p>] [--q <search>] [--json]
   handoff show <ID> [--json]
   handoff proposals [--status pending|all] [--json]
-  handoff message <ID> "<text>" [--action message|plan|work|orchestrate|merge] [--harness agy|opencode|gemini] [--model <m>]
-  handoff dispatch <ID> [--action plan|work|orchestrate|merge|message] [--message "<msg>"] [--harness agy|opencode|gemini] [--model <m>] [--branch "<branch>"] [--code-pr "<url>"]
+  handoff message <ID> "<text>" [--action message|plan|work|orchestrate|merge] [--delivery-policy pr_approval|branch_only] [--harness agy|opencode|gemini] [--model <m>]
+  handoff dispatch <ID> [--action plan|work|orchestrate|merge|message] [--delivery-policy pr_approval|branch_only] [--message "<msg>"] [--harness agy|opencode|gemini] [--model <m>] [--branch "<branch>"] [--code-pr "<url>"]
   handoff status [--json]
 
 Propose changes for user review (saved in PostgreSQL & posted inline in chat):
   handoff propose-create --project <slug> --type <bug|feature> --title "<title>" [--priority medium] [--status todo] [--labels a,b] [--body "<md>"] [--from-item <ID>] [--author agent]
   handoff propose-update <ID> [--mode update|plan|approval|merge] [--status <status>] [--priority <p>] [--title "<title>"] [--labels a,b] [--branch "<branch>"] [--code-pr "<url>"] [--chat-id "<id>"] [--append-note "<note>"] [--author agent]
-  handoff propose-dispatch <TARGET-ID> [--action plan|work|orchestrate|merge|message] [--message "<msg>"] [--harness agy|opencode|gemini] [--model "<m>"] [--from-item <AGENT-ID>] [--author agent:project]
+  handoff propose-merge <ITEM-ID> --branch <branch> --target <target> [--pr <url>] [--batch-items <ID1,ID2>] [--verification "<verdict>"] --summary "<text>" [--author agent]
+  handoff propose-dispatch <TARGET-ID> [--action plan|work|orchestrate|merge|message] [--delivery-policy pr_approval|branch_only] [--message "<msg>"] [--harness agy|opencode|gemini] [--model "<m>"] [--from-item <AGENT-ID>] [--author agent:project]
 
 Host Runner & Setup:
   handoff configure [--url https://handoff.example.com] [--token <runner-token>] [--name <runner-name>] [--projects-dir <dir>]
@@ -263,6 +264,7 @@ async function main() {
           chatId: flags['chat-id'],
           harness: flags.harness || '',
           model: flags.model || '',
+          deliveryPolicy: flags['delivery-policy'] || undefined,
           author: flags.author || undefined,
           fromItemId: fromItemId && fromItemId.toLowerCase() !== id.toLowerCase() ? fromItemId : undefined,
           sessionId: process.env.HANDOFF_SESSION_ID || null,
@@ -322,6 +324,8 @@ async function main() {
           message,
           harness: flags.harness || '',
           model: flags.model || '',
+          deliveryPolicy: flags['delivery-policy'] || undefined,
+          batchItems: flags['batch-items'] || undefined,
           summary: flags.summary || '',
           author: flags.author || 'agent:project',
           sessionId: process.env.HANDOFF_SESSION_ID || null,
@@ -360,6 +364,49 @@ async function main() {
       });
       if (flags.json) console.log(JSON.stringify(res, null, 2));
       else console.log(`Submitted update proposal ${res.proposal.id} for ${id}.`);
+      return;
+    }
+
+    case 'propose-merge': {
+      const id = args[0];
+      if (!id) {
+        throw new Error(
+          'Usage: handoff propose-merge <ITEM-ID> --branch <branch> --target <target> [--pr <url>] [--batch-items <ID1,ID2>] [--verification "<verdict>"] --summary "<text>"'
+        );
+      }
+      const strFlag = (v) => (typeof v === 'string' ? v.trim() : '');
+      const branch = strFlag(flags.branch) || strFlag(flags['code-branch']);
+      const target = strFlag(flags.target) || strFlag(flags['target-branch']);
+      const pr = strFlag(flags.pr) || strFlag(flags['code-pr']);
+      const summary = strFlag(flags.summary) || strFlag(flags['append-note']);
+      const verification = strFlag(flags.verification) || strFlag(flags.verdict);
+      const res = await api.request('/api/proposals', {
+        method: 'POST',
+        body: {
+          mode: 'merge',
+          itemId: id,
+          title: strFlag(flags.title),
+          summary,
+          codeBranch: branch || undefined,
+          targetBranch: target || undefined,
+          codePr: pr || undefined,
+          batchItems: strFlag(flags['batch-items']) || undefined,
+          verification: verification || undefined,
+          chatId: strFlag(flags['chat-id']) || undefined,
+          author: strFlag(flags.author) || 'agent',
+          sessionId: process.env.HANDOFF_SESSION_ID || null,
+        },
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        const p = res.proposal;
+        const resolvedBranch = p?.payload?.code_branch || branch || '(branch)';
+        const resolvedTarget = p?.payload?.target_branch || target || 'main';
+        console.log(
+          `Submitted merge approval proposal ${p.id} for ${id} (${resolvedBranch} -> ${resolvedTarget}).`
+        );
+      }
       return;
     }
 

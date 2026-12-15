@@ -10,6 +10,9 @@ import {
 import {
   ITEM_AGENT_TYPE,
   VALID_DISPATCH_ACTIONS,
+  DEFAULT_DELIVERY_POLICY,
+  normalizeDeliveryPolicy,
+  normalizeBatchItems,
   getAgentItemId,
   slugify,
   diffItems,
@@ -438,6 +441,7 @@ export class MemoryDbStore {
         reason: `Superseded: item marked ${merged.status}`,
         author: updates.author || 'system',
         excludeProposalIds,
+        modes: [...AUTO_SUPERSEDE_PROPOSAL_MODES, 'merge'],
       });
       if (Array.isArray(supersededOut) && superseded.length > 0) {
         supersededOut.push(...superseded);
@@ -542,6 +546,8 @@ export class MemoryDbStore {
     model = '',
     sandbox,
     author = 'user',
+    deliveryPolicy,
+    metadata = {},
     excludeProposalIds = [],
   }) {
     const item = await this.getItem(itemId);
@@ -589,6 +595,19 @@ export class MemoryDbStore {
     const isAgent = item.type === ITEM_AGENT_TYPE;
     const isSandbox =
       sandbox !== undefined ? Boolean(sandbox) : action === 'plan' || (isAgent && action === 'message');
+    const sessionMeta =
+      metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? { ...metadata } : {};
+    const explicitDeliveryPolicy = normalizeDeliveryPolicy(
+      deliveryPolicy ?? sessionMeta.delivery_policy ?? sessionMeta.deliveryPolicy,
+      ''
+    );
+    const effectiveDeliveryPolicy =
+      explicitDeliveryPolicy ||
+      (!isAgent && ['work', 'orchestrate', 'merge'].includes(action) ? DEFAULT_DELIVERY_POLICY : '');
+    if (effectiveDeliveryPolicy) {
+      sessionMeta.delivery_policy = effectiveDeliveryPolicy;
+    }
+    delete sessionMeta.deliveryPolicy;
     const now = new Date().toISOString();
     const session = {
       id: crypto.randomUUID(),
@@ -613,7 +632,7 @@ export class MemoryDbStore {
       usage: { input_tokens: 0, output_tokens: 0, thinking_tokens: 0, cache_read_tokens: 0, total_tokens: 0 },
       num_turns: 0,
       duration_ms: 0,
-      metadata: {},
+      metadata: sessionMeta,
       started_at: null,
       finished_at: null,
       created_at: now,
@@ -643,6 +662,7 @@ export class MemoryDbStore {
         harness: effectiveHarness,
         sandbox: isSandbox || undefined,
         model: effectiveModel || undefined,
+        delivery_policy: effectiveDeliveryPolicy || undefined,
       },
       skipSupersede: true,
     });
@@ -968,6 +988,13 @@ export class MemoryDbStore {
       const targetId = normalizedPayload.target_item_id || normalizedPayload.targetItemId || itemId;
       const targetItem = await this.getItem(targetId);
       if (!targetItem) throw new Error(`Target item "${targetId}" not found.`);
+      const reqDeliveryPolicy = normalizeDeliveryPolicy(
+        normalizedPayload.delivery_policy ?? normalizedPayload.deliveryPolicy,
+        ''
+      );
+      const reqBatchItems = normalizeBatchItems(
+        normalizedPayload.batch_items ?? normalizedPayload.batchItems
+      );
       normalizedPayload = {
         ...normalizedPayload,
         target_item_id: targetItem.id,
@@ -976,8 +1003,80 @@ export class MemoryDbStore {
         target_status: targetItem.status,
         action: normalizedPayload.action || 'plan',
         message: normalizedPayload.message || '',
+        ...(reqDeliveryPolicy ? { delivery_policy: reqDeliveryPolicy } : {}),
+        ...(reqBatchItems.length > 0 ? { batch_items: reqBatchItems } : {}),
       };
+      delete normalizedPayload.deliveryPolicy;
+      delete normalizedPayload.batchItems;
       resolvedItem = (itemId && (await this.getItem(itemId))) || targetItem;
+    } else if (mode === 'merge') {
+      if (!itemId) throw new Error('itemId is required for merge proposals.');
+      resolvedItem = await this.getItem(itemId);
+      if (!resolvedItem) throw new Error(`Item "${itemId}" not found.`);
+      const proj = this.projects.get(resolvedItem.project) || {};
+      const defaultTargetBranch = String(proj.default_branch || 'main').trim() || 'main';
+      const codeBranch = String(
+        normalizedPayload.code_branch ||
+          normalizedPayload.codeBranch ||
+          normalizedPayload.branch ||
+          normalizedPayload.source_branch ||
+          resolvedItem.code_branch ||
+          ''
+      ).trim();
+      const targetBranch =
+        String(
+          normalizedPayload.target_branch ||
+            normalizedPayload.targetBranch ||
+            normalizedPayload.target ||
+            defaultTargetBranch
+        ).trim() || defaultTargetBranch;
+      const codePr = String(
+        normalizedPayload.code_pr ||
+          normalizedPayload.codePr ||
+          normalizedPayload.pr ||
+          normalizedPayload.pr_url ||
+          resolvedItem.code_pr ||
+          ''
+      ).trim();
+      const batchItems = normalizeBatchItems(
+        normalizedPayload.batch_items ?? normalizedPayload.batchItems
+      );
+      const verification = String(
+        normalizedPayload.verification || normalizedPayload.verdict || ''
+      ).trim();
+      const chatId = String(normalizedPayload.chat_id || normalizedPayload.chatId || '').trim();
+
+      normalizedPayload = {
+        ...normalizedPayload,
+        code_branch: codeBranch,
+        target_branch: targetBranch,
+        code_pr: codePr,
+        batch_items: batchItems,
+        verification,
+        ...(chatId ? { chat_id: chatId } : {}),
+      };
+      delete normalizedPayload.codeBranch;
+      delete normalizedPayload.targetBranch;
+      delete normalizedPayload.codePr;
+      delete normalizedPayload.batchItems;
+      delete normalizedPayload.chatId;
+      delete normalizedPayload.branch;
+      delete normalizedPayload.target;
+      delete normalizedPayload.pr;
+      delete normalizedPayload.pr_url;
+      delete normalizedPayload.verdict;
+
+      const rawItem = this.items.get(resolvedItem.id);
+      if (rawItem) {
+        if (rawItem.type !== ITEM_AGENT_TYPE && ['backlog', 'todo'].includes(rawItem.status)) {
+          rawItem.status = 'in_progress';
+        }
+        if (codeBranch) rawItem.code_branch = codeBranch;
+        if (codePr) rawItem.code_pr = codePr;
+        if (chatId) rawItem.chat_id = chatId;
+        rawItem.updated_at = new Date().toISOString();
+        resolvedItem = await this.getItem(rawItem.id);
+      }
     }
 
     const id = crypto.randomUUID();
@@ -985,23 +1084,35 @@ export class MemoryDbStore {
       title ||
       (mode === 'dispatch'
         ? `Dispatch ${normalizedPayload.target_item_id} (${normalizedPayload.action}): ${normalizedPayload.target_item_title}`
-        : `Proposal for ${resolvedItem?.id || 'new'}`);
+        : mode === 'merge'
+          ? normalizedPayload.code_branch
+            ? `Merge ${resolvedItem.id}: ${normalizedPayload.code_branch} → ${normalizedPayload.target_branch}`
+            : `Merge Approval for ${resolvedItem.id} → ${normalizedPayload.target_branch}`
+          : `Proposal for ${resolvedItem?.id || 'new'}`);
 
     let message = null;
     if (postChatMessage && resolvedItem) {
+      const defaultContent =
+        mode === 'merge'
+          ? `Ready to merge \`${normalizedPayload.code_branch || 'feature branch'}\` into \`${normalizedPayload.target_branch}\`${normalizedPayload.code_pr ? ` (${normalizedPayload.code_pr})` : ''}.`
+          : finalTitle;
       message = await this.addMessage({
         itemId: resolvedItem.id,
         sessionId,
         senderType: 'agent',
         senderName: author || 'agent',
         kind: 'approval_request',
-        content: summary || finalTitle,
+        content: summary || defaultContent,
         metadata: { proposal_id: id, mode, title: finalTitle, payload: normalizedPayload, status: 'pending' },
       });
     }
 
     const itemDiffs =
-      resolvedItem && mode !== 'dispatch' && mode !== 'create' && normalizedPayload.kind !== 'acp_permission'
+      resolvedItem &&
+      mode !== 'dispatch' &&
+      mode !== 'merge' &&
+      mode !== 'create' &&
+      normalizedPayload.kind !== 'acp_permission'
         ? [diffItems(resolvedItem, applyPayloadToItem(resolvedItem, normalizedPayload))]
         : [];
 
@@ -1030,7 +1141,7 @@ export class MemoryDbStore {
         session = s;
       }
     }
-    return { proposal, message, session };
+    return { proposal, item: resolvedItem, message, session };
   }
 
   async supersedeStaleProposals(
@@ -1216,6 +1327,11 @@ export class MemoryDbStore {
         harness: prop.payload.harness || '',
         model: prop.payload.model || '',
         author,
+        deliveryPolicy: prop.payload.delivery_policy || prop.payload.deliveryPolicy || '',
+        metadata:
+          Array.isArray(prop.payload.batch_items) && prop.payload.batch_items.length > 0
+            ? { batch_items: normalizeBatchItems(prop.payload.batch_items) }
+            : {},
         excludeProposalIds: [proposalId],
       });
       targetItem = dispatched.item;
@@ -1229,6 +1345,79 @@ export class MemoryDbStore {
         action: effectiveAction,
         requested_action: reqAction,
         overridden: effectiveAction !== reqAction,
+        dispatched_session_id: dispatchedSession.id,
+        decidedBy: String(author || 'user'),
+        decidedAt: new Date().toISOString(),
+      };
+      prop.payload = { ...prop.payload, resolution };
+      resultItem = sourceItem || targetItem;
+    } else if (prop.mode === 'merge') {
+      const batchItems = normalizeBatchItems(prop.payload.batch_items ?? prop.payload.batchItems);
+      let mergeTargetId = prop.item_id || '';
+      if (batchItems.length > 0) {
+        const finalBatchItem = await this.getItem(batchItems[batchItems.length - 1]);
+        if (finalBatchItem) mergeTargetId = finalBatchItem.id;
+      }
+      if (!mergeTargetId) throw new Error('Merge proposal has no target item.');
+      const mergeTargetRow = await this.getItem(mergeTargetId);
+      if (!mergeTargetRow) throw new Error(`Target item "${mergeTargetId}" not found.`);
+      const proj = this.projects.get(mergeTargetRow.project) || {};
+      const projDefaultBranch = String(proj.default_branch || 'main').trim() || 'main';
+      const sourceBranch = String(
+        prop.payload.code_branch ||
+          prop.payload.branch ||
+          mergeTargetRow.code_branch ||
+          sourceItem?.code_branch ||
+          ''
+      ).trim();
+      const targetBranch =
+        String(prop.payload.target_branch || prop.payload.target || projDefaultBranch).trim() ||
+        projDefaultBranch;
+      const codePr = String(
+        prop.payload.code_pr || prop.payload.pr || mergeTargetRow.code_pr || sourceItem?.code_pr || ''
+      ).trim();
+      const batchClause =
+        batchItems.length > 1
+          ? ` Mark all batch items done only after merge succeeds: ${batchItems.join(', ')}.`
+          : '';
+      const mergeMessage =
+        overrideMessage !== undefined && String(overrideMessage).trim()
+          ? String(overrideMessage).trim()
+          : `Approved merge for ${sourceBranch || mergeTargetRow.id} -> ${targetBranch}${codePr ? ` (${codePr})` : ''}. Verify tests, resolve conflicts if needed, merge into ${targetBranch}, push, and mark done.${batchClause}${trimmedNote ? ` Note: ${trimmedNote}` : ''}`;
+
+      const dispatched = await this.enqueueSession({
+        itemId: mergeTargetRow.id,
+        action: 'merge',
+        message: mergeMessage,
+        codeBranch: sourceBranch || undefined,
+        codePr: codePr || undefined,
+        harness: harness || prop.payload.harness || mergeTargetRow.chat_harness || '',
+        model: model || prop.payload.model || '',
+        author,
+        deliveryPolicy: DEFAULT_DELIVERY_POLICY,
+        metadata: {
+          merge_proposal_id: proposalId,
+          source_branch: sourceBranch || undefined,
+          target_branch: targetBranch,
+          code_pr: codePr || undefined,
+          batch_items: batchItems.length > 0 ? batchItems : undefined,
+        },
+        excludeProposalIds: [proposalId],
+      });
+      targetItem = dispatched.item;
+      dispatchedSession = dispatched.session;
+      dispatchedMessage = dispatched.message;
+      if (dispatched.supersededProposals?.length) {
+        supersededProposals.push(...dispatched.supersededProposals);
+      }
+      resolution = {
+        outcome: 'merge_dispatched',
+        target_item_id: targetItem.id,
+        action: 'merge',
+        code_branch: sourceBranch,
+        target_branch: targetBranch,
+        code_pr: codePr,
+        batch_items: batchItems,
         dispatched_session_id: dispatchedSession.id,
         decidedBy: String(author || 'user'),
         decidedAt: new Date().toISOString(),
@@ -1343,6 +1532,8 @@ export class MemoryDbStore {
     let sysContent = `Approved: ${prop.title}`;
     if (isAcp) {
       sysContent = `Permission granted (${resolution.optionName}): ${prop.title}`;
+    } else if (prop.mode === 'merge' && targetItem && dispatchedSession) {
+      sysContent = `Merge approved — dispatched merge agent on **${targetItem.id}** (${resolution?.code_branch || 'feature branch'} → ${resolution?.target_branch || 'default'})${resolution?.code_pr ? ` · ${resolution.code_pr}` : ''}.${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
     } else if (prop.mode === 'approval' && resolution?.continued) {
       sysContent = `Approved & continued agent: ${prop.title}${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
     } else if (prop.mode === 'approval' && resolution?.note_only) {
@@ -1377,7 +1568,16 @@ export class MemoryDbStore {
 
   async rejectProposal(
     proposalId,
-    { note = '', author = 'user', optionId = '', dismiss = false } = {}
+    {
+      note = '',
+      author = 'user',
+      optionId = '',
+      dismiss = false,
+      requestChanges = false,
+      followUpAction = '',
+      harness = '',
+      model = '',
+    } = {}
   ) {
     const prop = this.proposals.get(proposalId);
     if (!prop) throw new Error('Proposal not found');
@@ -1387,6 +1587,9 @@ export class MemoryDbStore {
     const trimmedNote = String(note || '').trim();
     let session = null;
     let resolution = null;
+    let followUp = null;
+    const supersededProposals = [];
+
     if (isAcp) {
       resolution = resolveAcpPermissionOption(prop.payload, {
         decision: 'rejected',
@@ -1402,6 +1605,68 @@ export class MemoryDbStore {
         decidedAt: new Date().toISOString(),
       };
       prop.payload = { ...prop.payload, resolution };
+    } else if (prop.mode === 'merge' && Boolean(requestChanges)) {
+      const batchItems = normalizeBatchItems(prop.payload.batch_items ?? prop.payload.batchItems);
+      let workTargetId = prop.item_id || '';
+      const propItem = prop.item_id ? await this.getItem(prop.item_id) : null;
+      if ((!propItem || propItem.type === ITEM_AGENT_TYPE) && batchItems.length > 0) {
+        const finalBatchItem = await this.getItem(batchItems[batchItems.length - 1]);
+        if (finalBatchItem) workTargetId = finalBatchItem.id;
+      }
+      const targetItem = workTargetId ? await this.getItem(workTargetId) : null;
+      if (targetItem) {
+        const sourceBranch = String(
+          prop.payload.code_branch || prop.payload.branch || targetItem.code_branch || ''
+        ).trim();
+        const targetBranch = String(prop.payload.target_branch || prop.payload.target || '').trim();
+        const codePr = String(
+          prop.payload.code_pr || prop.payload.pr || targetItem.code_pr || ''
+        ).trim();
+        const effectiveAction = VALID_DISPATCH_ACTIONS.includes(followUpAction)
+          ? followUpAction
+          : 'work';
+        const feedbackMsg = `Changes requested on ${sourceBranch ? `branch ${sourceBranch}` : targetItem.id}${codePr ? ` (${codePr})` : ''}: ${trimmedNote || 'Please address the requested changes on this branch/PR and submit a new merge approval.'}`;
+        const dispatched = await this.enqueueSession({
+          itemId: targetItem.id,
+          action: effectiveAction,
+          message: feedbackMsg,
+          codeBranch: sourceBranch || undefined,
+          codePr: codePr || undefined,
+          harness: harness || prop.payload.harness || targetItem.chat_harness || '',
+          model: model || prop.payload.model || '',
+          author,
+          deliveryPolicy: DEFAULT_DELIVERY_POLICY,
+          metadata: {
+            requested_changes_from_proposal_id: proposalId,
+            source_branch: sourceBranch || undefined,
+            target_branch: targetBranch || undefined,
+            code_pr: codePr || undefined,
+            batch_items: batchItems.length > 0 ? batchItems : undefined,
+          },
+          excludeProposalIds: [proposalId],
+        });
+        followUp = {
+          item: dispatched.item,
+          session: dispatched.session,
+          message: dispatched.message,
+        };
+        if (dispatched.supersededProposals?.length) {
+          supersededProposals.push(...dispatched.supersededProposals);
+        }
+        resolution = {
+          outcome: 'changes_requested',
+          target_item_id: dispatched.item.id,
+          action: effectiveAction,
+          code_branch: sourceBranch,
+          target_branch: targetBranch,
+          code_pr: codePr,
+          dispatched_session_id: dispatched.session.id,
+          feedback: trimmedNote,
+          decidedBy: String(author || 'user'),
+          decidedAt: new Date().toISOString(),
+        };
+        prop.payload = { ...prop.payload, resolution };
+      }
     }
 
     prop.status = 'rejected';
@@ -1441,16 +1706,22 @@ export class MemoryDbStore {
             ? `Permission denied (${resolution?.optionName || 'Rejected'}): ${prop.title}${trimmedNote ? `\n\nFeedback: ${trimmedNote}` : ''}`
             : dismiss
               ? `Dismissed proposal: ${prop.title}`
-              : `Rejected proposal: ${prop.title}${trimmedNote ? `\n\nFeedback: ${trimmedNote}` : ''}`,
+              : resolution?.outcome === 'changes_requested' && followUp?.item
+                ? `Changes requested on **${followUp.item.id}** — dispatched follow-up **${resolution.action}** turn${resolution.code_branch ? ` on \`${resolution.code_branch}\`` : ''}.${trimmedNote ? `\n\nFeedback: ${trimmedNote}` : ''}`
+                : `Rejected proposal: ${prop.title}${trimmedNote ? `\n\nFeedback: ${trimmedNote}` : ''}`,
           metadata: {
             proposal_id: proposalId,
-            decision: dismiss ? 'dismissed' : 'rejected',
+            decision: dismiss
+              ? 'dismissed'
+              : resolution?.outcome === 'changes_requested'
+                ? 'changes_requested'
+                : 'rejected',
             ...(resolution ? { resolution } : {}),
           },
         })
       : null;
 
-    return { ok: true, proposal: prop, message, session };
+    return { ok: true, proposal: prop, message, session, followUp, supersededProposals };
   }
 
   // ---- Runners & Settings ----

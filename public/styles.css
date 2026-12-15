@@ -4427,6 +4427,87 @@ kbd {
   background: #f59e0b;
   color: #111827;
 }
+/* ---- Merge Approval Cards (FEAT-030) ---- */
+.merge-proposal-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0 6px;
+}
+.merge-proposal-pills {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.merge-branch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+}
+.merge-branch-pill code {
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  color: var(--text);
+}
+.merge-arrow {
+  color: #10b981;
+  font-weight: 700;
+}
+.merge-pr-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  text-decoration: none;
+}
+.merge-pr-link:hover {
+  background: rgba(56, 189, 248, 0.22);
+  text-decoration: underline;
+}
+.merge-batch-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+}
+.merge-verification-note {
+  font-size: 11.5px;
+  color: #34d399;
+  line-height: 1.4;
+}
+.type-pill.is-merge {
+  background: rgba(16, 185, 129, 0.16);
+  color: #34d399;
+  border-color: rgba(16, 185, 129, 0.4);
+}
+.proposal-card.is-merge-proposal {
+  border-color: rgba(16, 185, 129, 0.45);
+  border-left: 3px solid #10b981;
+  background: linear-gradient(180deg, rgba(16, 185, 129, 0.05) 0%, var(--bg-card) 100%);
+}
+.chat-approval-card.is-merge-proposal.status-pending {
+  border-color: rgba(16, 185, 129, 0.55);
+  border-left: 3px solid #10b981;
+  background: rgba(16, 185, 129, 0.06);
+}
 @media (max-width: 640px) {
   .approval-note-input {
     flex: 1 1 100%;
