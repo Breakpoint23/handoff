@@ -383,10 +383,7 @@ export function renderComposerQuotaBannerHtml(
   const hId = String(selectedHarness || '').trim().toLowerCase();
   const hQuota = quota?.byHarness?.[hId];
   if (!hQuota) return '';
-  const shouldWarn =
-    hQuota.status === 'exhausted' ||
-    hQuota.status === 'rate_limited' ||
-    (hQuota.status === 'warning' && hQuota.percentUsed !== null && hQuota.percentUsed >= 90);
+  const shouldWarn = hQuota.status === 'exhausted' || hQuota.status === 'rate_limited';
   if (!shouldWarn) return '';
 
   const options = getFailoverCandidates(quota, harnessesCatalog, hId);
