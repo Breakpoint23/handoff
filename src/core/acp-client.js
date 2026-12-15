@@ -355,13 +355,67 @@ export function selectAcpModelUpdate(sessionResult = {}, desiredModel = '') {
  * Translate a single ACP `session/update` notification payload into Handoff runner events.
  */
 export class AcpUpdateTranslator {
-  constructor() {
+  constructor({
+    now = () => Date.now(),
+    maxThoughtLength = 4000,
+    maxThoughtBufferLength = 12000,
+  } = {}) {
+    this.now = typeof now === 'function' ? now : () => Date.now();
+    this.maxThoughtLength = Math.max(200, Number(maxThoughtLength) || 4000);
+    this.maxThoughtBufferLength = Math.max(
+      this.maxThoughtLength,
+      Number(maxThoughtBufferLength) || 12000
+    );
     this.accumulatedText = '';
     this.usage = null;
-    this.toolCalls = new Map(); // toolCallId -> { toolName, title, kind, rawInput, locations, emittedStart, emittedEnd }
-    this.subagentCalls = new Map(); // toolCallId -> { subagentKey, role, model }
+    this.toolCalls = new Map(); // toolCallId -> { toolName, title, kind, rawInput, locations, startedAt, emittedStart, emittedEnd }
+    this.subagentCalls = new Map(); // toolCallId -> { subagentKey, role, model, startedAt }
     this.subagentCounter = 0;
+    this.thoughtBuffer = '';
+    this.thoughtStartedAt = 0;
+    this.currentThoughtId = '';
+    this.thoughtSeq = 0;
+    this.thoughtTruncated = false;
     this.suppressUpdates = false; // true during session/load replay
+  }
+
+  flushThought() {
+    const raw = this.thoughtBuffer;
+    const thoughtId = this.currentThoughtId || `thought-${++this.thoughtSeq}`;
+    const startedAt = this.thoughtStartedAt;
+    const wasBufferTruncated = this.thoughtTruncated;
+
+    this.thoughtBuffer = '';
+    this.thoughtStartedAt = 0;
+    this.currentThoughtId = '';
+    this.thoughtTruncated = false;
+
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return [];
+
+    const durationMs = startedAt ? Math.max(0, this.now() - startedAt) : 0;
+    const truncated = wasBufferTruncated || trimmed.length > this.maxThoughtLength;
+    const content =
+      trimmed.length > this.maxThoughtLength
+        ? `${trimmed.slice(0, this.maxThoughtLength).trimEnd()}\n… (truncated)`
+        : wasBufferTruncated
+          ? `${trimmed}\n… (truncated)`
+          : trimmed;
+
+    return [
+      {
+        type: 'message',
+        senderType: 'agent',
+        senderName: 'thinking',
+        kind: 'thought',
+        content,
+        metadata: {
+          thought_id: thoughtId,
+          duration_ms: durationMs,
+          ...(truncated ? { truncated: true } : {}),
+        },
+      },
+    ];
   }
 
   handleUpdate(params) {
@@ -374,6 +428,9 @@ export class AcpUpdateTranslator {
     if (kind === 'agent_message_chunk') {
       const text = extractAcpText(update.content ?? update.text ?? update.delta ?? '');
       if (text) {
+        if (this.thoughtBuffer) {
+          out.push(...this.flushThought());
+        }
         this.accumulatedText += text;
         out.push({ type: 'delta', text });
       }
@@ -381,6 +438,29 @@ export class AcpUpdateTranslator {
     }
 
     if (kind === 'agent_thought_chunk') {
+      const text = extractAcpText(update.content ?? update.text ?? update.delta ?? '');
+      if (text) {
+        if (!this.currentThoughtId) {
+          this.currentThoughtId = `thought-${++this.thoughtSeq}`;
+          this.thoughtStartedAt = this.now();
+        }
+        if (this.thoughtBuffer.length < this.maxThoughtBufferLength) {
+          const remaining = this.maxThoughtBufferLength - this.thoughtBuffer.length;
+          if (text.length > remaining) {
+            this.thoughtBuffer += text.slice(0, remaining);
+            this.thoughtTruncated = true;
+          } else {
+            this.thoughtBuffer += text;
+          }
+        } else {
+          this.thoughtTruncated = true;
+        }
+        out.push({
+          type: 'thought_delta',
+          thoughtId: this.currentThoughtId,
+          text,
+        });
+      }
       return out;
     }
 
@@ -408,12 +488,16 @@ export class AcpUpdateTranslator {
         kind: toolKind,
         rawInput,
         locations: Array.isArray(update.locations) ? update.locations : existing?.locations || [],
+        startedAt: existing?.startedAt || this.now(),
         emittedStart: existing?.emittedStart || false,
         emittedEnd: existing?.emittedEnd || false,
       };
       this.toolCalls.set(toolCallId, entry);
 
       if (!entry.emittedStart) {
+        if (this.thoughtBuffer) {
+          out.push(...this.flushThought());
+        }
         entry.emittedStart = true;
         if (isSubagentTool(toolName, rawInput)) {
           const subagentKey = toolCallId || `sub-${++this.subagentCounter}`;
@@ -429,7 +513,12 @@ export class AcpUpdateTranslator {
           const promptText = String(
             rawInput.Prompt || rawInput.Description || rawInput.Task || rawInput.prompt || ''
           ).trim();
-          this.subagentCalls.set(toolCallId, { subagentKey, role, model });
+          this.subagentCalls.set(toolCallId, {
+            subagentKey,
+            role,
+            model,
+            startedAt: entry.startedAt,
+          });
           out.push({
             type: 'subagent',
             subagentKey,
@@ -491,6 +580,13 @@ export class AcpUpdateTranslator {
               : '';
         const contentText = extractAcpText(update.content);
         const trimmed = String(contentText || rawOutText || '').trim();
+        const explicitDuration = Number(update.durationMs ?? update.duration_ms ?? 0);
+        const durationMs =
+          explicitDuration > 0
+            ? explicitDuration
+            : existing.startedAt
+              ? Math.max(0, this.now() - existing.startedAt)
+              : 0;
 
         if (this.subagentCalls.has(toolCallId)) {
           const info = this.subagentCalls.get(toolCallId);
@@ -502,6 +598,12 @@ export class AcpUpdateTranslator {
             const m = trimmed.match(/conversationId["']?\s*[:=]\s*["']?([a-f0-9-]{8,})/i);
             if (m) convId = m[1];
           }
+          const subDurationMs =
+            durationMs > 0
+              ? durationMs
+              : info.startedAt
+                ? Math.max(0, this.now() - info.startedAt)
+                : 0;
           out.push({
             type: 'subagent',
             subagentKey: info.subagentKey,
@@ -510,6 +612,7 @@ export class AcpUpdateTranslator {
             status: isError ? 'failed' : 'completed',
             conversationId: convId,
             summary: trimmed.slice(0, 1200),
+            ...(subDurationMs > 0 ? { durationMs: subDurationMs } : {}),
             postMessage: Boolean(trimmed),
           });
         } else if (trimmed) {
@@ -520,7 +623,11 @@ export class AcpUpdateTranslator {
             senderName: isError ? 'tool error' : 'tool',
             kind: 'tool_result',
             content: snippet,
-            metadata: { call_id: toolCallId, is_error: isError },
+            metadata: {
+              call_id: toolCallId,
+              is_error: isError,
+              ...(durationMs > 0 || existing.startedAt ? { duration_ms: durationMs } : {}),
+            },
           });
         }
       }
@@ -972,6 +1079,12 @@ export async function spawnAcpAgent({
       numTurns = 1;
     }
 
+    // Flush any remaining buffered thinking chunks before closing the turn
+    const trailingThoughts = translator.flushThought();
+    if (trailingThoughts.length > 0 && onEvents) {
+      onEvents(trailingThoughts);
+    }
+
     // 5. Best-effort session/close before shutting down the ACP subprocess
     if (activeSessionId && sessCaps.close !== undefined && !closed) {
       try {
@@ -987,6 +1100,14 @@ export async function spawnAcpAgent({
     logStream.write(`[runner error] ${runError}\n`);
   } finally {
     if (timeoutTimer) clearTimeout(timeoutTimer);
+    const remainingThoughts = translator.flushThought();
+    if (remainingThoughts.length > 0 && onEvents) {
+      try {
+        onEvents(remainingThoughts);
+      } catch {
+        // Ignore callback errors during shutdown
+      }
+    }
     if (!closed) {
       try {
         child.stdin?.end();

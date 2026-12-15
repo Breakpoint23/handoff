@@ -273,17 +273,24 @@ test('ACP helpers build args, normalize permission requests, match modes/models,
   assert.match(perm.summary, /```bash\nnpm run deploy\n```/);
   assert.equal(perm.options.length, 3);
 
-  // Thoughts ignored; message chunks accumulated
-  assert.deepEqual(
-    translator.handleUpdate({
-      update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'secret' } },
-    }),
-    []
-  );
+  // Thoughts stream as thought_delta without polluting accumulatedText, then flush before message chunks
+  const thoughtEvs = translator.handleUpdate({
+    update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'secret reasoning' } },
+  });
+  assert.equal(thoughtEvs.length, 1);
+  assert.equal(thoughtEvs[0].type, 'thought_delta');
+  assert.equal(thoughtEvs[0].text, 'secret reasoning');
+  assert.equal(translator.accumulatedText, '');
+
   const deltaEvs = translator.handleUpdate({
     update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done!' } },
   });
-  assert.equal(deltaEvs[0].type, 'delta');
+  assert.equal(deltaEvs.length, 2);
+  assert.equal(deltaEvs[0].type, 'message');
+  assert.equal(deltaEvs[0].kind, 'thought');
+  assert.equal(deltaEvs[0].content, 'secret reasoning');
+  assert.equal(deltaEvs[1].type, 'delta');
+  assert.equal(deltaEvs[1].text, 'Done!');
   assert.equal(translator.accumulatedText, 'Done!');
 
   // Mode & model matching

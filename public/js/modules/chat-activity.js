@@ -74,6 +74,14 @@ const SEARCH_TOOLS = new Set([
 ]);
 
 const CATEGORY_META = {
+  thought: {
+    label: 'Thought',
+    activeVerb: 'Thinking',
+    singular: 'thought',
+    plural: 'thoughts',
+    iconSvg:
+      '<svg class="activity-cat-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2a4.3 4.3 0 0 0-2.6 7.7c.5.4.8 1 .8 1.6h3.6c0-.6.3-1.2.8-1.6A4.3 4.3 0 0 0 8 2.2Z"/><path d="M6.4 13.8h3.2"/></svg>',
+  },
   read: {
     label: 'Read',
     activeVerb: 'Reading',
@@ -159,6 +167,37 @@ function normalizeCallId(msg) {
 
 export function isToolActivityMessage(msg) {
   return Boolean(msg && (msg.kind === 'tool_call' || msg.kind === 'tool_result'));
+}
+
+export function isThoughtMessage(msg) {
+  return Boolean(msg && msg.kind === 'thought');
+}
+
+export function isActivityMessage(msg) {
+  return Boolean(isToolActivityMessage(msg) || isThoughtMessage(msg));
+}
+
+export function extractThoughtPreview(text, max = 96, { preferLatest = false } = {}) {
+  const lines = String(text ?? '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/^\s*(?:[#>*+-]|\d+\.)+\s*/, '').trim())
+    .filter(Boolean);
+  if (lines.length === 0) return '';
+  const chosen = preferLatest ? lines[lines.length - 1] : lines[0];
+  return truncateText(chosen, max);
+}
+
+export function extractLiveThoughtExcerpt(text, { maxLines = 3, maxChars = 260 } = {}) {
+  const lines = String(text ?? '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length === 0) return '';
+  const tail = lines.slice(-maxLines).join('\n');
+  if (tail.length <= maxChars) return tail;
+  return `…${tail.slice(-(maxChars - 1))}`;
 }
 
 /* ---------------- Expanded State Store ---------------- */
@@ -611,9 +650,80 @@ function deriveGroupId(firstMsg, startIndex) {
   if (firstMsg?.id !== undefined && firstMsg?.id !== null && String(firstMsg.id) !== '') {
     return `grp:id:${firstMsg.id}`;
   }
+  const thoughtId = String(firstMsg?.metadata?.thought_id || firstMsg?.metadata?.thoughtId || '').trim();
+  if (thoughtId) return `grp:thought:${thoughtId}`;
   const callId = normalizeCallId(firstMsg);
   if (callId) return `grp:call:${callId}`;
   return `grp:idx:${startIndex}`;
+}
+
+function deriveThoughtStepId(thoughtMsg, groupId, stepIndex, liveThought = null) {
+  if (thoughtMsg?.id !== undefined && thoughtMsg?.id !== null && String(thoughtMsg.id) !== '') {
+    return `step:thought:id:${thoughtMsg.id}`;
+  }
+  const thoughtId = String(
+    liveThought?.thoughtId || thoughtMsg?.metadata?.thought_id || thoughtMsg?.metadata?.thoughtId || ''
+  ).trim();
+  if (liveThought) {
+    return thoughtId ? `step:thought:live:${groupId}:${thoughtId}` : `step:thought:live:${groupId}`;
+  }
+  if (thoughtId) return `step:thought:${groupId}:${thoughtId}`;
+  return `step:thought:idx:${groupId}:${stepIndex}`;
+}
+
+function buildThoughtStep({ thoughtMsg = null, liveThought = null, groupId, stepIndex }) {
+  const isLiveThought = Boolean(liveThought && !thoughtMsg);
+  const meta = thoughtMsg?.metadata && typeof thoughtMsg.metadata === 'object' ? thoughtMsg.metadata : {};
+  const content = String(isLiveThought ? liveThought.text || '' : thoughtMsg?.content || '').trim();
+  const explicitDuration = Number(meta.duration_ms ?? meta.durationMs ?? 0);
+  const liveStartedMs = Number(liveThought?.startedAt || 0);
+  const durationMs = isLiveThought
+    ? liveStartedMs > 0
+      ? Math.max(0, Date.now() - liveStartedMs)
+      : 0
+    : Number.isFinite(explicitDuration) && explicitDuration > 0
+      ? explicitDuration
+      : 0;
+  const preview = extractThoughtPreview(content, 88, { preferLatest: isLiveThought });
+  const excerpt = isLiveThought ? extractLiveThoughtExcerpt(content) : '';
+  const startedAt =
+    thoughtMsg?.created_at || (liveStartedMs > 0 ? new Date(liveStartedMs).toISOString() : '');
+
+  return {
+    id: deriveThoughtStepId(thoughtMsg, groupId, stepIndex, liveThought),
+    callId: String(liveThought?.thoughtId || meta.thought_id || meta.thoughtId || ''),
+    toolName: 'thinking',
+    category: 'thought',
+    callMessage: thoughtMsg || null,
+    resultMessage: null,
+    extraResults: [],
+    input: {},
+    output: content,
+    isError: false,
+    isOrphanResult: false,
+    hasResult: !isLiveThought,
+    isThought: true,
+    isLiveThought,
+    status: isLiveThought ? 'running' : 'done',
+    startedAt,
+    endedAt: thoughtMsg?.created_at || '',
+    durationMs,
+    filePath: '',
+    displayPath: '',
+    lineRange: '',
+    commandInfo: null,
+    searchInfo: null,
+    diff: null,
+    thoughtPreview: preview,
+    thoughtExcerpt: excerpt,
+    summary: preview
+      ? isLiveThought
+        ? `Thinking: ${preview}`
+        : `Thought: ${preview}`
+      : isLiveThought
+        ? 'Thinking…'
+        : 'Thought',
+  };
 }
 
 function deriveStepId(callMsg, resultMsg, groupId, stepIndex) {
@@ -654,8 +764,17 @@ function buildStepFromMessages({ callMsg, resultMsg, extraResults = [], groupId,
   const callTs = parseTimestamp(callMsg?.created_at);
   const lastResultMsg = extraResults.length ? extraResults[extraResults.length - 1] : resultMsg;
   const resultTs = parseTimestamp(lastResultMsg?.created_at);
-  const durationMs =
+  const explicitDuration = Number(
+    resultMeta.duration_ms ??
+      resultMeta.durationMs ??
+      lastResultMsg?.metadata?.duration_ms ??
+      lastResultMsg?.metadata?.durationMs ??
+      0
+  );
+  const tsDurationMs =
     Number.isFinite(callTs) && Number.isFinite(resultTs) && resultTs >= callTs ? resultTs - callTs : 0;
+  const durationMs =
+    Number.isFinite(explicitDuration) && explicitDuration > 0 ? explicitDuration : tsDurationMs;
 
   const filePath = extractFilePath(input, callMsg?.content || '');
   const displayPath = shortenDisplayPath(filePath);
@@ -750,10 +869,20 @@ export function pairToolMessages(toolMessages, { groupId = 'grp:0' } = {}) {
 
   for (const msg of toolMessages || []) {
     if (!msg) continue;
+
+    if (msg.kind === 'thought') {
+      rawSteps.push({
+        kind: 'thought',
+        thoughtMsg: msg,
+      });
+      continue;
+    }
+
     const callId = normalizeCallId(msg);
 
     if (msg.kind === 'tool_call') {
       const entry = {
+        kind: 'tool',
         callMsg: msg,
         resultMsg: null,
         extraResults: [],
@@ -777,7 +906,7 @@ export function pairToolMessages(toolMessages, { groupId = 'grp:0' } = {}) {
       // 2. Adjacent fallback for legacy rows lacking call_id
       if (!callId && rawSteps.length > 0) {
         const prev = rawSteps[rawSteps.length - 1];
-        if (prev.callMsg && !prev.resultMsg) {
+        if (prev.kind !== 'thought' && prev.callMsg && !prev.resultMsg) {
           prev.resultMsg = msg;
           continue;
         }
@@ -785,6 +914,7 @@ export function pairToolMessages(toolMessages, { groupId = 'grp:0' } = {}) {
 
       // 3. Standalone orphan result (never drop data)
       rawSteps.push({
+        kind: 'tool',
         callMsg: null,
         resultMsg: msg,
         extraResults: [],
@@ -792,19 +922,26 @@ export function pairToolMessages(toolMessages, { groupId = 'grp:0' } = {}) {
     }
   }
 
-  return rawSteps.map((raw, stepIndex) =>
-    buildStepFromMessages({
+  return rawSteps.map((raw, stepIndex) => {
+    if (raw.kind === 'thought') {
+      return buildThoughtStep({
+        thoughtMsg: raw.thoughtMsg,
+        groupId,
+        stepIndex,
+      });
+    }
+    return buildStepFromMessages({
       callMsg: raw.callMsg,
       resultMsg: raw.resultMsg,
       extraResults: raw.extraResults,
       groupId,
       stepIndex,
-    })
-  );
+    });
+  });
 }
 
 export function computeGroupStats(steps) {
-  const counts = { read: 0, edit: 0, command: 0, search: 0, tool: 0 };
+  const counts = { thought: 0, read: 0, edit: 0, command: 0, search: 0, tool: 0 };
   let errorCount = 0;
   let runningCount = 0;
 
@@ -825,7 +962,7 @@ export function computeGroupStats(steps) {
 
 export function formatCategoryBreakdown(stats) {
   if (!stats || !stats.counts) return '';
-  const order = ['read', 'edit', 'command', 'search', 'tool'];
+  const order = ['thought', 'read', 'edit', 'command', 'search', 'tool'];
   const parts = [];
   for (const cat of order) {
     const n = stats.counts[cat] || 0;
@@ -836,7 +973,7 @@ export function formatCategoryBreakdown(stats) {
   return parts.join(', ');
 }
 
-function computeGroupDurationMs(messages) {
+function computeGroupDurationMs(messages, steps = []) {
   let minTs = Infinity;
   let maxTs = -Infinity;
   for (const m of messages || []) {
@@ -845,17 +982,22 @@ function computeGroupDurationMs(messages) {
     if (ts < minTs) minTs = ts;
     if (ts > maxTs) maxTs = ts;
   }
-  if (!Number.isFinite(minTs) || !Number.isFinite(maxTs) || maxTs <= minTs) return 0;
-  return maxTs - minTs;
+  const spanMs = Number.isFinite(minTs) && Number.isFinite(maxTs) && maxTs > minTs ? maxTs - minTs : 0;
+  if (spanMs > 0) return spanMs;
+  let sumSteps = 0;
+  for (const s of steps || []) {
+    if (Number(s?.durationMs || 0) > 0) sumSteps += Number(s.durationMs);
+  }
+  return sumSteps;
 }
 
 /**
- * Group consecutive tool_call / tool_result messages into collapsible activity groups.
- * Non-tool messages pass through unchanged as `{ type: 'message', message, index }`.
+ * Group consecutive thought / tool_call / tool_result messages into collapsible activity groups.
+ * Non-activity messages pass through unchanged as `{ type: 'message', message, index }`.
  */
 export function groupTimelineEntries(
   messages = [],
-  { activeSessionIds = null, hasActiveSession = false, isStreamingText = false } = {}
+  { activeSessionIds = null, hasActiveSession = false, isStreamingText = false, liveThought = null } = {}
 ) {
   const entries = [];
   const activeSet =
@@ -873,7 +1015,7 @@ export function groupTimelineEntries(
     const steps = pairToolMessages(currentBucket.messages, { groupId });
     const startedAt = currentBucket.messages[0]?.created_at || '';
     const endedAt = currentBucket.messages[currentBucket.messages.length - 1]?.created_at || startedAt;
-    const durationMs = computeGroupDurationMs(currentBucket.messages);
+    const durationMs = computeGroupDurationMs(currentBucket.messages, steps);
 
     entries.push({
       type: 'activity_group',
@@ -884,6 +1026,7 @@ export function groupTimelineEntries(
       stats: computeGroupStats(steps),
       isLive: false,
       activeStep: null,
+      liveThought: null,
       startedAt,
       endedAt,
       durationMs,
@@ -895,9 +1038,9 @@ export function groupTimelineEntries(
   for (let i = 0; i < messages.length; i += 1) {
     const msg = messages[i];
     if (!msg) continue;
-    if (isToolActivityMessage(msg)) {
+    if (isActivityMessage(msg)) {
       const msgSessionId = msg.session_id ? String(msg.session_id) : '';
-      // Split consecutive tool bursts if they belong to two different sessions
+      // Split consecutive activity bursts if they belong to two different sessions
       if (
         currentBucket &&
         currentBucket.sessionId &&
@@ -934,7 +1077,7 @@ export function groupTimelineEntries(
         : Boolean(hasActiveSession || activeSet.size > 0);
       if (sessionIsActive) {
         lastEntry.isLive = true;
-        // Mark trailing unpaired steps after the last completed step as actively running
+        // Mark trailing unpaired tool steps after the last completed step as actively running
         let lastCompletedIdx = -1;
         for (let i = lastEntry.steps.length - 1; i >= 0; i -= 1) {
           if (lastEntry.steps[i].hasResult) {
@@ -951,6 +1094,52 @@ export function groupTimelineEntries(
         lastEntry.activeStep = runningStep || lastEntry.steps[lastEntry.steps.length - 1] || null;
         lastEntry.stats = computeGroupStats(lastEntry.steps);
       }
+    }
+  }
+
+  // Attach live streaming thought preview into trailing active group (or create a live thinking group)
+  const liveThoughtText = liveThought && typeof liveThought === 'object' ? String(liveThought.text || '').trim() : '';
+  if (liveThoughtText && !isStreamingText) {
+    const ltSessionId = liveThought.sessionId ? String(liveThought.sessionId) : '';
+    const lastEntry = entries.length > 0 ? entries[entries.length - 1] : null;
+    const canAttachToLast =
+      lastEntry &&
+      lastEntry.type === 'activity_group' &&
+      (!lastEntry.sessionId || !ltSessionId || lastEntry.sessionId === ltSessionId);
+
+    if (canAttachToLast) {
+      const liveStep = buildThoughtStep({
+        liveThought,
+        groupId: lastEntry.id,
+        stepIndex: lastEntry.steps.length,
+      });
+      lastEntry.steps.push(liveStep);
+      lastEntry.isLive = true;
+      lastEntry.activeStep = liveStep;
+      lastEntry.liveThought = liveStep;
+      lastEntry.stats = computeGroupStats(lastEntry.steps);
+    } else {
+      const groupId = ltSessionId ? `grp:live-thought:${ltSessionId}` : 'grp:live-thought';
+      const liveStep = buildThoughtStep({
+        liveThought,
+        groupId,
+        stepIndex: 0,
+      });
+      entries.push({
+        type: 'activity_group',
+        id: groupId,
+        sessionId: ltSessionId,
+        messages: [],
+        steps: [liveStep],
+        stats: computeGroupStats([liveStep]),
+        isLive: true,
+        activeStep: liveStep,
+        liveThought: liveStep,
+        startedAt: liveStep.startedAt,
+        endedAt: liveStep.startedAt,
+        durationMs: liveStep.durationMs,
+        errorCount: 0,
+      });
     }
   }
 
@@ -1028,6 +1217,14 @@ function renderToolArgsHtml(input, escapeHtml) {
 function renderStepHeaderSubjectHtml(step, escapeHtml) {
   const catMeta = CATEGORY_META[step.category] || CATEGORY_META.tool;
 
+  if (step.category === 'thought') {
+    const verb = step.status === 'running' ? catMeta.activeVerb : catMeta.label;
+    const snippetHtml = step.thoughtPreview
+      ? `<span class="activity-thought-snippet">${escapeHtml(step.thoughtPreview)}</span>`
+      : '';
+    return `<span class="activity-step-verb">${escapeHtml(verb)}</span>${snippetHtml}`;
+  }
+
   if (step.category === 'read') {
     const pathPill = step.filePath
       ? `<code class="activity-file-pill" title="${escapeHtml(step.filePath)}">${escapeHtml(step.displayPath)}</code>`
@@ -1077,8 +1274,21 @@ function renderStepHeaderSubjectHtml(step, escapeHtml) {
   return `<span class="activity-step-verb">${escapeHtml(label)}</span><span class="activity-step-text">${escapeHtml(desc)}</span>`;
 }
 
-function renderStepBodyHtml(step, escapeHtml) {
+function renderStepBodyHtml(step, escapeHtml, renderMarkdown = null) {
   const errClass = step.isError ? ' is-error' : '';
+
+  if (step.category === 'thought') {
+    if (!step.output) {
+      return '<div class="activity-output-empty">Thinking…</div>';
+    }
+    const streamAttr = step.isLiveThought ? ' data-live-thought-body="1"' : '';
+    const streamClass = step.isLiveThought ? ' is-streaming' : '';
+    const innerHtml =
+      typeof renderMarkdown === 'function' && !step.isLiveThought
+        ? `<div class="md-preview activity-thought-md">${renderMarkdown(step.output)}</div>`
+        : `<div class="activity-thought-plain"${streamAttr}>${escapeHtml(step.output)}</div>`;
+    return `<div class="activity-thought-body${streamClass}">${innerHtml}</div>`;
+  }
 
   if (step.category === 'command') {
     const cmdText = step.commandInfo?.command || step.callMessage?.content || step.toolName;
@@ -1175,17 +1385,22 @@ function renderStepBodyHtml(step, escapeHtml) {
 
 export function renderActivityStepHtml(
   step,
-  { expandState = null, escapeHtml = defaultEscapeHtml, formatDuration = defaultFormatDuration } = {}
+  {
+    expandState = null,
+    escapeHtml = defaultEscapeHtml,
+    formatDuration = defaultFormatDuration,
+    renderMarkdown = null,
+  } = {}
 ) {
   const catMeta = CATEGORY_META[step.category] || CATEGORY_META.tool;
-  const isOpen = isActivityStepExpanded(expandState, step.id);
+  const isOpen = Boolean(step.isLiveThought || isActivityStepExpanded(expandState, step.id));
   const classes = ['chat-activity-step', `cat-${step.category}`];
   if (step.isError) classes.push('is-error');
   if (step.status === 'running') classes.push('is-running');
 
   const statusHtml =
     step.status === 'running'
-      ? '<span class="activity-step-status is-running" aria-label="Running"><span class="activity-live-dot"></span>running</span>'
+      ? `<span class="activity-step-status is-running" aria-label="${step.category === 'thought' ? 'Thinking' : 'Running'}"><span class="activity-live-dot"></span>${step.category === 'thought' ? 'thinking' : 'running'}</span>`
       : step.isError
         ? '<span class="activity-step-status is-error">error</span>'
         : step.durationMs >= 1000
@@ -1205,7 +1420,7 @@ export function renderActivityStepHtml(
         </span>
       </summary>
       <div class="activity-step-body">
-        ${renderStepBodyHtml(step, escapeHtml)}
+        ${renderStepBodyHtml(step, escapeHtml, renderMarkdown)}
       </div>
     </details>
   `;
@@ -1214,6 +1429,9 @@ export function renderActivityStepHtml(
 function formatLiveTickerSummary(group) {
   const active = group.activeStep;
   if (!active) return 'Working…';
+  if (active.category === 'thought') {
+    return 'Thinking…';
+  }
   const catMeta = CATEGORY_META[active.category] || CATEGORY_META.tool;
   if (active.category === 'read' && active.displayPath) {
     return `${catMeta.activeVerb} ${active.displayPath}`;
@@ -1238,6 +1456,7 @@ export function renderActivityGroupHtml(
     escapeHtml = defaultEscapeHtml,
     formatRelative = defaultFormatRelative,
     formatDuration = defaultFormatDuration,
+    renderMarkdown = null,
   } = {}
 ) {
   const isOpen = isActivityGroupExpanded(expandState, group.id);
@@ -1247,18 +1466,34 @@ export function renderActivityGroupHtml(
   const durationLabel = group.durationMs > 0 ? formatDuration(group.durationMs) : '';
   const relTime = formatRelative(group.endedAt || group.startedAt);
   const errorCount = group.errorCount || 0;
+  const isSingleThought = stepCount === 1 && group.steps[0]?.category === 'thought';
+  const liveThoughtStep = group.isLive && group.liveThought ? group.liveThought : null;
 
   const classes = ['chat-activity-drawer'];
   if (group.isLive) classes.push('is-live');
+  if (liveThoughtStep) classes.push('is-thinking');
   if (errorCount > 0) classes.push('has-error');
 
   let summaryLeadHtml = '';
   if (group.isLive) {
     const liveLabel = formatLiveTickerSummary(group);
+    const countPillHtml =
+      !isSingleThought || !liveThoughtStep
+        ? `<span class="activity-drawer-count-pill">${escapeHtml(stepCountLabel)}</span>`
+        : '';
     summaryLeadHtml = `
       <span class="activity-live-dot" aria-hidden="true"></span>
       <span class="activity-drawer-title is-live">${escapeHtml(liveLabel)}</span>
-      <span class="activity-drawer-count-pill">${escapeHtml(stepCountLabel)}</span>
+      ${countPillHtml}
+    `;
+  } else if (isSingleThought) {
+    const thoughtSnippet = group.steps[0]?.thoughtPreview
+      ? `<span class="activity-drawer-breakdown">${escapeHtml(group.steps[0].thoughtPreview)}</span>`
+      : '';
+    summaryLeadHtml = `
+      <span class="activity-drawer-status-icon is-thought" aria-hidden="true">✦</span>
+      <span class="activity-drawer-title">Thought</span>
+      ${thoughtSnippet}
     `;
   } else {
     const statusIcon =
@@ -1286,6 +1521,10 @@ export function renderActivityGroupHtml(
   const relTimeHtml = relTime
     ? `<span class="activity-drawer-time muted">${escapeHtml(relTime)}</span>`
     : '';
+  const livePreviewHtml =
+    liveThoughtStep && (liveThoughtStep.thoughtExcerpt || liveThoughtStep.thoughtPreview)
+      ? `<div class="activity-live-thought-preview" data-live-thought-preview="1">${escapeHtml(liveThoughtStep.thoughtExcerpt || liveThoughtStep.thoughtPreview)}</div>`
+      : '';
 
   const stepsHtml = group.steps
     .map((step) =>
@@ -1293,6 +1532,7 @@ export function renderActivityGroupHtml(
         expandState,
         escapeHtml,
         formatDuration,
+        renderMarkdown,
       })
     )
     .join('');
@@ -1300,15 +1540,18 @@ export function renderActivityGroupHtml(
   return `
     <details class="${classes.join(' ')}" data-activity-group="${escapeHtml(group.id)}"${isOpen ? ' open' : ''}>
       <summary class="activity-drawer-summary">
-        <span class="activity-drawer-main">
-          <span class="activity-chevron" aria-hidden="true">▸</span>
-          ${summaryLeadHtml}
-        </span>
-        <span class="activity-drawer-meta">
-          ${errorBadgeHtml}
-          ${durationHtml}
-          ${relTimeHtml}
-        </span>
+        <div class="activity-drawer-summary-row">
+          <span class="activity-drawer-main">
+            <span class="activity-chevron" aria-hidden="true">▸</span>
+            ${summaryLeadHtml}
+          </span>
+          <span class="activity-drawer-meta">
+            ${errorBadgeHtml}
+            ${durationHtml}
+            ${relTimeHtml}
+          </span>
+        </div>
+        ${livePreviewHtml}
       </summary>
       <div class="activity-drawer-steps">
         ${stepsHtml}

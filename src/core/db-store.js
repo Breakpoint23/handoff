@@ -817,7 +817,7 @@ export class DbStore {
         SELECT sender_type, sender_name, kind, LEFT(content, 280) AS content, created_at
         FROM messages
         WHERE item_id = i.id
-          AND kind NOT IN ('tool_call', 'tool_result')
+          AND kind NOT IN ('tool_call', 'tool_result', 'thought')
         ORDER BY created_at DESC, id DESC
         LIMIT 1
       ) lm ON TRUE
@@ -893,7 +893,7 @@ export class DbStore {
         SELECT sender_type, sender_name, kind, LEFT(content, 280) AS content, created_at
         FROM messages
         WHERE item_id = i.id
-          AND kind NOT IN ('tool_call', 'tool_result')
+          AND kind NOT IN ('tool_call', 'tool_result', 'thought')
         ORDER BY created_at DESC, id DESC
         LIMIT 1
       ) lm ON TRUE
@@ -941,7 +941,7 @@ export class DbStore {
         SELECT sender_type, sender_name, kind, LEFT(content, 280) AS content, created_at
         FROM messages
         WHERE item_id = i.id
-          AND kind NOT IN ('tool_call', 'tool_result')
+          AND kind NOT IN ('tool_call', 'tool_result', 'thought')
         ORDER BY created_at DESC, id DESC
         LIMIT 1
       ) lm ON TRUE
@@ -1762,7 +1762,7 @@ export class DbStore {
 
       const recentMsgs = await client.query(
         `SELECT * FROM messages
-         WHERE item_id = $1 AND kind NOT IN ('tool_call', 'tool_result')
+         WHERE item_id = $1 AND kind NOT IN ('tool_call', 'tool_result', 'thought')
          ORDER BY id DESC
          LIMIT 20`,
         [session.item_id]

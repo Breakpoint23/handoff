@@ -135,7 +135,7 @@ export class MemoryDbStore {
     ).length;
     const itemMsgs = this.messages.filter((m) => m.item_id === item.id);
     const visibleMessages = itemMsgs.filter(
-      (m) => m.kind !== 'tool_call' && m.kind !== 'tool_result'
+      (m) => m.kind !== 'tool_call' && m.kind !== 'tool_result' && m.kind !== 'thought'
     );
     const latestVisible = visibleMessages[visibleMessages.length - 1] || null;
     return {

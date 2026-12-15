@@ -291,7 +291,8 @@ test('renderMarkdown preserves ordered list numbering across nested bullets, bla
 
   const interruptedHtml = renderMarkdown(interruptedMd);
   assert.match(interruptedHtml, /<ol>\n<li>First step/);
-  assert.match(interruptedHtml, /<pre><code>SELECT 1;<\/code><\/pre>/);
+  assert.match(interruptedHtml, /<div class="md-code-block" data-lang="sql">/);
+  assert.match(interruptedHtml, /<pre><code class="language-sql">.*SELECT.*1.*<\/code><\/pre>/);
   assert.match(interruptedHtml, /<ol start="2">\n<li>Second step/);
   assert.match(interruptedHtml, /<li>Third step/);
 

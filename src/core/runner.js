@@ -970,11 +970,18 @@ export async function startRunnerLoop({
       while (pendingEvents.length > 0) {
         const batch = pendingEvents;
         pendingEvents = [];
-        // Coalesce consecutive deltas in the same batch
+        // Coalesce consecutive text or thought deltas in the same batch
         const coalesced = [];
         for (const ev of batch) {
           const prev = coalesced[coalesced.length - 1];
           if (ev.type === 'delta' && prev && prev.type === 'delta' && !ev.subagentKey && !prev.subagentKey) {
+            prev.text += ev.text;
+          } else if (
+            ev.type === 'thought_delta' &&
+            prev &&
+            prev.type === 'thought_delta' &&
+            ev.thoughtId === prev.thoughtId
+          ) {
             prev.text += ev.text;
           } else {
             coalesced.push(ev);
@@ -1032,7 +1039,7 @@ export async function startRunnerLoop({
 
     const handleEvents = (events) => {
       pendingEvents.push(...events);
-      if (events.some((e) => e.type !== 'delta')) {
+      if (events.some((e) => e.type !== 'delta' && e.type !== 'thought_delta')) {
         flushEvents();
       }
     };
