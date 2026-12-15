@@ -10,6 +10,14 @@ import {
 } from '../../src/core/markdown.js';
 import { DEFAULT_HARNESS_ID, normalizeHarnessId } from '../../src/core/harnesses/base.js';
 import { aggregateUsageSessions } from '../../src/core/quota.js';
+import {
+  RUNNER_CONTROL_SETTING_KEY,
+  normalizeRunnerControlState,
+  createRestartCommand,
+  getActivePendingCommand,
+  reconcileRunnerHeartbeatControl,
+  getRunnerRestartView,
+} from '../../src/core/runner-control.js';
 
 /**
  * Shared in-memory Store conforming to DbStore's full v2 contract for fast,
@@ -1106,6 +1114,7 @@ export class MemoryDbStore {
     const rec = {
       ...data,
       max_concurrency: data.maxConcurrency ?? data.max_concurrency ?? 2,
+      status: data.status || 'online',
       is_online: true,
       last_heartbeat_at: new Date().toISOString(),
     };
@@ -1113,8 +1122,76 @@ export class MemoryDbStore {
     return rec;
   }
 
+  async getRunnerControlState() {
+    const raw = await this.getSetting(RUNNER_CONTROL_SETTING_KEY, { byRunner: {} });
+    return normalizeRunnerControlState(raw);
+  }
+
+  async getPendingRunnerCommand(runnerId) {
+    const state = await this.getRunnerControlState();
+    return getActivePendingCommand(state, String(runnerId || '').trim());
+  }
+
+  async requestRunnerRestart(
+    runnerId,
+    { mode = 'graceful', update = false, requestedBy = 'user' } = {}
+  ) {
+    const cleanId = String(runnerId || '').trim();
+    if (!cleanId) throw new Error('Runner ID is required.');
+    const runner = this.runners.get(cleanId);
+    if (!runner) {
+      const err = new Error(`Runner "${cleanId}" not found.`);
+      err.status = 404;
+      throw err;
+    }
+    if (!runner.is_online) {
+      const err = new Error(`Runner "${runner.name || cleanId}" is currently offline.`);
+      err.status = 409;
+      throw err;
+    }
+    const state = await this.getRunnerControlState();
+    const command = createRestartCommand({
+      runnerId: cleanId,
+      mode,
+      update,
+      requestedBy,
+      previousBootId: runner.capabilities?.bootId || '',
+    });
+    state.byRunner[cleanId] = command;
+    await this.setSetting(RUNNER_CONTROL_SETTING_KEY, state);
+    return { runner, command };
+  }
+
+  async reconcileRunnerControlOnHeartbeat(runnerId, { bootId = '', status = 'online', commandAck = null } = {}) {
+    const cleanId = String(runnerId || '').trim();
+    if (!cleanId) return { command: null, pendingCommand: null };
+    const state = await this.getRunnerControlState();
+    const res = reconcileRunnerHeartbeatControl(state, cleanId, { bootId, status, commandAck });
+    if (res.changed) {
+      await this.setSetting(RUNNER_CONTROL_SETTING_KEY, res.state);
+    }
+    return { command: res.command, pendingCommand: res.pendingCommand };
+  }
+
   async getRunnerDashboard() {
-    const runners = Array.from(this.runners.values());
+    const controlState = await this.getRunnerControlState();
+    const runners = Array.from(this.runners.values()).map((r) => {
+      const isOnline = Boolean(r.is_online);
+      const restartState = getRunnerRestartView(controlState, r.id);
+      let effectiveStatus = isOnline ? 'online' : 'offline';
+      if (isOnline) {
+        if (restartState?.status === 'restarting' || r.status === 'restarting') {
+          effectiveStatus = 'restarting';
+        } else if (restartState?.status === 'draining' || r.status === 'draining') {
+          effectiveStatus = 'draining';
+        }
+      }
+      return {
+        ...r,
+        status: effectiveStatus,
+        restartState,
+      };
+    });
     const sessions = Array.from(this.sessions.values()).filter((s) => !s.parent_session_id);
     const todayKey = new Date().toISOString().slice(0, 10);
     let totalTokens = 0;

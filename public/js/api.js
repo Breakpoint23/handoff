@@ -119,6 +119,8 @@ export const api = {
 
   // Runners, Quota & Telemetry
   getRunnerDashboard: () => request('./api/runners/dashboard'),
+  restartRunner: (id, data = {}) =>
+    request(`./api/runners/${encodeURIComponent(id)}/restart`, { method: 'POST', body: data }),
   getQuota: () => request('./api/quota'),
   getUsageSummary: ({ days = 7, range = '', project = '', harness = '', includeSubagents = false } = {}) => {
     const params = new URLSearchParams();

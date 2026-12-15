@@ -1164,15 +1164,40 @@ function renderRunnersView() {
   }
 
   const runnersHtml = (dash.runners || [])
-    .map(
-      (r) => `
+    .map((r) => {
+      const rs = r.restartState || null;
+      const rsStatus = rs?.status || '';
+      const isRestartBusy = ['pending', 'draining', 'restarting'].includes(rsStatus);
+      const dotClass = !r.is_online ? 'offline' : isRestartBusy ? 'warn' : '';
+      const statusText = !r.is_online
+        ? 'Offline'
+        : rsStatus === 'restarting' || r.status === 'restarting'
+          ? 'Restarting…'
+          : rsStatus === 'draining' || r.status === 'draining'
+            ? 'Draining…'
+            : rsStatus === 'pending'
+              ? 'Restart queued'
+              : 'Online';
+      const restartChip =
+        rsStatus === 'pending'
+          ? `<span class="vps-status-chip provisioning" title="${escapeHtml(rs.update ? 'Update & restart queued' : 'Restart queued')}">↻ ${rs.update ? 'Update &amp; restart queued…' : 'Restart queued…'}</span>`
+          : rsStatus === 'draining'
+            ? `<span class="vps-status-chip provisioning">⏳ Draining runs…</span>`
+            : rsStatus === 'restarting'
+              ? `<span class="vps-status-chip provisioning">↻ Restarting…</span>`
+              : rsStatus === 'failed'
+                ? `<span class="vps-status-chip failed" title="${escapeHtml(rs.error || 'Restart failed')}">Restart failed${rs.error ? `: ${escapeHtml(rs.error.slice(0, 80))}` : ''}</span>`
+                : '';
+      return `
       <div class="watcher-run-row">
         <div>
-          <span class="dot ${r.is_online ? '' : 'offline'}" style="display:inline-block;width:8px;height:8px;border-radius:50%;"></span>
+          <span class="dot ${dotClass}" style="display:inline-block;width:8px;height:8px;border-radius:50%;"></span>
           <strong>${escapeHtml(r.name)}</strong>
           <span class="muted small">(${escapeHtml(r.hostname)})</span>
           <span class="label-chip">concurrency: ${r.max_concurrency}</span>
           ${r.capabilities?.transport ? `<span class="label-chip">${escapeHtml(r.capabilities.transport)}</span>` : ''}
+          ${r.capabilities?.managedBy ? `<span class="label-chip" title="${escapeHtml(r.capabilities.startedAt ? `Started ${formatRelative(r.capabilities.startedAt)}` : 'Runner supervisor')}">${escapeHtml(r.capabilities.managedBy)}</span>` : ''}
+          ${restartChip}
           ${(Array.isArray(r.capabilities?.harnesses) ? r.capabilities.harnesses : [])
             .filter((h) => h && h.installed)
             .map((h) => {
@@ -1208,17 +1233,27 @@ function renderRunnersView() {
           ${r.capabilities?.projectsDir ? `<span class="label-chip" title="Default projects root">${escapeHtml(r.capabilities.projectsDir)}</span>` : ''}
           ${(r.capabilities?.projects || []).map((slug) => `<span class="label-chip">${escapeHtml(slug)}</span>`).join('')}
         </div>
-        <div class="muted small" style="display:flex;align-items:center;gap:8px;">
+        <div class="muted small" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
           ${
             r.capabilities?.terminalConnected
               ? `<button type="button" class="btn btn-ghost btn-xs" data-open-runner-terminal="${escapeHtml(r.id)}">&gt;_ Terminal</button>`
               : ''
           }
-          <span>${r.is_online ? 'Online' : 'Offline'} · seen ${formatRelative(r.last_heartbeat_at)}</span>
+          ${
+            r.is_online
+              ? `<button type="button" class="btn btn-ghost btn-xs" data-restart-runner="${escapeHtml(r.id)}" ${isRestartBusy ? 'disabled' : ''} title="Gracefully drain active runs and restart this runner process">${isRestartBusy ? '↻ Restarting…' : '↻ Restart'}</button>
+                 <button type="button" class="btn btn-ghost btn-xs" data-update-restart-runner="${escapeHtml(r.id)}" ${isRestartBusy ? 'disabled' : ''} title="Pull latest Handoff code (git pull --ff-only), refresh deps if changed, and restart runner">⬆ Update &amp; Restart</button>${
+                   rsStatus === 'draining'
+                     ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-force-restart-runner="${escapeHtml(r.id)}" title="Cancel active runs immediately and force restart">■ Force Restart</button>`
+                     : ''
+                 }`
+              : ''
+          }
+          <span>${statusText} · seen ${formatRelative(r.last_heartbeat_at)}</span>
         </div>
       </div>
-    `
-    )
+    `;
+    })
     .join('');
 
   const nonGeneralProjects = state.projects.filter((p) => p.slug !== 'general');
@@ -1309,6 +1344,53 @@ function renderRunnersView() {
     btn.addEventListener('click', () => {
       terminalController?.open({ runnerId: btn.dataset.openRunnerTerminal });
     });
+  });
+
+  const triggerRunnerRestart = async (btn, runnerId, { mode = 'graceful', update = false } = {}) => {
+    const runner = (dash.runners || []).find((r) => r.id === runnerId);
+    const runnerLabel = runner?.name || runnerId;
+    const activeOnRunner = (dash.active || []).filter((s) => s.runner_id === runnerId).length;
+    const promptMsg =
+      mode === 'force'
+        ? `Force restart runner "${runnerLabel}" now? This will cancel ${activeOnRunner || 'any'} active run(s) immediately.`
+        : update
+          ? `Pull latest Handoff code (git pull --ff-only) and restart runner "${runnerLabel}"?${activeOnRunner ? ` It will wait for ${activeOnRunner} active run(s) to finish first.` : ''}`
+          : activeOnRunner
+            ? `Runner "${runnerLabel}" has ${activeOnRunner} active run(s). Drain gracefully and restart once they finish?`
+            : `Restart runner "${runnerLabel}" now?`;
+    if (!window.confirm(promptMsg)) return;
+    btn.disabled = true;
+    try {
+      await api.restartRunner(runnerId, { mode, update });
+      showToast(
+        update
+          ? `Update & restart requested for "${runnerLabel}"`
+          : mode === 'force'
+            ? `Force restart requested for "${runnerLabel}"`
+            : `Restart requested for "${runnerLabel}"`,
+        'info'
+      );
+      await refreshRunners();
+    } catch (err) {
+      showToast(err.message, 'error');
+      btn.disabled = false;
+    }
+  };
+
+  $('mainContent').querySelectorAll('[data-restart-runner]').forEach((btn) => {
+    btn.addEventListener('click', () =>
+      triggerRunnerRestart(btn, btn.dataset.restartRunner, { mode: 'graceful', update: false })
+    );
+  });
+  $('mainContent').querySelectorAll('[data-update-restart-runner]').forEach((btn) => {
+    btn.addEventListener('click', () =>
+      triggerRunnerRestart(btn, btn.dataset.updateRestartRunner, { mode: 'graceful', update: true })
+    );
+  });
+  $('mainContent').querySelectorAll('[data-force-restart-runner]').forEach((btn) => {
+    btn.addEventListener('click', () =>
+      triggerRunnerRestart(btn, btn.dataset.forceRestartRunner, { mode: 'force', update: false })
+    );
   });
 
   $('mainContent').querySelectorAll('[data-open-item]').forEach((el) => {
@@ -2598,12 +2680,34 @@ async function refreshQuotaAndUsage() {
 }
 
 async function refreshRunners() {
+  const prevById = new Map(
+    (state.runners?.runners || []).map((r) => [r.id, r.restartState?.status || ''])
+  );
   const [res, harnessRes, quotaRes] = await Promise.all([
     api.getRunnerDashboard(),
     api.getHarnesses().catch(() => null),
     api.getQuota().catch(() => null),
   ]);
   state.runners = res.runners;
+  for (const r of state.runners?.runners || []) {
+    const prevStatus = prevById.get(r.id);
+    const nextStatus = r.restartState?.status || '';
+    if (
+      ['pending', 'draining', 'restarting'].includes(prevStatus) &&
+      nextStatus === 'completed' &&
+      r.is_online
+    ) {
+      showToast(`Runner "${r.name}" restarted and is back online!`, 'success');
+    } else if (
+      ['pending', 'draining', 'restarting'].includes(prevStatus) &&
+      nextStatus === 'failed'
+    ) {
+      showToast(
+        `Runner "${r.name}" restart failed${r.restartState?.error ? `: ${r.restartState.error}` : ''}`,
+        'error'
+      );
+    }
+  }
   if (harnessRes) {
     state.harnesses = harnessRes;
     if (harnessRes.harnessSettings) state.harnessSettings = harnessRes.harnessSettings;

@@ -12,6 +12,14 @@ import {
 } from './markdown.js';
 import { DEFAULT_HARNESS_ID, normalizeHarnessId } from './harnesses/base.js';
 import { aggregateUsageSessions } from './quota.js';
+import {
+  RUNNER_CONTROL_SETTING_KEY,
+  normalizeRunnerControlState,
+  createRestartCommand,
+  getActivePendingCommand,
+  reconcileRunnerHeartbeatControl,
+  getRunnerRestartView,
+} from './runner-control.js';
 
 const VALID_PROPOSAL_MODES = ['create', 'update', 'plan', 'approval', 'merge', 'dispatch'];
 const VALID_DISPATCH_POLICIES = ['approval', 'direct'];
@@ -2497,23 +2505,91 @@ export class DbStore {
   }
 
   async listRunners() {
-    const res = await this.pool.query(
-      `SELECT *,
-        (NOW() - last_heartbeat_at) < INTERVAL '90 seconds' AS is_online
-       FROM runners
-       ORDER BY last_heartbeat_at DESC`
-    );
-    return res.rows.map((r) => ({
-      id: r.id,
-      name: r.name,
-      hostname: r.hostname,
-      capabilities: r.capabilities || {},
-      max_concurrency: Number(r.max_concurrency || 2),
-      status: r.is_online ? 'online' : 'offline',
-      is_online: Boolean(r.is_online),
-      last_heartbeat_at:
-        r.last_heartbeat_at instanceof Date ? r.last_heartbeat_at.toISOString() : r.last_heartbeat_at,
-    }));
+    const [res, controlState] = await Promise.all([
+      this.pool.query(
+        `SELECT *,
+          (NOW() - last_heartbeat_at) < INTERVAL '90 seconds' AS is_online
+         FROM runners
+         ORDER BY last_heartbeat_at DESC`
+      ),
+      this.getRunnerControlState(),
+    ]);
+    return res.rows.map((r) => {
+      const isOnline = Boolean(r.is_online);
+      const restartState = getRunnerRestartView(controlState, r.id);
+      let effectiveStatus = isOnline ? 'online' : 'offline';
+      if (isOnline) {
+        if (restartState?.status === 'restarting' || r.status === 'restarting') {
+          effectiveStatus = 'restarting';
+        } else if (restartState?.status === 'draining' || r.status === 'draining') {
+          effectiveStatus = 'draining';
+        }
+      }
+      return {
+        id: r.id,
+        name: r.name,
+        hostname: r.hostname,
+        capabilities: r.capabilities || {},
+        max_concurrency: Number(r.max_concurrency || 2),
+        status: effectiveStatus,
+        is_online: isOnline,
+        restartState,
+        last_heartbeat_at:
+          r.last_heartbeat_at instanceof Date ? r.last_heartbeat_at.toISOString() : r.last_heartbeat_at,
+      };
+    });
+  }
+
+  async getRunnerControlState(client = this.pool) {
+    const raw = await this.getSetting(RUNNER_CONTROL_SETTING_KEY, { byRunner: {} }, client);
+    return normalizeRunnerControlState(raw);
+  }
+
+  async getPendingRunnerCommand(runnerId) {
+    const state = await this.getRunnerControlState();
+    return getActivePendingCommand(state, String(runnerId || '').trim());
+  }
+
+  async requestRunnerRestart(
+    runnerId,
+    { mode = 'graceful', update = false, requestedBy = 'user' } = {}
+  ) {
+    const cleanId = String(runnerId || '').trim();
+    if (!cleanId) throw new Error('Runner ID is required.');
+    const runners = await this.listRunners();
+    const runner = runners.find((r) => r.id === cleanId);
+    if (!runner) {
+      const err = new Error(`Runner "${cleanId}" not found.`);
+      err.status = 404;
+      throw err;
+    }
+    if (!runner.is_online) {
+      const err = new Error(`Runner "${runner.name || cleanId}" is currently offline.`);
+      err.status = 409;
+      throw err;
+    }
+    const state = await this.getRunnerControlState();
+    const command = createRestartCommand({
+      runnerId: cleanId,
+      mode,
+      update,
+      requestedBy,
+      previousBootId: runner.capabilities?.bootId || '',
+    });
+    state.byRunner[cleanId] = command;
+    await this.setSetting(RUNNER_CONTROL_SETTING_KEY, state);
+    return { runner, command };
+  }
+
+  async reconcileRunnerControlOnHeartbeat(runnerId, { bootId = '', status = 'online', commandAck = null } = {}) {
+    const cleanId = String(runnerId || '').trim();
+    if (!cleanId) return { command: null, pendingCommand: null };
+    const state = await this.getRunnerControlState();
+    const res = reconcileRunnerHeartbeatControl(state, cleanId, { bootId, status, commandAck });
+    if (res.changed) {
+      await this.setSetting(RUNNER_CONTROL_SETTING_KEY, res.state);
+    }
+    return { command: res.command, pendingCommand: res.pendingCommand };
   }
 
   async getRunnerDashboard() {

@@ -1160,6 +1160,29 @@ export function createAppServer({
           return sendJson(res, 200, { runners: enriched });
         }
 
+        const runnerRestartMatch = pathname.match(/^\/api\/runners\/([^/]+)\/restart$/);
+        if (runnerRestartMatch && method === 'POST') {
+          if (authState.authEnabled && authState.isRunner) {
+            return sendJson(res, 403, { error: 'Runner restart requires an authenticated web session.' });
+          }
+          if (typeof store.requestRunnerRestart !== 'function') {
+            return sendJson(res, 501, { error: 'Runner restart is not supported by this store.' });
+          }
+          const targetRunnerId = runnerRestartMatch[1];
+          const body = await readJsonBody(req);
+          const { runner, command } = await store.requestRunnerRestart(targetRunnerId, {
+            mode: body.mode || 'graceful',
+            update: Boolean(body.update),
+            requestedBy: authState.username || 'user',
+          });
+          hub.emitGlobal('runner_updated', {
+            runnerId: runner.id,
+            action: 'restart_requested',
+            command,
+          });
+          return sendJson(res, 202, { ok: true, runnerId: runner.id, command });
+        }
+
         if (method === 'POST' && pathname === '/api/runner/heartbeat') {
           const body = await readJsonBody(req);
           const runner = await store.upsertRunnerHeartbeat({
@@ -1170,25 +1193,46 @@ export function createAppServer({
             maxConcurrency: body.maxConcurrency || 2,
             status: body.status || 'online',
           });
-          const [running, waiting] = await Promise.all([
+          const [running, waiting, controlRes] = await Promise.all([
             store.listSessions({ status: 'running', limit: 50 }),
             store.listSessions({ status: 'waiting_approval', limit: 50 }),
+            typeof store.reconcileRunnerControlOnHeartbeat === 'function'
+              ? store.reconcileRunnerControlOnHeartbeat(runner.id, {
+                  bootId: body.capabilities?.bootId || '',
+                  status: body.status || 'online',
+                  commandAck: body.commandAck || null,
+                })
+              : Promise.resolve({ command: null, pendingCommand: null }),
           ]);
           const cancelSessionIds = [...running, ...waiting]
             .filter((s) => s.runner_id === runner.id && s.cancel_requested)
             .map((s) => s.id);
-          hub.emitGlobal('runner_updated', { runnerId: runner.id });
+          hub.emitGlobal('runner_updated', {
+            runnerId: runner.id,
+            restartState: controlRes?.command || null,
+          });
           if (body.capabilities?.quota) {
             hub.emitGlobal('quota_updated', {
               runnerId: runner.id,
               checkedAt: body.capabilities.quota.checkedAt || new Date().toISOString(),
             });
           }
-          return sendJson(res, 200, { ok: true, runner, cancelSessionIds });
+          return sendJson(res, 200, {
+            ok: true,
+            runner,
+            cancelSessionIds,
+            pendingCommand: controlRes?.pendingCommand || null,
+          });
         }
 
         if (method === 'POST' && pathname === '/api/runner/claim') {
           const body = await readJsonBody(req);
+          if (body.runnerId && typeof store.getPendingRunnerCommand === 'function') {
+            const pendingCommand = await store.getPendingRunnerCommand(body.runnerId);
+            if (pendingCommand && pendingCommand.action === 'restart') {
+              return sendJson(res, 200, { claimed: null, pendingCommand });
+            }
+          }
           const claimed = await store.claimNextSession({
             runnerId: body.runnerId,
             projects: Array.isArray(body.projects) ? body.projects : null,
