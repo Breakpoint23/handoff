@@ -282,6 +282,8 @@ export function createAppServer({
 
   // Cache hashed password derived from plaintext HANDOFF_AUTH_PASSWORD so login checks stay fast & timing-safe
   const plainHashCache = new Map();
+  // Track last observed bootId per runner so restarted runners automatically reconcile orphaned sessions
+  const runnerBootIds = new Map();
 
   const resolveConfig = () => {
     if (!customConfig) return loadConfig();
@@ -917,7 +919,10 @@ export function createAppServer({
         }
         const sessionCancelMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/cancel$/);
         if (sessionCancelMatch && method === 'POST') {
-          const result = await store.requestCancelSession(sessionCancelMatch[1]);
+          const body = await readJsonBody(req);
+          const result = await store.requestCancelSession(sessionCancelMatch[1], {
+            force: Boolean(body?.force),
+          });
           notifyPermissionWaiters(null, result.session.id);
           for (const pid of result.cancelledProposalIds || []) {
             notifyPermissionWaiters(pid, result.session.id);
@@ -1193,19 +1198,73 @@ export function createAppServer({
             maxConcurrency: body.maxConcurrency || 2,
             status: body.status || 'online',
           });
+          const prevBootId = runnerBootIds.get(runner.id) || '';
+          const currBootId = String(body.capabilities?.bootId || '').trim();
+          const bootChanged = Boolean(prevBootId && currBootId && prevBootId !== currBootId);
+          if (currBootId) runnerBootIds.set(runner.id, currBootId);
+
           const [running, waiting, controlRes] = await Promise.all([
             store.listSessions({ status: 'running', limit: 50 }),
             store.listSessions({ status: 'waiting_approval', limit: 50 }),
             typeof store.reconcileRunnerControlOnHeartbeat === 'function'
               ? store.reconcileRunnerControlOnHeartbeat(runner.id, {
-                  bootId: body.capabilities?.bootId || '',
+                  bootId: currBootId,
                   status: body.status || 'online',
                   commandAck: body.commandAck || null,
                 })
               : Promise.resolve({ command: null, pendingCommand: null }),
           ]);
+
+          const reportedActiveIds = Array.isArray(body.activeSessionIds)
+            ? new Set(body.activeSessionIds.map((id) => String(id)))
+            : Array.isArray(body.capabilities?.activeSessionIds)
+              ? new Set(body.capabilities.activeSessionIds.map((id) => String(id)))
+              : null;
+
+          const reconciledIds = new Set();
+          if (reportedActiveIds && typeof store.completeSession === 'function') {
+            const nowMs = Date.now();
+            for (const s of [...running, ...waiting]) {
+              if (s.parent_session_id || s.runner_id !== runner.id) continue;
+              if (reportedActiveIds.has(String(s.id))) continue;
+              const startedMs = Date.parse(s.started_at || s.created_at || '');
+              const ageMs = Number.isFinite(startedMs) ? nowMs - startedMs : 0;
+              if (s.cancel_requested || bootChanged || ageMs > 60_000) {
+                const finalStatus = s.cancel_requested ? 'cancelled' : 'failed';
+                const reasonText = s.cancel_requested
+                  ? 'Orphaned session reconciled as cancelled (no active runner process).'
+                  : bootChanged
+                    ? 'Session orphaned after runner restart and automatically closed.'
+                    : 'Orphaned session reconciled (runner reported no active process for this run).';
+                try {
+                  const closed = await store.completeSession(s.id, {
+                    status: finalStatus,
+                    exitCode: s.cancel_requested ? 0 : 1,
+                    metadata: { orphan_reconciled: true },
+                  });
+                  reconciledIds.add(s.id);
+                  notifyPermissionWaiters(null, s.id);
+                  const msg = await store.addMessage({
+                    itemId: s.item_id,
+                    sessionId: s.id,
+                    senderType: 'system',
+                    senderName: 'Handoff',
+                    kind: 'status_change',
+                    content: reasonText,
+                    metadata: { status: finalStatus, orphan_reconciled: true },
+                  });
+                  hub.emitItem(s.item_id, 'message', { message: msg });
+                  if (closed) hub.emitItem(s.item_id, 'session_update', { session: closed });
+                  hub.emitGlobal('item_updated', { itemId: s.item_id });
+                } catch {
+                  // Never fail heartbeat on orphan cleanup error
+                }
+              }
+            }
+          }
+
           const cancelSessionIds = [...running, ...waiting]
-            .filter((s) => s.runner_id === runner.id && s.cancel_requested)
+            .filter((s) => s.runner_id === runner.id && s.cancel_requested && !reconciledIds.has(s.id))
             .map((s) => s.id);
           hub.emitGlobal('runner_updated', {
             runnerId: runner.id,

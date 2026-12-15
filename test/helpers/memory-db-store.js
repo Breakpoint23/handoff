@@ -616,12 +616,19 @@ export class MemoryDbStore {
     return this.sessions.get(id) || null;
   }
 
-  async requestCancelSession(id) {
+  async requestCancelSession(id, { force = false } = {}) {
     const s = this.sessions.get(id);
     if (!s) throw new Error(`Session "${id}" not found.`);
     const cancelledProposalIds = [];
+    let forced = false;
+    let message = null;
     if (s.status === 'running' || s.status === 'waiting_approval') {
+      forced = Boolean(force || s.cancel_requested);
       s.cancel_requested = true;
+      if (forced) {
+        s.status = 'cancelled';
+        s.finished_at = new Date().toISOString();
+      }
       for (const p of this.proposals.values()) {
         if (p.session_id === id && p.status === 'pending' && p.payload?.kind === 'acp_permission') {
           p.status = 'rejected';
@@ -639,12 +646,23 @@ export class MemoryDbStore {
           cancelledProposalIds.push(p.id);
         }
       }
+      if (forced) {
+        message = await this.addMessage({
+          itemId: s.item_id,
+          sessionId: id,
+          senderType: 'system',
+          senderName: 'Handoff',
+          kind: 'status_change',
+          content: 'Session force-stopped by user.',
+          metadata: { status: 'cancelled', cancel_requested: true, forced: true },
+        });
+      }
     } else if (s.status === 'queued') {
       s.status = 'cancelled';
       s.cancel_requested = true;
       s.finished_at = new Date().toISOString();
     }
-    return { session: s, message: null, cancelledProposalIds };
+    return { session: s, message, cancelledProposalIds, forced };
   }
 
   async getAgentContextSnapshot(projectSlug, excludeSessionId = null) {

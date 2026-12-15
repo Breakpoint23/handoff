@@ -1383,7 +1383,7 @@ export class DbStore {
     return mapSessionRow(res.rows[0]);
   }
 
-  async requestCancelSession(sessionId) {
+  async requestCancelSession(sessionId, { force = false } = {}) {
     return withTransaction(this.pool, async (client) => {
       const res = await client.query('SELECT * FROM agent_sessions WHERE id = $1 FOR UPDATE', [
         sessionId,
@@ -1411,15 +1411,21 @@ export class DbStore {
           },
           client
         );
-        return { session: mapSessionRow(upd.rows[0]), message: msg };
+        return { session: mapSessionRow(upd.rows[0]), message: msg, forced: false };
       }
 
       if (row.status === 'running' || row.status === 'waiting_approval') {
+        const shouldForce = Boolean(force || row.cancel_requested);
         const upd = await client.query(
-          `UPDATE agent_sessions
-           SET cancel_requested = TRUE, updated_at = NOW()
-           WHERE id = $1
-           RETURNING *`,
+          shouldForce
+            ? `UPDATE agent_sessions
+               SET status = 'cancelled', cancel_requested = TRUE, finished_at = NOW(), updated_at = NOW()
+               WHERE id = $1
+               RETURNING *`
+            : `UPDATE agent_sessions
+               SET cancel_requested = TRUE, updated_at = NOW()
+               WHERE id = $1
+               RETURNING *`,
           [sessionId]
         );
         // Auto-cancel any pending ACP permission proposals for this session
@@ -1467,8 +1473,12 @@ export class DbStore {
             senderType: 'system',
             senderName: 'Handoff',
             kind: 'status_change',
-            content: 'Stop requested — signalling runner to halt the agent.',
-            metadata: { cancel_requested: true },
+            content: shouldForce
+              ? 'Session force-stopped by user.'
+              : 'Stop requested — signalling runner to halt the agent.',
+            metadata: shouldForce
+              ? { status: 'cancelled', cancel_requested: true, forced: true }
+              : { cancel_requested: true },
           },
           client
         );
@@ -1476,10 +1486,11 @@ export class DbStore {
           session: mapSessionRow(upd.rows[0]),
           message: msg,
           cancelledProposalIds: cancelledProps.rows.map((r) => r.id),
+          forced: shouldForce,
         };
       }
 
-      return { session: mapSessionRow(row), message: null };
+      return { session: mapSessionRow(row), message: null, forced: false };
     });
   }
 
