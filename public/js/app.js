@@ -36,6 +36,21 @@ import {
   renderDrawerHeaderSummaryHtml,
   shouldHandleInspectorShortcut,
 } from './modules/chat-workbench.js';
+import {
+  getItemLiveMeta,
+  collectLiveNowEntries,
+  renderLiveNowStripHtml,
+  renderMinimalInboxRowHtml,
+  renderBoardCardHtml,
+  renderListLiveIndicatorHtml,
+  createRunnersPanelState,
+  toggleRunnerExpanded,
+  hasAttentionProjectMapping,
+  resolveRunnersAccordionOpen,
+  toggleRunnersAccordion,
+  renderRunnerSummaryRowHtml,
+  renderRunnersAccordionHtml,
+} from './modules/minimal-views.js';
 import { createTerminalController, renderTerminalAuditHtml } from './terminal.js';
 
 const STATUS_COLUMNS = [
@@ -153,6 +168,7 @@ const state = {
   previewMode: false,
   dragItemId: null,
   inspectorOpen: false,
+  runnersPanel: createRunnersPanelState(),
 };
 
 let globalStream = null;
@@ -739,34 +755,6 @@ function renderTopbar() {
 
 // ---- Board / List / Proposals / Runners Views ----
 
-function renderItemCardBadges(item, projMap) {
-  const proj = projMap.get(item.project);
-  const labelsHtml = (item.labels || [])
-    .slice(0, 3)
-    .map((l) => `<span class="label-chip">${escapeHtml(l)}</span>`)
-    .join('');
-  const activeHtml = item.active_session
-    ? `<span class="dispatch-pill">⚡ ${escapeHtml(item.active_session.status === 'running' ? item.active_session.action : item.active_session.status)}</span>`
-    : '';
-  const propHtml =
-    item.pending_proposals_count > 0
-      ? `<span class="dispatch-pill">✋ ${item.pending_proposals_count} approval</span>`
-      : '';
-  const chatHtml =
-    item.messages_count > 0
-      ? `<span class="label-chip">💬 ${item.messages_count}</span>`
-      : '';
-  const branchHtml = item.code_branch
-    ? `<span class="branch-chip">⎇ ${escapeHtml(item.code_branch)}</span>`
-    : '';
-  const projHtml =
-    state.project === 'all'
-      ? `<span class="project-tag"><span class="project-dot" style="background:${sanitizeHexColor(proj?.color)}"></span>${escapeHtml(proj?.name || item.project)}</span>`
-      : '';
-
-  return `${activeHtml}${propHtml}${projHtml}${branchHtml}${chatHtml}${labelsHtml}`;
-}
-
 function renderProposalActionButtons(prop, { sizeClass = 'btn-xs', openItemId = '' } = {}) {
   if (!prop?.id) return '';
   const payload = prop.payload || {};
@@ -830,67 +818,16 @@ function renderProposalActionButtons(prop, { sizeClass = 'btn-xs', openItemId = 
 }
 
 function renderInboxCard(item, projMap, proposalsByItem) {
-  const proj = projMap.get(item.project);
-  const waiting = isItemWaitingApproval(item);
-  const live = isItemLiveSession(item);
-  const pendingProps = proposalsByItem.get(item.id) || [];
-  const firstProp = pendingProps[0] || null;
-
-  const previewText = item.last_message?.content
-    ? `${item.last_message.sender_name || item.last_message.sender_type}: ${stripMarkdownPreview(item.last_message.content, 130)}`
-    : item.body
-      ? stripMarkdownPreview(item.body, 120)
-      : 'No messages yet — tap to start chatting with the agent';
-
-  const statusPill = waiting
-    ? `<span class="inbox-state-pill waiting">✋ Needs Approval</span>`
-    : live
-      ? `<span class="inbox-state-pill live">● ${escapeHtml(item.active_session.status === 'running' ? actionLabel(item.active_session.action) : 'Queued')}</span>`
-      : `<span class="inbox-status-chip">${escapeHtml(formatStatusLabel(item.status))}</span>`;
-
-  const inlineActions = firstProp
-    ? `
-      <div class="inbox-card-actions">
-        ${renderProposalActionButtons(firstProp, { sizeClass: 'btn-xs', openItemId: item.id })}
-      </div>
-    `
-    : live && item.active_session?.id
-      ? `
-      <div class="inbox-card-actions">
-        <button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(item.id)}">Watch Live</button>
-        <button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(item.active_session.id)}">■ Stop</button>
-      </div>
-    `
-      : '';
-
-  const projChip =
-    state.project === 'all'
-      ? `<span class="project-tag"><span class="project-dot" style="background:${sanitizeHexColor(proj?.color)}"></span>${escapeHtml(proj?.name || item.project)}</span>`
-      : '';
-
-  return `
-    <article class="inbox-card ${waiting ? 'is-waiting' : live ? 'is-live' : ''}">
-      <div class="inbox-card-main" data-inbox-item="${escapeHtml(item.id)}" role="button" tabindex="0">
-        <div class="inbox-card-top">
-          <div class="inbox-card-meta-left">
-            <span class="item-id-chip">${escapeHtml(item.id)}</span>
-            <span class="type-pill type-${escapeHtml(item.type)}">${escapeHtml(item.type)}</span>
-            ${statusPill}
-          </div>
-          <span class="inbox-card-time">${formatRelative(getItemActivityIso(item))}</span>
-        </div>
-        <div class="inbox-card-title">${escapeHtml(item.title)}</div>
-        <div class="inbox-card-preview">${escapeHtml(previewText)}</div>
-        <div class="inbox-card-foot">
-          ${projChip}
-          <span class="priority-pill priority-${escapeHtml(item.priority)}">${escapeHtml(item.priority)}</span>
-          ${item.messages_count > 0 ? `<span class="label-chip">💬 ${item.messages_count}</span>` : ''}
-          ${item.code_branch ? `<span class="branch-chip">⎇ ${escapeHtml(item.code_branch)}</span>` : ''}
-        </div>
-      </div>
-      ${inlineActions}
-    </article>
-  `;
+  return renderMinimalInboxRowHtml(item, {
+    projMap,
+    activeProject: state.project,
+    proposalsByItem,
+    renderProposalActions: renderProposalActionButtons,
+    formatRelative,
+    getItemActivityIso,
+    actionLabel,
+    formatStatusLabel,
+  });
 }
 
 function renderAgentInboxStrip(projMap) {
@@ -964,6 +901,15 @@ function renderInboxView() {
     proposalsByItem.get(p.item_id).push(p);
   }
 
+  const liveNowEntries = collectLiveNowEntries({
+    items: allFiltered,
+    agents: state.agents,
+    activeProject: state.project,
+    projMap,
+    actionLabel,
+    getActivityTime: getItemActivityTime,
+  });
+  const liveNowHtml = renderLiveNowStripHtml(liveNowEntries);
   const agentsStripHtml = renderAgentInboxStrip(projMap);
   const attentionItems = allFiltered.filter((i) => isItemWaitingApproval(i) || isItemLiveSession(i));
   const chatItems = allFiltered.filter((i) => (i.messages_count || 0) > 0);
@@ -986,6 +932,7 @@ function renderInboxView() {
   if (!visible.length) {
     $('mainContent').innerHTML = `
       <div class="inbox-view">
+        ${liveNowHtml}
         ${agentsStripHtml}
         ${filterBarHtml}
         <div class="empty-state">
@@ -1004,9 +951,7 @@ function renderInboxView() {
   if (state.inboxFilter === 'all') {
     const waitingList = sortByRecent(visible.filter((i) => isItemWaitingApproval(i)));
     const waitingIds = new Set(waitingList.map((i) => i.id));
-    const liveList = sortByRecent(visible.filter((i) => !waitingIds.has(i.id) && isItemLiveSession(i)));
-    const liveIds = new Set(liveList.map((i) => i.id));
-    const restList = sortByRecent(visible.filter((i) => !waitingIds.has(i.id) && !liveIds.has(i.id)));
+    const restList = sortByRecent(visible.filter((i) => !waitingIds.has(i.id)));
 
     if (waitingList.length) {
       sectionsHtml += `
@@ -1019,22 +964,11 @@ function renderInboxView() {
         </section>
       `;
     }
-    if (liveList.length) {
-      sectionsHtml += `
-        <section class="inbox-section">
-          <div class="inbox-section-header">
-            <span>⚡ Live Agent Sessions</span>
-            <span class="column-count">${liveList.length}</span>
-          </div>
-          <div class="inbox-list">${liveList.map((i) => renderInboxCard(i, projMap, proposalsByItem)).join('')}</div>
-        </section>
-      `;
-    }
     if (restList.length) {
       sectionsHtml += `
         <section class="inbox-section">
           <div class="inbox-section-header">
-            <span>💬 Conversations &amp; Items</span>
+            <span>Conversations &amp; Items</span>
             <span class="column-count">${restList.length}</span>
           </div>
           <div class="inbox-list">${restList.map((i) => renderInboxCard(i, projMap, proposalsByItem)).join('')}</div>
@@ -1048,6 +982,7 @@ function renderInboxView() {
 
   $('mainContent').innerHTML = `
     <div class="inbox-view">
+      ${liveNowHtml}
       ${agentsStripHtml}
       ${filterBarHtml}
       ${sectionsHtml}
@@ -1073,12 +1008,15 @@ function bindInboxListeners() {
   container.querySelectorAll('[data-cancel-session]').forEach((btn) => {
     btn.addEventListener('click', async (e) => {
       e.stopPropagation();
+      if (btn.disabled) return;
+      btn.disabled = true;
       try {
-        await api.cancelSession(btn.dataset.cancelSession);
-        showToast('Stop signal sent', 'info');
+        const res = await api.cancelSession(btn.dataset.cancelSession);
+        showToast(res?.forced ? 'Session force-stopped' : 'Stop signal sent', 'info');
         await refreshRunners();
         await refreshData();
       } catch (err) {
+        btn.disabled = false;
         showToast(err.message, 'error');
       }
     });
@@ -1091,6 +1029,7 @@ function bindInboxListeners() {
     };
     card.addEventListener('click', open);
     card.addEventListener('keydown', (e) => {
+      if (e.target.closest('button, a, select, input')) return;
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         open(e);
@@ -1113,28 +1052,13 @@ function renderBoardView() {
     const colItems = items.filter((i) => i.status === col.key);
     const activeColClass = state.mobileBoardStatus === col.key ? 'mobile-col-active' : '';
     const cardsHtml = colItems
-      .map(
-        (item) => `
-      <article class="card" draggable="true" data-item-id="${escapeHtml(item.id)}">
-        <div class="card-top">
-          <span class="item-id-chip">${escapeHtml(item.id)}</span>
-          <div class="card-top-right">
-            <select class="card-status-select" data-quick-status="${escapeHtml(item.id)}" aria-label="Change status for ${escapeHtml(item.id)}">
-              ${STATUS_COLUMNS.map(
-                (s) => `<option value="${s.key}" ${item.status === s.key ? 'selected' : ''}>${s.label}</option>`
-              ).join('')}
-              <option value="wont_fix" ${item.status === 'wont_fix' ? 'selected' : ''}>Won't Fix</option>
-            </select>
-            <span class="type-pill type-${escapeHtml(item.type)}">${escapeHtml(item.type)}</span>
-          </div>
-        </div>
-        <div class="card-title">${escapeHtml(item.title)}</div>
-        <div class="card-meta">
-          <span class="priority-pill priority-${escapeHtml(item.priority)}">${escapeHtml(item.priority)}</span>
-          ${renderItemCardBadges(item, projMap)}
-        </div>
-      </article>
-    `
+      .map((item) =>
+        renderBoardCardHtml(item, {
+          projMap,
+          activeProject: state.project,
+          statusColumns: STATUS_COLUMNS,
+          actionLabel,
+        })
       )
       .join('');
 
@@ -1167,14 +1091,24 @@ function renderListView() {
   const rows = items
     .map((item) => {
       const proj = projMap.get(item.project);
+      const meta = getItemLiveMeta(item, { actionLabel });
+      const rowStateClass = meta.isWaiting ? 'is-waiting' : meta.isLive ? 'is-live' : '';
+      const livePill = renderListLiveIndicatorHtml(item, { actionLabel });
       return `
-      <tr class="list-row" data-item-id="${escapeHtml(item.id)}">
+      <tr class="list-row ${rowStateClass}" data-item-id="${escapeHtml(item.id)}">
         <td><span class="item-id-chip">${escapeHtml(item.id)}</span></td>
-        <td><span class="type-pill type-${escapeHtml(item.type)}">${escapeHtml(item.type)}</span></td>
-        <td><strong>${escapeHtml(item.title)}</strong> ${item.active_session ? `<span class="dispatch-pill">⚡ ${escapeHtml(item.active_session.status)}</span>` : ''}</td>
-        <td>${escapeHtml(proj?.name || item.project)}</td>
+        <td><span class="card-type-tag type-${escapeHtml(item.type)}">${escapeHtml(item.type)}</span></td>
+        <td>
+          <div class="list-title-cell">
+            <strong>${escapeHtml(item.title)}</strong>
+            ${livePill}
+          </div>
+        </td>
+        <td>
+          <span class="project-tag"><span class="project-dot" style="background:${sanitizeHexColor(proj?.color)}"></span>${escapeHtml(proj?.name || item.project)}</span>
+        </td>
         <td>${escapeHtml(formatStatusLabel(item.status))}</td>
-        <td><span class="priority-pill priority-${escapeHtml(item.priority)}">${escapeHtml(item.priority)}</span></td>
+        <td>${item.priority === 'critical' || item.priority === 'high' ? `<span class="priority-pill priority-${escapeHtml(item.priority)}">${escapeHtml(item.priority)}</span>` : `<span class="muted small">${escapeHtml(item.priority)}</span>`}</td>
         <td class="muted small">${item.messages_count || 0} msgs · ${formatRelative(getItemActivityIso(item))}</td>
       </tr>
     `;
@@ -1184,17 +1118,24 @@ function renderListView() {
   const mobileCards = items
     .map((item) => {
       const proj = projMap.get(item.project);
+      const meta = getItemLiveMeta(item, { actionLabel });
+      const cardStateClass = meta.isWaiting ? 'is-waiting' : meta.isLive ? 'is-live' : '';
+      const livePill = renderListLiveIndicatorHtml(item, { actionLabel });
       return `
-      <article class="card mobile-list-card" data-item-id="${escapeHtml(item.id)}">
+      <article class="card mobile-list-card ${cardStateClass}" data-item-id="${escapeHtml(item.id)}">
         <div class="card-top">
-          <span class="item-id-chip">${escapeHtml(item.id)}</span>
-          <span class="type-pill type-${escapeHtml(item.type)}">${escapeHtml(item.type)}</span>
+          <span class="card-id-group">
+            ${meta.isActive ? `<span class="status-dot ${escapeHtml(meta.dotClass)}" aria-hidden="true"></span>` : ''}
+            <span class="item-id-chip">${escapeHtml(item.id)}</span>
+          </span>
+          <span class="card-type-tag type-${escapeHtml(item.type)}">${escapeHtml(item.type)}</span>
         </div>
         <div class="card-title">${escapeHtml(item.title)}</div>
         <div class="card-meta">
+          ${livePill}
           <span class="inbox-status-chip">${escapeHtml(formatStatusLabel(item.status))}</span>
-          <span class="priority-pill priority-${escapeHtml(item.priority)}">${escapeHtml(item.priority)}</span>
-          ${renderItemCardBadges(item, projMap)}
+          ${item.priority === 'critical' || item.priority === 'high' ? `<span class="priority-pill priority-${escapeHtml(item.priority)}">${escapeHtml(item.priority)}</span>` : ''}
+          ${state.project === 'all' ? `<span class="project-tag"><span class="project-dot" style="background:${sanitizeHexColor(proj?.color)}"></span>${escapeHtml(proj?.name || item.project)}</span>` : ''}
           <span class="muted small" style="margin-left:auto;">${formatRelative(getItemActivityIso(item))}</span>
         </div>
       </article>
@@ -1274,109 +1215,33 @@ function renderRunnersView() {
     return;
   }
 
+  const activeSessions = dash.active || [];
+  const queuedSessions = dash.queued || [];
+  const recentSessions = dash.recent || [];
+  const terminalSessions = dash.terminalSessions || [];
+
   const runnersHtml = (dash.runners || [])
-    .map((r) => {
-      const rs = r.restartState || null;
-      const rsStatus = rs?.status || '';
-      const isRestartBusy = ['pending', 'draining', 'restarting'].includes(rsStatus);
-      const completedAgeMs =
-        rsStatus === 'completed' && rs?.completedAt ? Date.now() - Date.parse(rs.completedAt) : Infinity;
-      const showRecentRestarted = rsStatus === 'completed' && Number.isFinite(completedAgeMs) && completedAgeMs < 60_000;
-      const dotClass = !r.is_online ? (rsStatus === 'restarting' ? 'warn' : 'offline') : isRestartBusy ? 'warn' : '';
-      const statusText = !r.is_online
-        ? rsStatus === 'restarting'
-          ? 'Restarting (offline)…'
-          : 'Offline'
-        : rsStatus === 'restarting' || r.status === 'restarting'
-          ? 'Restarting…'
-          : rsStatus === 'draining' || r.status === 'draining'
-            ? 'Draining…'
-            : rsStatus === 'pending'
-              ? 'Restart queued'
-              : 'Online';
-      const restartChip =
-        rsStatus === 'pending' && r.is_online
-          ? `<span class="vps-status-chip provisioning" title="${escapeHtml(rs.update ? 'Update & restart queued' : 'Restart queued')}">↻ ${rs.update ? 'Update &amp; restart queued…' : 'Restart queued…'}</span>`
-          : rsStatus === 'draining' && r.is_online
-            ? `<span class="vps-status-chip provisioning">⏳ Draining runs…</span>`
-            : rsStatus === 'restarting'
-              ? `<span class="vps-status-chip provisioning">${r.is_online ? '↻ Restarting…' : '↻ Waiting for runner to reconnect…'}</span>`
-              : rsStatus === 'failed'
-                ? `<span class="vps-status-chip failed" title="${escapeHtml(rs.error || 'Restart failed')}">Restart failed${rs.error ? `: ${escapeHtml(rs.error.slice(0, 80))}` : ''}</span>`
-                : rsStatus === 'expired'
-                  ? `<span class="vps-status-chip failed" title="${escapeHtml(rs.error || 'Restart timed out')}">⚠ Restart timed out${rs.error ? `: ${escapeHtml(rs.error.slice(0, 70))}` : ''}</span>`
-                  : showRecentRestarted
-                    ? `<span class="vps-status-chip mapped">✓ Restarted ${formatRelative(rs.completedAt)}</span>`
-                    : '';
-      return `
-      <div class="watcher-run-row">
-        <div>
-          <span class="dot ${dotClass}" style="display:inline-block;width:8px;height:8px;border-radius:50%;"></span>
-          <strong>${escapeHtml(r.name)}</strong>
-          <span class="muted small">(${escapeHtml(r.hostname)})</span>
-          <span class="label-chip">concurrency: ${r.max_concurrency}</span>
-          ${r.capabilities?.transport ? `<span class="label-chip">${escapeHtml(r.capabilities.transport)}</span>` : ''}
-          ${r.capabilities?.managedBy ? `<span class="label-chip" title="${escapeHtml(r.capabilities.startedAt ? `Started ${formatRelative(r.capabilities.startedAt)}` : 'Runner supervisor')}">${escapeHtml(r.capabilities.managedBy)}</span>` : ''}
-          ${restartChip}
-          ${(Array.isArray(r.capabilities?.harnesses) ? r.capabilities.harnesses : [])
-            .filter((h) => h && h.installed)
-            .map((h) => {
-              const qSnap = r.capabilities?.quota?.harnesses?.[h.id];
-              let qTag = '';
-              if (qSnap) {
-                const b5h = (qSnap.buckets || []).find((b) => b.window === '5h' && b.percentRemaining !== null);
-                const bWk = (qSnap.buckets || []).find((b) => b.window === 'weekly' && b.percentRemaining !== null);
-                if (b5h || bWk) {
-                  const parts = [];
-                  if (b5h) parts.push(`5h ${Math.round(b5h.percentRemaining)}%`);
-                  if (bWk) parts.push(`wk ${Math.round(bWk.percentRemaining)}%`);
-                  qTag = ` · ${parts.join(' · ')}`;
-                } else if (qSnap.status && qSnap.status !== 'ok' && qSnap.status !== 'unknown') {
-                  qTag = ` · ${qSnap.status}`;
-                } else if (qSnap.percentRemaining !== null && qSnap.percentRemaining !== undefined) {
-                  qTag = ` · ${Math.round(qSnap.percentRemaining)}% left`;
-                }
-              }
-              return `<span class="label-chip" title="${escapeHtml(`${h.name || h.id} ${h.version || ''} · ${(h.models || []).length} models${qSnap?.summary ? ` · ${qSnap.summary}` : ''}`)}">${escapeHtml(h.id)}${h.authenticated ? ' ✓' : ''}${(h.models || []).length ? ` (${h.models.length})` : ''}${escapeHtml(qTag)}</span>`;
-            })
-            .join('')}
-          ${r.capabilities?.hasGh ? `<span class="label-chip">gh CLI${r.capabilities.ghAuthenticated ? ' ✓' : ''}</span>` : ''}
-          ${
-            r.capabilities?.terminalConnected
-              ? `<span class="label-chip" title="Web Terminal outbound PTY relay connected">terminal ✓ (${Number(r.capabilities.terminalActiveSessions || 0)}/${Number(r.capabilities.terminalMaxSessions || 2)})</span>`
-              : r.capabilities?.terminalEnabled
-                ? `<span class="label-chip">terminal (connecting)</span>`
-                : r.capabilities?.terminalBlockedReason === 'root_forbidden'
-                  ? `<span class="label-chip" title="Refused to run terminal as root">terminal blocked (root)</span>`
-                  : ''
-          }
-          ${r.capabilities?.projectsDir ? `<span class="label-chip" title="Default projects root">${escapeHtml(r.capabilities.projectsDir)}</span>` : ''}
-          ${(r.capabilities?.projects || []).map((slug) => `<span class="label-chip">${escapeHtml(slug)}</span>`).join('')}
-        </div>
-        <div class="muted small" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;">
-          ${
-            r.capabilities?.terminalConnected
-              ? `<button type="button" class="btn btn-ghost btn-xs" data-open-runner-terminal="${escapeHtml(r.id)}">&gt;_ Terminal</button>`
-              : ''
-          }
-          ${
-            r.is_online
-              ? `<button type="button" class="btn btn-ghost btn-xs" data-restart-runner="${escapeHtml(r.id)}" ${isRestartBusy ? 'disabled' : ''} title="Gracefully drain active runs and restart this runner process">${isRestartBusy ? '↻ Restarting…' : '↻ Restart'}</button>
-                 <button type="button" class="btn btn-ghost btn-xs" data-update-restart-runner="${escapeHtml(r.id)}" ${isRestartBusy ? 'disabled' : ''} title="Pull latest Handoff code (git pull --ff-only), refresh deps if changed, and restart runner">⬆ Update &amp; Restart</button>${
-                   rsStatus === 'draining' || rsStatus === 'pending'
-                     ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-force-restart-runner="${escapeHtml(r.id)}" data-force-restart-update="${rs?.update ? 'true' : 'false'}" title="Cancel active runs immediately and force restart">■ Force Restart</button>`
-                     : ''
-                 }`
-              : ''
-          }
-          <span>${statusText} · seen ${formatRelative(r.last_heartbeat_at)}</span>
-        </div>
-      </div>
-    `;
-    })
+    .map((r) =>
+      renderRunnerSummaryRowHtml(r, {
+        activeSessions,
+        isExpanded: state.runnersPanel.expandedRunnerIds.has(r.id),
+        formatRelative,
+      })
+    )
     .join('');
 
   const nonGeneralProjects = state.projects.filter((p) => p.slug !== 'general');
+  const hasAttentionMapping = hasAttentionProjectMapping(nonGeneralProjects, getProjectVpsStatus);
+  const failedMappingsCount = nonGeneralProjects.filter((p) => getProjectVpsStatus(p).state === 'failed').length;
+  const provisioningMappingsCount = nonGeneralProjects.filter(
+    (p) => getProjectVpsStatus(p).state === 'provisioning'
+  ).length;
+  const mappingsAlertBadge = failedMappingsCount
+    ? `<span class="vps-status-chip failed">${failedMappingsCount} failed</span>`
+    : provisioningMappingsCount
+      ? `<span class="vps-status-chip provisioning">${provisioningMappingsCount} provisioning…</span>`
+      : '';
+
   const projectMappingsHtml = nonGeneralProjects
     .map((p) => {
       const vps = getProjectVpsStatus(p);
@@ -1404,61 +1269,133 @@ function renderRunnersView() {
     })
     .join('');
 
-  const sessionRow = (s, allowCancel = false) => `
-    <div class="watcher-run-row">
-      <div>
-        <span class="item-id-chip" style="cursor:pointer;" data-open-item="${escapeHtml(s.item_id)}">${escapeHtml(s.item_id)}</span>
-        <span class="type-pill">${escapeHtml(s.action)}</span>
-        <span class="label-chip">${escapeHtml(s.project)}</span>
-        ${s.harness ? `<span class="label-chip">${escapeHtml(s.harness)}${s.model ? ` · ${escapeHtml(s.model)}` : ''}</span>` : ''}
-        <span class="label-chip">${escapeHtml(s.status)}</span>
+  const sessionRow = (s, allowCancel = false) => {
+    const dotClass =
+      s.status === 'waiting_approval'
+        ? 'is-waiting'
+        : s.status === 'running'
+          ? 'is-live'
+          : s.status === 'queued'
+            ? 'is-queued'
+            : '';
+    return `
+      <div class="watcher-run-row">
+        <div>
+          ${dotClass ? `<span class="status-dot ${dotClass}" aria-hidden="true"></span>` : ''}
+          <span class="item-id-chip" style="cursor:pointer;" data-open-item="${escapeHtml(s.item_id)}">${escapeHtml(s.item_id)}</span>
+          <span class="type-pill">${escapeHtml(s.action)}</span>
+          <span class="label-chip">${escapeHtml(s.project)}</span>
+          ${s.harness ? `<span class="label-chip">${escapeHtml(s.harness)}${s.model ? ` · ${escapeHtml(s.model)}` : ''}</span>` : ''}
+          <span class="label-chip">${escapeHtml(s.status)}</span>
+        </div>
+        <div>
+          <span class="muted small">${formatSessionDuration(s)} · ${formatCompact(s.usage?.total_tokens || 0)} tok</span>
+          <button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(s.item_id)}">Chat</button>
+          ${allowCancel ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(s.id)}">${s.cancel_requested ? 'Force Stop' : 'Stop'}</button>` : ''}
+        </div>
       </div>
-      <div>
-        <span class="muted small">${formatSessionDuration(s)} · ${formatCompact(s.usage?.total_tokens || 0)} tok</span>
-        <button class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(s.item_id)}">Chat</button>
-        ${allowCancel ? `<button class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(s.id)}">${s.cancel_requested ? 'Force Stop' : 'Stop'}</button>` : ''}
-      </div>
-    </div>
-  `;
+    `;
+  };
+
+  const activeAndQueuedRowsHtml = [
+    ...activeSessions.map((s) => sessionRow(s, true)),
+    ...queuedSessions.map((s) => sessionRow(s, true)),
+  ].join('');
+
+  const mappingsOpen = resolveRunnersAccordionOpen('mappings', {
+    overrides: state.runnersPanel.accordionOverrides,
+    hasAttentionMapping,
+  });
+  const recentOpen = resolveRunnersAccordionOpen('recent', {
+    overrides: state.runnersPanel.accordionOverrides,
+  });
+  const auditOpen = resolveRunnersAccordionOpen('audit', {
+    overrides: state.runnersPanel.accordionOverrides,
+  });
+
+  const mappingsAccordionHtml = renderRunnersAccordionHtml({
+    id: 'mappings',
+    title: 'Project VPS Mappings',
+    count: nonGeneralProjects.length,
+    alertBadge: mappingsAlertBadge,
+    isOpen: mappingsOpen,
+    bodyHtml:
+      projectMappingsHtml ||
+      '<div class="muted small">No projects created yet. Click <strong>+</strong> in Projects to create and auto-provision one on your VPS.</div>',
+  });
+
+  const recentAccordionHtml = renderRunnersAccordionHtml({
+    id: 'recent',
+    title: 'Recent Completed Runs',
+    count: recentSessions.length,
+    isOpen: recentOpen,
+    bodyHtml:
+      recentSessions.map((s) => sessionRow(s, false)).join('') ||
+      '<div class="muted small">No completed runs yet.</div>',
+  });
+
+  const auditAccordionHtml = renderRunnersAccordionHtml({
+    id: 'audit',
+    title: 'Web Terminal Audit Log',
+    count: terminalSessions.length,
+    isOpen: auditOpen,
+    bodyHtml: renderTerminalAuditHtml(terminalSessions),
+  });
 
   $('mainContent').innerHTML = `
     <div class="watcher-stats-grid">
       <div class="watcher-stat-card"><span class="muted small">Online Runners</span><span class="watcher-stat-val">${dash.onlineRunners} / ${dash.runners.length}</span></div>
-      <div class="watcher-stat-card"><span class="muted small">Active / Queued</span><span class="watcher-stat-val">${dash.active.length} / ${dash.queued.length}</span></div>
+      <div class="watcher-stat-card"><span class="muted small">Active / Queued</span><span class="watcher-stat-val">${activeSessions.length} / ${queuedSessions.length}</span></div>
       <div class="watcher-stat-card"><span class="muted small">Tokens Today</span><span class="watcher-stat-val">${formatCompact(dash.totals.todayTokens)}</span><span class="muted small">${dash.totals.todayRuns} runs</span></div>
       <div class="watcher-stat-card"><span class="muted small">All-Time Tokens</span><span class="watcher-stat-val">${formatCompact(dash.totals.totalTokens)}</span><span class="muted small">${formatCompact(dash.totals.cacheReadTokens)} cached</span></div>
     </div>
 
-    <div class="watcher-section">
-      <h3>Connected Host Runners</h3>
-      ${runnersHtml || '<div class="muted small">No host runners connected yet. Run <code>handoff runner</code> on your VPS or laptop.</div>'}
-    </div>
+    <section class="watcher-section">
+      <h3>Connected Runners</h3>
+      <div class="runners-list">
+        ${runnersHtml || '<div class="muted small">No host runners connected yet. Run <code>handoff runner</code> on your VPS or laptop.</div>'}
+      </div>
+    </section>
 
-    <div class="watcher-section">
-      <h3>Project VPS Mappings (${nonGeneralProjects.length})</h3>
-      ${projectMappingsHtml || '<div class="muted small">No projects created yet. Click <strong>+</strong> in Projects to create and auto-provision one on your VPS.</div>'}
-    </div>
+    <section class="watcher-section">
+      <div class="watcher-section-head">
+        <h3>Active &amp; Queued Sessions</h3>
+        <span class="column-count">${activeSessions.length + queuedSessions.length}</span>
+      </div>
+      ${activeAndQueuedRowsHtml || '<div class="muted small">No active or queued agent sessions.</div>'}
+    </section>
 
-    <div class="watcher-section">
-      <h3>Active Sessions (${dash.active.length})</h3>
-      ${dash.active.map((s) => sessionRow(s, true)).join('') || '<div class="muted small">No active agent runs.</div>'}
-    </div>
-
-    <div class="watcher-section">
-      <h3>Queued Sessions (${dash.queued.length})</h3>
-      ${dash.queued.map((s) => sessionRow(s, true)).join('') || '<div class="muted small">Queue is empty.</div>'}
-    </div>
-
-    <div class="watcher-section">
-      <h3>Recent Completed Runs</h3>
-      ${dash.recent.map((s) => sessionRow(s, false)).join('') || '<div class="muted small">No completed runs yet.</div>'}
-    </div>
-
-    <div class="watcher-section">
-      <h3>Recent Web Terminal Sessions (Audit Log)</h3>
-      ${renderTerminalAuditHtml(dash.terminalSessions || [])}
-    </div>
+    ${mappingsAccordionHtml}
+    ${recentAccordionHtml}
+    ${auditAccordionHtml}
   `;
+
+  $('mainContent').querySelectorAll('[data-toggle-runner-details]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const runnerId = btn.dataset.toggleRunnerDetails;
+      const isOpen = toggleRunnerExpanded(state.runnersPanel, runnerId);
+      const card = btn.closest('.runner-card');
+      const panel = card?.querySelector('.runner-details-panel');
+      card?.classList.toggle('is-expanded', isOpen);
+      if (panel) panel.hidden = !isOpen;
+      btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      btn.textContent = `${isOpen ? '▴' : '▾'} Details`;
+    });
+  });
+
+  $('mainContent').querySelectorAll('[data-toggle-runners-accordion]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const sectionId = btn.dataset.toggleRunnersAccordion;
+      const isOpen = toggleRunnersAccordion(state.runnersPanel, sectionId, { hasAttentionMapping });
+      const section = btn.closest('.runners-accordion');
+      const body = section?.querySelector('.runners-accordion-body');
+      const chevron = btn.querySelector('.runners-accordion-chevron');
+      section?.classList.toggle('is-open', isOpen);
+      if (body) body.hidden = !isOpen;
+      btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
+      if (chevron) chevron.textContent = isOpen ? '▾' : '▸';
+    });
+  });
 
   $('mainContent').querySelectorAll('[data-open-runner-terminal]').forEach((btn) => {
     btn.addEventListener('click', () => {
