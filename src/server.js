@@ -1502,6 +1502,17 @@ export function createAppServer({
               continue;
             }
 
+            // Ephemeral live streaming thinking delta (broadcast over SSE only)
+            if (ev.type === 'thought_delta') {
+              hub.emitItem(session.item_id, 'thought_delta', {
+                sessionId,
+                senderName: ev.senderName || 'thinking',
+                thoughtId: ev.thoughtId || null,
+                text: String(ev.text || ''),
+              });
+              continue;
+            }
+
             if (ev.type === 'conversation_id' && (ev.externalSessionId || ev.conversationId)) {
               const extId = ev.externalSessionId || ev.conversationId;
               const updated = await store.updateSessionRuntime(sessionId, {
@@ -1568,7 +1579,11 @@ export function createAppServer({
             }
           }
 
-          if (savedMessages.some((m) => m.kind !== 'tool_call' && m.kind !== 'tool_result')) {
+          if (
+            savedMessages.some(
+              (m) => m.kind !== 'tool_call' && m.kind !== 'tool_result' && m.kind !== 'thought'
+            )
+          ) {
             hub.emitGlobal('item_updated', { itemId: session.item_id });
           }
 

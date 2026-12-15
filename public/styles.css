@@ -4469,13 +4469,20 @@ kbd {
   cursor: pointer;
   user-select: none;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  flex-direction: column;
+  gap: 6px;
   padding: 8px 12px;
   font-size: 12.5px;
   color: var(--text-muted);
   transition: background 0.12s ease;
+}
+.activity-drawer-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-width: 0;
 }
 .activity-drawer-summary::-webkit-details-marker {
   display: none;
@@ -5023,7 +5030,7 @@ kbd {
 }
 
 @media (max-width: 640px) {
-  .activity-drawer-summary,
+  .activity-drawer-summary-row,
   .activity-step-summary {
     flex-wrap: wrap;
     gap: 6px;
@@ -5035,4 +5042,358 @@ kbd {
   .activity-cmd-header {
     flex-wrap: wrap;
   }
+}
+
+/* ==========================================================================
+   Chat UI Overhaul Phase 2: Rich Markdown & Collapsible Thinking (FEAT-029)
+   ========================================================================== */
+
+/* Fenced Code Block Header + Copy Button */
+.md-code-block {
+  margin: 8px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev);
+  overflow: hidden;
+  max-width: 100%;
+}
+.md-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border-bottom: 1px solid var(--border);
+}
+.md-code-lang {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.md-code-copy-btn {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-muted);
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+.md-code-copy-btn:hover {
+  border-color: var(--accent);
+  color: var(--text);
+  background: var(--bg-hover);
+}
+.md-code-copy-btn.is-copied {
+  color: #34d399;
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.12);
+}
+.md-preview .md-code-block pre {
+  margin: 0;
+  border-radius: 0;
+  background: var(--bg);
+  padding: 10px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-x: auto;
+}
+.md-preview .md-code-block.is-diff pre {
+  padding: 6px 0;
+}
+
+/* Lightweight Syntax Token Coloring (Dark) */
+.md-tok-comment { color: #7c8798; font-style: italic; }
+.md-tok-string { color: #a5f3fc; }
+.md-tok-key { color: #93c5fd; }
+.md-tok-keyword { color: #c084fc; font-weight: 500; }
+.md-tok-number { color: #fbbf24; }
+.md-tok-literal { color: #fb923c; }
+.md-tok-fn { color: #60a5fa; }
+
+/* Lightweight Diff Line Coloring inside Markdown Code Blocks */
+.md-diff-line {
+  display: inline-block;
+  min-width: 100%;
+  padding: 0 12px;
+  box-sizing: border-box;
+}
+.md-diff-line.is-add {
+  background: rgba(16, 185, 129, 0.15);
+  color: #a7f3d0;
+}
+.md-diff-line.is-del {
+  background: rgba(239, 68, 68, 0.15);
+  color: #fecaca;
+}
+.md-diff-line.is-hunk {
+  background: rgba(99, 102, 241, 0.14);
+  color: #a5b4fc;
+}
+.md-diff-line.is-meta {
+  color: var(--text-muted);
+  opacity: 0.85;
+}
+.md-diff-line.is-ctx {
+  color: var(--text-muted);
+}
+
+/* File Path Pills (file:// Links) */
+.md-file-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  vertical-align: baseline;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.35;
+  padding: 1px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev);
+  color: var(--text);
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.md-file-pill:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.md-file-pill.is-copied {
+  border-color: rgba(16, 185, 129, 0.5);
+  background: rgba(16, 185, 129, 0.14);
+  color: #34d399;
+}
+.md-file-pill-icon {
+  flex-shrink: 0;
+  color: #60a5fa;
+}
+.md-file-pill-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.md-file-pill-line {
+  font-size: 10.5px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+  flex-shrink: 0;
+}
+
+/* Clickable Handoff Item ID Pills (FEAT-xxx / BUG-xxx) */
+.md-item-pill {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: baseline;
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.35;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(99, 102, 241, 0.42);
+  background: var(--accent-soft);
+  color: #a5b4fc;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease, transform 0.1s ease;
+}
+.md-item-pill:hover {
+  border-color: var(--accent);
+  background: rgba(99, 102, 241, 0.26);
+  transform: translateY(-0.5px);
+}
+.md-item-pill.is-bug {
+  border-color: rgba(239, 68, 68, 0.42);
+  background: rgba(239, 68, 68, 0.14);
+  color: #fca5a5;
+}
+.md-item-pill.is-bug:hover {
+  border-color: rgba(239, 68, 68, 0.7);
+  background: rgba(239, 68, 68, 0.24);
+}
+
+/* GitHub-Style Alert / Callout Blockquotes */
+.md-callout {
+  margin: 10px 0;
+  padding: 9px 12px;
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  background: var(--bg-elev);
+}
+.md-callout-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  margin-bottom: 4px;
+}
+.md-callout-body > :first-child { margin-top: 0; }
+.md-callout-body > :last-child { margin-bottom: 0; }
+.md-callout-body p {
+  margin: 4px 0;
+  color: var(--text);
+}
+
+.md-callout-note {
+  border-left-color: #60a5fa;
+  background: rgba(59, 130, 246, 0.08);
+}
+.md-callout-note .md-callout-title { color: #60a5fa; }
+
+.md-callout-tip {
+  border-left-color: #34d399;
+  background: rgba(16, 185, 129, 0.08);
+}
+.md-callout-tip .md-callout-title { color: #34d399; }
+
+.md-callout-important {
+  border-left-color: #a78bfa;
+  background: rgba(139, 92, 246, 0.09);
+}
+.md-callout-important .md-callout-title { color: #a78bfa; }
+
+.md-callout-warning {
+  border-left-color: #fbbf24;
+  background: rgba(245, 158, 11, 0.09);
+}
+.md-callout-warning .md-callout-title { color: #fbbf24; }
+
+.md-callout-caution {
+  border-left-color: #f87171;
+  background: rgba(239, 68, 68, 0.09);
+}
+.md-callout-caution .md-callout-title { color: #f87171; }
+
+/* Collapsible Thinking / Reasoning inside Activity Drawer */
+.chat-activity-drawer.is-thinking {
+  border-color: rgba(168, 85, 247, 0.48);
+  background: linear-gradient(180deg, rgba(168, 85, 247, 0.08) 0%, var(--bg-elev) 100%);
+}
+.activity-drawer-status-icon.is-thought {
+  color: #c084fc;
+}
+.activity-live-thought-preview {
+  width: 100%;
+  padding: 5px 9px;
+  border-left: 2px solid rgba(168, 85, 247, 0.55);
+  border-radius: 0 5px 5px 0;
+  background: rgba(168, 85, 247, 0.06);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 4.8em;
+  overflow: hidden;
+  font-style: italic;
+}
+.chat-activity-drawer[open] > .activity-drawer-summary .activity-live-thought-preview {
+  display: none;
+}
+.activity-cat-icon.cat-thought {
+  color: #c084fc;
+  background: rgba(168, 85, 247, 0.14);
+  border-color: rgba(168, 85, 247, 0.32);
+}
+.activity-thought-snippet {
+  color: var(--text-muted);
+  font-style: italic;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+.activity-thought-body {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-left: 2px solid rgba(168, 85, 247, 0.5);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.55;
+  max-height: 280px;
+  overflow: auto;
+}
+.activity-thought-body.is-streaming {
+  border-color: rgba(168, 85, 247, 0.45);
+}
+.activity-thought-plain {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.activity-thought-md.md-preview {
+  background: transparent;
+  border: none;
+  padding: 0;
+  min-height: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* Light Theme Adjustments for Phase 2 Rich Markdown & Thinking */
+[data-theme="light"] .md-code-header {
+  background: #f1f5f9;
+}
+[data-theme="light"] .md-code-copy-btn.is-copied {
+  color: #059669;
+  border-color: rgba(5, 150, 105, 0.45);
+  background: rgba(16, 185, 129, 0.1);
+}
+[data-theme="light"] .md-tok-comment { color: #64748b; }
+[data-theme="light"] .md-tok-string { color: #0f766e; }
+[data-theme="light"] .md-tok-key { color: #1d4ed8; }
+[data-theme="light"] .md-tok-keyword { color: #7c3aed; }
+[data-theme="light"] .md-tok-number { color: #b45309; }
+[data-theme="light"] .md-tok-literal { color: #c2410c; }
+[data-theme="light"] .md-tok-fn { color: #2563eb; }
+[data-theme="light"] .md-diff-line.is-add {
+  background: rgba(16, 185, 129, 0.14);
+  color: #065f46;
+}
+[data-theme="light"] .md-diff-line.is-del {
+  background: rgba(239, 68, 68, 0.12);
+  color: #991b1b;
+}
+[data-theme="light"] .md-diff-line.is-hunk {
+  background: rgba(79, 70, 229, 0.08);
+  color: #4338ca;
+}
+[data-theme="light"] .md-file-pill-icon { color: #2563eb; }
+[data-theme="light"] .md-file-pill.is-copied { color: #059669; }
+[data-theme="light"] .md-item-pill {
+  color: #4338ca;
+  background: rgba(99, 102, 241, 0.1);
+  border-color: rgba(79, 70, 229, 0.35);
+}
+[data-theme="light"] .md-item-pill.is-bug {
+  color: #b91c1c;
+  background: rgba(239, 68, 68, 0.1);
+  border-color: rgba(220, 38, 38, 0.35);
+}
+[data-theme="light"] .md-callout-note .md-callout-title { color: #2563eb; }
+[data-theme="light"] .md-callout-tip .md-callout-title { color: #059669; }
+[data-theme="light"] .md-callout-important .md-callout-title { color: #7c3aed; }
+[data-theme="light"] .md-callout-warning .md-callout-title { color: #d97706; }
+[data-theme="light"] .md-callout-caution .md-callout-title { color: #dc2626; }
+[data-theme="light"] .activity-drawer-status-icon.is-thought,
+[data-theme="light"] .activity-cat-icon.cat-thought {
+  color: #7c3aed;
+}
+[data-theme="light"] .activity-live-thought-preview {
+  background: rgba(124, 58, 237, 0.06);
 }

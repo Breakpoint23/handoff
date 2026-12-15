@@ -6,7 +6,7 @@ import {
   connectGlobalStream,
   connectItemStream,
 } from './api.js';
-import { escapeHtml, renderMarkdown } from './markdown-preview.js';
+import { escapeHtml, renderMarkdown, bindMarkdownEvents } from './markdown-preview.js';
 import {
   getHarnessInfo,
   getFastModelForHarness,
@@ -66,6 +66,7 @@ import {
 import {
   createActivityExpandState,
   resetActivityExpandState,
+  extractLiveThoughtExcerpt,
   groupTimelineEntries,
   renderActivityGroupHtml,
   bindChatActivityEvents,
@@ -179,6 +180,7 @@ const state = {
   },
   streamingText: '',
   streamingAfterTool: false,
+  liveThought: null,
   chatAction: 'message',
   chatHarness: 'agy',
   chatModel: '',
@@ -2064,7 +2066,7 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
   const renderedProposalIds = new Set();
   const pendingProposals = proposals.filter((p) => p.status === 'pending');
 
-  if (!messages.length && !pendingProposals.length) {
+  if (!messages.length && !pendingProposals.length && !state.liveThought) {
     const isAgent = isAgentChannel(state.activeItem);
     if (isAgent) {
       const isWs = state.activeItem.project === 'general';
@@ -2122,6 +2124,7 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
         activeCoord && (activeCoord.status === 'running' || activeCoord.status === 'waiting_approval')
       ),
       isStreamingText: Boolean(state.streamingText && state.streamingAfterTool),
+      liveThought: state.liveThought,
     });
 
     const messagesHtml = timelineEntries
@@ -2132,6 +2135,7 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
             escapeHtml,
             formatRelative,
             formatDuration,
+            renderMarkdown,
           });
         }
 
@@ -2217,6 +2221,18 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
     bindChatActivityEvents(timeline, {
       expandState: state.chatActivityExpandState,
       onCopy: (ok) => showToast(ok ? 'Command copied' : 'Unable to copy command', ok ? 'info' : 'error'),
+    });
+    bindMarkdownEvents(timeline, {
+      onOpenItem: (targetItemId) => openItemDrawer(targetItemId, 'chat'),
+      onCopy: (ok, info) =>
+        showToast(
+          ok
+            ? info?.kind === 'file'
+              ? 'File path copied'
+              : 'Code copied'
+            : 'Unable to copy',
+          ok ? 'info' : 'error'
+        ),
     });
     bindChatQuotaAlertEvents(timeline, {
       onFailover: (opts) => handleQuotaFailover(opts),
@@ -2767,6 +2783,7 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
   };
   state.streamingText = '';
   state.streamingAfterTool = false;
+  state.liveThought = null;
   state.previewMode = false;
   state.chatAutoScroll = true;
   resetActivityExpandState(state.chatActivityExpandState);
@@ -2795,16 +2812,58 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
         loadItemChat(itemId).catch(() => {});
       }
     },
+    thought_delta: (data) => {
+      if (state.activeItemId !== itemId) return;
+      const chunk = data.text || '';
+      if (!chunk) return;
+      const incomingId = String(data.thoughtId || '');
+      const incomingSessionId = String(data.sessionId || '');
+      if (
+        !state.liveThought ||
+        (incomingId && state.liveThought.thoughtId && state.liveThought.thoughtId !== incomingId) ||
+        (incomingSessionId && state.liveThought.sessionId && state.liveThought.sessionId !== incomingSessionId)
+      ) {
+        state.liveThought = {
+          sessionId: incomingSessionId,
+          thoughtId: incomingId,
+          text: chunk,
+          startedAt: Date.now(),
+        };
+      } else {
+        state.liveThought.text += chunk;
+        if (incomingId && !state.liveThought.thoughtId) state.liveThought.thoughtId = incomingId;
+      }
+      state.streamingAfterTool = false;
+
+      const tl = $('chatTimeline');
+      const previewEl = tl?.querySelector('[data-live-thought-preview]');
+      const bodyEl = tl?.querySelector('[data-live-thought-body]');
+      if (previewEl) {
+        previewEl.textContent = extractLiveThoughtExcerpt(state.liveThought.text);
+        if (bodyEl) {
+          bodyEl.textContent = state.liveThought.text;
+        }
+        if (state.chatAutoScroll) {
+          tl.scrollTop = tl.scrollHeight;
+        } else {
+          updateChatScrollButton();
+        }
+      } else {
+        renderChatPane();
+      }
+    },
     delta: (data) => {
       if (state.activeItemId !== itemId) return;
+      const hadLiveThought = Boolean(state.liveThought);
       const wasStreamingAfterTool = Boolean(state.streamingAfterTool);
       const chunk = data.text || '';
       state.streamingText += chunk;
       if (chunk) {
+        state.liveThought = null;
         state.streamingAfterTool = true;
       }
       if (
-        !wasStreamingAfterTool &&
+        (hadLiveThought || !wasStreamingAfterTool) &&
         state.streamingAfterTool &&
         $('chatTimeline')?.querySelector('.chat-activity-drawer.is-live')
       ) {
@@ -2829,8 +2888,14 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
       ) {
         state.streamingText = '';
         state.streamingAfterTool = false;
-      } else if (data.message.kind === 'tool_call' || data.message.kind === 'tool_result') {
+        state.liveThought = null;
+      } else if (
+        data.message.kind === 'tool_call' ||
+        data.message.kind === 'tool_result' ||
+        data.message.kind === 'thought'
+      ) {
         state.streamingAfterTool = false;
+        state.liveThought = null;
       }
       upsertChatMessage(data.message);
       renderChatPane();
@@ -2847,6 +2912,7 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
       ) {
         state.streamingText = '';
         state.streamingAfterTool = false;
+        state.liveThought = null;
       }
       renderChatPane();
     },
@@ -2892,6 +2958,7 @@ function closeItemDrawer() {
   state.chatModel = '';
   state.streamingText = '';
   state.streamingAfterTool = false;
+  state.liveThought = null;
   resetActivityExpandState(state.chatActivityExpandState);
   closeComposerPopovers();
   $('drawerBackdrop').classList.add('hidden');
@@ -3229,6 +3296,18 @@ function openProjectModal(slug = null) {
 }
 
 function bindEvents() {
+  const mdEventOpts = {
+    onOpenItem: (targetItemId) => openItemDrawer(targetItemId, 'chat'),
+    onCopy: (ok, info) =>
+      showToast(
+        ok ? (info?.kind === 'file' ? 'File path copied' : 'Code copied') : 'Unable to copy',
+        ok ? 'info' : 'error'
+      ),
+  };
+  bindMarkdownEvents($('chatStreamingContent'), mdEventOpts);
+  bindMarkdownEvents($('drawerBodyPreview'), mdEventOpts);
+  bindMarkdownEvents($('mainContent'), mdEventOpts);
+
   const switchView = (view) => {
     state.view = view;
     $('sidebar').classList.remove('open');
