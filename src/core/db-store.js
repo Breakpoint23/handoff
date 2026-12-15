@@ -22,6 +22,9 @@ import {
 } from './runner-control.js';
 
 const VALID_PROPOSAL_MODES = ['create', 'update', 'plan', 'approval', 'merge', 'dispatch'];
+export const CLOSED_ITEM_STATUSES = ['done', 'wont_fix'];
+export const AUTO_SUPERSEDE_PROPOSAL_MODES = ['plan', 'approval'];
+export const AUTO_SUPERSEDE_DISPATCH_ACTIONS = ['work', 'orchestrate', 'merge', 'message'];
 const VALID_DISPATCH_POLICIES = ['approval', 'direct'];
 const VALID_SENDER_TYPES = ['user', 'agent', 'subagent', 'system'];
 const VALID_PROVISION_ACTIONS = ['create', 'clone', 'map'];
@@ -1015,7 +1018,12 @@ export class DbStore {
     return client ? run(client) : withTransaction(this.pool, run);
   }
 
-  async updateItem(id, updates = {}, client = null) {
+  async updateItem(
+    id,
+    updates = {},
+    client = null,
+    { supersededOut = null, excludeProposalIds = [] } = {}
+  ) {
     const run = async (db) => {
       const existingRes = await db.query('SELECT * FROM items WHERE LOWER(id) = LOWER($1)', [id]);
       const existingRow = existingRes.rows[0];
@@ -1070,6 +1078,16 @@ export class DbStore {
           nextChatHarness,
         ]
       );
+      if (CLOSED_ITEM_STATUSES.includes(merged.status)) {
+        const superseded = await this._supersedeStaleProposalsWithClient(db, existing.id, {
+          reason: `Superseded: item marked ${merged.status}`,
+          author: updates.author || 'system',
+          excludeProposalIds,
+        });
+        if (Array.isArray(supersededOut) && superseded.length > 0) {
+          supersededOut.push(...superseded);
+        }
+      }
       return mapItemRow(res.rows[0]);
     };
 
@@ -1176,10 +1194,13 @@ export class DbStore {
       kind = 'text',
       content = '',
       metadata = {},
+      skipSupersede = false,
+      supersededOut = null,
     },
     client = this.pool
   ) {
     const safeSender = VALID_SENDER_TYPES.includes(senderType) ? senderType : 'system';
+    const safeKind = String(kind || 'text');
     const res = await client.query(
       `INSERT INTO messages (item_id, session_id, sender_type, sender_name, kind, content, metadata)
        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
@@ -1189,12 +1210,21 @@ export class DbStore {
         sessionId || null,
         safeSender,
         String(senderName || safeSender),
-        String(kind || 'text'),
+        safeKind,
         String(content || ''),
         JSON.stringify(metadata || {}),
       ]
     );
     await client.query('UPDATE items SET updated_at = NOW() WHERE id = $1', [itemId]);
+    if (safeSender === 'user' && safeKind === 'text' && !metadata?.action && !skipSupersede) {
+      const superseded = await this._supersedeStaleProposalsWithClient(client, itemId, {
+        reason: 'Superseded: user sent a follow-up message',
+        author: String(senderName || 'user'),
+      });
+      if (Array.isArray(supersededOut) && superseded.length > 0) {
+        supersededOut.push(...superseded);
+      }
+    }
     return mapMessageRow(res.rows[0]);
   }
 
@@ -1214,6 +1244,7 @@ export class DbStore {
       mode = 'auto',
       sandbox,
       author = 'user',
+      excludeProposalIds = [],
     }
   ) {
     if (!VALID_DISPATCH_ACTIONS.includes(action)) {
@@ -1330,6 +1361,18 @@ export class DbStore {
       message: '(No message text)',
     };
 
+    let supersededProposals = [];
+    if (AUTO_SUPERSEDE_DISPATCH_ACTIONS.includes(action)) {
+      supersededProposals = await this._supersedeStaleProposalsWithClient(client, item.id, {
+        reason:
+          action === 'message'
+            ? 'Superseded: user sent a follow-up message'
+            : `Superseded: user dispatched ${action}`,
+        author: author || 'user',
+        excludeProposalIds,
+      });
+    }
+
     const msg = await this.addMessage(
       {
         itemId: item.id,
@@ -1346,12 +1389,13 @@ export class DbStore {
           code_branch: nextBranch || undefined,
           code_pr: nextPr || undefined,
         },
+        skipSupersede: true,
       },
       client
     );
 
     const updatedItem = await this.getItem(item.id, client);
-    return { item: updatedItem, session, message: msg };
+    return { item: updatedItem, session, message: msg, supersededProposals };
   }
 
   async enqueueSession(options = {}) {
@@ -2199,9 +2243,177 @@ export class DbStore {
     });
   }
 
+  async _supersedeStaleProposalsWithClient(
+    client,
+    itemId,
+    {
+      reason = 'Superseded automatically',
+      author = 'system',
+      excludeProposalIds = [],
+      modes = AUTO_SUPERSEDE_PROPOSAL_MODES,
+    } = {}
+  ) {
+    if (!itemId) return [];
+    const safeModes = Array.isArray(modes) && modes.length > 0 ? modes : AUTO_SUPERSEDE_PROPOSAL_MODES;
+    const safeExclude = (Array.isArray(excludeProposalIds) ? excludeProposalIds : [])
+      .map((v) => String(v || '').trim())
+      .filter(Boolean);
+    const resolution = {
+      outcome: 'superseded',
+      reason: String(reason || 'Superseded automatically').trim(),
+      decidedBy: String(author || 'system'),
+      decidedAt: new Date().toISOString(),
+    };
+    const res = await client.query(
+      `UPDATE proposals
+       SET status = 'rejected',
+           payload = jsonb_set(
+             COALESCE(payload, '{}'::jsonb),
+             '{resolution}',
+             $2::jsonb,
+             TRUE
+           ),
+           decision_note = $3,
+           resolved_at = NOW()
+       WHERE LOWER(item_id) = LOWER($1)
+         AND status = 'pending'
+         AND mode = ANY($4::text[])
+         AND COALESCE(payload->>'kind', '') <> 'acp_permission'
+         AND (cardinality($5::text[]) = 0 OR NOT (id::text = ANY($5::text[])))
+       RETURNING *`,
+      [itemId, JSON.stringify(resolution), resolution.reason, safeModes, safeExclude]
+    );
+
+    for (const row of res.rows) {
+      if (row.message_id) {
+        await client.query(
+          `UPDATE messages
+           SET metadata = metadata || $2::jsonb
+           WHERE id = $1`,
+          [row.message_id, JSON.stringify({ status: 'rejected', resolution })]
+        );
+      }
+    }
+
+    return res.rows.map((r) => mapProposalRow(r));
+  }
+
+  async supersedeStaleProposals(itemId, options = {}) {
+    return withTransaction(this.pool, (client) =>
+      this._supersedeStaleProposalsWithClient(client, itemId, options)
+    );
+  }
+
+  async dismissStaleProposals({ itemId = null, staleHours = 24, author = 'user' } = {}) {
+    return withTransaction(this.pool, async (client) => {
+      const res = await client.query(
+        `SELECT p.*,
+                i.status AS item_status,
+                s.status AS session_status,
+                EXISTS (
+                  SELECT 1 FROM agent_sessions s2
+                  WHERE s2.item_id = p.item_id
+                    AND s2.parent_session_id IS NULL
+                    AND s2.created_at > p.created_at
+                ) AS has_newer_session,
+                EXISTS (
+                  SELECT 1 FROM messages m2
+                  WHERE m2.item_id = p.item_id
+                    AND m2.sender_type = 'user'
+                    AND m2.kind = 'text'
+                    AND m2.created_at > p.created_at
+                ) AS has_newer_user_msg
+         FROM proposals p
+         LEFT JOIN items i ON i.id = p.item_id
+         LEFT JOIN agent_sessions s ON s.id = p.session_id
+         WHERE p.status = 'pending'
+           AND ($1::text IS NULL OR LOWER(p.item_id) = LOWER($1::text))
+         FOR UPDATE OF p`,
+        [itemId || null]
+      );
+
+      const nowMs = Date.now();
+      const staleThresholdMs =
+        Number.isFinite(Number(staleHours)) && Number(staleHours) > 0
+          ? Number(staleHours) * 3600 * 1000
+          : 0;
+      const dismissed = [];
+
+      for (const row of res.rows) {
+        const payload = row.payload || {};
+        const isAcp = payload.kind === 'acp_permission';
+        const sessionLive = ['running', 'waiting_approval'].includes(row.session_status || '');
+        const itemClosed = Boolean(row.item_id && CLOSED_ITEM_STATUSES.includes(row.item_status));
+        const createdMs = Date.parse(
+          row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at || ''
+        );
+        const ageMs = Number.isFinite(createdMs) ? Math.max(0, nowMs - createdMs) : 0;
+
+        let staleReason = '';
+        if (isAcp) {
+          if (row.session_id && row.session_status && !sessionLive) {
+            staleReason = `session ${row.session_status}`;
+          } else if (itemClosed && !sessionLive) {
+            staleReason = `item ${row.item_status}`;
+          }
+        } else if (row.mode !== 'create' && itemClosed) {
+          staleReason = `item ${row.item_status}`;
+        } else if (
+          AUTO_SUPERSEDE_PROPOSAL_MODES.includes(row.mode) &&
+          (row.has_newer_session || row.has_newer_user_msg)
+        ) {
+          staleReason = 'newer activity on item';
+        } else if (staleThresholdMs > 0 && ageMs >= staleThresholdMs) {
+          staleReason = `older than ${Number(staleHours)}h`;
+        }
+
+        if (!staleReason) continue;
+
+        const reason = `Dismissed as stale (${staleReason})`;
+        const resolution = {
+          outcome: 'superseded',
+          reason,
+          decidedBy: String(author || 'user'),
+          decidedAt: new Date().toISOString(),
+        };
+        const upd = await client.query(
+          `UPDATE proposals
+           SET status = 'rejected',
+               payload = jsonb_set(COALESCE(payload, '{}'::jsonb), '{resolution}', $2::jsonb, TRUE),
+               decision_note = $3,
+               resolved_at = NOW()
+           WHERE id = $1
+           RETURNING *`,
+          [row.id, JSON.stringify(resolution), reason]
+        );
+        if (row.message_id) {
+          await client.query(
+            `UPDATE messages
+             SET metadata = metadata || $2::jsonb
+             WHERE id = $1`,
+            [row.message_id, JSON.stringify({ status: 'rejected', resolution })]
+          );
+        }
+        if (upd.rows[0]) dismissed.push(mapProposalRow(upd.rows[0]));
+      }
+
+      return { ok: true, dismissedCount: dismissed.length, proposals: dismissed };
+    });
+  }
+
   async approveProposal(
     proposalId,
-    { note = '', author = 'user', optionId = '', overrideAction = '', overrideMessage } = {}
+    {
+      note = '',
+      author = 'user',
+      optionId = '',
+      overrideAction = '',
+      overrideMessage,
+      continueAgent,
+      followUpAction = '',
+      harness = '',
+      model = '',
+    } = {}
   ) {
     return withTransaction(this.pool, async (client) => {
       const pRes = await client.query('SELECT * FROM proposals WHERE id = $1 FOR UPDATE', [
@@ -2215,11 +2427,14 @@ export class DbStore {
 
       const payload = prop.payload || {};
       const isAcpPermission = payload.kind === 'acp_permission';
+      const trimmedNote = String(note || '').trim();
       let resultItem = null;
       let sourceItem = null;
       let targetItem = null;
       let dispatchedSession = null;
       let dispatchedMessage = null;
+      let followUp = null;
+      const supersededProposals = [];
       let nextPayload = payload;
       let resolution = null;
 
@@ -2252,10 +2467,14 @@ export class DbStore {
           harness: payload.harness || '',
           model: payload.model || '',
           author,
+          excludeProposalIds: [proposalId],
         });
         targetItem = dispatched.item;
         dispatchedSession = dispatched.session;
         dispatchedMessage = dispatched.message;
+        if (dispatched.supersededProposals?.length) {
+          supersededProposals.push(...dispatched.supersededProposals);
+        }
         resolution = {
           target_item_id: targetItem.id,
           action: effectiveAction,
@@ -2295,8 +2514,69 @@ export class DbStore {
             ...payload,
             author: prop.author || 'agent',
           },
-          client
+          client,
+          { supersededOut: supersededProposals, excludeProposalIds: [proposalId] }
         );
+      }
+
+      if (!isAcpPermission && prop.mode === 'approval' && resultItem) {
+        const shouldContinue = continueAgent !== false;
+        if (shouldContinue) {
+          let effectiveFollowUpAction = VALID_DISPATCH_ACTIONS.includes(followUpAction)
+            ? followUpAction
+            : 'message';
+          if (
+            !VALID_DISPATCH_ACTIONS.includes(followUpAction) &&
+            resultItem.type === ITEM_AGENT_TYPE &&
+            prop.session_id
+          ) {
+            const origSessRes = await client.query(
+              'SELECT action, sandbox FROM agent_sessions WHERE id = $1',
+              [prop.session_id]
+            );
+            const origSess = origSessRes.rows[0];
+            if (origSess && (!origSess.sandbox || origSess.action === 'work')) {
+              effectiveFollowUpAction = 'work';
+            }
+          }
+          const continueMessage = trimmedNote
+            ? `Approved (${prop.title}): ${trimmedNote}`
+            : `Approved (${prop.title}). Please continue.`;
+          const continued = await this._enqueueSessionWithClient(client, {
+            itemId: resultItem.id,
+            action: effectiveFollowUpAction,
+            message: continueMessage,
+            harness: harness || resultItem.chat_harness || '',
+            model: model || '',
+            author,
+            excludeProposalIds: [proposalId],
+          });
+          resultItem = continued.item;
+          followUp = {
+            item: continued.item,
+            session: continued.session,
+            message: continued.message,
+          };
+          if (continued.supersededProposals?.length) {
+            supersededProposals.push(...continued.supersededProposals);
+          }
+          resolution = {
+            continued: true,
+            action: effectiveFollowUpAction,
+            dispatched_session_id: continued.session.id,
+            decidedBy: String(author || 'user'),
+            decidedAt: new Date().toISOString(),
+          };
+          nextPayload = { ...payload, resolution };
+        } else {
+          resolution = {
+            continued: false,
+            note_only: true,
+            decidedBy: String(author || 'user'),
+            decidedAt: new Date().toISOString(),
+          };
+          nextPayload = { ...payload, resolution };
+        }
       }
 
       const upd = await client.query(
@@ -2312,7 +2592,7 @@ export class DbStore {
           proposalId,
           resultItem ? resultItem.id : null,
           JSON.stringify(nextPayload || {}),
-          String(note || '').trim(),
+          trimmedNote,
         ]
       );
 
@@ -2354,16 +2634,20 @@ export class DbStore {
       let sysMsg = null;
       const msgTargetItemId = sourceItem ? sourceItem.id : resultItem ? resultItem.id : null;
       if (msgTargetItemId) {
-        let content = `Approved proposal: ${prop.title}${note ? `\n\nNote: ${note}` : ''}`;
+        let content = `Approved proposal: ${prop.title}${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
         if (isAcpPermission) {
-          content = `Permission granted (${resolution?.optionName || 'Approved'}): ${prop.title}${note ? `\n\nNote: ${note}` : ''}`;
+          content = `Permission granted (${resolution?.optionName || 'Approved'}): ${prop.title}${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
         } else if (prop.mode === 'dispatch' && targetItem && dispatchedSession) {
           const overrideSuffix = resolution?.overridden
             ? ` (overridden from ${resolution.requested_action})`
             : '';
-          content = `Dispatched **${targetItem.id}** with action **${resolution.action}**${overrideSuffix}.${note ? `\n\nNote: ${note}` : ''}`;
+          content = `Dispatched **${targetItem.id}** with action **${resolution.action}**${overrideSuffix}.${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
         } else if (prop.mode === 'create' && resultItem) {
-          content = `Created **${resultItem.id}**: ${resultItem.title}${note ? `\n\nNote: ${note}` : ''}`;
+          content = `Created **${resultItem.id}**: ${resultItem.title}${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
+        } else if (prop.mode === 'approval' && resolution?.continued) {
+          content = `Approved & continued agent: ${prop.title}${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
+        } else if (prop.mode === 'approval' && resolution?.note_only) {
+          content = `Approved note only (agent not resumed): ${prop.title}${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
         }
         sysMsg = await this.addMessage(
           {
@@ -2391,13 +2675,18 @@ export class DbStore {
         targetItem,
         dispatchedSession,
         dispatchedMessage,
+        followUp,
+        supersededProposals,
         message: sysMsg,
         session: updatedSession,
       };
     });
   }
 
-  async rejectProposal(proposalId, { note = '', author = 'user', optionId = '' } = {}) {
+  async rejectProposal(
+    proposalId,
+    { note = '', author = 'user', optionId = '', dismiss = false } = {}
+  ) {
     return withTransaction(this.pool, async (client) => {
       const pRes = await client.query('SELECT * FROM proposals WHERE id = $1 FOR UPDATE', [
         proposalId,
@@ -2410,6 +2699,7 @@ export class DbStore {
 
       const payload = prop.payload || {};
       const isAcpPermission = payload.kind === 'acp_permission';
+      const trimmedNote = String(note || '').trim();
       let resolution = null;
       let nextPayload = payload;
       if (isAcpPermission) {
@@ -2418,6 +2708,14 @@ export class DbStore {
           optionId,
           author,
         });
+        nextPayload = { ...payload, resolution };
+      } else if (dismiss) {
+        resolution = {
+          outcome: 'dismissed',
+          reason: trimmedNote || 'Dismissed by user',
+          decidedBy: String(author || 'user'),
+          decidedAt: new Date().toISOString(),
+        };
         nextPayload = { ...payload, resolution };
       }
 
@@ -2429,7 +2727,11 @@ export class DbStore {
              resolved_at = NOW()
          WHERE id = $1
          RETURNING *`,
-        [proposalId, JSON.stringify(nextPayload || {}), String(note || '').trim()]
+        [
+          proposalId,
+          JSON.stringify(nextPayload || {}),
+          dismiss ? trimmedNote || 'Dismissed' : trimmedNote,
+        ]
       );
 
       if (prop.message_id) {
@@ -2470,8 +2772,10 @@ export class DbStore {
       let sysMsg = null;
       if (prop.item_id) {
         const content = isAcpPermission
-          ? `Permission denied (${resolution?.optionName || 'Rejected'}): ${prop.title}${note ? `\n\nFeedback: ${note}` : ''}`
-          : `Rejected proposal: ${prop.title}${note ? `\n\nFeedback: ${note}` : ''}`;
+          ? `Permission denied (${resolution?.optionName || 'Rejected'}): ${prop.title}${trimmedNote ? `\n\nFeedback: ${trimmedNote}` : ''}`
+          : dismiss
+            ? `Dismissed proposal: ${prop.title}`
+            : `Rejected proposal: ${prop.title}${trimmedNote ? `\n\nFeedback: ${trimmedNote}` : ''}`;
         sysMsg = await this.addMessage(
           {
             itemId: prop.item_id,
@@ -2482,7 +2786,7 @@ export class DbStore {
             content,
             metadata: {
               proposal_id: proposalId,
-              decision: 'rejected',
+              decision: dismiss ? 'dismissed' : 'rejected',
               ...(resolution ? { resolution } : {}),
             },
           },

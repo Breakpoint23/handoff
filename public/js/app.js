@@ -52,6 +52,17 @@ import {
   renderRunnersAccordionHtml,
 } from './modules/minimal-views.js';
 import { createTerminalController, renderTerminalAuditHtml } from './terminal.js';
+import {
+  isAcpPermissionProposal,
+  isProposalLiveBlocker,
+  getDispatchButtonLabel,
+  partitionProposals,
+  classifyInboxItemAttention,
+  renderProposalActionButtonsHtml,
+  formatProposalStatusLabel,
+  getProposalCardStatusClass,
+  renderApprovalsSectionsHtml,
+} from './modules/approvals.js';
 
 const STATUS_COLUMNS = [
   { key: 'backlog', label: 'Backlog' },
@@ -613,9 +624,13 @@ function renderSidebar() {
     inboxBadge.classList.toggle('hidden', attentionCount <= 0);
   }
 
+  const proposalCtx = getProposalPartitionContext();
+  const { liveBlockers } = partitionProposals(state.proposals, proposalCtx);
   const propBadge = $('proposalsBadge');
   propBadge.textContent = String(state.proposalsCount);
   propBadge.classList.toggle('hidden', state.proposalsCount <= 0);
+  propBadge.classList.toggle('badge-warn', liveBlockers.length > 0);
+  propBadge.classList.toggle('badge-accent', liveBlockers.length === 0);
 
   const activeCount = state.runners?.active?.length || 0;
   const runBadge = $('runnerActiveBadge');
@@ -639,6 +654,7 @@ function renderSidebar() {
   if (mobilePropBadge) {
     mobilePropBadge.textContent = String(state.proposalsCount);
     mobilePropBadge.classList.toggle('hidden', state.proposalsCount <= 0);
+    mobilePropBadge.classList.toggle('is-blocker', liveBlockers.length > 0);
   }
   const mobileRunBadge = $('mobileRunnerBadge');
   if (mobileRunBadge) {
@@ -755,66 +771,21 @@ function renderTopbar() {
 
 // ---- Board / List / Proposals / Runners Views ----
 
-function renderProposalActionButtons(prop, { sizeClass = 'btn-xs', openItemId = '' } = {}) {
-  if (!prop?.id) return '';
-  const payload = prop.payload || {};
-  const isAcpPerm = payload.kind === 'acp_permission';
-  const options = Array.isArray(payload.options) ? payload.options : [];
-  const openBtn = openItemId
-    ? `<button type="button" class="btn btn-ghost ${sizeClass}" data-open-item="${escapeHtml(openItemId)}">Open Chat</button>`
-    : '';
+function getProposalPartitionContext() {
+  const itemMap = new Map();
+  for (const item of state.items || []) itemMap.set(item.id, item);
+  for (const agent of state.agents || []) itemMap.set(agent.id, agent);
+  const activeSessionIds = state.runners
+    ? new Set((state.runners.active || []).map((s) => s.id))
+    : null;
+  return { itemMap, activeSessionIds };
+}
 
-  if (isAcpPerm && options.length > 0) {
-    const optBtns = options
-      .map((opt) => {
-        const kind = String(opt.kind || '').toLowerCase();
-        const isReject = kind.startsWith('reject');
-        const btnClass =
-          kind === 'allow_once'
-            ? 'btn-primary'
-            : kind === 'allow_always'
-              ? 'btn-secondary'
-              : isReject
-                ? 'btn-danger-ghost'
-                : 'btn-ghost';
-        const attr = isReject ? 'data-perm-reject' : 'data-perm-approve';
-        return `<button type="button" class="btn ${btnClass} ${sizeClass}" ${attr}="${escapeHtml(prop.id)}" data-option-id="${escapeHtml(opt.optionId)}" data-option-name="${escapeHtml(opt.name)}">${escapeHtml(opt.name)}</button>`;
-      })
-      .join('');
-    return `${optBtns}${openBtn}`;
-  }
-
-  if (prop.mode === 'dispatch') {
-    const targetId = payload.target_item_id || '';
-    const reqAction = payload.action || 'plan';
-    const actions = [
-      { value: 'plan', label: '📋 Plan' },
-      { value: 'work', label: '▶ Work' },
-      { value: 'orchestrate', label: '⚡ Orchestrate' },
-      { value: 'merge', label: '✓ Merge' },
-      { value: 'message', label: '✉ Message' },
-    ];
-    const selectHtml = `
-      <select class="select-sm dispatch-override-select" data-dispatch-override="${escapeHtml(prop.id)}" title="Override dispatch action before approving">
-        ${actions
-          .map(
-            (a) =>
-              `<option value="${a.value}" ${a.value === reqAction ? 'selected' : ''}>${a.label}</option>`
-          )
-          .join('')}
-      </select>
-    `;
-    const targetBtn = targetId
-      ? `<button type="button" class="btn btn-ghost ${sizeClass}" data-open-item="${escapeHtml(targetId)}">Open ${escapeHtml(targetId)}</button>`
-      : '';
-    return `${selectHtml}<button type="button" class="btn btn-primary ${sizeClass}" data-approve-dispatch="${escapeHtml(prop.id)}">Approve &amp; Dispatch</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-reject="${escapeHtml(prop.id)}">Reject</button>${targetBtn}`;
-  }
-
-  const planBtn =
-    prop.mode === 'plan'
-      ? `<button type="button" class="btn btn-primary ${sizeClass}" data-approve-work="${escapeHtml(prop.id)}">Approve &amp; Work</button>`
-      : '';
-  return `${planBtn}<button type="button" class="btn btn-primary ${sizeClass}" data-approve="${escapeHtml(prop.id)}">Approve</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-reject="${escapeHtml(prop.id)}">Reject</button>${openBtn}`;
+function renderProposalActionButtons(
+  prop,
+  { sizeClass = 'btn-xs', openItemId = '', showNoteInput = false } = {}
+) {
+  return renderProposalActionButtonsHtml(prop, { sizeClass, openItemId, showNoteInput });
 }
 
 function renderInboxCard(item, projMap, proposalsByItem) {
@@ -894,11 +865,16 @@ function renderAgentInboxStrip(projMap) {
 function renderInboxView() {
   const allFiltered = getFilteredItems();
   const projMap = getProjectMap();
+  const proposalCtx = getProposalPartitionContext();
   const proposalsByItem = new Map();
   for (const p of state.proposals) {
     if (!p.item_id) continue;
     if (!proposalsByItem.has(p.item_id)) proposalsByItem.set(p.item_id, []);
     proposalsByItem.get(p.item_id).push(p);
+  }
+  for (const [id, list] of proposalsByItem.entries()) {
+    const { liveBlockers, suggestedChanges } = partitionProposals(list, proposalCtx);
+    proposalsByItem.set(id, [...liveBlockers, ...suggestedChanges]);
   }
 
   const liveNowEntries = collectLiveNowEntries({
@@ -911,18 +887,27 @@ function renderInboxView() {
   });
   const liveNowHtml = renderLiveNowStripHtml(liveNowEntries);
   const agentsStripHtml = renderAgentInboxStrip(projMap);
+  const attentionById = new Map(
+    allFiltered.map((i) => [i.id, classifyInboxItemAttention(i, proposalsByItem, proposalCtx)])
+  );
+  const blockerItems = allFiltered.filter((i) => attentionById.get(i.id) === 'blocker');
+  const suggestionItems = allFiltered.filter((i) => attentionById.get(i.id) === 'suggestion');
   const attentionItems = allFiltered.filter((i) => isItemWaitingApproval(i) || isItemLiveSession(i));
   const chatItems = allFiltered.filter((i) => (i.messages_count || 0) > 0);
   const openItems = allFiltered.filter((i) => i.status !== 'done' && i.status !== 'wont_fix');
 
   let visible = allFiltered;
-  if (state.inboxFilter === 'attention') visible = attentionItems;
+  if (state.inboxFilter === 'blockers') visible = blockerItems;
+  else if (state.inboxFilter === 'suggestions') visible = suggestionItems;
+  else if (state.inboxFilter === 'attention') visible = attentionItems;
   else if (state.inboxFilter === 'chats') visible = chatItems;
   else if (state.inboxFilter === 'open') visible = openItems;
 
   const filterBarHtml = `
     <div class="inbox-filter-bar" id="inboxFilterBar">
       <button type="button" class="inbox-filter-chip ${state.inboxFilter === 'all' ? 'active' : ''}" data-inbox-filter="all">All <span>${allFiltered.length}</span></button>
+      <button type="button" class="inbox-filter-chip ${blockerItems.length > 0 ? 'is-blocker-chip' : ''} ${state.inboxFilter === 'blockers' ? 'active' : ''}" data-inbox-filter="blockers">✋ Live Blockers <span>${blockerItems.length}</span></button>
+      <button type="button" class="inbox-filter-chip ${state.inboxFilter === 'suggestions' ? 'active' : ''}" data-inbox-filter="suggestions">✦ Suggested Changes <span>${suggestionItems.length}</span></button>
       <button type="button" class="inbox-filter-chip ${state.inboxFilter === 'attention' ? 'active' : ''}" data-inbox-filter="attention">Needs Action <span>${attentionItems.length}</span></button>
       <button type="button" class="inbox-filter-chip ${state.inboxFilter === 'chats' ? 'active' : ''}" data-inbox-filter="chats">With Chat <span>${chatItems.length}</span></button>
       <button type="button" class="inbox-filter-chip ${state.inboxFilter === 'open' ? 'active' : ''}" data-inbox-filter="open">Open <span>${openItems.length}</span></button>
@@ -948,19 +933,31 @@ function renderInboxView() {
   const sortByRecent = (arr) => [...arr].sort((a, b) => getItemActivityTime(b) - getItemActivityTime(a));
 
   let sectionsHtml = '';
-  if (state.inboxFilter === 'all') {
-    const waitingList = sortByRecent(visible.filter((i) => isItemWaitingApproval(i)));
-    const waitingIds = new Set(waitingList.map((i) => i.id));
-    const restList = sortByRecent(visible.filter((i) => !waitingIds.has(i.id)));
+  if (state.inboxFilter === 'all' || state.inboxFilter === 'attention') {
+    const liveBlockerList = sortByRecent(visible.filter((i) => attentionById.get(i.id) === 'blocker'));
+    const suggestedList = sortByRecent(visible.filter((i) => attentionById.get(i.id) === 'suggestion'));
+    const groupedIds = new Set([...liveBlockerList.map((i) => i.id), ...suggestedList.map((i) => i.id)]);
+    const restList = sortByRecent(visible.filter((i) => !groupedIds.has(i.id)));
 
-    if (waitingList.length) {
+    if (liveBlockerList.length) {
       sectionsHtml += `
-        <section class="inbox-section">
+        <section class="inbox-section is-blockers">
           <div class="inbox-section-header">
-            <span>✋ Needs Your Approval</span>
-            <span class="column-count">${waitingList.length}</span>
+            <span>✋ Live Blockers (Needs You Now)</span>
+            <span class="column-count is-blocker">${liveBlockerList.length}</span>
           </div>
-          <div class="inbox-list">${waitingList.map((i) => renderInboxCard(i, projMap, proposalsByItem)).join('')}</div>
+          <div class="inbox-list">${liveBlockerList.map((i) => renderInboxCard(i, projMap, proposalsByItem)).join('')}</div>
+        </section>
+      `;
+    }
+    if (suggestedList.length) {
+      sectionsHtml += `
+        <section class="inbox-section is-suggestions">
+          <div class="inbox-section-header">
+            <span>✦ Suggested Changes</span>
+            <span class="column-count">${suggestedList.length}</span>
+          </div>
+          <div class="inbox-list">${suggestedList.map((i) => renderInboxCard(i, projMap, proposalsByItem)).join('')}</div>
         </section>
       `;
     }
@@ -968,7 +965,7 @@ function renderInboxView() {
       sectionsHtml += `
         <section class="inbox-section">
           <div class="inbox-section-header">
-            <span>Conversations &amp; Items</span>
+            <span>${state.inboxFilter === 'attention' ? 'Active Runs' : 'Conversations &amp; Items'}</span>
             <span class="column-count">${restList.length}</span>
           </div>
           <div class="inbox-list">${restList.map((i) => renderInboxCard(i, projMap, proposalsByItem)).join('')}</div>
@@ -1162,49 +1159,64 @@ function renderProposalsView() {
     $('mainContent').innerHTML = `
       <div class="empty-state">
         <h3>All caught up</h3>
-        <p class="muted">Pending agent plans, mid-run approvals, and item updates appear both here and inline in each item's chat.</p>
+        <p class="muted">Live agent blockers, proposed plans, and suggested item updates appear both here and inline in each item's chat.</p>
       </div>
     `;
     return;
   }
 
-  const html = state.proposals
-    .map((p) => {
-      const diffsHtml = (p.itemDiffs || [])
-        .map((d) => {
-          const rows = (d.changes || [])
-            .map((c) => {
-              if (c.field === 'body') {
-                return `<div class="diff-row"><span class="diff-field">body</span><div class="md-preview">${renderMarkdown(String(c.after || '').slice(-1500))}</div></div>`;
-              }
-              return `<div class="diff-row"><span class="diff-field">${escapeHtml(c.field)}</span> <span class="diff-before">${escapeHtml(String(c.before ?? '—'))}</span> → <span class="diff-after">${escapeHtml(String(c.after ?? '—'))}</span></div>`;
-            })
-            .join('');
-          return `<div class="diff-card">${rows || '<div class="muted small">Plan / approval request</div>'}</div>`;
-        })
-        .join('');
+  const { liveBlockers, suggestedChanges, staleProposals } = partitionProposals(
+    state.proposals,
+    getProposalPartitionContext()
+  );
 
-      return `
-        <article class="proposal-card" data-proposal-id="${escapeHtml(p.id)}">
-          <div class="proposal-header">
-            <div>
-              <span class="item-id-chip">${escapeHtml(p.item_id || 'NEW')}</span>
-              <span class="type-pill">${escapeHtml(p.mode)}</span>
-              <strong>${escapeHtml(p.title)}</strong>
-              <div class="muted small">by ${escapeHtml(p.author)} · ${formatRelative(p.created_at)}</div>
-            </div>
-            <div class="proposal-actions">
-              ${renderProposalActionButtons(p, { sizeClass: 'btn-sm', openItemId: p.item_id || '' })}
-            </div>
+  const renderCardHtml = (p, { isBlocker = false, isStale = false } = {}) => {
+    const isAcp = isAcpPermissionProposal(p);
+    const modeLabel = isAcp ? 'permission' : p.mode;
+    const diffsHtml = (p.itemDiffs || [])
+      .map((d) => {
+        const rows = (d.changes || [])
+          .map((c) => {
+            if (c.field === 'body') {
+              return `<div class="diff-row"><span class="diff-field">body</span><div class="md-preview">${renderMarkdown(String(c.after || '').slice(-1500))}</div></div>`;
+            }
+            return `<div class="diff-row"><span class="diff-field">${escapeHtml(c.field)}</span> <span class="diff-before">${escapeHtml(String(c.before ?? '—'))}</span> → <span class="diff-after">${escapeHtml(String(c.after ?? '—'))}</span></div>`;
+          })
+          .join('');
+        return `<div class="diff-card">${rows || '<div class="muted small">Plan / approval request</div>'}</div>`;
+      })
+      .join('');
+
+    return `
+      <article class="proposal-card ${isBlocker ? 'is-blocker' : 'is-suggestion'} ${isStale ? 'is-stale' : ''}" data-proposal-id="${escapeHtml(p.id)}">
+        <div class="proposal-header">
+          <div>
+            <span class="item-id-chip">${escapeHtml(p.item_id || 'NEW')}</span>
+            <span class="type-pill ${isBlocker ? 'is-blocker' : ''}">${escapeHtml(modeLabel)}</span>
+            ${isStale ? '<span class="stale-chip">Stale</span>' : ''}
+            <strong>${escapeHtml(p.title)}</strong>
+            <div class="muted small">by ${escapeHtml(p.author)} · ${formatRelative(p.created_at)}</div>
           </div>
-          ${p.summary ? `<div class="md-preview">${renderMarkdown(p.summary)}</div>` : ''}
-          ${diffsHtml}
-        </article>
-      `;
-    })
-    .join('');
+          <div class="proposal-actions">
+            ${renderProposalActionButtons(p, {
+              sizeClass: 'btn-sm',
+              openItemId: p.item_id || '',
+              showNoteInput: p.mode === 'approval' && !isAcp,
+            })}
+          </div>
+        </div>
+        ${p.summary ? `<div class="md-preview">${renderMarkdown(p.summary)}</div>` : ''}
+        ${diffsHtml}
+      </article>
+    `;
+  };
 
-  $('mainContent').innerHTML = `<div class="proposals-list">${html}</div>`;
+  $('mainContent').innerHTML = renderApprovalsSectionsHtml({
+    liveBlockers,
+    suggestedChanges,
+    staleProposals,
+    renderCardHtml,
+  });
   bindProposalActionButtons($('mainContent'));
 }
 
@@ -1620,17 +1632,84 @@ function attachCardListeners() {
 }
 
 function bindProposalActionButtons(container) {
+  const setGroupDisabled = (btn, disabled) => {
+    const group = btn.closest('.chat-approval-actions, .inbox-card-actions, .proposal-actions');
+    group?.querySelectorAll('button, select, input').forEach((el) => {
+      el.disabled = disabled;
+    });
+  };
+  const readApprovalNote = (propId) => {
+    const noteEl = container.querySelector(`[data-approval-note="${CSS.escape(propId)}"]`);
+    return noteEl ? String(noteEl.value || '').trim() : '';
+  };
+
   container.querySelectorAll('[data-open-item]').forEach((btn) => {
     btn.addEventListener('click', () => openItemDrawer(btn.dataset.openItem));
   });
+  container.querySelectorAll('[data-dispatch-override]').forEach((selectEl) => {
+    selectEl.addEventListener('change', () => {
+      const propId = selectEl.dataset.dispatchOverride;
+      const targetId = selectEl.dataset.dispatchTarget || '';
+      const runBtn = container.querySelector(`[data-approve-dispatch="${CSS.escape(propId)}"]`);
+      if (runBtn) {
+        runBtn.textContent = getDispatchButtonLabel(selectEl.value, targetId);
+      }
+    });
+  });
   container.querySelectorAll('[data-approve]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      setGroupDisabled(btn, true);
+      const kind = btn.dataset.approveKind || 'update';
       try {
         await api.approveProposal(btn.dataset.approve);
-        showToast('Proposal approved', 'success');
+        const toastMsg =
+          kind === 'create'
+            ? 'Ticket created'
+            : kind === 'plan'
+              ? 'Plan saved to ticket'
+              : 'Changes applied';
+        showToast(toastMsg, 'success');
         await refreshData();
         if (state.activeItemId) await loadItemChat(state.activeItemId);
       } catch (err) {
+        setGroupDisabled(btn, false);
+        showToast(err.message, 'error');
+      }
+    });
+  });
+  container.querySelectorAll('[data-approve-continue]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const propId = btn.dataset.approveContinue;
+      const note = readApprovalNote(propId);
+      setGroupDisabled(btn, true);
+      try {
+        const opts = { continueAgent: true, note };
+        if (state.activeItemId) {
+          opts.harness = state.chatHarness || '';
+          opts.model = state.chatModel || '';
+        }
+        await api.approveProposal(propId, opts);
+        showToast('Approved — agent continuing!', 'success');
+        await refreshData();
+        if (state.activeItemId) await loadItemChat(state.activeItemId);
+      } catch (err) {
+        setGroupDisabled(btn, false);
+        showToast(err.message, 'error');
+      }
+    });
+  });
+  container.querySelectorAll('[data-approve-note-only]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const propId = btn.dataset.approveNoteOnly;
+      const note = readApprovalNote(propId);
+      setGroupDisabled(btn, true);
+      try {
+        await api.approveProposal(propId, { continueAgent: false, note });
+        showToast('Approval note saved (agent not resumed)', 'info');
+        await refreshData();
+        if (state.activeItemId) await loadItemChat(state.activeItemId);
+      } catch (err) {
+        setGroupDisabled(btn, false);
         showToast(err.message, 'error');
       }
     });
@@ -1640,6 +1719,7 @@ function bindProposalActionButtons(container) {
       const propId = btn.dataset.approveDispatch;
       const selectEl = container.querySelector(`[data-dispatch-override="${CSS.escape(propId)}"]`);
       const overrideAction = selectEl ? selectEl.value : '';
+      setGroupDisabled(btn, true);
       try {
         const res = await api.approveProposal(propId, { overrideAction });
         const targetId = res?.targetItem?.id || 'item';
@@ -1648,12 +1728,14 @@ function bindProposalActionButtons(container) {
         await refreshData();
         if (state.activeItemId) await loadItemChat(state.activeItemId);
       } catch (err) {
+        setGroupDisabled(btn, false);
         showToast(err.message, 'error');
       }
     });
   });
   container.querySelectorAll('[data-approve-work]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      setGroupDisabled(btn, true);
       try {
         const opts = { startWork: true };
         if (state.activeItemId) {
@@ -1665,6 +1747,7 @@ function bindProposalActionButtons(container) {
         await refreshData();
         if (state.activeItemId) await loadItemChat(state.activeItemId);
       } catch (err) {
+        setGroupDisabled(btn, false);
         showToast(err.message, 'error');
       }
     });
@@ -1673,20 +1756,15 @@ function bindProposalActionButtons(container) {
     btn.addEventListener('click', async () => {
       const propId = btn.dataset.permApprove;
       const optionId = btn.dataset.optionId || '';
-      const optionName = btn.dataset.optionName || 'Approved';
-      const group = btn.closest('.chat-approval-actions, .inbox-card-actions, .proposal-actions');
-      group?.querySelectorAll('button').forEach((b) => {
-        b.disabled = true;
-      });
+      const optionName = btn.dataset.optionName || 'Allow Once';
+      setGroupDisabled(btn, true);
       try {
         await api.approveProposal(propId, { optionId });
         showToast(`Sent "${optionName}" to agent`, 'success');
         await refreshData();
         if (state.activeItemId) await loadItemChat(state.activeItemId);
       } catch (err) {
-        group?.querySelectorAll('button').forEach((b) => {
-          b.disabled = false;
-        });
+        setGroupDisabled(btn, false);
         showToast(err.message, 'error');
       }
     });
@@ -1695,20 +1773,47 @@ function bindProposalActionButtons(container) {
     btn.addEventListener('click', async () => {
       const propId = btn.dataset.permReject;
       const optionId = btn.dataset.optionId || '';
-      const optionName = btn.dataset.optionName || 'Rejected';
-      const group = btn.closest('.chat-approval-actions, .inbox-card-actions, .proposal-actions');
-      group?.querySelectorAll('button').forEach((b) => {
-        b.disabled = true;
-      });
+      const optionName = btn.dataset.optionName || 'Deny';
+      setGroupDisabled(btn, true);
       try {
         await api.rejectProposal(propId, { optionId });
         showToast(`Sent "${optionName}" to agent`, 'info');
         await refreshData();
         if (state.activeItemId) await loadItemChat(state.activeItemId);
       } catch (err) {
-        group?.querySelectorAll('button').forEach((b) => {
-          b.disabled = false;
-        });
+        setGroupDisabled(btn, false);
+        showToast(err.message, 'error');
+      }
+    });
+  });
+  container.querySelectorAll('[data-dismiss]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      setGroupDisabled(btn, true);
+      try {
+        await api.rejectProposal(btn.dataset.dismiss, { dismiss: true, note: 'Dismissed' });
+        showToast('Proposal dismissed', 'info');
+        await refreshData();
+        if (state.activeItemId) await loadItemChat(state.activeItemId);
+      } catch (err) {
+        setGroupDisabled(btn, false);
+        showToast(err.message, 'error');
+      }
+    });
+  });
+  container.querySelectorAll('[data-dismiss-stale]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try {
+        const res = await api.dismissStaleProposals();
+        const cnt = Number(res?.dismissedCount || 0);
+        showToast(
+          cnt > 0 ? `Dismissed ${cnt} stale proposal${cnt === 1 ? '' : 's'}` : 'No stale proposals to dismiss',
+          'info'
+        );
+        await refreshData();
+        if (state.activeItemId) await loadItemChat(state.activeItemId);
+      } catch (err) {
+        btn.disabled = false;
         showToast(err.message, 'error');
       }
     });
@@ -1729,13 +1834,17 @@ function bindProposalActionButtons(container) {
   });
   container.querySelectorAll('[data-reject]').forEach((btn) => {
     btn.addEventListener('click', async () => {
-      const note = prompt('Optional rejection feedback for the agent:') ?? '';
+      const propId = btn.dataset.reject;
+      const inlineNote = readApprovalNote(propId);
+      const note = inlineNote || (prompt('Optional rejection feedback for the agent:') ?? '');
+      setGroupDisabled(btn, true);
       try {
-        await api.rejectProposal(btn.dataset.reject, { note });
+        await api.rejectProposal(propId, { note });
         showToast('Proposal rejected', 'info');
         await refreshData();
         if (state.activeItemId) await loadItemChat(state.activeItemId);
       } catch (err) {
+        setGroupDisabled(btn, false);
         showToast(err.message, 'error');
       }
     });
@@ -1789,15 +1898,10 @@ function renderApprovalCardHtml(prop, msg = null) {
   const payload = prop?.payload || msg?.metadata?.payload || {};
   const isAcpPerm = payload.kind === 'acp_permission';
   const isDispatch = mode === 'dispatch';
+  const isBlocker = isProposalLiveBlocker({ mode, payload });
   const resolution = payload.resolution || msg?.metadata?.resolution || null;
-  const statusLabel =
-    status !== 'pending' && resolution?.optionName
-      ? `${status} · ${resolution.optionName}`
-      : status !== 'pending' && isDispatch && resolution?.action
-        ? `${status} · ${resolution.action}${resolution.overridden ? ' (overridden)' : ''}`
-        : status !== 'pending' && resolution?.created_item_id
-          ? `${status} · ${resolution.created_item_id}`
-          : status;
+  const statusLabel = formatProposalStatusLabel(prop, msg);
+  const statusClass = getProposalCardStatusClass(prop, msg);
   const effectiveProp = prop || { id: propId, mode, payload };
   const title = prop?.title || msg?.metadata?.title || 'Proposal';
   const content = msg?.content || prop?.summary || payload?.description || title;
@@ -1821,19 +1925,31 @@ function renderApprovalCardHtml(prop, msg = null) {
         <button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(resolution.created_item_id)}">Open ${escapeHtml(resolution.created_item_id)}</button>
       </div>
     `;
+  } else if (status === 'approved' && resolution?.continued && resolution?.dispatched_session_id) {
+    const liveSess = findActiveSessionById(resolution.dispatched_session_id);
+    if (liveSess) {
+      postActionHtml = `
+        <div class="chat-approval-actions">
+          <button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(liveSess.id)}">■ Stop Run</button>
+        </div>
+      `;
+    }
   }
 
   return `
-    <div class="chat-approval-card status-${escapeHtml(status)} ${isAcpPerm ? 'is-acp-permission' : ''} ${isDispatch ? 'is-dispatch-proposal' : ''}">
+    <div class="chat-approval-card ${escapeHtml(statusClass)} ${isAcpPerm ? 'is-acp-permission' : ''} ${isBlocker ? 'is-live-blocker' : ''} ${isDispatch ? 'is-dispatch-proposal' : ''}">
       <div class="chat-msg-header">
-        <span class="chat-sender">${isAcpPerm ? '🔐' : isDispatch ? '🚀' : '✋'} ${escapeHtml(title)}</span>
+        <span class="chat-sender">${isAcpPerm ? '🔐' : isDispatch ? '🚀' : isBlocker ? '✋' : '✦'} ${escapeHtml(title)}</span>
         <span class="chat-action-tag">${escapeHtml(statusLabel)}</span>
       </div>
       <div class="chat-msg-body md-preview">${renderMarkdown(content || '')}</div>
       ${
         status === 'pending' && propId
           ? `<div class="chat-approval-actions">
-              ${renderProposalActionButtons(effectiveProp, { sizeClass: 'btn-xs' })}
+              ${renderProposalActionButtons(effectiveProp, {
+                sizeClass: 'btn-xs',
+                showNoteInput: mode === 'approval' && !isAcpPerm,
+              })}
             </div>`
           : postActionHtml
       }

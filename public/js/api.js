@@ -126,6 +126,8 @@ export const api = {
     request(`./api/proposals/${encodeURIComponent(id)}/approve`, { method: 'POST', body: data }),
   rejectProposal: (id, data = {}) =>
     request(`./api/proposals/${encodeURIComponent(id)}/reject`, { method: 'POST', body: data }),
+  dismissStaleProposals: (data = {}) =>
+    request('./api/proposals/dismiss-stale', { method: 'POST', body: data }),
 
   // Runners, Quota & Telemetry
   getRunnerDashboard: () => request('./api/runners/dashboard'),
