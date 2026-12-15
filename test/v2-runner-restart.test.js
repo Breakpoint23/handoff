@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { hashPassword } from '../src/core/auth.js';
-import { startRunnerLoop } from '../src/core/runner.js';
+import { startRunnerLoop, isTransientRequestError, requestWithRetry } from '../src/core/runner.js';
 import {
   createRestartCommand,
   reconcileRunnerHeartbeatControl,
@@ -367,5 +367,177 @@ test('Host runner aborts update-and-restart cleanly and stays online if git upda
   } finally {
     server.close();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Runner retries /complete on transient 503 deploy blips and never orphans sessions', async () => {
+  assert.equal(isTransientRequestError(Object.assign(new Error('HTTP 503'), { status: 503 })), true);
+  assert.equal(isTransientRequestError(Object.assign(new Error('HTTP 502'), { status: 502 })), true);
+  assert.equal(isTransientRequestError(new Error('fetch failed')), true);
+  assert.equal(isTransientRequestError(Object.assign(new Error('HTTP 400'), { status: 400 })), false);
+
+  let retryCount = 0;
+  const val = await requestWithRetry(
+    async (attempt) => {
+      if (attempt < 3) throw Object.assign(new Error('HTTP 503'), { status: 503 });
+      return 'ok';
+    },
+    { maxAttempts: 5, baseDelayMs: 1, sleepFn: async () => {}, onRetry: () => { retryCount += 1; } }
+  );
+  assert.equal(val, 'ok');
+  assert.equal(retryCount, 2);
+
+  // End-to-end: fail first two POST /complete calls with 503, succeed on 3rd
+  const store = new MemoryDbStore();
+  const runnerToken = 'runner-tok-retry-complete';
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken,
+    auth: { password: '', passwordHash: '' },
+  });
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-retry-complete-'));
+  const projDir = path.join(tmpRoot, 'demo');
+  fs.mkdirSync(projDir, { recursive: true });
+
+  try {
+    await store.createProject({ name: 'Demo', slug: 'demo' });
+    const item = await store.createItem({ project: 'demo', type: 'feature', title: 'Deploy blip' });
+    const enq = await store.enqueueSession({ itemId: item.id, action: 'message', message: 'Finish during 503' });
+
+    let completeAttempts = 0;
+    const flakyFetch = async (url, init) => {
+      if (String(url).includes('/complete') && completeAttempts < 2) {
+        completeAttempts += 1;
+        return new Response(JSON.stringify({ error: 'Service Unavailable' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (String(url).includes('/complete')) completeAttempts += 1;
+      return fetch(url, init);
+    };
+
+    await startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerToken,
+        runnerId: 'vps-retry',
+        runnerName: 'VPS Retry',
+        projectPaths: { demo: projDir },
+        projectsDir: tmpRoot,
+      },
+      once: true,
+      transport: 'stream-json',
+      detectGhFn: async () => ({ installed: false, authenticated: false, version: '' }),
+      detectHarnessesFn: async () => ({ defaultHarness: 'agy', harnesses: [], installedIds: ['agy'] }),
+      probeQuotasFn: async () => null,
+      logsDir: path.join(tmpRoot, 'logs'),
+      completeRetryOptions: { maxAttempts: 5, baseDelayMs: 5, maxDelayMs: 10 },
+      fetchImpl: flakyFetch,
+      spawnFn: async ({ onEvents }) => {
+        onEvents?.([{ type: 'delta', text: 'Survived 503!' }]);
+        return { ok: true, code: 0, response: 'Survived 503!', durationMs: 25 };
+      },
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(completeAttempts, 3);
+    const s = await store.getSession(enq.session.id);
+    assert.equal(s.status, 'completed');
+  } finally {
+    server.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Orphaned sessions auto-reconcile on heartbeat and force-cancel on second Stop click', async () => {
+  const store = new MemoryDbStore();
+  const runnerToken = 'runner-tok-orphan';
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken,
+    auth: { password: '', passwordHash: '' },
+  });
+
+  try {
+    await store.createProject({ name: 'Demo', slug: 'demo' });
+    const item1 = await store.createItem({ project: 'demo', type: 'bug', title: 'Orphan cancel' });
+    const item2 = await store.createItem({ project: 'demo', type: 'bug', title: 'Orphan reboot' });
+    const item3 = await store.createItem({ project: 'demo', type: 'bug', title: 'Offline force stop' });
+
+    // Seed initial runner heartbeat with boot-1
+    await fetch(`${baseUrl}/api/runner/heartbeat`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${runnerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'vps-orphan',
+        name: 'VPS Orphan',
+        status: 'online',
+        activeSessionIds: [],
+        capabilities: { bootId: 'boot-1' },
+      }),
+    });
+
+    // Case 1: Session running on vps-orphan, user clicks Stop once, runner heartbeats with activeSessionIds: []
+    const e1 = await store.enqueueSession({ itemId: item1.id, action: 'work', message: 'Stuck 1' });
+    const s1 = store.sessions.get(e1.session.id);
+    s1.status = 'running';
+    s1.runner_id = 'vps-orphan';
+    s1.started_at = new Date().toISOString();
+
+    const firstStop = await fetch(`${baseUrl}/api/sessions/${s1.id}/cancel`, { method: 'POST' });
+    const firstStopBody = await firstStop.json();
+    assert.equal(firstStopBody.forced, false);
+    assert.equal(firstStopBody.session.status, 'running');
+    assert.equal(firstStopBody.session.cancel_requested, true);
+
+    await fetch(`${baseUrl}/api/runner/heartbeat`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${runnerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'vps-orphan',
+        name: 'VPS Orphan',
+        status: 'online',
+        activeSessionIds: [],
+        capabilities: { bootId: 'boot-1' },
+      }),
+    });
+    assert.equal((await store.getSession(s1.id)).status, 'cancelled');
+
+    // Case 2: Runner reboots with boot-2 while s2 was running -> auto-closed as failed
+    const e2 = await store.enqueueSession({ itemId: item2.id, action: 'work', message: 'Stuck 2' });
+    const s2 = store.sessions.get(e2.session.id);
+    s2.status = 'running';
+    s2.runner_id = 'vps-orphan';
+    s2.started_at = new Date().toISOString();
+
+    await fetch(`${baseUrl}/api/runner/heartbeat`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${runnerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'vps-orphan',
+        name: 'VPS Orphan',
+        status: 'online',
+        activeSessionIds: [],
+        capabilities: { bootId: 'boot-2' },
+      }),
+    });
+    assert.equal((await store.getSession(s2.id)).status, 'failed');
+
+    // Case 3: Runner is completely offline -> 1st Stop signals, 2nd Stop immediately force-cancels
+    const e3 = await store.enqueueSession({ itemId: item3.id, action: 'work', message: 'Stuck 3' });
+    const s3 = store.sessions.get(e3.session.id);
+    s3.status = 'running';
+    s3.runner_id = 'vps-dead';
+    s3.started_at = new Date().toISOString();
+
+    const stop1 = await (await fetch(`${baseUrl}/api/sessions/${s3.id}/cancel`, { method: 'POST' })).json();
+    assert.equal(stop1.forced, false);
+    assert.equal(stop1.session.status, 'running');
+
+    const stop2 = await (await fetch(`${baseUrl}/api/sessions/${s3.id}/cancel`, { method: 'POST' })).json();
+    assert.equal(stop2.forced, true);
+    assert.equal(stop2.session.status, 'cancelled');
+    assert.equal((await store.getSession(s3.id)).status, 'cancelled');
+  } finally {
+    server.close();
   }
 });

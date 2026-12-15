@@ -1296,7 +1296,7 @@ function renderRunnersView() {
       <div>
         <span class="muted small">${formatDuration(s.duration_ms)} · ${formatCompact(s.usage?.total_tokens || 0)} tok</span>
         <button class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(s.item_id)}">Chat</button>
-        ${allowCancel ? `<button class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(s.id)}">Stop</button>` : ''}
+        ${allowCancel ? `<button class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(s.id)}">${s.cancel_requested ? 'Force Stop' : 'Stop'}</button>` : ''}
       </div>
     </div>
   `;
@@ -1399,8 +1399,8 @@ function renderRunnersView() {
   $('mainContent').querySelectorAll('[data-cancel-session]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       try {
-        await api.cancelSession(btn.dataset.cancelSession);
-        showToast('Stop signal sent', 'info');
+        const res = await api.cancelSession(btn.dataset.cancelSession);
+        showToast(res?.forced ? 'Session force-stopped' : 'Stop signal sent', 'info');
         await refreshRunners();
       } catch (err) {
         showToast(err.message, 'error');
@@ -1839,6 +1839,10 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
         activeCoord.status !== 'queued' &&
         activeCoord.status !== 'waiting_approval'
     );
+    stopBtn.textContent = activeCoord.cancel_requested ? '■ Force Stop' : '■ Stop';
+    stopBtn.title = activeCoord.cancel_requested
+      ? 'Click again to force-stop an unresponsive/orphaned run immediately'
+      : 'Stop active agent run';
     stopBtn.dataset.sessionId = activeCoord.id;
   } else {
     pill.classList.add('hidden');
@@ -3485,8 +3489,9 @@ function bindEvents() {
     const sid = $('btnStopSession').dataset.sessionId;
     if (!sid) return;
     try {
-      await api.cancelSession(sid);
-      showToast('Stop signal sent to runner', 'info');
+      const res = await api.cancelSession(sid);
+      showToast(res?.forced ? 'Session force-stopped' : 'Stop signal sent to runner', 'info');
+      if (state.activeItemId) loadItemChat(state.activeItemId).catch(() => {});
     } catch (err) {
       showToast(err.message, 'error');
     }

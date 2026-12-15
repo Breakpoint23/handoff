@@ -245,6 +245,61 @@ export class HandoffApiClient {
   }
 }
 
+export function isTransientRequestError(err) {
+  if (!err) return false;
+  const status = Number(err.status || 0);
+  if ([408, 429, 502, 503, 504].includes(status)) return true;
+  if (!status) {
+    const msg = String(err.message || err.cause?.code || '').toLowerCase();
+    if (
+      msg.includes('fetch failed') ||
+      msg.includes('econnreset') ||
+      msg.includes('econnrefused') ||
+      msg.includes('etimedout') ||
+      msg.includes('eai_again') ||
+      msg.includes('socket') ||
+      msg.includes('network')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function requestWithRetry(
+  fn,
+  {
+    maxAttempts = 12,
+    baseDelayMs = 1500,
+    maxDelayMs = 8000,
+    sleepFn = (ms) =>
+      new Promise((resolve) => {
+        const t = setTimeout(resolve, ms);
+        if (t.unref) t.unref();
+      }),
+    onRetry = null,
+  } = {}
+) {
+  const attempts = Math.max(1, Number(maxAttempts) || 1);
+  let lastErr;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      return await fn(attempt);
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= attempts || !isTransientRequestError(err)) {
+        throw err;
+      }
+      const delayMs = Math.min(maxDelayMs, Math.round(baseDelayMs * Math.pow(1.5, attempt - 1)));
+      if (typeof onRetry === 'function') {
+        onRetry({ attempt, maxAttempts: attempts, delayMs, error: err });
+      }
+      await sleepFn(delayMs);
+    }
+  }
+  throw lastErr;
+}
+
 export async function startRunnerLoop({
   config,
   reloadConfig = false,
@@ -276,6 +331,7 @@ export async function startRunnerLoop({
   supervisor = detectRunnerSupervisor(),
   updateRunnerFn = runSafeRunnerSelfUpdate,
   onRestartFn = null,
+  completeRetryOptions = {},
   fetchImpl = fetch,
   logger = console,
 }) {
@@ -333,6 +389,7 @@ export async function startRunnerLoop({
   let restartInProgress = null;
   let restartPromise = null;
   let triggerLoopExit = null;
+  const completingSessionIds = new Set();
   const terminalEnabledOpt =
     enableTerminal !== undefined ? Boolean(enableTerminal) : Boolean(config.terminal?.enabled);
   const terminalClient = createRunnerTerminalClient({
@@ -452,12 +509,16 @@ export async function startRunnerLoop({
   async function sendHeartbeat(cwdByProject, liveCfg = null, { commandAck = null } = {}) {
     const effectiveCfg = liveCfg || getLiveConfig();
     try {
+      const activeSessionIds = Array.from(
+        new Set([...activeChildren.keys(), ...completingSessionIds])
+      );
       const payload = {
         id: runnerId,
         name: runnerName,
         hostname: os.hostname(),
         maxConcurrency: concurrency,
         status: runnerStatus,
+        activeSessionIds,
         capabilities: {
           projects: Object.keys(cwdByProject),
           projectPaths: cwdByProject,
@@ -476,6 +537,7 @@ export async function startRunnerLoop({
           startedAt,
           managedBy: supervisor,
           canRestart: true,
+          activeSessionIds,
           ...terminalClient.getCapabilities(),
         },
       };
@@ -484,12 +546,32 @@ export async function startRunnerLoop({
         method: 'POST',
         body: payload,
       });
-      // Honor any cancellation requests immediately
+      // Honor any cancellation requests immediately (and reconcile orphaned sessions no longer running here)
       for (const sid of res.cancelSessionIds || []) {
         const entry = activeChildren.get(sid);
-        if (entry && !entry.cancelled) {
-          logger.log(`[runner] Cancelling active session ${sid} as requested by user.`);
-          cancelActiveEntry(sid);
+        if (entry) {
+          if (!entry.cancelled) {
+            logger.log(`[runner] Cancelling active session ${sid} as requested by user.`);
+            cancelActiveEntry(sid);
+          }
+        } else if (!completingSessionIds.has(sid)) {
+          logger.log(`[runner] Reconciling orphaned cancelled session ${sid} (no active process on runner).`);
+          completingSessionIds.add(sid);
+          client
+            .request(`/api/runner/sessions/${sid}/complete`, {
+              method: 'POST',
+              body: {
+                status: 'cancelled',
+                exitCode: 0,
+                finalMessage: 'Orphaned session reconciled as cancelled (runner process already exited).',
+              },
+            })
+            .catch((err) => {
+              logger.error(`[runner] Failed to reconcile orphaned session ${sid}: ${err.message}`);
+            })
+            .finally(() => {
+              completingSessionIds.delete(sid);
+            });
         }
       }
       if (!commandAck && res.pendingCommand && res.pendingCommand.action === 'restart') {
@@ -958,7 +1040,10 @@ export async function startRunnerLoop({
     await flushEvents();
 
     const wasCancelled = Boolean(activeChildren.get(session.id)?.cancelled);
+    completingSessionIds.add(session.id);
     activeChildren.delete(session.id);
+
+    try {
 
     const deniedList = Array.isArray(runRes.deniedActions) ? runRes.deniedActions : [];
     const deniedNames = deniedList.map((d) => d.display_name || d.action || 'action').join(', ');
@@ -1080,26 +1165,37 @@ export async function startRunnerLoop({
       };
     }
 
-    await client.request(`/api/runner/sessions/${session.id}/complete`, {
-      method: 'POST',
-      body: {
-        status: finalStatus,
-        exitCode: runRes.code,
-        harness: sessionHarness,
-        externalSessionId: resolvedExternalSessionId,
-        agyConversationId: resolvedAgyConversationId,
-        usage: runRes.usage || null,
-        numTurns: runRes.numTurns || 0,
-        durationMs: runRes.durationMs || 0,
-        deniedActions: deniedList,
-        quotaAlert: quotaAlert || null,
-        metadata: quotaAlert ? { quota_alert: quotaAlert } : {},
-        finalMessage: responseText,
-        messageKind,
-        author: agentSenderName,
-        createProposal,
-      },
-    });
+    await requestWithRetry(
+      () =>
+        client.request(`/api/runner/sessions/${session.id}/complete`, {
+          method: 'POST',
+          body: {
+            status: finalStatus,
+            exitCode: runRes.code,
+            harness: sessionHarness,
+            externalSessionId: resolvedExternalSessionId,
+            agyConversationId: resolvedAgyConversationId,
+            usage: runRes.usage || null,
+            numTurns: runRes.numTurns || 0,
+            durationMs: runRes.durationMs || 0,
+            deniedActions: deniedList,
+            quotaAlert: quotaAlert || null,
+            metadata: quotaAlert ? { quota_alert: quotaAlert } : {},
+            finalMessage: responseText,
+            messageKind,
+            author: agentSenderName,
+            createProposal,
+          },
+        }),
+      {
+        ...completeRetryOptions,
+        onRetry: ({ attempt, maxAttempts, delayMs, error }) => {
+          logger.error(
+            `[runner] Session complete retry ${attempt}/${maxAttempts} for ${item.id} (${session.id.slice(0, 8)}) in ${delayMs}ms: ${error.message}`
+          );
+        },
+      }
+    );
 
     const tokStr = runRes.usage?.total_tokens
       ? `, ${formatCompactNumber(runRes.usage.total_tokens)} tokens`
@@ -1107,6 +1203,9 @@ export async function startRunnerLoop({
     logger.log(
       `[runner] Finished ${item.id} (${session.id.slice(0, 8)}): ${finalStatus} (${formatDuration(runRes.durationMs)}${tokStr})`
     );
+    } finally {
+      completingSessionIds.delete(session.id);
+    }
   }
 
   async function pollOnce() {
