@@ -215,7 +215,7 @@
     </main>
   </div>
 
-  <!-- Split Item Workbench Drawer (Details + Live Agent/Sub-Agent Chat) -->
+  <!-- Minimal Chat Workbench Drawer (Full-Width Chat + Collapsible Inspector) -->
   <div class="drawer-backdrop hidden" id="drawerBackdrop"></div>
   <aside class="drawer drawer-workbench hidden" id="itemDrawer" aria-hidden="true">
     <div class="drawer-header">
@@ -224,110 +224,32 @@
         <div class="drawer-title-group">
           <div class="drawer-id-line">
             <span class="item-id-chip" id="drawerItemId"></span>
+            <span class="drawer-header-title" id="drawerHeaderTitle"></span>
             <span class="session-live-pill hidden" id="drawerSessionPill"></span>
-            <span class="muted small drawer-author-meta" id="drawerAuthorMeta"></span>
           </div>
-          <div class="drawer-header-title" id="drawerHeaderTitle"></div>
+          <div class="drawer-header-summary" id="drawerHeaderSummary"></div>
         </div>
       </div>
       <div class="drawer-actions">
-        <div class="drawer-mobile-tabs" id="drawerMobileTabs">
-          <button type="button" class="btn btn-ghost btn-xs active" data-pane="chat">💬 Chat</button>
-          <button type="button" class="btn btn-ghost btn-xs" data-pane="details" id="btnDrawerDetailsTab">📝 Details</button>
-        </div>
-        <button class="btn btn-danger-ghost btn-sm drawer-delete-desktop" id="btnDeleteItem">Delete</button>
-        <button class="icon-btn drawer-close-desktop" id="btnCloseDrawer" title="Close (Esc)">✕</button>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm drawer-inspector-toggle"
+          id="btnToggleInspector"
+          aria-expanded="false"
+          aria-controls="drawerInspector"
+          title="Toggle details inspector (I)"
+        >
+          <span class="inspector-toggle-icon" aria-hidden="true">◫</span>
+          <span id="btnToggleInspectorLabel">Details</span>
+        </button>
+        <button type="button" class="btn btn-danger-ghost btn-sm drawer-delete-desktop" id="btnDeleteItem">Delete</button>
+        <button type="button" class="icon-btn drawer-close-desktop" id="btnCloseDrawer" title="Close (Esc)">✕</button>
       </div>
     </div>
 
-    <div class="workbench-split">
-      <!-- Left Pane: Item Metadata & Description -->
-      <form class="workbench-details" id="drawerForm">
-        <input type="text" id="drawerTitle" class="title-input" placeholder="Item title" required />
-
-        <div class="meta-grid">
-          <label>
-            <span>Project</span>
-            <select id="drawerProject"></select>
-          </label>
-          <label>
-            <span>Type</span>
-            <select id="drawerType">
-              <option value="bug">Bug</option>
-              <option value="feature">Feature</option>
-            </select>
-          </label>
-          <label>
-            <span>Status</span>
-            <select id="drawerStatus">
-              <option value="backlog">Backlog</option>
-              <option value="todo">Todo</option>
-              <option value="in_progress">In Progress</option>
-              <option value="done">Done</option>
-              <option value="wont_fix">Won't Fix</option>
-            </select>
-          </label>
-          <label>
-            <span>Priority</span>
-            <select id="drawerPriority">
-              <option value="low">Low</option>
-              <option value="medium">Medium</option>
-              <option value="high">High</option>
-              <option value="critical">Critical</option>
-            </select>
-          </label>
-        </div>
-
-        <label class="field">
-          <span>Labels (comma-separated)</span>
-          <input type="text" id="drawerLabels" placeholder="ui, backend, auth" />
-        </label>
-
-        <div class="meta-grid-2">
-          <label class="field">
-            <span>Code Branch</span>
-            <input type="text" id="drawerCodeBranch" placeholder="e.g. feat/fix-chat" />
-          </label>
-          <label class="field">
-            <div class="field-header">
-              <span>Code PR / Link</span>
-              <a id="drawerCodePrLink" class="small hidden" href="#" target="_blank" rel="noopener noreferrer">Open ↗</a>
-            </div>
-            <input type="text" id="drawerCodePr" placeholder="https://github.com/.../pull/12" />
-          </label>
-        </div>
-
-        <label class="field">
-          <div class="field-header">
-            <span>Linked Session ID <span class="chat-harness-badge hidden" id="drawerChatHarnessBadge"></span></span>
-            <button type="button" class="btn btn-ghost btn-xs hidden" id="btnCopyChatId">Copy Resume</button>
-          </div>
-          <input type="text" id="drawerChatId" placeholder="Auto-filled on first agent run" />
-        </label>
-
-        <div class="field" style="flex:1;display:flex;flex-direction:column;">
-          <div class="field-header">
-            <span>Description (Markdown)</span>
-            <button type="button" class="btn btn-ghost btn-xs" id="btnTogglePreview">Preview</button>
-          </div>
-          <textarea id="drawerBody" rows="8" placeholder="Describe reproduction steps, context, or acceptance criteria..."></textarea>
-          <div id="drawerBodyPreview" class="md-preview hidden"></div>
-        </div>
-
-        <div class="drawer-footer">
-          <span class="muted small" id="drawerUpdatedMeta"></span>
-          <div class="drawer-footer-actions">
-            <button type="button" class="btn btn-danger-ghost btn-sm drawer-delete-mobile" id="btnDeleteItemMobile">Delete</button>
-            <button type="submit" class="btn btn-primary btn-sm">Save Details</button>
-          </div>
-        </div>
-      </form>
-
-      <!-- Left Pane (Agent Mode): Project / Workspace Overview & Controls -->
-      <section class="workbench-agent-overview hidden" id="agentOverviewPane"></section>
-
-      <!-- Right Pane: Live Agent & Sub-Agent Chat -->
-      <section class="workbench-chat active-pane" id="chatPane">
+    <div class="workbench-body" id="workbenchBody">
+      <!-- Primary Pane: Full-Width Live Agent & Sub-Agent Chat -->
+      <section class="workbench-chat" id="chatPane">
         <div class="chat-subagents-bar hidden" id="chatSubagentsBar">
           <div class="chat-subagents-title">
             <span>⚡ Sub-Agents</span>
@@ -350,82 +272,149 @@
         </div>
 
         <div class="chat-composer" id="chatComposer">
-          <div class="chat-mode-popover hidden" id="chatModePopover" role="menu" aria-label="Select agent mode">
-            <button type="button" class="chat-mode-option active" data-chat-action="message" role="menuitem">
-              <span class="chat-mode-opt-icon">✉</span>
-              <span class="chat-mode-opt-text">
-                <strong>Chat</strong>
-                <span class="muted small">Follow-up message in linked thread</span>
-              </span>
-            </button>
-            <button type="button" class="chat-mode-option" data-chat-action="plan" role="menuitem">
-              <span class="chat-mode-opt-icon">📋</span>
-              <span class="chat-mode-opt-text">
-                <strong>Plan First</strong>
-                <span class="muted small">Explore read-only &amp; propose a plan</span>
-              </span>
-            </button>
-            <button type="button" class="chat-mode-option" data-chat-action="work" role="menuitem">
-              <span class="chat-mode-opt-icon">▶</span>
-              <span class="chat-mode-opt-text">
-                <strong>Start Work</strong>
-                <span class="muted small">Implement on a feature branch</span>
-              </span>
-            </button>
-            <button type="button" class="chat-mode-option chat-mode-option-orchestrate" data-chat-action="orchestrate" role="menuitem">
-              <span class="chat-mode-opt-icon">⚡</span>
-              <span class="chat-mode-opt-text">
-                <strong>Orchestrate</strong>
-                <span class="muted small">Explore, implement &amp; independent review</span>
-              </span>
-            </button>
-            <button type="button" class="chat-mode-option" data-chat-action="merge" role="menuitem">
-              <span class="chat-mode-opt-icon">✓</span>
-              <span class="chat-mode-opt-text">
-                <strong>Merge</strong>
-                <span class="muted small">Verify tests, merge branch &amp; push</span>
-              </span>
-            </button>
-          </div>
-          <div class="dispatch-actions hidden" id="agentComposerControls">
-            <button type="button" class="dispatch-tab active" data-agent-mode="message" title="Read-only safe advisory chat (can run concurrently with active tickets)">💬 Safe Chat</button>
-            <button type="button" class="dispatch-tab" data-agent-mode="work" title="Repository access with ACP permission approvals">🛠 Assist (Repo)</button>
-            <button type="button" class="dispatch-tab agent-fast-toggle" id="btnAgentFastModel" title="Use faster/cheaper flash model for quick status checks">⚡ Fast (flash)</button>
-            <button type="button" class="dispatch-tab agent-reset-btn" id="btnAgentResetChat" title="Start a fresh agy conversation context while keeping chat history">↻ New Context</button>
-          </div>
-          <div class="dispatch-actions" id="chatActionGroup">
-            <button type="button" class="dispatch-tab active" data-chat-action="message">✉ Chat</button>
-            <button type="button" class="dispatch-tab" data-chat-action="plan">📋 Plan First</button>
-            <button type="button" class="dispatch-tab" data-chat-action="work">▶ Start Work</button>
-            <button type="button" class="dispatch-tab dispatch-tab-orchestrate" data-chat-action="orchestrate">⚡ Orchestrate</button>
-            <button type="button" class="dispatch-tab" data-chat-action="merge">✓ Merge</button>
-          </div>
           <div class="chat-composer-quota-slot hidden" id="chatQuotaBanner"></div>
-          <div class="chat-harness-bar" id="chatHarnessBar">
-            <label class="chat-harness-field" title="Select AI harness for this turn">
+
+          <div class="chat-composer-popover chat-mode-popover hidden" id="chatModePopover" role="menu" aria-label="Select chat mode"></div>
+
+          <div class="chat-composer-popover chat-harness-popover hidden" id="chatHarnessPopover" role="dialog" aria-label="Harness and model settings">
+            <div class="chat-harness-popover-head">
+              <span class="chat-harness-popover-title">Harness &amp; Model</span>
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs agent-fast-toggle"
+                id="btnAgentFastModel"
+                aria-pressed="false"
+                title="Use faster/cheaper model for quick turns"
+              >⚡ Fast</button>
+            </div>
+            <label class="chat-harness-field">
               <span class="chat-harness-label">Harness</span>
               <select id="chatHarnessSelect" class="chat-harness-select" aria-label="Select harness"></select>
             </label>
-            <label class="chat-harness-field" title="Select model for this turn">
+            <label class="chat-harness-field">
               <span class="chat-harness-label">Model</span>
               <select id="chatModelSelect" class="chat-harness-select" aria-label="Select model"></select>
             </label>
-            <span class="chat-harness-hint hidden" id="chatHarnessSwitchHint"></span>
+            <div class="chat-harness-hint hidden" id="chatHarnessSwitchHint"></div>
           </div>
-          <div class="chat-input-row">
-            <button type="button" class="chat-mode-pill" id="btnChatModePill" aria-haspopup="menu" aria-expanded="false" title="Switch agent mode">
-              <span id="chatModePillIcon">✉</span>
-              <span id="chatModePillLabel">Chat</span>
-              <span class="chat-mode-pill-caret">▾</span>
-            </button>
+
+          <div class="chat-composer-box">
             <textarea id="chatInput" rows="2" placeholder="Message the agent or give instructions… (Ctrl/⌘+Enter to send)"></textarea>
-            <div class="chat-input-btns">
-              <button type="button" class="btn btn-danger-ghost btn-sm hidden" id="btnStopSession" title="Stop active agent run">■ Stop</button>
-              <button type="button" class="btn btn-primary btn-sm" id="btnSendChat">Send</button>
+            <div class="chat-composer-toolbar">
+              <div class="chat-composer-toolbar-left">
+                <button type="button" class="composer-pill chat-mode-pill" id="btnChatModePill" aria-haspopup="menu" aria-expanded="false" title="Switch mode">
+                  <span id="chatModePillIcon" aria-hidden="true">✉</span>
+                  <span id="chatModePillLabel">Chat</span>
+                  <span class="composer-pill-caret" aria-hidden="true">▾</span>
+                </button>
+                <button type="button" class="composer-pill chat-harness-pill" id="btnChatHarnessPill" aria-haspopup="dialog" aria-expanded="false" title="Select harness and model">
+                  <span class="chat-harness-pill-dot hidden" id="chatHarnessSwitchDot" aria-hidden="true"></span>
+                  <span id="chatHarnessPillLabel">agy · default</span>
+                  <span class="composer-pill-caret" aria-hidden="true">▾</span>
+                </button>
+              </div>
+              <div class="chat-composer-toolbar-right">
+                <button
+                  type="button"
+                  class="composer-icon-btn"
+                  id="btnAgentResetChat"
+                  title="New context (start a fresh conversation while keeping chat history)"
+                  aria-label="New context"
+                >↻</button>
+                <button type="button" class="btn btn-danger-ghost btn-xs composer-stop-btn hidden" id="btnStopSession" title="Stop active agent run">■ Stop</button>
+                <button type="button" class="btn btn-primary btn-xs composer-send-btn" id="btnSendChat">Send</button>
+              </div>
             </div>
           </div>
         </div>
       </section>
+
+      <!-- Collapsible Side Inspector (Ticket Details / Agent Overview) -->
+      <div class="workbench-inspector" id="drawerInspector" aria-hidden="true">
+        <form class="workbench-details" id="drawerForm">
+          <input type="text" id="drawerTitle" class="title-input" placeholder="Item title" required />
+
+          <div class="meta-grid">
+            <label>
+              <span>Project</span>
+              <select id="drawerProject"></select>
+            </label>
+            <label>
+              <span>Type</span>
+              <select id="drawerType">
+                <option value="bug">Bug</option>
+                <option value="feature">Feature</option>
+              </select>
+            </label>
+            <label>
+              <span>Status</span>
+              <select id="drawerStatus">
+                <option value="backlog">Backlog</option>
+                <option value="todo">Todo</option>
+                <option value="in_progress">In Progress</option>
+                <option value="done">Done</option>
+                <option value="wont_fix">Won't Fix</option>
+              </select>
+            </label>
+            <label>
+              <span>Priority</span>
+              <select id="drawerPriority">
+                <option value="low">Low</option>
+                <option value="medium">Medium</option>
+                <option value="high">High</option>
+                <option value="critical">Critical</option>
+              </select>
+            </label>
+          </div>
+
+          <label class="field">
+            <span>Labels (comma-separated)</span>
+            <input type="text" id="drawerLabels" placeholder="ui, backend, auth" />
+          </label>
+
+          <div class="meta-grid-2">
+            <label class="field">
+              <span>Code Branch</span>
+              <input type="text" id="drawerCodeBranch" placeholder="e.g. feat/fix-chat" />
+            </label>
+            <label class="field">
+              <div class="field-header">
+                <span>Code PR / Link</span>
+                <a id="drawerCodePrLink" class="small hidden" href="#" target="_blank" rel="noopener noreferrer">Open ↗</a>
+              </div>
+              <input type="text" id="drawerCodePr" placeholder="https://github.com/.../pull/12" />
+            </label>
+          </div>
+
+          <label class="field">
+            <div class="field-header">
+              <span>Linked Session ID <span class="chat-harness-badge hidden" id="drawerChatHarnessBadge"></span></span>
+              <button type="button" class="btn btn-ghost btn-xs hidden" id="btnCopyChatId">Copy Resume</button>
+            </div>
+            <input type="text" id="drawerChatId" placeholder="Auto-filled on first agent run" />
+          </label>
+
+          <div class="field drawer-body-field">
+            <div class="field-header">
+              <span>Description (Markdown)</span>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnTogglePreview">Preview</button>
+            </div>
+            <textarea id="drawerBody" rows="8" placeholder="Describe reproduction steps, context, or acceptance criteria..."></textarea>
+            <div id="drawerBodyPreview" class="md-preview hidden"></div>
+          </div>
+
+          <div class="drawer-footer">
+            <span class="muted small" id="drawerUpdatedMeta"></span>
+            <div class="drawer-footer-actions">
+              <button type="button" class="btn btn-danger-ghost btn-sm drawer-delete-mobile" id="btnDeleteItemMobile">Delete</button>
+              <button type="submit" class="btn btn-primary btn-sm">Save Details</button>
+            </div>
+          </div>
+        </form>
+
+        <!-- Agent Mode Overview & Controls -->
+        <section class="workbench-agent-overview hidden" id="agentOverviewPane"></section>
+      </div>
     </div>
   </aside>
 

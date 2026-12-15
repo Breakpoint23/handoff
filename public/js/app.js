@@ -25,6 +25,17 @@ import {
   bindChatQuotaAlertEvents,
 } from './modules/quota-dashboard.js';
 import { createSecuritySettingsController } from './modules/security-settings.js';
+import {
+  writeInspectorOpenPreference,
+  resolveInitialInspectorOpen,
+  normalizeChatAction,
+  getComposerModeMeta,
+  getChatInputPlaceholder,
+  renderModePopoverOptionsHtml,
+  formatHarnessModelPill,
+  renderDrawerHeaderSummaryHtml,
+  shouldHandleInspectorShortcut,
+} from './modules/chat-workbench.js';
 import { createTerminalController, renderTerminalAuditHtml } from './terminal.js';
 
 const STATUS_COLUMNS = [
@@ -33,22 +44,6 @@ const STATUS_COLUMNS = [
   { key: 'in_progress', label: 'In Progress' },
   { key: 'done', label: 'Done' },
 ];
-
-const CHAT_PLACEHOLDERS = {
-  message: 'Message the agent or ask a follow-up (resumes linked conversation)…',
-  plan: 'Ask the agent to explore read-only and propose a plan before editing code…',
-  work: 'Approved to implement (single agent) on a feature branch…',
-  orchestrate: 'Multi-agent pipeline: Explorer (flash) → Implement → Independent Reviewer (flash)…',
-  merge: 'Verify tests, merge the code branch into main, and push…',
-};
-
-const CHAT_MODE_META = {
-  message: { icon: '✉', short: 'Chat', label: 'Chat' },
-  plan: { icon: '📋', short: 'Plan', label: 'Plan First' },
-  work: { icon: '▶', short: 'Work', label: 'Start Work' },
-  orchestrate: { icon: '⚡', short: 'Orch', label: 'Orchestrate' },
-  merge: { icon: '✓', short: 'Merge', label: 'Merge' },
-};
 
 const STATUS_LABELS = {
   backlog: 'Backlog',
@@ -60,6 +55,10 @@ const STATUS_LABELS = {
 
 function isMobileViewport() {
   return typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches;
+}
+
+function isCompactWorkbenchViewport() {
+  return typeof window !== 'undefined' && window.matchMedia('(max-width: 960px)').matches;
 }
 
 const AGENT_QUICK_PROMPTS = {
@@ -153,7 +152,7 @@ const state = {
   agentFastModel: false,
   previewMode: false,
   dragItemId: null,
-  mobilePane: 'chat',
+  inspectorOpen: false,
 };
 
 let globalStream = null;
@@ -374,55 +373,129 @@ function formatStatusLabel(status) {
   return STATUS_LABELS[status] || status || '';
 }
 
-function setMobilePane(pane) {
-  state.mobilePane = pane === 'details' ? 'details' : 'chat';
-  $('drawerMobileTabs').querySelectorAll('button').forEach((b) => {
-    b.classList.toggle('active', b.dataset.pane === state.mobilePane);
+function isAnyModalOpen() {
+  return Boolean(document.querySelector('.modal-backdrop:not(.hidden), #loginScreen:not(.hidden)'));
+}
+
+function setInspectorOpen(open, { persist = !isCompactWorkbenchViewport() } = {}) {
+  const next = Boolean(open);
+  state.inspectorOpen = next;
+  const drawer = $('itemDrawer');
+  const inspector = $('drawerInspector');
+  const toggleBtn = $('btnToggleInspector');
+  drawer?.classList.toggle('inspector-open', next);
+  if (inspector) {
+    inspector.setAttribute('aria-hidden', next ? 'false' : 'true');
+    if ('inert' in inspector) inspector.inert = !next;
+  }
+  if (toggleBtn) {
+    toggleBtn.classList.toggle('active', next);
+    toggleBtn.setAttribute('aria-expanded', next ? 'true' : 'false');
+  }
+  if (persist) {
+    writeInspectorOpenPreference(next);
+  }
+}
+
+function toggleDrawerInspector() {
+  setInspectorOpen(!state.inspectorOpen);
+}
+
+function renderDrawerHeaderSummary(item = state.activeItem) {
+  const summaryEl = $('drawerHeaderSummary');
+  if (!summaryEl) return;
+  if (!item) {
+    summaryEl.innerHTML = '';
+    return;
+  }
+  const isAgent = isAgentChannel(item);
+  let activeRunsCount = 0;
+  let openItemsCount = 0;
+  let projectName = '';
+  if (isAgent) {
+    const isWs = item.project === 'general';
+    const proj = getProjectMap().get(item.project);
+    projectName = proj?.name || item.project;
+    const scopeItems = isWs ? state.items : state.items.filter((i) => i.project === item.project);
+    openItemsCount = scopeItems.filter((i) => i.status !== 'done' && i.status !== 'wont_fix').length;
+    activeRunsCount = [
+      ...(state.runners?.active || []),
+      ...(state.runners?.queued || []),
+    ].filter((s) => s.item_id !== item.id && (isWs || s.project === item.project)).length;
+  }
+  summaryEl.innerHTML = renderDrawerHeaderSummaryHtml({
+    item,
+    isAgent,
+    activeRunsCount,
+    openItemsCount,
+    projectName,
+    escapeHtml,
   });
-  $('chatPane').classList.toggle('active-pane', state.mobilePane === 'chat');
-  const isAgent = isAgentChannel(state.activeItem);
-  $('drawerForm').classList.toggle('active-pane', !isAgent && state.mobilePane === 'details');
-  $('agentOverviewPane')?.classList.toggle('active-pane', isAgent && state.mobilePane === 'details');
+}
+
+function setChatHarnessPopoverOpen(open) {
+  const pop = $('chatHarnessPopover');
+  const pill = $('btnChatHarnessPill');
+  if (!pop || !pill) return;
+  const next = Boolean(open);
+  if (next) setChatModePopoverOpen(false);
+  pop.classList.toggle('hidden', !next);
+  pill.setAttribute('aria-expanded', next ? 'true' : 'false');
+  pill.classList.toggle('popover-open', next);
 }
 
 function setChatModePopoverOpen(open) {
   const pop = $('chatModePopover');
   const pill = $('btnChatModePill');
   if (!pop || !pill) return;
-  pop.classList.toggle('hidden', !open);
-  pill.setAttribute('aria-expanded', open ? 'true' : 'false');
+  const next = Boolean(open);
+  if (next) {
+    const hPop = $('chatHarnessPopover');
+    const hPill = $('btnChatHarnessPill');
+    hPop?.classList.add('hidden');
+    hPill?.setAttribute('aria-expanded', 'false');
+    hPill?.classList.remove('popover-open');
+  }
+  pop.classList.toggle('hidden', !next);
+  pill.setAttribute('aria-expanded', next ? 'true' : 'false');
+  pill.classList.toggle('popover-open', next);
+}
+
+function closeComposerPopovers() {
+  setChatModePopoverOpen(false);
+  setChatHarnessPopoverOpen(false);
 }
 
 function setChatAction(action) {
-  const next = CHAT_MODE_META[action] ? action : 'message';
+  const isAgent = isAgentChannel(state.activeItem);
+  const next = normalizeChatAction(action, isAgent);
   state.chatAction = next;
-  $('chatActionGroup').querySelectorAll('button').forEach((b) => {
-    b.classList.toggle('active', b.dataset.chatAction === next);
-  });
-  $('chatModePopover').querySelectorAll('[data-chat-action]').forEach((b) => {
-    b.classList.toggle('active', b.dataset.chatAction === next);
-  });
-  $('agentComposerControls')?.querySelectorAll('[data-agent-mode]').forEach((b) => {
-    b.classList.toggle('active', b.dataset.agentMode === next);
-  });
-  const meta = CHAT_MODE_META[next];
-  $('chatModePillIcon').textContent = meta.icon;
-  $('chatModePillLabel').textContent = meta.short;
+  const popover = $('chatModePopover');
+  if (popover) {
+    popover.innerHTML = renderModePopoverOptionsHtml({
+      isAgent,
+      activeAction: next,
+      escapeHtml,
+    });
+  }
+  const meta = getComposerModeMeta(next, isAgent);
+  const pillIcon = $('chatModePillIcon');
+  const pillLabel = $('chatModePillLabel');
+  if (pillIcon) pillIcon.textContent = meta.icon;
+  if (pillLabel) pillLabel.textContent = meta.short;
   const pill = $('btnChatModePill');
-  pill.classList.toggle('mode-orchestrate', next === 'orchestrate');
-  pill.classList.toggle('mode-active', next !== 'message' && next !== 'orchestrate');
-  if (isAgentChannel(state.activeItem)) {
-    const isWs = state.activeItem.project === 'general';
-    $('chatInput').placeholder =
-      next === 'work'
-        ? isWs
-          ? 'Ask Workspace Agent to run repo commands or coordinate changes (ACP approvals active)…'
-          : 'Ask Project Agent to run commands or edit files in this repo (ACP approvals active)…'
-        : isWs
-          ? 'Chat with Workspace Agent about status across all projects, triage, or dispatch…'
-          : 'Chat with Project Agent about this repo, branches, backlog, or dispatch…';
-  } else {
-    $('chatInput').placeholder = CHAT_PLACEHOLDERS[next] || CHAT_PLACEHOLDERS.message;
+  if (pill) {
+    pill.classList.toggle('mode-orchestrate', !isAgent && next === 'orchestrate');
+    pill.classList.toggle('mode-active', next !== 'message' && (!(!isAgent && next === 'orchestrate')));
+    pill.title = `Mode: ${meta.label} — click to switch`;
+  }
+  const input = $('chatInput');
+  if (input) {
+    input.placeholder = getChatInputPlaceholder({
+      action: next,
+      isAgent,
+      isWorkspaceAgent: Boolean(isAgent && state.activeItem?.project === 'general'),
+    });
   }
   setChatModePopoverOpen(false);
 }
@@ -2251,7 +2324,9 @@ function renderAgentOverviewPane(item) {
     btn.addEventListener('click', () => {
       $('chatInput').value = btn.dataset.quickPrompt || '';
       autoResizeChatInput();
-      setMobilePane('chat');
+      if (isCompactWorkbenchViewport()) {
+        setInspectorOpen(false, { persist: false });
+      }
       $('btnSendChat').click();
     });
   });
@@ -2289,19 +2364,45 @@ function renderAgentOverviewPane(item) {
   }
 }
 
+function syncChatHarnessPill() {
+  const labelEl = $('chatHarnessPillLabel');
+  const pillBtn = $('btnChatHarnessPill');
+  const dotEl = $('chatHarnessSwitchDot');
+  const fastBtn = $('btnAgentFastModel');
+  const item = state.activeItem;
+  const switchingFrom = item?.chat_id ? item.chat_harness || 'agy' : '';
+  const pillInfo = formatHarnessModelPill({
+    harness: state.chatHarness || 'agy',
+    model: state.chatModel || '',
+    isFast: state.agentFastModel,
+    switchingFrom,
+  });
+  if (labelEl) labelEl.textContent = pillInfo.label;
+  if (pillBtn) pillBtn.title = pillInfo.title;
+  if (dotEl) dotEl.classList.toggle('hidden', !pillInfo.isSwitching);
+  if (fastBtn) {
+    const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness) || 'flash';
+    fastBtn.classList.toggle('active', state.agentFastModel);
+    fastBtn.setAttribute('aria-pressed', state.agentFastModel ? 'true' : 'false');
+    fastBtn.title = `Toggle fast model (${fastModel}) for ${state.chatHarness || 'agy'}`;
+  }
+}
+
 function syncChatHarnessSwitchHint() {
   const hintEl = $('chatHarnessSwitchHint');
-  if (!hintEl) return;
-  const item = state.activeItem;
-  const currentChatHarness = item?.chat_id ? item.chat_harness || 'agy' : '';
-  if (currentChatHarness && state.chatHarness && currentChatHarness !== state.chatHarness) {
-    const info = getHarnessInfo(state.harnesses, state.chatHarness);
-    hintEl.textContent = `↻ Fresh ${info?.name || state.chatHarness} session (switching from ${currentChatHarness})`;
-    hintEl.classList.remove('hidden');
-  } else {
-    hintEl.textContent = '';
-    hintEl.classList.add('hidden');
+  if (hintEl) {
+    const item = state.activeItem;
+    const currentChatHarness = item?.chat_id ? item.chat_harness || 'agy' : '';
+    if (currentChatHarness && state.chatHarness && currentChatHarness !== state.chatHarness) {
+      const info = getHarnessInfo(state.harnesses, state.chatHarness);
+      hintEl.textContent = `↻ Fresh ${info?.name || state.chatHarness} session (switching from ${currentChatHarness})`;
+      hintEl.classList.remove('hidden');
+    } else {
+      hintEl.textContent = '';
+      hintEl.classList.add('hidden');
+    }
   }
+  syncChatHarnessPill();
 }
 
 function renderComposerQuotaBanner() {
@@ -2440,6 +2541,8 @@ function syncChatHarnessPicker({ resetSelection = false } = {}) {
     defaultLabel: 'Harness default',
   });
   state.chatModel = modelSel.value || '';
+  const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness);
+  state.agentFastModel = Boolean(fastModel && state.chatModel === fastModel);
   syncChatHarnessSwitchHint();
   renderComposerQuotaBanner();
 }
@@ -2451,29 +2554,26 @@ function populateDrawerFields(item) {
   $('drawerForm').classList.toggle('hidden', isAgent);
   $('agentOverviewPane')?.classList.toggle('hidden', !isAgent);
   $('btnDeleteItem')?.classList.toggle('hidden', isAgent);
-  $('chatActionGroup')?.classList.toggle('hidden', isAgent);
-  $('btnChatModePill')?.classList.toggle('hidden', isAgent);
-  $('agentComposerControls')?.classList.toggle('hidden', !isAgent);
-  const detailsTab = $('btnDrawerDetailsTab');
-  if (detailsTab) detailsTab.textContent = isAgent ? '⚙ Overview' : '📝 Details';
+
+  const toggleLabel = $('btnToggleInspectorLabel');
+  if (toggleLabel) toggleLabel.textContent = isAgent ? 'Overview' : 'Details';
+  const toggleBtn = $('btnToggleInspector');
+  if (toggleBtn) {
+    toggleBtn.title = isAgent ? 'Toggle overview inspector (I)' : 'Toggle details inspector (I)';
+  }
 
   $('drawerItemId').textContent = item.id;
   const hdrTitle = $('drawerHeaderTitle');
-  if (hdrTitle) hdrTitle.textContent = item.title || '';
-  $('drawerAuthorMeta').textContent = isAgent
-    ? item.project === 'general'
-      ? 'Cross-project Coordinator'
-      : `Project Coordinator · ${item.project}`
-    : `by ${item.author}`;
+  if (hdrTitle) {
+    hdrTitle.textContent = item.title || '';
+    hdrTitle.title = item.title || '';
+  }
+  renderDrawerHeaderSummary(item);
 
   if (isAgent) {
-    if (state.chatAction !== 'message' && state.chatAction !== 'work') {
-      state.chatAction = 'message';
-    }
     setChatAction(state.chatAction);
     renderAgentOverviewPane(item);
     syncChatHarnessPicker({ resetSelection: state.chatSelectionInitializedFor !== item.id });
-    setMobilePane(state.mobilePane);
     return;
   }
 
@@ -2511,7 +2611,6 @@ function populateDrawerFields(item) {
   $('drawerUpdatedMeta').textContent = `Updated ${formatRelative(item.updated_at)}`;
   setChatAction(state.chatAction);
   syncChatHarnessPicker({ resetSelection: state.chatSelectionInitializedFor !== item.id });
-  setMobilePane(state.mobilePane);
 }
 
 async function handleResetActiveChat() {
@@ -2593,8 +2692,12 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
   state.streamingText = '';
   state.previewMode = false;
   state.chatAutoScroll = true;
-  setMobilePane(initialPane);
-  setChatModePopoverOpen(false);
+  const initialInspectorOpen = resolveInitialInspectorOpen({
+    initialPane,
+    isCompactViewport: isCompactWorkbenchViewport(),
+  });
+  setInspectorOpen(initialInspectorOpen, { persist: false });
+  closeComposerPopovers();
   $('btnChatScrollBottom')?.classList.add('hidden');
   $('drawerBody').classList.remove('hidden');
   $('drawerBodyPreview').classList.add('hidden');
@@ -2693,7 +2796,7 @@ function closeItemDrawer() {
   state.chatHarness = state.harnessSettings?.defaultHarness || 'agy';
   state.chatModel = '';
   state.streamingText = '';
-  setChatModePopoverOpen(false);
+  closeComposerPopovers();
   $('drawerBackdrop').classList.add('hidden');
   $('itemDrawer').classList.add('hidden');
   $('itemDrawer').setAttribute('aria-hidden', 'true');
@@ -2793,6 +2896,10 @@ async function refreshRunners({ includeQuota = true } = {}) {
     }
     renderSidebar();
     terminalController?.syncRunners();
+    if (state.activeItem && isAgentChannel(state.activeItem)) {
+      renderDrawerHeaderSummary(state.activeItem);
+      renderAgentOverviewPane(state.activeItem);
+    }
     if (state.view === 'runners') {
       renderTopbar();
       renderRunnersView();
@@ -2834,10 +2941,17 @@ async function refreshData() {
   if (state.activeItemId) {
     syncChatHarnessPicker({ resetSelection: false });
   }
-  if (state.activeItem && isAgentChannel(state.activeItem)) {
-    const fresh = state.agents.find((a) => a.id === state.activeItem.id) || state.activeItem;
-    state.activeItem = fresh;
-    renderAgentOverviewPane(fresh);
+  if (state.activeItem) {
+    if (isAgentChannel(state.activeItem)) {
+      const fresh = state.agents.find((a) => a.id === state.activeItem.id) || state.activeItem;
+      state.activeItem = fresh;
+      renderAgentOverviewPane(fresh);
+      renderDrawerHeaderSummary(fresh);
+    } else {
+      const fresh = state.items.find((i) => i.id === state.activeItem.id) || state.activeItem;
+      state.activeItem = fresh;
+      renderDrawerHeaderSummary(fresh);
+    }
   }
 }
 
@@ -3192,12 +3306,8 @@ function bindEvents() {
     $('sidebarBackdrop').classList.add('hidden');
   });
 
-  // Mobile drawer tabs
-  $('drawerMobileTabs').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-pane]');
-    if (!btn) return;
-    setMobilePane(btn.dataset.pane);
-  });
+  // Collapsible Drawer Inspector Toggle (desktop side-panel / mobile pane switch)
+  $('btnToggleInspector')?.addEventListener('click', toggleDrawerInspector);
 
   // Theme toggle
   $('btnTheme').addEventListener('click', () => {
@@ -3390,7 +3500,21 @@ function bindEvents() {
       });
       showToast('Item saved', 'success');
       const hdrTitle = $('drawerHeaderTitle');
-      if (hdrTitle) hdrTitle.textContent = $('drawerTitle').value;
+      if (hdrTitle) {
+        hdrTitle.textContent = $('drawerTitle').value;
+        hdrTitle.title = $('drawerTitle').value;
+      }
+      if (state.activeItem) {
+        state.activeItem = {
+          ...state.activeItem,
+          title: $('drawerTitle').value,
+          status: $('drawerStatus').value,
+          priority: $('drawerPriority').value,
+          code_branch: $('drawerCodeBranch').value,
+          code_pr: $('drawerCodePr').value,
+        };
+        renderDrawerHeaderSummary(state.activeItem);
+      }
       await refreshData();
     } catch (err) {
       showToast(err.message, 'error');
@@ -3411,14 +3535,6 @@ function bindEvents() {
   $('btnDeleteItem').addEventListener('click', handleDeleteActiveItem);
   $('btnDeleteItemMobile').addEventListener('click', handleDeleteActiveItem);
 
-  // Agent Mode Composer Controls (Safe Chat vs Assist Repo, Fast flash model toggle, Reset Context)
-  $('agentComposerControls')?.addEventListener('click', (e) => {
-    const modeBtn = e.target.closest('[data-agent-mode]');
-    if (modeBtn) {
-      setChatAction(modeBtn.dataset.agentMode);
-      return;
-    }
-  });
   $('projectDefaultHarness')?.addEventListener('change', (e) => {
     const chosen = e.target.value || state.harnessSettings?.defaultHarness || 'agy';
     populateModelSelect($('projectDefaultModel'), state.harnesses, chosen, {
@@ -3437,7 +3553,6 @@ function bindEvents() {
     state.chatModel = defaultModelForHarness;
     const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness);
     state.agentFastModel = Boolean(fastModel && state.chatModel === fastModel);
-    $('btnAgentFastModel')?.classList.toggle('active', state.agentFastModel);
     populateModelSelect($('chatModelSelect'), state.harnesses, state.chatHarness, {
       selected: state.chatModel,
       defaultLabel: 'Harness default',
@@ -3450,18 +3565,18 @@ function bindEvents() {
     state.chatModel = e.target.value || '';
     const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness);
     state.agentFastModel = Boolean(fastModel && state.chatModel === fastModel);
-    $('btnAgentFastModel')?.classList.toggle('active', state.agentFastModel);
+    syncChatHarnessPill();
   });
 
   $('btnAgentFastModel')?.addEventListener('click', () => {
     const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness) || 'flash';
     state.agentFastModel = !state.agentFastModel;
     state.chatModel = state.agentFastModel ? fastModel : '';
-    $('btnAgentFastModel').classList.toggle('active', state.agentFastModel);
     populateModelSelect($('chatModelSelect'), state.harnesses, state.chatHarness, {
       selected: state.chatModel,
       defaultLabel: 'Harness default',
     });
+    syncChatHarnessPill();
     showToast(
       state.agentFastModel
         ? `Fast model (${fastModel}) enabled for ${state.chatHarness}`
@@ -3471,27 +3586,32 @@ function bindEvents() {
   });
   $('btnAgentResetChat')?.addEventListener('click', handleResetActiveChat);
 
-  // Chat Composer Action Tabs (desktop) + Compact Mode Pill (mobile)
-  $('chatActionGroup').addEventListener('click', (e) => {
-    const btn = e.target.closest('[data-chat-action]');
-    if (!btn) return;
-    setChatAction(btn.dataset.chatAction);
-  });
-  $('btnChatModePill').addEventListener('click', (e) => {
+  // Unified Composer Popovers (Mode + Harness/Model)
+  $('btnChatModePill')?.addEventListener('click', (e) => {
     e.stopPropagation();
-    const isHidden = $('chatModePopover').classList.contains('hidden');
-    setChatModePopoverOpen(isHidden);
+    const isHidden = $('chatModePopover')?.classList.contains('hidden');
+    setChatModePopoverOpen(Boolean(isHidden));
   });
-  $('chatModePopover').addEventListener('click', (e) => {
+  $('chatModePopover')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-chat-action]');
     if (!btn) return;
     setChatAction(btn.dataset.chatAction);
-    $('chatInput').focus();
+    $('chatInput')?.focus();
+  });
+  $('btnChatHarnessPill')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const isHidden = $('chatHarnessPopover')?.classList.contains('hidden');
+    setChatHarnessPopoverOpen(Boolean(isHidden));
   });
   document.addEventListener('click', (e) => {
-    if (!$('chatModePopover').classList.contains('hidden')) {
+    if ($('chatModePopover') && !$('chatModePopover').classList.contains('hidden')) {
       if (!e.target.closest('#chatModePopover') && !e.target.closest('#btnChatModePill')) {
         setChatModePopoverOpen(false);
+      }
+    }
+    if ($('chatHarnessPopover') && !$('chatHarnessPopover').classList.contains('hidden')) {
+      if (!e.target.closest('#chatHarnessPopover') && !e.target.closest('#btnChatHarnessPill')) {
+        setChatHarnessPopoverOpen(false);
       }
     }
   });
@@ -3518,7 +3638,7 @@ function bindEvents() {
     }
     const btn = $('btnSendChat');
     btn.disabled = true;
-    setChatModePopoverOpen(false);
+    closeComposerPopovers();
     try {
       const selectedHarness = $('chatHarnessSelect')?.value || state.chatHarness || 'agy';
       const selectedModel =
@@ -3651,16 +3771,38 @@ function bindEvents() {
   // Keyboard shortcuts
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      if (!$('chatModePopover').classList.contains('hidden')) {
-        setChatModePopoverOpen(false);
+      const modeOpen = $('chatModePopover') && !$('chatModePopover').classList.contains('hidden');
+      const harnessOpen = $('chatHarnessPopover') && !$('chatHarnessPopover').classList.contains('hidden');
+      if (modeOpen || harnessOpen) {
+        closeComposerPopovers();
         return;
       }
       closeItemDrawer();
       ['itemModal', 'projectModal', 'agentModal', 'settingsModal', 'projectSheetModal'].forEach(
         closeModal
       );
+      return;
     }
-    if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
+    if (
+      shouldHandleInspectorShortcut(e, {
+        drawerOpen: Boolean(state.activeItemId),
+        modalOpen: isAnyModalOpen(),
+        activeElement: document.activeElement,
+      })
+    ) {
+      e.preventDefault();
+      toggleDrawerInspector();
+      return;
+    }
+    if (
+      e.metaKey ||
+      e.ctrlKey ||
+      e.altKey ||
+      ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName) ||
+      document.activeElement?.isContentEditable
+    ) {
+      return;
+    }
     if (e.key === 'n' || e.key === 'N') {
       e.preventDefault();
       openCreateItemModal();
@@ -3695,7 +3837,7 @@ async function bootWorkspace() {
   startGlobalEvents();
   startLiveSyncLoop();
   if (state.activeItemId) {
-    openItemDrawer(state.activeItemId, state.mobilePane).catch(() => {});
+    openItemDrawer(state.activeItemId, state.inspectorOpen ? 'details' : 'chat').catch(() => {});
   }
 }
 
@@ -3718,6 +3860,7 @@ async function main() {
 
   bindEvents();
   setChatAction(state.chatAction);
+  syncChatHarnessPill();
 
   try {
     const health = await initApi();
