@@ -315,6 +315,34 @@ test('CSWSH Origin validation, fail-closed terminal readiness, and strict CSP/se
   };
   assert.equal(validateWebSocketOrigin(httpsReq).ok, true);
 
+  // Traefik / Coolify sends X-Forwarded-Proto: wss on TLS WebSocket Upgrade requests
+  const traefikWssReq = {
+    headers: {
+      host: 'handoff.example.com',
+      'x-forwarded-proto': 'wss',
+      origin: 'https://handoff.example.com',
+    },
+    socket: { encrypted: false },
+  };
+  assert.equal(validateWebSocketOrigin(traefikWssReq).ok, true);
+  assert.equal(
+    checkTerminalReadiness(traefikWssReq, {}, { authEnabled: true }, { nodeEnv: 'production' }).ready,
+    true
+  );
+  // Plain ws proxy header must still be rejected in production
+  const plainWsReq = {
+    headers: {
+      host: 'handoff.example.com',
+      'x-forwarded-proto': 'ws',
+      origin: 'http://handoff.example.com',
+    },
+    socket: { encrypted: false },
+  };
+  assert.equal(
+    checkTerminalReadiness(plainWsReq, {}, { authEnabled: true }, { nodeEnv: 'production' }).code,
+    'TERMINAL_HTTPS_REQUIRED'
+  );
+
   // Reject missing, null, scheme downgrade, subdomain spoof, wrong port
   assert.equal(
     validateWebSocketOrigin({ headers: { host: 'handoff.example.com' } }).reason,

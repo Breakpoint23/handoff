@@ -3272,8 +3272,8 @@ kbd {
   right: 0;
   bottom: 0;
   height: 44vh;
-  min-height: 240px;
-  max-height: 88vh;
+  min-height: 200px;
+  max-height: 92vh;
   z-index: 950;
   background: var(--bg-elev);
   border-top: 1px solid var(--border-strong);
@@ -3281,17 +3281,51 @@ kbd {
   display: flex;
   flex-direction: column;
 }
+.terminal-drawer.resizing {
+  user-select: none;
+  -webkit-user-select: none;
+}
+.term-resize-handle {
+  height: 11px;
+  flex-shrink: 0;
+  cursor: ns-resize;
+  touch-action: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-card);
+  border-bottom: 1px solid transparent;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+.term-resize-handle:hover,
+.terminal-drawer.resizing .term-resize-handle {
+  background: var(--accent-soft);
+  border-bottom-color: rgba(99, 102, 241, 0.35);
+}
+.term-resize-grip {
+  width: 44px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  transition: background 0.12s ease, width 0.12s ease;
+}
+.term-resize-handle:hover .term-resize-grip,
+.terminal-drawer.resizing .term-resize-grip {
+  width: 64px;
+  background: var(--accent);
+}
 .terminal-drawer.collapsed {
   height: auto;
   min-height: 0;
 }
+.terminal-drawer.collapsed .term-resize-handle,
 .terminal-drawer.collapsed .term-body,
 .terminal-drawer.collapsed .term-keybar,
 .terminal-drawer.collapsed .term-busy-banner {
   display: none;
 }
 .terminal-drawer.maximized {
-  height: 82vh;
+  height: 88vh;
 }
 .term-header {
   display: flex;
