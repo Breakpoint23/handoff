@@ -75,7 +75,7 @@ test('Composer mode helpers unify ticket and agent modes cleanly without inline 
   const ticketModes = getComposerModes(false);
   assert.deepEqual(
     ticketModes.map((m) => m.action),
-    ['message', 'plan', 'work', 'orchestrate', 'merge']
+    ['plan', 'work', 'orchestrate', 'message', 'merge']
   );
 
   const agentModes = getComposerModes(true);
@@ -83,10 +83,10 @@ test('Composer mode helpers unify ticket and agent modes cleanly without inline 
     agentModes.map((m) => m.action),
     ['message', 'work']
   );
-  assert.equal(getComposerModeMeta('message', true).label, 'Safe Chat');
-  assert.equal(getComposerModeMeta('work', true).label, 'Assist');
+  assert.equal(getComposerModeMeta('message', true).label, 'Advisor');
+  assert.equal(getComposerModeMeta('work', true).label, 'Hands-On');
 
-  // Agent channels clamp ticket-only actions back to Safe Chat ('message')
+  // Agent channels clamp ticket-only actions back to Advisor ('message')
   assert.equal(normalizeChatAction('orchestrate', true), 'message');
   assert.equal(normalizeChatAction('orchestrate', false), 'orchestrate');
   assert.equal(normalizeChatAction('unknown', false), 'message');
@@ -94,16 +94,22 @@ test('Composer mode helpers unify ticket and agent modes cleanly without inline 
   const ticketHtml = renderModePopoverOptionsHtml({ isAgent: false, activeAction: 'orchestrate' });
   assert.ok(ticketHtml.includes('data-chat-action="orchestrate"'));
   assert.ok(ticketHtml.includes('aria-checked="true"'));
-  assert.ok(ticketHtml.includes('Plan First'));
+  assert.ok(ticketHtml.includes('>Plan<'));
+  assert.ok(ticketHtml.includes('>Work<'));
+  assert.ok(ticketHtml.includes('>Chat<'));
+  assert.ok(ticketHtml.includes('Manual fallback'));
+  assert.ok(ticketHtml.includes('Merge (Manual)'));
   assert.ok(!/\son[a-z]+\s*=/i.test(ticketHtml));
 
   const agentHtml = renderModePopoverOptionsHtml({ isAgent: true, activeAction: 'work' });
-  assert.ok(agentHtml.includes('Safe Chat'));
-  assert.ok(agentHtml.includes('Assist'));
+  assert.ok(agentHtml.includes('Advisor'));
+  assert.ok(agentHtml.includes('Hands-On'));
   assert.ok(!agentHtml.includes('Orchestrate'));
+  assert.ok(!agentHtml.includes('Manual fallback'));
   assert.ok(!/\son[a-z]+\s*=/i.test(agentHtml));
 
-  assert.ok(getChatInputPlaceholder({ action: 'work', isAgent: true, isWorkspaceAgent: true }).includes('Workspace Agent'));
+  assert.ok(getChatInputPlaceholder({ action: 'work', isAgent: true, isWorkspaceAgent: true }).includes('Workspace Agent (Hands-On)'));
+  assert.ok(getChatInputPlaceholder({ action: 'message', isAgent: true, isWorkspaceAgent: false }).includes('Project Agent (Advisor)'));
   assert.ok(getChatInputPlaceholder({ action: 'plan', isAgent: false }).includes('propose a plan'));
 });
 

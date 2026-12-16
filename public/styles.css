@@ -1945,6 +1945,31 @@ kbd {
   font-size: 13px;
   font-weight: 600;
 }
+.chat-mode-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px 6px 2px;
+  color: var(--text-muted);
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.chat-mode-divider::before,
+.chat-mode-divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+.chat-mode-option-secondary {
+  opacity: 0.85;
+}
+.chat-mode-option-secondary:hover,
+.chat-mode-option-secondary.active {
+  opacity: 1;
+}
 
 /* ---- Mobile Project & Workspace Bottom Sheet ---- */
 .sheet-backdrop {
