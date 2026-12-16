@@ -35,6 +35,7 @@ import {
 } from './quota.js';
 import { createRunnerTerminalClient } from './runner-terminal-client.js';
 import { detectRunnerSupervisor, runSafeRunnerSelfUpdate } from './runner-control.js';
+import { evaluatePermissionRequest } from './permission-policy.js';
 
 export { buildAgyAcpArgs, spawnAcpAgent, buildAgyStreamArgs, spawnStreamingAgent };
 
@@ -909,6 +910,8 @@ export async function startRunnerLoop({
     const isWorkspaceAgent = isAgent && item.project === 'general';
     const isPlan = session.action === 'plan';
     const isAgentReadOnly = isAgent && (Boolean(session.sandbox) || isPlan);
+    const isReadOnlySession = isPlan || isAgentReadOnly || Boolean(session.sandbox);
+    const cliPath = path.join(TOOL_ROOT, 'bin/handoff.js');
     const liveCfg = getLiveConfig();
     const cwd =
       session.cwd ||
@@ -948,7 +951,7 @@ export async function startRunnerLoop({
       gitSnapshot,
       workspaceSnapshots,
       dispatchPolicy,
-      cliPath: path.join(TOOL_ROOT, 'bin/handoff.js'),
+      cliPath,
       researchModel: config.runner?.researchModel || 'flash',
       reviewModel: config.runner?.reviewModel || 'flash',
       resumeChatId,
@@ -1090,6 +1093,45 @@ export async function startRunnerLoop({
     };
 
     const handlePermissionRequest = async (reqInfo, { signal } = {}) => {
+      const policyDecision = evaluatePermissionRequest(reqInfo, {
+        isAgent,
+        action: session.action,
+        sandbox: sessionSandbox,
+        readOnly: isReadOnlySession,
+        dispatchPolicy,
+        cliPath,
+        cwd,
+      });
+
+      if (policyDecision.decision === 'allow') {
+        logger.log(
+          `[runner] Auto-allowed permission on ${item.id} (${reqInfo.title || reqInfo.toolName}): ${policyDecision.reason}`
+        );
+        return policyDecision.resolution;
+      }
+
+      if (policyDecision.decision === 'deny') {
+        logger.log(
+          `[runner] Auto-denied permission on ${item.id} (${reqInfo.title || reqInfo.toolName}): ${policyDecision.reason}`
+        );
+        handleEvents([
+          {
+            type: 'message',
+            senderType: 'agent',
+            senderName: 'permission gate',
+            kind: 'tool_result',
+            content: policyDecision.reason,
+            metadata: {
+              call_id: reqInfo.toolCallId || undefined,
+              is_error: true,
+              auto_denied: true,
+              policy_rule: policyDecision.rule,
+            },
+          },
+        ]);
+        return policyDecision.resolution;
+      }
+
       await flushEvents();
       const permAuthor =
         session.action === 'orchestrate'

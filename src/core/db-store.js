@@ -1379,7 +1379,7 @@ export class DbStore {
     const defaultTexts = {
       plan: 'Investigate this item and propose an implementation plan before editing code.',
       work: isAgent
-        ? 'Assist with repository tasks using repo access.'
+        ? 'Hands-On session with direct repository access.'
         : 'Approved to start implementation on a feature branch.',
       orchestrate:
         'Approved for orchestrated multi-agent execution (explore -> implement -> independent review).',

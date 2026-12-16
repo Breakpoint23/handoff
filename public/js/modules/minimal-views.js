@@ -38,7 +38,11 @@ export function stripMarkdownPreview(text, maxLen = 120) {
   return `${cleaned.slice(0, maxLen - 1).trimEnd()}…`;
 }
 
-export function defaultActionLabel(action) {
+export function defaultActionLabel(action, { isAgent = false } = {}) {
+  if (isAgent) {
+    if (action === 'work') return 'Hands-On';
+    return 'Advisor';
+  }
   if (action === 'plan') return 'Plan First';
   if (action === 'work') return 'Start Work';
   if (action === 'orchestrate') return 'Orchestrate';
@@ -76,7 +80,7 @@ export function getItemLiveMeta(item, { actionLabel = defaultActionLabel } = {})
     };
   }
   if (running) {
-    const label = actionLabel(item.active_session?.action);
+    const label = actionLabel(item.active_session?.action, { isAgent: item?.type === 'agent' });
     return {
       isLive: true,
       isWaiting: false,

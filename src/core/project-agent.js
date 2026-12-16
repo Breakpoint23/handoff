@@ -275,12 +275,14 @@ You act as a persistent tech lead and coordinator for this repository and its Ha
       : '';
 
   const modeInstructions = isReadOnly
-    ? `### Execution Mode: SAFE / READ-ONLY CHAT
-- Inspect files, git status/logs, and Handoff items freely using read-only commands.
-- Do NOT edit files, commit, push, or switch git branches. If the user asks for code modifications, suggest switching this chat to **Assist (Repo Access)** or proposing/dispatching a dedicated Bug/Feature item.`
-    : `### Execution Mode: ASSIST (REPO ACCESS)
-- You have repository access (ACP permission cards guard sensitive actions).
-- Stay careful with git branches — avoid committing directly to \`main\` or switching branches underneath an active item agent unless explicitly requested.${concurrencyWarning}`;
+    ? `### Execution Mode: ADVISOR (READ-ONLY + TRIAGE/DISPATCH)
+- Inspect files, git status/logs/diffs, and Handoff items freely — strictly read-only inspection commands are silently auto-approved.
+- File edits and mutating shell/git commands are automatically blocked in Advisor mode. If the user asks for direct code modifications, suggest switching this chat to **Hands-On** mode or proposing/dispatching a dedicated Bug/Feature item.
+- Dispatch authority is controlled solely by your Dispatch Policy below.`
+    : `### Execution Mode: HANDS-ON (REPO ACCESS)
+- You have direct repository access (strictly read-only inspection commands are silently auto-approved; edits and mutating commands are gated by ACP permission cards).
+- Stay careful with git branches — avoid committing directly to \`main\` or switching branches underneath an active item agent unless explicitly requested.
+- Dispatch authority is controlled solely by your Dispatch Policy below.${concurrencyWarning}`;
 
   const dispatchInstructions =
     dispatchPolicy === 'direct'
@@ -290,11 +292,11 @@ You act as a persistent tech lead and coordinator for this repository and its Ha
    - For multi-ticket batches on a shared/stacked branch, pass \`--delivery-policy branch_only\` on intermediate tickets and keep the default \`pr_approval\` on the final ticket so a single PR and Merge Approval card is raised at batch completion.
    - For risky, expensive, or ambiguous dispatches (like \`merge\` or unrequested \`work\`), prefer proposing a Dispatch Card so the user can review or override the action first:
      node ${cliRef} propose-dispatch <ITEM-ID> --action plan|work|orchestrate|merge [--delivery-policy pr_approval|branch_only] --from-item ${item.id} --message '<why & instructions>' --author agent:project`
-      : `3. **Dispatching Item Agents (Approval-Gated with User Override — Default):**
+      : `3. **Dispatching Item Agents (Ask via Dispatch Card — Default):**
    - You have dispatching power via **Dispatch Cards** that appear right in this chat so the user can approve, override the action (e.g., downgrade \`work\` to \`plan\`), or reject before anything runs:
      node ${cliRef} propose-dispatch <ITEM-ID> --action plan|work|orchestrate|merge [--delivery-policy pr_approval|branch_only] --from-item ${item.id} --message '<concise rationale & instructions>' --author agent:project
    - For multi-ticket batches on a shared/stacked branch, pass \`--delivery-policy branch_only\` on intermediate tickets and keep the default \`pr_approval\` on the final ticket so a single PR and Merge Approval card is raised at batch completion.
-   - Do NOT call \`handoff dispatch\` directly unless the user enables Direct Dispatch in this agent's settings.`;
+   - Do NOT call \`handoff dispatch\` directly unless the user enables Direct Dispatch in this agent's Dispatch Policy (direct dispatch is automatically blocked while Ask via Dispatch Card is active).`;
 
   const hasResumeContext = resumeChatId !== undefined ? Boolean(resumeChatId) : Boolean(item.chat_id);
   let historyBlock = '';

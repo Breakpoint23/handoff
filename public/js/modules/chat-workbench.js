@@ -16,25 +16,18 @@ export const STATUS_LABELS = {
 
 export const TICKET_CHAT_MODES = [
   {
-    action: 'message',
-    icon: '✉',
-    label: 'Chat',
-    short: 'Chat',
-    description: 'Follow-up message in linked thread',
-  },
-  {
     action: 'plan',
     icon: '📋',
-    label: 'Plan First',
-    short: 'Plan First',
-    description: 'Explore read-only & propose a plan',
+    label: 'Plan',
+    short: 'Plan',
+    description: 'Zero-nag read-only exploration & plan',
   },
   {
     action: 'work',
     icon: '▶',
-    label: 'Start Work',
-    short: 'Start Work',
-    description: 'Implement on a feature branch',
+    label: 'Work',
+    short: 'Work',
+    description: 'Implement on a feature branch & open PR',
   },
   {
     action: 'orchestrate',
@@ -45,37 +38,45 @@ export const TICKET_CHAT_MODES = [
     accentClass: 'chat-mode-option-orchestrate',
   },
   {
+    action: 'message',
+    icon: '✉',
+    label: 'Chat',
+    short: 'Chat',
+    description: 'Follow-up message in linked thread',
+  },
+  {
     action: 'merge',
     icon: '✓',
-    label: 'Merge',
+    label: 'Merge (Manual)',
     short: 'Merge',
-    description: 'Verify tests, merge branch & push',
+    description: 'Manual fallback — normally driven by Merge Approval card',
+    secondary: true,
   },
 ];
 
 export const AGENT_CHAT_MODES = [
   {
     action: 'message',
-    icon: '💬',
-    label: 'Safe Chat',
-    short: 'Safe Chat',
-    description: 'Read-only advisory chat (runs concurrently with tickets)',
+    icon: '🧭',
+    label: 'Advisor',
+    short: 'Advisor',
+    description: 'Silent read-only inspection, triage & dispatch (runs concurrently)',
   },
   {
     action: 'work',
     icon: '🛠',
-    label: 'Assist',
-    short: 'Assist',
-    description: 'Repository access with ACP permission approvals',
+    label: 'Hands-On',
+    short: 'Hands-On',
+    description: 'Direct repo access with ACP permission approvals',
   },
 ];
 
 const TICKET_CHAT_PLACEHOLDERS = {
-  message: 'Message the agent or ask a follow-up (resumes linked conversation)…',
-  plan: 'Ask the agent to explore read-only and propose a plan before editing code…',
-  work: 'Approved to implement (single agent) on a feature branch…',
-  orchestrate: 'Multi-agent pipeline: Explorer (flash) → Implement → Independent Reviewer (flash)…',
-  merge: 'Verify tests, merge the code branch into main, and push…',
+  message: 'Chat with the agent or send a follow-up (resumes linked conversation)…',
+  plan: 'Ask the agent to explore read-only (zero-nag) and propose a plan before editing code…',
+  work: 'Implement on a feature branch and open a PR / Merge Approval card…',
+  orchestrate: 'Multi-agent pipeline: Explore → Implement → Independent Reviewer (flash)…',
+  merge: 'Manual merge fallback: verify tests, merge branch into default branch, and push…',
 };
 
 function defaultEscapeHtml(str) {
@@ -148,12 +149,12 @@ export function getChatInputPlaceholder({
   if (isAgent) {
     if (normalized === 'work') {
       return isWorkspaceAgent
-        ? 'Ask Workspace Agent to run repo commands or coordinate changes (ACP approvals active)…'
-        : 'Ask Project Agent to run commands or edit files in this repo (ACP approvals active)…';
+        ? 'Ask Workspace Agent (Hands-On) to run repo commands or coordinate changes (ACP approvals active)…'
+        : 'Ask Project Agent (Hands-On) to run commands or edit files in this repo (ACP approvals active)…';
     }
     return isWorkspaceAgent
-      ? 'Chat with Workspace Agent about status across all projects, triage, or dispatch…'
-      : 'Chat with Project Agent about this repo, branches, backlog, or dispatch…';
+      ? 'Ask Workspace Agent (Advisor) about repo status, triage ideas, or dispatch tickets…'
+      : 'Ask Project Agent (Advisor) about this repo, branches, backlog, or dispatch tickets…';
   }
   return TICKET_CHAT_PLACEHOLDERS[normalized] || TICKET_CHAT_PLACEHOLDERS.message;
 }
@@ -165,13 +166,20 @@ export function renderModePopoverOptionsHtml({
 } = {}) {
   const modes = getComposerModes(isAgent);
   const normalized = normalizeChatAction(activeAction, isAgent);
+  let dividerInserted = false;
   return modes
     .map((m) => {
       const isActive = m.action === normalized;
       const classes = ['chat-mode-option'];
       if (m.accentClass) classes.push(m.accentClass);
+      if (m.secondary) classes.push('chat-mode-option-secondary');
       if (isActive) classes.push('active');
-      return `
+      let prefix = '';
+      if (m.secondary && !dividerInserted) {
+        dividerInserted = true;
+        prefix = '<div class="chat-mode-divider" role="separator"><span>Manual fallback</span></div>';
+      }
+      return `${prefix}
         <button type="button" class="${classes.join(' ')}" data-chat-action="${escapeHtml(m.action)}" role="menuitemradio" aria-checked="${isActive ? 'true' : 'false'}">
           <span class="chat-mode-opt-icon" aria-hidden="true">${escapeHtml(m.icon)}</span>
           <span class="chat-mode-opt-text">

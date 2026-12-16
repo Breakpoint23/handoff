@@ -252,11 +252,15 @@ function formatSessionDuration(s) {
   return formatDuration(s.duration_ms);
 }
 
-function actionLabel(action) {
-  if (action === 'plan') return 'Plan First';
-  if (action === 'work') return 'Start Work';
+function actionLabel(action, { isAgent = false } = {}) {
+  if (isAgent) {
+    if (action === 'work') return 'Hands-On';
+    return 'Advisor';
+  }
+  if (action === 'plan') return 'Plan';
+  if (action === 'work') return 'Work';
   if (action === 'orchestrate') return 'Orchestrate';
-  if (action === 'merge') return 'Approve & Merge';
+  if (action === 'merge') return 'Merge';
   return 'Chat';
 }
 
@@ -2070,6 +2074,7 @@ async function loadEarlierMessages() {
 
 function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
   const { messages, sessions, proposals, hasMoreMessages, loadingEarlier } = state.activeChat;
+  const isAgent = isAgentChannel(state.activeItem);
   const subagents = sessions.filter((s) => s.parent_session_id);
   const activeCoord = sessions.find(
     (s) => !s.parent_session_id && (s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval')
@@ -2082,9 +2087,9 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
     const activeHarnessTag = activeCoord.harness ? ` · ${activeCoord.harness}` : '';
     pill.textContent =
       activeCoord.status === 'running'
-        ? `● Running · ${actionLabel(activeCoord.action)}${activeHarnessTag}`
+        ? `● Running · ${actionLabel(activeCoord.action, { isAgent })}${activeHarnessTag}`
         : activeCoord.status === 'queued'
-          ? `⏳ Queued · ${actionLabel(activeCoord.action)}${activeHarnessTag}`
+          ? `⏳ Queued · ${actionLabel(activeCoord.action, { isAgent })}${activeHarnessTag}`
           : `✋ Waiting approval${activeHarnessTag}`;
     pill.className = `session-live-pill ${activeCoord.status === 'queued' ? 'queued' : activeCoord.status === 'waiting_approval' ? 'waiting' : ''}`;
     pill.classList.remove('hidden');
@@ -2132,7 +2137,6 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
   const pendingProposals = proposals.filter((p) => p.status === 'pending');
 
   if (!messages.length && !pendingProposals.length && !state.liveThought) {
-    const isAgent = isAgentChannel(state.activeItem);
     if (isAgent) {
       const isWs = state.activeItem.project === 'general';
       const chips = (isWs ? AGENT_QUICK_PROMPTS.workspace : AGENT_QUICK_PROMPTS.project)
@@ -2163,7 +2167,7 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
       timeline.innerHTML = `
         <div class="chat-empty">
           <strong>Start a live agent session</strong>
-          <p>Pick <b>Plan First</b>, <b>Start Work</b>, <b>Orchestrate</b> (with sub-agents), or send a direct message below.</p>
+          <p>Pick <b>Plan</b> (zero-nag read-only), <b>Work</b>, <b>Orchestrate</b>, or send a <b>Chat</b> message below.</p>
         </div>
       `;
     }
@@ -2223,7 +2227,7 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
         }
 
         const tagParts = [];
-        if (m.metadata?.action) tagParts.push(actionLabel(m.metadata.action));
+        if (m.metadata?.action) tagParts.push(actionLabel(m.metadata.action, { isAgent }));
         if (m.metadata?.harness) tagParts.push(m.metadata.harness);
         if (m.metadata?.model) tagParts.push(m.metadata.model);
         const actionTag = tagParts.length
@@ -2425,13 +2429,13 @@ function renderAgentOverviewPane(item) {
 
     <div class="agent-ov-section">
       <label class="field">
-        <span>Dispatch Power Policy</span>
+        <span>Dispatch Policy</span>
         <select id="agentDispatchPolicySelect" data-policy-project="${escapeHtml(item.project)}">
-          <option value="approval" ${effectivePolicy === 'approval' ? 'selected' : ''}>Ask before dispatching (Override card · Recommended)</option>
-          <option value="direct" ${effectivePolicy === 'direct' ? 'selected' : ''}>Allow direct dispatch (Stop override in chat)</option>
+          <option value="approval" ${effectivePolicy === 'approval' ? 'selected' : ''}>Ask via Dispatch Card (Recommended)</option>
+          <option value="direct" ${effectivePolicy === 'direct' ? 'selected' : ''}>Direct Dispatch (Stop override in chat)</option>
         </select>
       </label>
-      <div class="muted small">Controls whether this agent proposes a Dispatch Card for approval/override or dispatches item agents directly.</div>
+      <div class="muted small">Applies in both <strong>Advisor</strong> and <strong>Hands-On</strong> modes. Controls whether this agent proposes a Dispatch Card or dispatches tickets directly.</div>
     </div>
 
     <div class="agent-ov-section">
@@ -2838,6 +2842,7 @@ function disconnectItemStream() {
 async function openItemDrawer(itemId, initialPane = 'chat') {
   disconnectItemStream();
   state.activeItemId = itemId;
+  state.chatAction = 'message';
   state.chatSelectionInitializedFor = null;
   state.activeChat = {
     messages: [],
@@ -3920,7 +3925,7 @@ function bindEvents() {
       }
       showToast(
         isAgent
-          ? `Sent to ${state.activeItem.title}${payload.model ? ` (${payload.model})` : ''}`
+          ? `Sent to ${state.activeItem.title} (${actionLabel(payload.action, { isAgent: true })}${payload.model ? ` · ${payload.model}` : ''})`
           : `Dispatched (${actionLabel(state.chatAction)})`,
         'success'
       );

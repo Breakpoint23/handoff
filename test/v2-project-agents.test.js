@@ -59,7 +59,7 @@ test('project-agent helpers collect git snapshots, find common workspace root, a
     dispatchPolicy: 'approval',
   });
   assert.match(projPrompt, /Project Agent.*Alpha/);
-  assert.match(projPrompt, /SAFE \/ READ-ONLY CHAT/);
+  assert.match(projPrompt, /ADVISOR \(READ-ONLY \+ TRIAGE\/DISPATCH\)/);
   assert.match(projPrompt, /propose-dispatch/);
   assert.match(projPrompt, /FEAT-001/);
   assert.match(projPrompt, /Initial commit/);
@@ -79,7 +79,7 @@ test('project-agent helpers collect git snapshots, find common workspace root, a
     dispatchPolicy: 'direct',
   });
   assert.match(wsPrompt, /Workspace Agent/);
-  assert.match(wsPrompt, /ASSIST \(REPO ACCESS\)/);
+  assert.match(wsPrompt, /HANDS-ON \(REPO ACCESS\)/);
   assert.match(wsPrompt, /Concurrency Notice/);
   assert.match(wsPrompt, /Direct Dispatch Enabled/);
 
