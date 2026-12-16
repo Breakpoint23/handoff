@@ -51,7 +51,11 @@ import {
   renderRunnerSummaryRowHtml,
   renderRunnersAccordionHtml,
 } from './modules/minimal-views.js';
-import { createTerminalController, renderTerminalAuditHtml } from './terminal.js';
+import {
+  createTerminalController,
+  renderTerminalAuditHtml,
+  isTerminalToggleShortcut,
+} from './terminal.js';
 import {
   isAcpPermissionProposal,
   isProposalLiveBlocker,
@@ -4016,7 +4020,22 @@ function bindEvents() {
 
   // Keyboard shortcuts
   document.addEventListener('keydown', (e) => {
+    if (isTerminalToggleShortcut(e)) {
+      const loginVisible = $('loginScreen') && !$('loginScreen').classList.contains('hidden');
+      if (!loginVisible && !isAnyModalOpen()) {
+        e.preventDefault();
+        terminalController?.toggle({ project: state.project !== 'all' ? state.project : '' });
+      }
+      return;
+    }
     if (e.key === 'Escape') {
+      if (terminalController?.hasOpenPopover?.()) {
+        terminalController.closePopovers();
+        return;
+      }
+      if (document.activeElement?.closest?.('#terminalDrawer')) {
+        return;
+      }
       const modeOpen = $('chatModePopover') && !$('chatModePopover').classList.contains('hidden');
       const harnessOpen = $('chatHarnessPopover') && !$('chatHarnessPopover').classList.contains('hidden');
       if (modeOpen || harnessOpen) {

@@ -54,6 +54,11 @@ export function getDefaultConfig() {
       idleTimeoutMs: Number(process.env.HANDOFF_TERMINAL_IDLE_TIMEOUT_MS || 15 * 60 * 1000),
       maxDurationMs: Number(process.env.HANDOFF_TERMINAL_MAX_DURATION_MS || 60 * 60 * 1000),
       maxSessions: Number(process.env.HANDOFF_TERMINAL_MAX_SESSIONS || 2),
+      stepUpGraceMinutes: Number(
+        process.env.HANDOFF_TERMINAL_STEPUP_GRACE_MINUTES !== undefined
+          ? process.env.HANDOFF_TERMINAL_STEPUP_GRACE_MINUTES
+          : 20
+      ),
     },
     projectPaths: {},
     runner: {
@@ -157,6 +162,12 @@ export function loadConfig() {
     merged.terminal = {
       ...(merged.terminal || {}),
       maxSessions: Number(process.env.HANDOFF_TERMINAL_MAX_SESSIONS),
+    };
+  }
+  if (process.env.HANDOFF_TERMINAL_STEPUP_GRACE_MINUTES !== undefined) {
+    merged.terminal = {
+      ...(merged.terminal || {}),
+      stepUpGraceMinutes: Number(process.env.HANDOFF_TERMINAL_STEPUP_GRACE_MINUTES),
     };
   }
   if (process.env.HANDOFF_DEFAULT_MODEL !== undefined) {

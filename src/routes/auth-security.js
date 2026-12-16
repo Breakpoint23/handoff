@@ -23,6 +23,7 @@ import {
   checkTerminalReadiness,
   normalizeOrigin,
   getExpectedRequestOrigin,
+  normalizeStepUpGraceMinutes,
 } from '../core/security.js';
 
 /**
@@ -47,6 +48,104 @@ export function createAuthSecurityHandlers({
   // In-memory replay guard mirrored with persisted lastUsedStep + per-user lock to prevent concurrent races
   const lastUsedStepMem = new Map();
   const userLocks = new Map();
+  // In-memory session-bound step-up grace grants (never persisted; server restart forces fresh step-up)
+  const stepUpGraceGrants = new Map(); // `${username}:${sessionNonce}` -> { username, sessionNonce, method, ip, verifiedAt, expiresAt }
+  const MAX_GRACE_GRANTS = 500;
+
+  function graceKey(username, sessionNonce) {
+    const nonce = String(sessionNonce || '').trim();
+    if (!nonce) return '';
+    return `${normalizeUsername(username)}:${nonce}`;
+  }
+
+  function pruneGraceGrants(now = nowFn()) {
+    for (const [k, entry] of stepUpGraceGrants.entries()) {
+      if (now >= entry.expiresAt) {
+        stepUpGraceGrants.delete(k);
+      }
+    }
+  }
+
+  async function resolveStepUpGraceMinutes(cfg) {
+    const cfgDefault = normalizeStepUpGraceMinutes(cfg?.terminal?.stepUpGraceMinutes);
+    if (store && typeof store.getTerminalSecuritySettings === 'function') {
+      const settings = await store.getTerminalSecuritySettings({
+        defaultStepUpGraceMinutes: cfgDefault,
+      });
+      return normalizeStepUpGraceMinutes(settings?.stepUpGraceMinutes, cfgDefault);
+    }
+    return cfgDefault;
+  }
+
+  function getActiveStepUpGrace(username, sessionNonce, { totpEnabled = false, graceMinutes = 0 } = {}) {
+    const empty = { active: false, expiresAt: null, remainingSeconds: 0, method: '' };
+    if (graceMinutes <= 0) return empty;
+    const key = graceKey(username, sessionNonce);
+    if (!key) return empty;
+    const now = nowFn();
+    pruneGraceGrants(now);
+    const entry = stepUpGraceGrants.get(key);
+    if (!entry) return empty;
+    const effectiveExpiresAt = Math.min(entry.expiresAt, entry.verifiedAt + graceMinutes * 60_000);
+    if (now >= effectiveExpiresAt) {
+      stepUpGraceGrants.delete(key);
+      return empty;
+    }
+    if (totpEnabled && entry.method === 'password') {
+      return empty;
+    }
+    return {
+      active: true,
+      expiresAt: new Date(effectiveExpiresAt).toISOString(),
+      remainingSeconds: Math.max(1, Math.ceil((effectiveExpiresAt - now) / 1000)),
+      method: entry.method,
+    };
+  }
+
+  function grantStepUpGrace(username, sessionNonce, { method = 'password', graceMinutes = 0, ip = '' } = {}) {
+    const empty = { active: false, expiresAt: null, remainingSeconds: 0, method: '' };
+    if (graceMinutes <= 0) return empty;
+    const key = graceKey(username, sessionNonce);
+    if (!key) return empty;
+    const now = nowFn();
+    pruneGraceGrants(now);
+    while (stepUpGraceGrants.size >= MAX_GRACE_GRANTS) {
+      const oldest = stepUpGraceGrants.keys().next().value;
+      if (oldest === undefined) break;
+      stepUpGraceGrants.delete(oldest);
+    }
+    const expiresAt = now + graceMinutes * 60_000;
+    stepUpGraceGrants.set(key, {
+      username: normalizeUsername(username),
+      sessionNonce: String(sessionNonce),
+      method: String(method || 'password'),
+      ip: String(ip || ''),
+      verifiedAt: now,
+      expiresAt,
+    });
+    return {
+      active: true,
+      expiresAt: new Date(expiresAt).toISOString(),
+      remainingSeconds: Math.max(1, Math.ceil((expiresAt - now) / 1000)),
+      method: String(method || 'password'),
+    };
+  }
+
+  function revokeSessionStepUpGrace(username, sessionNonce) {
+    const key = graceKey(username, sessionNonce);
+    if (key) stepUpGraceGrants.delete(key);
+  }
+
+  function revokeUserStepUpGrace(username) {
+    const prefix = `${normalizeUsername(username)}:`;
+    for (const key of Array.from(stepUpGraceGrants.keys())) {
+      if (key.startsWith(prefix)) stepUpGraceGrants.delete(key);
+    }
+  }
+
+  function revokeAllStepUpGrace() {
+    stepUpGraceGrants.clear();
+  }
 
   function withUserLock(username, fn) {
     const key = normalizeUsername(username);
@@ -311,6 +410,9 @@ export function createAuthSecurityHandlers({
     }
 
     if (method === 'POST' && pathname === '/api/auth/logout') {
+      if (authState?.authenticated && authState?.sessionNonce) {
+        revokeSessionStepUpGrace(authState.username, authState.sessionNonce);
+      }
       const cookie = buildClearSessionCookie({ secure: isRequestHttps(req) });
       sendJson(res, 200, { ok: true, authenticated: false }, { 'Set-Cookie': cookie });
       return true;
@@ -333,7 +435,9 @@ export function createAuthSecurityHandlers({
     if (
       !pathname.startsWith('/api/auth/2fa/') &&
       pathname !== '/api/auth/terminal-readiness' &&
-      pathname !== '/api/auth/terminal-ticket'
+      pathname !== '/api/auth/terminal-ticket' &&
+      pathname !== '/api/auth/terminal-security' &&
+      pathname !== '/api/auth/terminal-grace/revoke'
     ) {
       return false;
     }
@@ -341,21 +445,39 @@ export function createAuthSecurityHandlers({
     const effectiveNodeEnv = nodeEnv !== undefined ? nodeEnv : process.env.NODE_ENV;
     const record = await getTotpRecord(authState.username);
     const totpEnabled = Boolean(record?.enabled);
+    const graceMinutes = await resolveStepUpGraceMinutes(cfg);
+    const activeGrace = getActiveStepUpGrace(authState.username, authState.sessionNonce, {
+      totpEnabled,
+      graceMinutes,
+    });
 
     if (method === 'GET' && pathname === '/api/auth/terminal-readiness') {
       const readiness = checkTerminalReadiness(req, cfg, authState, {
         nodeEnv: effectiveNodeEnv,
         totpEnabled,
       });
-      sendJson(res, 200, readiness);
+      sendJson(res, 200, {
+        ...readiness,
+        stepUpGraceMinutes: graceMinutes,
+        stepUpGraceActive: readiness.ready ? activeGrace.active : false,
+        stepUpGraceExpiresAt: readiness.ready ? activeGrace.expiresAt : null,
+        stepUpGraceRemainingSeconds: readiness.ready ? activeGrace.remainingSeconds : 0,
+      });
       return true;
     }
 
     if (method === 'GET' && pathname === '/api/auth/2fa/status') {
-      const terminalReadiness = checkTerminalReadiness(req, cfg, authState, {
+      const baseReadiness = checkTerminalReadiness(req, cfg, authState, {
         nodeEnv: effectiveNodeEnv,
         totpEnabled,
       });
+      const terminalReadiness = {
+        ...baseReadiness,
+        stepUpGraceMinutes: graceMinutes,
+        stepUpGraceActive: baseReadiness.ready ? activeGrace.active : false,
+        stepUpGraceExpiresAt: baseReadiness.ready ? activeGrace.expiresAt : null,
+        stepUpGraceRemainingSeconds: baseReadiness.ready ? activeGrace.remainingSeconds : 0,
+      };
       sendJson(res, 200, {
         authEnabled: authState.authEnabled,
         username: authState.username,
@@ -366,6 +488,12 @@ export function createAuthSecurityHandlers({
           ? record.recoveryCodeHashes.length
           : 0,
         hasPersistentSessionSecret: Boolean(cfg.auth?.sessionSecret),
+        terminalSecurity: {
+          stepUpGraceMinutes: graceMinutes,
+          active: terminalReadiness.stepUpGraceActive,
+          expiresAt: terminalReadiness.stepUpGraceExpiresAt,
+          remainingSeconds: terminalReadiness.stepUpGraceRemainingSeconds,
+        },
         terminalReadiness,
       });
       return true;
@@ -381,6 +509,52 @@ export function createAuthSecurityHandlers({
     }
 
     const ip = getClientIp(req);
+
+    // ---- Web Terminal Step-Up Grace Policy Settings ----
+    if (method === 'PUT' && pathname === '/api/auth/terminal-security') {
+      if (!store || typeof store.updateTerminalSecuritySettings !== 'function') {
+        sendJson(res, 501, { error: 'Terminal security settings are not supported by this store.' });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const rawMinutes = body.stepUpGraceMinutes;
+      const n = Number(rawMinutes);
+      if (rawMinutes === undefined || rawMinutes === null || rawMinutes === '' || !Number.isFinite(n) || n < 0 || n > 60) {
+        sendJson(res, 400, {
+          error: 'stepUpGraceMinutes must be a number between 0 and 60.',
+          code: 'INVALID_GRACE_MINUTES',
+        });
+        return true;
+      }
+      const saved = await store.updateTerminalSecuritySettings({ stepUpGraceMinutes: Math.floor(n) });
+      if (saved.stepUpGraceMinutes === 0) {
+        revokeAllStepUpGrace();
+      }
+      const nextGrace = getActiveStepUpGrace(authState.username, authState.sessionNonce, {
+        totpEnabled,
+        graceMinutes: saved.stepUpGraceMinutes,
+      });
+      sendJson(res, 200, {
+        ok: true,
+        stepUpGraceMinutes: saved.stepUpGraceMinutes,
+        stepUpGraceActive: nextGrace.active,
+        stepUpGraceExpiresAt: nextGrace.expiresAt,
+        stepUpGraceRemainingSeconds: nextGrace.remainingSeconds,
+      });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/terminal-grace/revoke') {
+      revokeSessionStepUpGrace(authState.username, authState.sessionNonce);
+      sendJson(res, 200, {
+        ok: true,
+        stepUpGraceMinutes: graceMinutes,
+        stepUpGraceActive: false,
+        stepUpGraceExpiresAt: null,
+        stepUpGraceRemainingSeconds: 0,
+      });
+      return true;
+    }
 
     // ---- Step-Up Web Terminal Ticket Minting ----
     if (method === 'POST' && pathname === '/api/auth/terminal-ticket') {
@@ -420,8 +594,18 @@ export function createAuthSecurityHandlers({
       const passwordProvided = body.password !== undefined && String(body.password) !== '';
       const totpCode = body.totpCode ?? body.code ?? '';
       const recoveryCode = body.recoveryCode ?? '';
+      const hasExplicitCredentials =
+        passwordProvided ||
+        String(totpCode || '').trim() !== '' ||
+        String(recoveryCode || '').trim() !== '';
 
-      if (totpEnabled) {
+      let verifiedMethod = '';
+      let graceInfo = activeGrace;
+
+      if (!hasExplicitCredentials && activeGrace.active) {
+        // Valid session-bound step-up grace grant: mint a fresh single-use 30s ticket without re-prompting
+        verifiedMethod = 'grace';
+      } else if (totpEnabled) {
         // When TOTP is enrolled, TOTP (or recovery code) is always mandatory.
         // If password is also supplied (or policy requires password+TOTP), verify password too.
         if (passwordProvided || cfg.auth?.terminalRequirePasswordWithTotp) {
@@ -456,6 +640,12 @@ export function createAuthSecurityHandlers({
           sendJson(res, 401, { error: factorRes.error, code: factorRes.code });
           return true;
         }
+        verifiedMethod = factorRes.method || 'totp';
+        graceInfo = grantStepUpGrace(authState.username, authState.sessionNonce, {
+          method: verifiedMethod,
+          graceMinutes,
+          ip,
+        });
       } else {
         // When TOTP is not yet enrolled, NEVER allow 14-day cookie alone — require password step-up.
         if (!passwordProvided) {
@@ -474,9 +664,17 @@ export function createAuthSecurityHandlers({
           });
           return true;
         }
+        verifiedMethod = 'password';
+        graceInfo = grantStepUpGrace(authState.username, authState.sessionNonce, {
+          method: 'password',
+          graceMinutes,
+          ip,
+        });
       }
 
-      resetStepUpRate(ip, authState.username);
+      if (verifiedMethod !== 'grace') {
+        resetStepUpRate(ip, authState.username);
+      }
       const reqOrigin =
         normalizeOrigin(req.headers?.origin) || getExpectedRequestOrigin(req) || '';
       const issued = terminalTickets.issue({
@@ -491,6 +689,11 @@ export function createAuthSecurityHandlers({
         ok: true,
         ...issued,
         wsPath: '/api/terminal/ws',
+        stepUpMethod: verifiedMethod,
+        stepUpGraceMinutes: graceMinutes,
+        stepUpGraceActive: Boolean(graceInfo?.active),
+        stepUpGraceExpiresAt: graceInfo?.expiresAt || null,
+        stepUpGraceRemainingSeconds: graceInfo?.remainingSeconds || 0,
       });
       return true;
     }
@@ -618,6 +821,7 @@ export function createAuthSecurityHandlers({
       }
 
       resetStepUpRate(ip, authState.username);
+      revokeUserStepUpGrace(authState.username);
       const recoveryCodes = generateRecoveryCodes(10);
       const recoveryCodeHashes = recoveryCodes.map((c) => hashRecoveryCode(c));
       recordUsedStepInMem(authState.username, check.step);
@@ -669,6 +873,7 @@ export function createAuthSecurityHandlers({
       }
 
       resetStepUpRate(ip, authState.username);
+      revokeUserStepUpGrace(authState.username);
       const recoveryCodes = generateRecoveryCodes(10);
       const recoveryCodeHashes = recoveryCodes.map((c) => hashRecoveryCode(c));
       await withUserLock(authState.username, () =>
@@ -712,6 +917,7 @@ export function createAuthSecurityHandlers({
 
       resetStepUpRate(ip, authState.username);
       clearUsedStepInMem(authState.username);
+      revokeUserStepUpGrace(authState.username);
       await withUserLock(authState.username, () => deleteTotpRecord(authState.username));
 
       sendJson(res, 200, { ok: true, enabled: false });

@@ -1,189 +1,57 @@
 /**
- * Handoff v2 Web Terminal UI Controller & Helpers (FEAT-022)
+ * Handoff v2 Web Terminal UI Controller (FEAT-022 / FEAT-033)
  *
  * Uses self-hosted vendored @xterm/xterm + @xterm/addon-fit ESM modules from
  * public/vendor/ (zero third-party CDN, strict CSP compliant).
  */
 
-export const MOBILE_TERMINAL_KEYS = Object.freeze([
-  { id: 'ctrl_c', label: 'Ctrl+C', title: 'Send SIGINT (Ctrl+C)', seq: '\x03' },
-  { id: 'tab', label: 'Tab', title: 'Autocomplete / Tab', seq: '\t' },
-  { id: 'esc', label: 'Esc', title: 'Escape', seq: '\x1b' },
-  { id: 'left', label: '←', title: 'Left Arrow', seq: '\x1b[D' },
-  { id: 'down', label: '↓', title: 'Down Arrow', seq: '\x1b[B' },
-  { id: 'up', label: '↑', title: 'Up Arrow', seq: '\x1b[A' },
-  { id: 'right', label: '→', title: 'Right Arrow', seq: '\x1b[C' },
-  { id: 'ctrl_d', label: 'Ctrl+D', title: 'EOF (Ctrl+D)', seq: '\x04' },
-  { id: 'ctrl_l', label: 'Ctrl+L', title: 'Clear screen (Ctrl+L)', seq: '\x0c' },
-]);
+import {
+  MOBILE_TERMINAL_KEYS,
+  TERMINAL_QUICK_SNIPPETS,
+  TERMINAL_HEIGHT_STORAGE_KEY,
+  MIN_TERMINAL_FONT_SIZE,
+  MAX_TERMINAL_FONT_SIZE,
+  escapeHtml,
+  clampTerminalDrawerHeight,
+  clampTerminalFontSize,
+  readTerminalFontSize,
+  writeTerminalFontSize,
+  encodeTerminalKeySequence,
+  getTerminalSnippetById,
+  shouldAutoShowKeybar,
+  isTerminalToggleShortcut,
+  buildSafeCdCommand,
+  resolveProjectDirectory,
+  chunkTerminalPaste,
+  buildTerminalWsUrl,
+  getTerminalEligibleRunners,
+  formatTargetPillLabel,
+  collectProjectSlugs,
+  renderTerminalTabsHtml,
+  renderTargetPopoverHtml,
+  renderQuickSnippetsHtml,
+  detectActiveProjectAgents,
+  renderTerminalBusyBannerHtml,
+  renderTerminalAuditHtml,
+} from './modules/terminal-ui.js';
 
-const KEY_SEQ_MAP = new Map(MOBILE_TERMINAL_KEYS.map((k) => [k.id, k.seq]));
-const TERMINAL_HEIGHT_STORAGE_KEY = 'handoff_terminal_height_px';
-
-export function clampTerminalDrawerHeight(
-  heightPx,
-  viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 900
-) {
-  const vh = Math.max(320, Number(viewportHeight) || 900);
-  const minPx = Math.min(200, Math.floor(vh * 0.35));
-  const maxPx = Math.max(minPx, Math.floor(vh * 0.92));
-  const raw = Number(heightPx);
-  if (!Number.isFinite(raw)) return Math.round(vh * 0.44);
-  return Math.round(Math.max(minPx, Math.min(maxPx, raw)));
-}
-
-export function escapeHtml(str) {
-  return String(str ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-export function encodeTerminalKeySequence(keyId) {
-  return KEY_SEQ_MAP.get(String(keyId || '').trim().toLowerCase()) || '';
-}
-
-export function buildTerminalWsUrl(
-  locationLike,
-  { runnerId, ticket, project = '', cwd = '', cols = 80, rows = 24 } = {}
-) {
-  const proto = locationLike?.protocol === 'https:' ? 'wss:' : 'ws:';
-  const host = String(locationLike?.host || '127.0.0.1:3456');
-  const params = new URLSearchParams();
-  params.set('runnerId', String(runnerId || ''));
-  params.set('ticket', String(ticket || ''));
-  if (project) params.set('project', String(project));
-  if (cwd) params.set('cwd', String(cwd));
-  if (cols) params.set('cols', String(Math.max(20, Math.min(400, Math.floor(Number(cols) || 80)))));
-  if (rows) params.set('rows', String(Math.max(5, Math.min(150, Math.floor(Number(rows) || 24)))));
-  return `${proto}//${host}/api/terminal/ws?${params.toString()}`;
-}
-
-export function getTerminalEligibleRunners(runnersDash) {
-  const list = Array.isArray(runnersDash?.runners) ? runnersDash.runners : [];
-  return list.map((r) => {
-    const caps = r.capabilities || {};
-    const connected = Boolean(caps.terminalConnected);
-    const enabled = Boolean(caps.terminalEnabled || connected);
-    return {
-      id: r.id,
-      name: r.name || r.id,
-      hostname: r.hostname || '',
-      status: r.status || (r.is_online ? 'online' : 'offline'),
-      isOnline: Boolean(r.is_online),
-      restartState: r.restartState || null,
-      terminalEnabled: enabled,
-      terminalConnected: connected,
-      terminalBlockedReason: caps.terminalBlockedReason || '',
-      activeSessions: Number(caps.terminalActiveSessions || 0),
-      maxSessions: Number(caps.terminalMaxSessions || 2),
-      projects: Array.isArray(caps.projects) ? caps.projects : [],
-      projectPaths: caps.projectPaths && typeof caps.projectPaths === 'object' ? caps.projectPaths : {},
-      projectsDir: caps.projectsDir || '',
-    };
-  });
-}
-
-export function detectActiveProjectAgents(runnersDash, projectSlug) {
-  const cleanProject = String(projectSlug || '').trim().toLowerCase();
-  if (!cleanProject) return [];
-  const active = Array.isArray(runnersDash?.active) ? runnersDash.active : [];
-  return active.filter((s) => {
-    const status = String(s?.status || '').toLowerCase();
-    if (status !== 'running' && status !== 'waiting_approval') return false;
-    const proj = String(s?.project || s?.project_slug || '').trim().toLowerCase();
-    return proj === cleanProject;
-  });
-}
-
-export function renderTerminalBusyBannerHtml(activeSessions, projectSlug) {
-  if (!Array.isArray(activeSessions) || activeSessions.length === 0) return '';
-  const summary = activeSessions
-    .slice(0, 3)
-    .map((s) => {
-      const id = escapeHtml(s.item_id || s.id || 'session');
-      const action = escapeHtml(s.action || 'agent');
-      const harness = s.harness ? ` · ${escapeHtml(s.harness)}` : '';
-      return `<strong>${id}</strong> (${action}${harness})`;
-    })
-    .join(', ');
-  const extra = activeSessions.length > 3 ? ` +${activeSessions.length - 3} more` : '';
-  return `
-    <span class="term-busy-icon">⚠</span>
-    <span>
-      Active agent running on <code>${escapeHtml(projectSlug)}</code>: ${summary}${extra}.
-      Avoid editing tracked files or switching git branches in this repo while it runs.
-    </span>
-  `;
-}
-
-function formatAuditDuration(startedAt, endedAt) {
-  const start = Date.parse(startedAt || '');
-  if (!Number.isFinite(start)) return '—';
-  const end = endedAt ? Date.parse(endedAt) : Date.now();
-  if (!Number.isFinite(end) || end < start) return '—';
-  const secs = Math.floor((end - start) / 1000);
-  if (secs < 60) return `${secs}s`;
-  const mins = Math.floor(secs / 60);
-  const rem = secs % 60;
-  if (mins < 60) return `${mins}m ${rem}s`;
-  const hrs = Math.floor(mins / 60);
-  return `${hrs}h ${mins % 60}m`;
-}
-
-function formatAuditTime(iso) {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return String(iso);
-  return d.toLocaleString(undefined, {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
-}
-
-export function renderTerminalAuditHtml(sessions, { compact = false } = {}) {
-  const list = Array.isArray(sessions) ? sessions : [];
-  if (list.length === 0) {
-    return '<div class="muted small">No Web Terminal sessions recorded yet.</div>';
-  }
-  const rows = list
-    .map((s) => {
-      const isActive = s.status === 'active' && !s.ended_at;
-      const badgeClass = isActive ? 'sec-badge-ok' : 'sec-badge-neutral';
-      const statusText = isActive ? 'Active' : s.close_reason || 'closed';
-      const user = escapeHtml(s.username || s.user || 'admin');
-      const ip = escapeHtml(s.ip || 'unknown');
-      const runner = escapeHtml(s.runner_id || '');
-      const cwd = escapeHtml(s.cwd || s.project_slug || '~');
-      const started = escapeHtml(formatAuditTime(s.started_at));
-      const duration = escapeHtml(formatAuditDuration(s.started_at, s.ended_at));
-      const exitTag =
-        s.exit_code !== null && s.exit_code !== undefined
-          ? `<span class="label-chip">exit ${escapeHtml(String(s.exit_code))}</span>`
-          : '';
-      return `
-        <div class="term-audit-row${compact ? ' compact' : ''}">
-          <div class="term-audit-main">
-            <span class="sec-badge ${badgeClass}">${escapeHtml(statusText)}</span>
-            <strong>${user}</strong>
-            <span class="muted small">(${ip})</span>
-            <span class="label-chip">${runner}</span>
-            <code class="term-audit-cwd" title="${cwd}">${cwd}</code>
-            ${exitTag}
-          </div>
-          <div class="term-audit-meta muted small">
-            ${started} · ${duration}
-          </div>
-        </div>
-      `;
-    })
-    .join('');
-  return `<div class="term-audit-list">${rows}</div>`;
-}
+export {
+  MOBILE_TERMINAL_KEYS,
+  TERMINAL_QUICK_SNIPPETS,
+  escapeHtml,
+  clampTerminalDrawerHeight,
+  clampTerminalFontSize,
+  encodeTerminalKeySequence,
+  buildTerminalWsUrl,
+  getTerminalEligibleRunners,
+  detectActiveProjectAgents,
+  renderTerminalBusyBannerHtml,
+  renderTerminalAuditHtml,
+  buildSafeCdCommand,
+  shouldAutoShowKeybar,
+  isTerminalToggleShortcut,
+  chunkTerminalPaste,
+};
 
 function getXtermTheme() {
   const isLight = document.documentElement.dataset.theme === 'light';
@@ -230,6 +98,9 @@ export function createTerminalController({
   let isOpen = false;
   let isCollapsed = false;
   let isMaximized = false;
+  let openPopover = null; // null | 'target' | 'snippets' | 'overflow'
+  let keybarOverride = null; // null (auto) | true | false
+  let fontSize = readTerminalFontSize();
   let customHeightPx = null;
   try {
     const savedHeight = Number(localStorage.getItem(TERMINAL_HEIGHT_STORAGE_KEY));
@@ -239,49 +110,214 @@ export function createTerminalController({
   } catch {
     // Ignore storage errors
   }
-  let term = null;
-  let fitAddon = null;
+
   let resizeObserver = null;
-  let ws = null;
-  let keepaliveTimer = null;
-  let connected = false;
-  let connecting = false;
-  let activeRunnerId = '';
-  let activeProject = '';
   let latestReadiness = null;
   let pendingStepUpTarget = null;
-  let lastRunnerOptionsSig = '';
+  let nextTabSeq = 1;
+  const tabs = [];
+  let activeTabId = '';
 
-  function setStatus(label, stateClass = 'idle') {
-    const pill = el('terminalStatusPill');
-    if (!pill) return;
-    pill.textContent = label;
-    pill.className = `term-status-pill ${stateClass}`;
+  function isTouchViewport() {
+    try {
+      return Boolean(
+        window.matchMedia?.('(pointer: coarse)')?.matches || navigator.maxTouchPoints > 0
+      );
+    } catch {
+      return false;
+    }
   }
 
-  function updateButtons() {
+  function getRunners() {
+    return getTerminalEligibleRunners(getState()?.runners);
+  }
+
+  function resolveBestRunner(preferredRunnerId = '') {
+    const runners = getRunners();
+    if (runners.length === 0) return null;
+    return (
+      (preferredRunnerId && runners.find((r) => r.id === preferredRunnerId)) ||
+      runners.find((r) => r.isOnline && r.terminalConnected) ||
+      runners.find((r) => r.isOnline) ||
+      runners[0]
+    );
+  }
+
+  function resolveBestProject(runner, preferredProject = '') {
+    const state = getState();
+    const slugs = collectProjectSlugs(runner, state?.projects || []);
+    const candidate =
+      preferredProject || (state?.project && state.project !== 'all' ? state.project : '');
+    if (candidate && slugs.includes(candidate)) return candidate;
+    return slugs[0] || 'general';
+  }
+
+  function getActiveTab() {
+    return tabs.find((t) => t.id === activeTabId) || tabs[0] || null;
+  }
+
+  function getRunnerMaxSessions(runnerId) {
+    const runner = resolveBestRunner(runnerId);
+    return Math.max(1, Number(runner?.maxSessions || 2));
+  }
+
+  function closePopovers() {
+    openPopover = null;
+    const map = [
+      ['terminalTargetPopover', 'btnTerminalTargetPill'],
+      ['terminalSnippetsPopover', 'btnTerminalSnippets'],
+      ['terminalOverflowPopover', 'btnTerminalOverflow'],
+    ];
+    for (const [popId, btnId] of map) {
+      el(popId)?.classList.add('hidden');
+      const btn = el(btnId);
+      if (btn) {
+        btn.setAttribute('aria-expanded', 'false');
+        btn.classList.remove('popover-open');
+      }
+    }
+  }
+
+  function renderTargetPopover() {
+    const popover = el('terminalTargetPopover');
+    if (!popover) return;
+    const tab = getActiveTab();
+    const runners = getRunners();
+    const state = getState();
+    popover.innerHTML = renderTargetPopoverHtml({
+      runners,
+      selectedRunnerId: tab?.runnerId || '',
+      selectedProject: tab?.project || '',
+      stateProjects: state?.projects || [],
+      connected: Boolean(tab?.connected),
+      connecting: Boolean(tab?.connecting),
+      cwd: tab?.cwd || '',
+    });
+  }
+
+  function renderSnippetsPopover() {
+    const popover = el('terminalSnippetsPopover');
+    if (!popover) return;
+    const tab = getActiveTab();
+    popover.innerHTML = renderQuickSnippetsHtml(TERMINAL_QUICK_SNIPPETS, {
+      connected: Boolean(tab?.connected),
+    });
+  }
+
+  function renderOverflowState() {
+    const tab = getActiveTab();
+    const valEl = el('terminalFontSizeValue');
+    const decBtn = el('btnTerminalFontDec');
+    const incBtn = el('btnTerminalFontInc');
+    const discBtn = el('btnTerminalDisconnect');
+    const discDiv = el('terminalOverflowDisconnectDivider');
+    if (valEl) valEl.textContent = `${fontSize}px`;
+    if (decBtn) decBtn.disabled = fontSize <= MIN_TERMINAL_FONT_SIZE;
+    if (incBtn) incBtn.disabled = fontSize >= MAX_TERMINAL_FONT_SIZE;
+    const showDisconnect = Boolean(tab && (tab.connected || tab.connecting));
+    discBtn?.classList.toggle('hidden', !showDisconnect);
+    discDiv?.classList.toggle('hidden', !showDisconnect);
+  }
+
+  function togglePopover(name) {
+    if (openPopover === name) {
+      closePopovers();
+      return;
+    }
+    closePopovers();
+    openPopover = name;
+    if (name === 'target') {
+      renderTargetPopover();
+      el('terminalTargetPopover')?.classList.remove('hidden');
+      el('btnTerminalTargetPill')?.setAttribute('aria-expanded', 'true');
+      el('btnTerminalTargetPill')?.classList.add('popover-open');
+    } else if (name === 'snippets') {
+      renderSnippetsPopover();
+      el('terminalSnippetsPopover')?.classList.remove('hidden');
+      el('btnTerminalSnippets')?.setAttribute('aria-expanded', 'true');
+      el('btnTerminalSnippets')?.classList.add('popover-open');
+    } else if (name === 'overflow') {
+      renderOverflowState();
+      el('terminalOverflowPopover')?.classList.remove('hidden');
+      el('btnTerminalOverflow')?.setAttribute('aria-expanded', 'true');
+      el('btnTerminalOverflow')?.classList.add('popover-open');
+    }
+  }
+
+  function syncKeybarVisibility() {
+    const keyBar = el('terminalKeyBar');
+    const toggleBtn = el('btnTerminalKeybarToggle');
+    const show = shouldAutoShowKeybar({
+      isTouch: isTouchViewport(),
+      viewportWidth: window.innerWidth,
+      userOverride: keybarOverride,
+    });
+    if (keyBar) keyBar.classList.toggle('hidden', !show);
+    if (toggleBtn) {
+      toggleBtn.setAttribute('aria-pressed', String(show));
+      toggleBtn.classList.toggle('active', show);
+      toggleBtn.title = show ? 'Hide shortcut key bar' : 'Show shortcut key bar';
+    }
+    if (isOpen && !isCollapsed) {
+      setTimeout(() => fitAndSendResize(), 20);
+    }
+  }
+
+  function renderHeader() {
+    const tab = getActiveTab();
+    const runners = getRunners();
+    const runner = resolveBestRunner(tab?.runnerId || '');
+    const targetDot = el('terminalTargetDot');
+    const targetLabel = el('terminalTargetLabel');
+    const targetBtn = el('btnTerminalTargetPill');
     const connectBtn = el('btnTerminalConnect');
-    const disconnectBtn = el('btnTerminalDisconnect');
-    const runnerSel = el('terminalRunnerSelect');
-    const projectSel = el('terminalProjectSelect');
+    const tabList = el('terminalTabList');
+
+    const dotClass = tab?.connected
+      ? 'ok'
+      : tab?.connecting
+        ? 'warn'
+        : tab?.statusClass === 'danger'
+          ? 'danger'
+          : 'idle';
+
+    if (targetDot) {
+      targetDot.className = `term-dot ${dotClass}`;
+    }
+    if (targetLabel) {
+      targetLabel.textContent = formatTargetPillLabel({
+        runner,
+        project: tab?.project || '',
+        showRunner: runners.length > 1,
+      });
+    }
+    if (targetBtn) {
+      const statusDetail = tab?.statusText || 'Disconnected';
+      const cwdDetail = tab?.cwd ? ` · ${tab.cwd}` : '';
+      targetBtn.title = `${runner?.name || 'No runner'} · ${statusDetail}${cwdDetail}`;
+    }
     if (connectBtn) {
-      connectBtn.classList.toggle('hidden', connected || connecting);
-      connectBtn.disabled = connecting;
+      const showConnect = Boolean(!tab || (!tab.connected && !tab.connecting));
+      connectBtn.classList.toggle('hidden', !showConnect);
+      connectBtn.disabled = Boolean(tab?.connecting);
     }
-    if (disconnectBtn) {
-      disconnectBtn.classList.toggle('hidden', !connected && !connecting);
+    if (tabList) {
+      const maxSessions = getRunnerMaxSessions(tab?.runnerId || runner?.id || '');
+      tabList.innerHTML = renderTerminalTabsHtml(tabs, activeTabId, { maxSessions });
     }
-    if (runnerSel) runnerSel.disabled = connected || connecting;
-    if (projectSel) projectSel.disabled = connected || connecting;
+    renderOverflowState();
+    if (openPopover === 'target') renderTargetPopover();
+    if (openPopover === 'snippets') renderSnippetsPopover();
   }
 
   function updateBusyBanner() {
     const banner = el('terminalBusyBanner');
     if (!banner) return;
     const state = getState();
-    const projectSlug = el('terminalProjectSelect')?.value || activeProject || '';
-    const selectedRunnerId = activeRunnerId || el('terminalRunnerSelect')?.value || '';
-    const selectedRunner = getTerminalEligibleRunners(state?.runners).find((r) => r.id === selectedRunnerId);
+    const tab = getActiveTab();
+    const projectSlug = tab?.project || '';
+    const selectedRunnerId = tab?.runnerId || '';
+    const selectedRunner = getRunners().find((r) => r.id === selectedRunnerId);
     const rsStatus = selectedRunner?.restartState?.status || '';
     const restartWarning =
       selectedRunner && (rsStatus === 'draining' || rsStatus === 'restarting')
@@ -299,154 +335,152 @@ export function createTerminalController({
     }
   }
 
-  function populateProjectOptions(runnerId, preferredProject = '') {
-    const projectSel = el('terminalProjectSelect');
-    if (!projectSel) return;
-    const state = getState();
-    const runners = getTerminalEligibleRunners(state?.runners);
-    const runner = runners.find((r) => r.id === runnerId) || runners[0];
-    const paths = runner?.projectPaths || {};
-    const slugs = new Set(Object.keys(paths));
-    for (const p of state?.projects || []) {
-      if (p?.slug) slugs.add(p.slug);
-    }
-    if (slugs.size === 0) slugs.add('general');
-
-    const prev = preferredProject || projectSel.value || (state?.project && state.project !== 'all' ? state.project : '');
-    const sorted = Array.from(slugs).sort((a, b) => {
-      if (a === 'general') return -1;
-      if (b === 'general') return 1;
-      return a.localeCompare(b);
-    });
-
-    projectSel.innerHTML = sorted
-      .map((slug) => {
-        const mappedPath = paths[slug];
-        const label = mappedPath ? `${slug} — ${mappedPath}` : slug;
-        return `<option value="${escapeHtml(slug)}">${escapeHtml(label)}</option>`;
-      })
-      .join('');
-
-    if (prev && sorted.includes(prev)) {
-      projectSel.value = prev;
-    } else if (sorted.length > 0) {
-      projectSel.value = sorted[0];
-    }
-    updateBusyBanner();
+  function createTabRecord({ runnerId = '', project = '' } = {}) {
+    const runner = resolveBestRunner(runnerId);
+    const resolvedRunnerId = runner?.id || runnerId || '';
+    const resolvedProject = resolveBestProject(runner, project);
+    const seq = nextTabSeq++;
+    const tab = {
+      id: `term-tab-${seq}`,
+      label: `Shell ${seq}`,
+      runnerId: resolvedRunnerId,
+      project: resolvedProject,
+      cwd: resolveProjectDirectory(runner, resolvedProject),
+      term: null,
+      fitAddon: null,
+      paneEl: null,
+      ws: null,
+      keepaliveTimer: null,
+      connected: false,
+      connecting: false,
+      statusClass: 'idle',
+      statusText: 'Disconnected',
+    };
+    tabs.push(tab);
+    return tab;
   }
 
-  function populateRunnerOptions(preferredRunnerId = '') {
-    const runnerSel = el('terminalRunnerSelect');
-    if (!runnerSel) return;
-    const state = getState();
-    const runners = getTerminalEligibleRunners(state?.runners);
-    const prev = preferredRunnerId || runnerSel.value;
-
-    if (runners.length === 0) {
-      if (lastRunnerOptionsSig !== '__empty__') {
-        runnerSel.innerHTML = '<option value="">No runners connected</option>';
-        lastRunnerOptionsSig = '__empty__';
+  function ensureActiveTab({ runnerId = '', project = '' } = {}) {
+    if (tabs.length === 0) {
+      const first = createTabRecord({ runnerId, project });
+      activeTabId = first.id;
+      return first;
+    }
+    const tab = getActiveTab();
+    if (tab && !tab.connected && !tab.connecting) {
+      if (runnerId) tab.runnerId = runnerId;
+      const runner = resolveBestRunner(tab.runnerId);
+      if (runner && !tab.runnerId) tab.runnerId = runner.id;
+      if (project) {
+        tab.project = resolveBestProject(runner, project);
+        tab.cwd = resolveProjectDirectory(runner, tab.project);
       }
-      populateProjectOptions('');
-      return;
     }
-
-    const optionItems = runners.map((r) => {
-      const rsStatus = r.restartState?.status || '';
-      const tag = !r.isOnline
-        ? 'offline'
-        : rsStatus === 'restarting' || rsStatus === 'draining'
-          ? rsStatus === 'draining'
-            ? 'draining…'
-            : 'restarting…'
-          : r.terminalConnected
-            ? `terminal ready (${r.activeSessions}/${r.maxSessions})`
-            : r.terminalBlockedReason === 'root_forbidden'
-              ? 'blocked: running as root'
-              : r.terminalEnabled
-                ? 'relay connecting…'
-                : 'terminal disabled';
-      return { id: r.id, label: `${r.name} (${tag})` };
-    });
-
-    const sig = optionItems.map((o) => `${o.id}::${o.label}`).join('|');
-    const changed = sig !== lastRunnerOptionsSig;
-    if (changed) {
-      runnerSel.innerHTML = optionItems
-        .map((o) => `<option value="${escapeHtml(o.id)}">${escapeHtml(o.label)}</option>`)
-        .join('');
-      lastRunnerOptionsSig = sig;
-    }
-
-    const best =
-      (prev && runners.find((r) => r.id === prev)) ||
-      runners.find((r) => r.isOnline && r.terminalConnected) ||
-      runners.find((r) => r.isOnline) ||
-      runners[0];
-    if (best && (changed || preferredRunnerId || runnerSel.value !== best.id)) {
-      runnerSel.value = best.id;
-      populateProjectOptions(best.id);
-    }
+    return tab;
   }
 
-  async function ensureTerminalMounted() {
-    const host = el('terminalViewport');
-    if (!host) return null;
-    if (!term) {
-      const { Terminal, FitAddon } = await loadVendoredXterm();
-      term = new Terminal({
-        cursorBlink: true,
-        fontSize: window.innerWidth <= 640 ? 12 : 13,
-        fontFamily: 'var(--mono), "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace',
-        scrollback: 3000,
-        theme: getXtermTheme(),
-      });
-      fitAddon = new FitAddon();
-      term.loadAddon(fitAddon);
-      term.open(host);
-      term.onData((data) => {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'input', data }));
-        }
-      });
-      term.writeln('\x1b[90mHandoff Hardened Web Terminal ready. Select a runner & project and click Connect.\x1b[0m');
-
-      if (typeof ResizeObserver !== 'undefined') {
-        resizeObserver = new ResizeObserver(() => fitAndSendResize());
-        resizeObserver.observe(host);
+  function syncVisibleTabPanes() {
+    for (const tab of tabs) {
+      if (tab.paneEl) {
+        tab.paneEl.classList.toggle('hidden', tab.id !== activeTabId);
       }
-      window.addEventListener('resize', fitAndSendResize);
-    } else {
-      term.options.theme = getXtermTheme();
     }
-    fitAndSendResize();
-    return term;
   }
 
-  function fitAndSendResize() {
-    if (!term || !fitAddon || !isOpen || isCollapsed) return;
+  function fitAndSendResize(targetTab = getActiveTab()) {
+    if (!targetTab || !targetTab.term || !targetTab.fitAddon || !isOpen || isCollapsed) return;
+    if (targetTab.id !== activeTabId) return;
     try {
-      fitAddon.fit();
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+      targetTab.fitAddon.fit();
+      if (targetTab.ws && targetTab.ws.readyState === WebSocket.OPEN) {
+        targetTab.ws.send(
+          JSON.stringify({ type: 'resize', cols: targetTab.term.cols, rows: targetTab.term.rows })
+        );
       }
     } catch {
       // Ignore layout race before visible
     }
   }
 
-  function stopKeepalive() {
-    if (keepaliveTimer) {
-      clearInterval(keepaliveTimer);
-      keepaliveTimer = null;
+  async function ensureTabMounted(tab) {
+    if (!tab) return null;
+    const host = el('terminalViewport');
+    if (!host) return null;
+
+    if (!tab.paneEl) {
+      const pane = document.createElement('div');
+      pane.className = 'term-tab-pane';
+      pane.dataset.termPane = tab.id;
+      host.appendChild(pane);
+      tab.paneEl = pane;
+    }
+
+    syncVisibleTabPanes();
+
+    if (!tab.term) {
+      const { Terminal, FitAddon } = await loadVendoredXterm();
+      // Guard if tab was closed while async module load resolved
+      if (!tabs.includes(tab)) {
+        tab.paneEl?.remove();
+        return null;
+      }
+      const term = new Terminal({
+        cursorBlink: true,
+        fontSize,
+        fontFamily: 'var(--mono), "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace',
+        scrollback: 3000,
+        theme: getXtermTheme(),
+      });
+      const fitAddon = new FitAddon();
+      term.loadAddon(fitAddon);
+      term.open(tab.paneEl);
+
+      // Let Ctrl+` bubble to global handler instead of sending NUL (^@) to the shell
+      term.attachCustomKeyEventHandler((ev) => {
+        if (isTerminalToggleShortcut(ev)) {
+          return false;
+        }
+        return true;
+      });
+
+      term.onData((data) => {
+        if (tab.ws && tab.ws.readyState === WebSocket.OPEN) {
+          tab.ws.send(JSON.stringify({ type: 'input', data }));
+        }
+      });
+      term.writeln(
+        '\x1b[90mHandoff Hardened Web Terminal ready. Click Connect (or press Ctrl+`) to start.\x1b[0m'
+      );
+
+      tab.term = term;
+      tab.fitAddon = fitAddon;
+
+      if (!resizeObserver && typeof ResizeObserver !== 'undefined') {
+        resizeObserver = new ResizeObserver(() => fitAndSendResize());
+        resizeObserver.observe(host);
+      }
+    } else {
+      tab.term.options.theme = getXtermTheme();
+      tab.term.options.fontSize = fontSize;
+    }
+
+    fitAndSendResize(tab);
+    return tab.term;
+  }
+
+  function stopTabKeepalive(tab) {
+    if (tab?.keepaliveTimer) {
+      clearInterval(tab.keepaliveTimer);
+      tab.keepaliveTimer = null;
     }
   }
 
-  function disconnect(reason = 'client_closed', silent = false) {
-    stopKeepalive();
-    if (ws) {
-      const socket = ws;
-      ws = null;
+  function disconnectTab(tab, reason = 'client_closed', silent = false) {
+    if (!tab) return;
+    stopTabKeepalive(tab);
+    if (tab.ws) {
+      const socket = tab.ws;
+      tab.ws = null;
       try {
         if (socket.readyState === WebSocket.OPEN) {
           socket.send(JSON.stringify({ type: 'close', reason }));
@@ -456,58 +490,109 @@ export function createTerminalController({
         // Ignore
       }
     }
-    const wasActive = connected || connecting;
-    connected = false;
-    connecting = false;
-    setStatus('Disconnected', 'idle');
-    updateButtons();
-    if (wasActive && !silent && term) {
-      term.writeln(`\r\n\x1b[33m[Disconnected: ${reason}]\x1b[0m`);
+    const wasActive = tab.connected || tab.connecting;
+    tab.connected = false;
+    tab.connecting = false;
+    tab.statusClass = 'idle';
+    tab.statusText = 'Disconnected';
+    if (wasActive && !silent && tab.term) {
+      tab.term.writeln(`\r\n\x1b[33m[Disconnected: ${reason}]\x1b[0m`);
+    }
+    renderHeader();
+    updateBusyBanner();
+  }
+
+  function disconnect(reason = 'client_closed', silent = false) {
+    disconnectTab(getActiveTab(), reason, silent);
+  }
+
+  function sendInputToTab(tab, data) {
+    if (!tab || !tab.ws || tab.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    const chunks = chunkTerminalPaste(data);
+    for (const chunk of chunks) {
+      tab.ws.send(JSON.stringify({ type: 'input', data: chunk }));
+    }
+    return true;
+  }
+
+  async function selectTab(tabId) {
+    const tab = tabs.find((t) => t.id === tabId);
+    if (!tab) return;
+    activeTabId = tab.id;
+    syncVisibleTabPanes();
+    renderHeader();
+    updateBusyBanner();
+    await ensureTabMounted(tab);
+    fitAndSendResize(tab);
+    tab.term?.focus();
+  }
+
+  function disposeTab(tab) {
+    if (!tab) return;
+    disconnectTab(tab, 'tab_closed', true);
+    try {
+      tab.term?.dispose?.();
+    } catch {
+      // Ignore
+    }
+    tab.term = null;
+    tab.fitAddon = null;
+    tab.paneEl?.remove?.();
+    tab.paneEl = null;
+  }
+
+  async function closeTab(tabId) {
+    const idx = tabs.findIndex((t) => t.id === tabId);
+    if (idx === -1) return;
+    const tab = tabs[idx];
+    if (tabs.length === 1) {
+      disconnectTab(tab, 'user_disconnected');
+      renderHeader();
+      return;
+    }
+    disposeTab(tab);
+    tabs.splice(idx, 1);
+    if (activeTabId === tabId) {
+      const next = tabs[Math.max(0, idx - 1)] || tabs[0];
+      activeTabId = next ? next.id : '';
+    }
+    syncVisibleTabPanes();
+    renderHeader();
+    updateBusyBanner();
+    const active = getActiveTab();
+    if (active) {
+      await ensureTabMounted(active);
+      fitAndSendResize(active);
+      active.term?.focus();
     }
   }
 
-  async function openStepUpFlow() {
-    const runnerId = el('terminalRunnerSelect')?.value || '';
-    const project = el('terminalProjectSelect')?.value || '';
-    if (!runnerId) {
-      showToast('Select an online host runner first.', 'error');
+  async function addNewTab() {
+    const current = getActiveTab();
+    const runner = resolveBestRunner(current?.runnerId || '');
+    const maxSessions = getRunnerMaxSessions(runner?.id || '');
+    if (tabs.length >= maxSessions) {
+      showToast(`Runner allows at most ${maxSessions} concurrent shell tabs.`, 'info');
       return;
     }
+    const tab = createTabRecord({
+      runnerId: current?.runnerId || runner?.id || '',
+      project: current?.project || '',
+    });
+    await selectTab(tab.id);
+    if (runner?.isOnline && runner?.terminalConnected) {
+      await startConnectFlow(tab);
+    }
+  }
 
-    const state = getState();
-    const runner = getTerminalEligibleRunners(state?.runners).find((r) => r.id === runnerId);
-    if (runner && !runner.isOnline) {
-      showToast(`Runner "${runner.name}" is currently offline.`, 'error');
-      return;
-    }
-    if (runner && ['draining', 'restarting'].includes(runner.restartState?.status)) {
-      showToast(`Runner "${runner.name}" is restarting — wait a few seconds and try again.`, 'info');
-      return;
-    }
-    if (runner && !runner.terminalConnected) {
-      const hint =
-        runner.terminalBlockedReason === 'root_forbidden'
-          ? 'Runner refused Web Terminal because it is running as root.'
-          : runner.terminalEnabled
-            ? 'Web Terminal relay is still connecting — wait a few seconds and retry.'
-            : 'Enable HANDOFF_ENABLE_TERMINAL=true on the host runner and restart it.';
-      showToast(hint, 'error');
-      return;
-    }
-
-    let readiness;
-    try {
-      readiness = await api.getTerminalReadiness();
-    } catch (err) {
-      showToast(err.message || 'Failed to check Web Terminal readiness.', 'error');
-      return;
-    }
-    latestReadiness = readiness;
-
+  function openStepUpModalForTab(tab, runner, readiness) {
     const errEl = el('terminalStepUpError');
     const blockedEl = el('terminalStepUpBlocked');
     const formEl = el('terminalStepUpForm');
     const metaEl = el('terminalStepUpMeta');
+    const noteEl = el('terminalStepUpNote');
     const pwField = el('terminalStepUpPasswordField');
     const totpField = el('terminalStepUpTotpField');
     const pwInput = el('terminalStepUpPassword');
@@ -518,13 +603,22 @@ export function createTerminalController({
     if (totpInput) totpInput.value = '';
 
     pendingStepUpTarget = {
-      runnerId,
-      project,
-      cwd: runner?.projectPaths?.[project] || '',
+      tabId: tab.id,
+      runnerId: tab.runnerId,
+      project: tab.project,
+      cwd: resolveProjectDirectory(runner, tab.project),
     };
 
     if (metaEl) {
-      metaEl.innerHTML = `Runner: <strong>${escapeHtml(runner?.name || runnerId)}</strong> · Project: <code>${escapeHtml(project || 'general')}</code>`;
+      metaEl.innerHTML = `Runner: <strong>${escapeHtml(runner?.name || tab.runnerId)}</strong> · Project: <code>${escapeHtml(tab.project || 'general')}</code>`;
+    }
+
+    if (noteEl) {
+      const graceMins = Number(readiness?.stepUpGraceMinutes || 0);
+      noteEl.textContent =
+        graceMins > 0
+          ? `Confirm your identity to connect. Additional tabs and reconnects stay unlocked for ${graceMins} minutes in this browser session.`
+          : 'Confirm your identity to mint a single-use 30-second terminal ticket (strict mode).';
     }
 
     if (!readiness.ready) {
@@ -555,19 +649,93 @@ export function createTerminalController({
     }, 30);
   }
 
-  async function connectWithTicket({ runnerId, project, cwd, ticket }) {
-    await ensureTerminalMounted();
-    disconnect('reconnecting', true);
+  async function startConnectFlow(tab = getActiveTab()) {
+    if (!tab) return;
+    const runner = resolveBestRunner(tab.runnerId);
+    if (!runner) {
+      showToast('Select an online host runner first.', 'error');
+      return;
+    }
+    tab.runnerId = runner.id;
+    if (!tab.project) {
+      tab.project = resolveBestProject(runner);
+    }
 
-    connecting = true;
-    activeRunnerId = runnerId;
-    activeProject = project;
-    setStatus('Connecting…', 'warn');
-    updateButtons();
+    if (!runner.isOnline) {
+      showToast(`Runner "${runner.name}" is currently offline.`, 'error');
+      return;
+    }
+    if (['draining', 'restarting'].includes(runner.restartState?.status)) {
+      showToast(`Runner "${runner.name}" is restarting — wait a few seconds and try again.`, 'info');
+      return;
+    }
+    if (!runner.terminalConnected) {
+      const hint =
+        runner.terminalBlockedReason === 'root_forbidden'
+          ? 'Runner refused Web Terminal because it is running as root.'
+          : runner.terminalEnabled
+            ? 'Web Terminal relay is still connecting — wait a few seconds and retry.'
+            : 'Enable HANDOFF_ENABLE_TERMINAL=true on the host runner and restart it.';
+      showToast(hint, 'error');
+      return;
+    }
+
+    let readiness;
+    try {
+      readiness = await api.getTerminalReadiness();
+    } catch (err) {
+      showToast(err.message || 'Failed to check Web Terminal readiness.', 'error');
+      return;
+    }
+    latestReadiness = readiness;
+
+    if (!readiness.ready) {
+      openStepUpModalForTab(tab, runner, readiness);
+      return;
+    }
+
+    // Fast path: reuse active session-bound step-up grace window to mint a fresh single-use 30s ticket
+    if (readiness.stepUpGraceActive) {
+      try {
+        const res = await api.requestTerminalTicket({
+          runnerId: tab.runnerId,
+          project: tab.project,
+        });
+        await connectTabWithTicket(tab, {
+          runnerId: tab.runnerId,
+          project: tab.project,
+          cwd: resolveProjectDirectory(runner, tab.project),
+          ticket: res.ticket,
+        });
+        return;
+      } catch (err) {
+        // Grace may have expired or been revoked between readiness check and ticket POST — fall back to step-up modal
+        if (err.status !== 401) {
+          showToast(err.message || 'Failed to mint terminal ticket.', 'error');
+          return;
+        }
+      }
+    }
+
+    openStepUpModalForTab(tab, runner, readiness);
+  }
+
+  async function connectTabWithTicket(tab, { runnerId, project, cwd, ticket }) {
+    if (!tab) return;
+    await ensureTabMounted(tab);
+    disconnectTab(tab, 'reconnecting', true);
+
+    tab.connecting = true;
+    tab.runnerId = runnerId;
+    tab.project = project;
+    tab.cwd = cwd || '';
+    tab.statusClass = 'warn';
+    tab.statusText = 'Connecting…';
+    renderHeader();
     updateBusyBanner();
 
-    const cols = term?.cols || 80;
-    const rows = term?.rows || 24;
+    const cols = tab.term?.cols || 80;
+    const rows = tab.term?.rows || 24;
     const wsUrl = buildTerminalWsUrl(window.location, {
       runnerId,
       ticket,
@@ -578,22 +746,24 @@ export function createTerminalController({
     });
 
     const socket = new WebSocket(wsUrl);
-    ws = socket;
+    tab.ws = socket;
     let exitFrameSeen = false;
 
     socket.addEventListener('open', () => {
-      if (ws !== socket) return;
-      setStatus('Starting shell…', 'warn');
-      stopKeepalive();
-      keepaliveTimer = setInterval(() => {
-        if (ws === socket && socket.readyState === WebSocket.OPEN) {
+      if (tab.ws !== socket) return;
+      tab.statusClass = 'warn';
+      tab.statusText = 'Starting shell…';
+      renderHeader();
+      stopTabKeepalive(tab);
+      tab.keepaliveTimer = setInterval(() => {
+        if (tab.ws === socket && socket.readyState === WebSocket.OPEN) {
           socket.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
         }
       }, 25_000);
     });
 
     socket.addEventListener('message', (event) => {
-      if (ws !== socket) return;
+      if (tab.ws !== socket) return;
       let msg;
       try {
         msg = JSON.parse(event.data);
@@ -603,18 +773,23 @@ export function createTerminalController({
       if (!msg || typeof msg !== 'object') return;
 
       if (msg.type === 'ready') {
-        connecting = false;
-        connected = true;
-        setStatus(`Connected · ${msg.cwd || project || runnerId}`, 'ok');
-        updateButtons();
-        term?.reset();
-        term?.focus();
-        fitAndSendResize();
+        tab.connecting = false;
+        tab.connected = true;
+        tab.cwd = msg.cwd || tab.cwd || '';
+        tab.statusClass = 'ok';
+        tab.statusText = `Connected · ${tab.cwd || project || runnerId}`;
+        renderHeader();
+        updateBusyBanner();
+        tab.term?.reset();
+        if (tab.id === activeTabId) {
+          tab.term?.focus();
+          fitAndSendResize(tab);
+        }
         return;
       }
 
       if (msg.type === 'output' && typeof msg.data === 'string') {
-        term?.write(msg.data);
+        tab.term?.write(msg.data);
         return;
       }
 
@@ -627,7 +802,7 @@ export function createTerminalController({
 
       if (msg.type === 'error') {
         const message = msg.message || 'Terminal error';
-        term?.writeln(`\r\n\x1b[31m[Error: ${message}]\x1b[0m`);
+        tab.term?.writeln(`\r\n\x1b[31m[Error: ${message}]\x1b[0m`);
         showToast(message, 'error');
         return;
       }
@@ -635,29 +810,101 @@ export function createTerminalController({
       if (msg.type === 'exit') {
         exitFrameSeen = true;
         const reason = msg.reason || 'process_exit';
-        const codeText = msg.code !== null && msg.code !== undefined ? ` (exit ${msg.code})` : '';
-        term?.writeln(`\r\n\x1b[33m[Session ended: ${reason}${codeText}]\x1b[0m`);
+        const codeText =
+          msg.code !== null && msg.code !== undefined ? ` (exit ${msg.code})` : '';
+        tab.term?.writeln(`\r\n\x1b[33m[Session ended: ${reason}${codeText}]\x1b[0m`);
       }
     });
 
     socket.addEventListener('close', (ev) => {
-      if (ws !== socket) return;
-      stopKeepalive();
-      ws = null;
-      connected = false;
-      connecting = false;
-      setStatus('Disconnected', 'idle');
-      updateButtons();
+      if (tab.ws !== socket) return;
+      stopTabKeepalive(tab);
+      tab.ws = null;
+      tab.connected = false;
+      tab.connecting = false;
+      tab.statusClass = 'idle';
+      tab.statusText = 'Disconnected';
+      renderHeader();
+      updateBusyBanner();
       if (!exitFrameSeen && ev.code !== 1000) {
         const detail = ev.reason || `WebSocket closed (${ev.code})`;
-        term?.writeln(`\r\n\x1b[31m[Connection closed: ${detail}]\x1b[0m`);
+        tab.term?.writeln(`\r\n\x1b[31m[Connection closed: ${detail}]\x1b[0m`);
       }
     });
 
     socket.addEventListener('error', () => {
-      if (ws !== socket) return;
-      setStatus('Connection Error', 'danger');
+      if (tab.ws !== socket) return;
+      tab.statusClass = 'danger';
+      tab.statusText = 'Connection Error';
+      renderHeader();
     });
+  }
+
+  function applyFontSize(nextSize) {
+    fontSize = writeTerminalFontSize(nextSize);
+    for (const tab of tabs) {
+      if (tab.term) {
+        tab.term.options.fontSize = fontSize;
+      }
+    }
+    renderOverflowState();
+    fitAndSendResize();
+  }
+
+  async function handleProjectPick(projectSlug) {
+    const tab = getActiveTab();
+    if (!tab) return;
+    const runner = resolveBestRunner(tab.runnerId);
+    const targetDir = resolveProjectDirectory(runner, projectSlug);
+
+    if (tab.connected && tab.ws && tab.ws.readyState === WebSocket.OPEN) {
+      if (!targetDir) {
+        showToast(`Project "${projectSlug}" has no mapped path on ${runner?.name || 'this runner'}.`, 'error');
+        return;
+      }
+      const cmd = buildSafeCdCommand(targetDir);
+      if (!cmd) {
+        showToast('Invalid target directory path.', 'error');
+        return;
+      }
+      sendInputToTab(tab, cmd);
+      tab.project = projectSlug;
+      tab.cwd = targetDir;
+      tab.statusText = `Connected · ${targetDir}`;
+      closePopovers();
+      renderHeader();
+      updateBusyBanner();
+      tab.term?.focus();
+      showToast(`cd ${projectSlug}`, 'info');
+      return;
+    }
+
+    tab.project = projectSlug;
+    tab.cwd = targetDir;
+    closePopovers();
+    renderHeader();
+    updateBusyBanner();
+  }
+
+  async function handleRunnerPick(runnerId) {
+    const tab = getActiveTab();
+    if (!tab || !runnerId || tab.runnerId === runnerId) {
+      closePopovers();
+      return;
+    }
+    const wasLive = tab.connected || tab.connecting;
+    const nextRunner = resolveBestRunner(runnerId);
+    tab.runnerId = nextRunner?.id || runnerId;
+    tab.project = resolveBestProject(nextRunner, tab.project);
+    tab.cwd = resolveProjectDirectory(nextRunner, tab.project);
+    closePopovers();
+    renderHeader();
+    updateBusyBanner();
+
+    if (wasLive) {
+      disconnectTab(tab, 'switching_runner', true);
+      await startConnectFlow(tab);
+    }
   }
 
   function renderDrawerState() {
@@ -676,7 +923,7 @@ export function createTerminalController({
     }
     if (collapseBtn) {
       collapseBtn.textContent = isCollapsed ? '▲' : '▼';
-      collapseBtn.title = isCollapsed ? 'Expand terminal' : 'Collapse terminal';
+      collapseBtn.title = isCollapsed ? 'Expand terminal (Ctrl+`)' : 'Collapse terminal (Ctrl+`)';
     }
     if (maxBtn) {
       maxBtn.textContent = isMaximized ? '❐' : '▢';
@@ -690,27 +937,45 @@ export function createTerminalController({
   async function open({ runnerId = '', project = '', autoPromptConnect = false } = {}) {
     isOpen = true;
     isCollapsed = false;
-    populateRunnerOptions(runnerId);
-    populateProjectOptions(el('terminalRunnerSelect')?.value || runnerId || '', project);
-    if (project) {
-      const sel = el('terminalProjectSelect');
-      if (sel && Array.from(sel.options).some((o) => o.value === project)) {
-        sel.value = project;
-      }
-    }
+    const tab = ensureActiveTab({ runnerId, project });
+    syncKeybarVisibility();
+    renderHeader();
     updateBusyBanner();
-    updateButtons();
     renderDrawerState();
-    await ensureTerminalMounted();
-    if (autoPromptConnect && !connected && !connecting) {
-      openStepUpFlow();
+    await ensureTabMounted(tab);
+    if (autoPromptConnect && !tab.connected && !tab.connecting) {
+      await startConnectFlow(tab);
+    } else {
+      tab.term?.focus();
     }
   }
 
-  function close() {
-    if (connected || connecting) {
-      disconnect('drawer_closed', true);
+  async function toggle({ project = '' } = {}) {
+    if (!isOpen) {
+      await open({ project });
+      return;
     }
+    if (isCollapsed) {
+      isCollapsed = false;
+      renderDrawerState();
+      const tab = getActiveTab();
+      await ensureTabMounted(tab);
+      tab?.term?.focus();
+      return;
+    }
+    closePopovers();
+    isCollapsed = true;
+    renderDrawerState();
+  }
+
+  function close() {
+    closePopovers();
+    for (const tab of Array.from(tabs)) {
+      disposeTab(tab);
+    }
+    tabs.length = 0;
+    activeTabId = '';
+    nextTabSeq = 1;
     isOpen = false;
     isCollapsed = false;
     isMaximized = false;
@@ -718,41 +983,183 @@ export function createTerminalController({
   }
 
   function syncTheme() {
-    if (term) {
-      term.options.theme = getXtermTheme();
+    const theme = getXtermTheme();
+    for (const tab of tabs) {
+      if (tab.term) {
+        tab.term.options.theme = theme;
+      }
     }
   }
 
   function syncRunners() {
-    if (!connected && !connecting) {
-      populateRunnerOptions();
+    const runners = getRunners();
+    for (const tab of tabs) {
+      if (!tab.connected && !tab.connecting) {
+        const best = resolveBestRunner(tab.runnerId);
+        if (best && (!tab.runnerId || !runners.some((r) => r.id === tab.runnerId))) {
+          tab.runnerId = best.id;
+          tab.project = resolveBestProject(best, tab.project);
+          tab.cwd = resolveProjectDirectory(best, tab.project);
+        }
+      }
     }
+    renderHeader();
     updateBusyBanner();
   }
 
   function bindEvents() {
-    el('terminalRunnerSelect')?.addEventListener('change', (e) => {
-      populateProjectOptions(e.target.value);
+    el('btnTerminalTargetPill')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      togglePopover('target');
     });
 
-    el('terminalProjectSelect')?.addEventListener('change', () => {
-      updateBusyBanner();
+    el('btnTerminalSnippets')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      togglePopover('snippets');
+    });
+
+    el('btnTerminalOverflow')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      togglePopover('overflow');
+    });
+
+    el('btnTerminalKeybarToggle')?.addEventListener('click', () => {
+      const currentlyShown = shouldAutoShowKeybar({
+        isTouch: isTouchViewport(),
+        viewportWidth: window.innerWidth,
+        userOverride: keybarOverride,
+      });
+      keybarOverride = !currentlyShown;
+      syncKeybarVisibility();
+      getActiveTab()?.term?.focus();
+    });
+
+    el('terminalTargetPopover')?.addEventListener('click', (e) => {
+      const runnerBtn = e.target.closest('[data-term-pick-runner]');
+      if (runnerBtn) {
+        handleRunnerPick(runnerBtn.dataset.termPickRunner);
+        return;
+      }
+      const projectBtn = e.target.closest('[data-term-pick-project]');
+      if (projectBtn) {
+        handleProjectPick(projectBtn.dataset.termPickProject);
+        return;
+      }
+      const actionBtn = e.target.closest('[data-term-action]');
+      if (actionBtn) {
+        const action = actionBtn.dataset.termAction;
+        closePopovers();
+        if (action === 'connect') startConnectFlow();
+        else if (action === 'disconnect') disconnect('user_disconnected');
+      }
+    });
+
+    el('terminalSnippetsPopover')?.addEventListener('click', (e) => {
+      const runBtn = e.target.closest('[data-snippet-run]');
+      const insertBtn = e.target.closest('[data-snippet-insert]');
+      const id = runBtn?.dataset.snippetRun || insertBtn?.dataset.snippetInsert;
+      if (!id) return;
+      const snippet = getTerminalSnippetById(id);
+      if (!snippet) return;
+      const tab = getActiveTab();
+      if (!tab?.connected) {
+        showToast('Connect a shell first to run snippets.', 'info');
+        return;
+      }
+      const suffix = runBtn ? '\n' : '';
+      sendInputToTab(tab, `${snippet.command}${suffix}`);
+      closePopovers();
+      tab.term?.focus();
+    });
+
+    el('terminalTabList')?.addEventListener('click', (e) => {
+      if (e.target.closest('#btnTerminalNewTab')) {
+        addNewTab();
+        return;
+      }
+      const closeBtn = e.target.closest('[data-term-tab-close]');
+      if (closeBtn) {
+        e.stopPropagation();
+        closeTab(closeBtn.dataset.termTabClose);
+        return;
+      }
+      const selectBtn = e.target.closest('[data-term-tab-select]');
+      if (selectBtn) {
+        selectTab(selectBtn.dataset.termTabSelect);
+      }
     });
 
     el('btnTerminalConnect')?.addEventListener('click', () => {
-      openStepUpFlow();
+      closePopovers();
+      startConnectFlow();
     });
 
     el('btnTerminalDisconnect')?.addEventListener('click', () => {
+      closePopovers();
       disconnect('user_disconnected');
     });
 
+    el('btnTerminalFontDec')?.addEventListener('click', () => {
+      applyFontSize(fontSize - 1);
+    });
+
+    el('btnTerminalFontInc')?.addEventListener('click', () => {
+      applyFontSize(fontSize + 1);
+    });
+
+    el('btnTerminalClear')?.addEventListener('click', () => {
+      const tab = getActiveTab();
+      tab?.term?.clear();
+      closePopovers();
+      tab?.term?.focus();
+    });
+
+    el('btnTerminalCopy')?.addEventListener('click', async () => {
+      const tab = getActiveTab();
+      const selection = tab?.term?.getSelection?.() || '';
+      closePopovers();
+      if (!selection) {
+        showToast('Select text in the terminal first to copy.', 'info');
+        tab?.term?.focus();
+        return;
+      }
+      try {
+        await navigator.clipboard.writeText(selection);
+        showToast('Copied selection to clipboard', 'success');
+      } catch {
+        showToast('Clipboard write permission denied.', 'error');
+      }
+      tab?.term?.focus();
+    });
+
+    el('btnTerminalPaste')?.addEventListener('click', async () => {
+      const tab = getActiveTab();
+      closePopovers();
+      if (!tab?.connected) {
+        showToast('Connect a shell first to paste.', 'info');
+        return;
+      }
+      try {
+        const text = await navigator.clipboard.readText();
+        if (!text) {
+          showToast('Clipboard is empty.', 'info');
+        } else {
+          sendInputToTab(tab, text);
+        }
+      } catch {
+        showToast('Clipboard read blocked by browser — use Ctrl/⌘+V directly in the shell.', 'info');
+      }
+      tab.term?.focus();
+    });
+
     el('btnTerminalCollapse')?.addEventListener('click', () => {
+      closePopovers();
       isCollapsed = !isCollapsed;
       renderDrawerState();
     });
 
     el('btnTerminalMaximize')?.addEventListener('click', () => {
+      closePopovers();
       isCollapsed = false;
       isMaximized = !isMaximized;
       renderDrawerState();
@@ -760,6 +1167,17 @@ export function createTerminalController({
 
     el('btnTerminalClose')?.addEventListener('click', () => {
       close();
+    });
+
+    document.addEventListener('click', (e) => {
+      if (!openPopover) return;
+      if (e.target.closest('.term-popover-anchor')) return;
+      closePopovers();
+    });
+
+    window.addEventListener('resize', () => {
+      syncKeybarVisibility();
+      fitAndSendResize();
     });
 
     // Drag-to-resize terminal drawer height (desktop mouse + mobile touch)
@@ -858,7 +1276,8 @@ export function createTerminalController({
       const submitBtn = el('btnTerminalStepUpSubmit');
       if (errEl) errEl.textContent = '';
 
-      const useTotp = latestReadiness?.stepUpMethod === 'totp' || Boolean(latestReadiness?.totpEnabled);
+      const useTotp =
+        latestReadiness?.stepUpMethod === 'totp' || Boolean(latestReadiness?.totpEnabled);
       const rawCode = String(totpInput?.value || '').trim();
       const isRecovery = rawCode.includes('-') || rawCode.length > 8;
       const payload = {
@@ -879,7 +1298,9 @@ export function createTerminalController({
         if (pwInput) pwInput.value = '';
         if (totpInput) totpInput.value = '';
         closeModal('terminalStepUpModal');
-        await connectWithTicket({
+        const targetTab =
+          tabs.find((t) => t.id === pendingStepUpTarget.tabId) || getActiveTab();
+        await connectTabWithTicket(targetTab, {
           runnerId: pendingStepUpTarget.runnerId,
           project: pendingStepUpTarget.project,
           cwd: pendingStepUpTarget.cwd,
@@ -892,7 +1313,7 @@ export function createTerminalController({
       }
     });
 
-    // Mobile / Touch Shortcut Key Bar
+    // Mobile / Touch Shortcut Key Bar (desktop-hidden by default, toggleable via keyboard button)
     const keyBar = el('terminalKeyBar');
     if (keyBar) {
       keyBar.innerHTML = MOBILE_TERMINAL_KEYS.map(
@@ -904,22 +1325,29 @@ export function createTerminalController({
         if (!btn) return;
         const seq = encodeTerminalKeySequence(btn.dataset.termKey);
         if (!seq) return;
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'input', data: seq }));
+        const tab = getActiveTab();
+        if (tab?.ws && tab.ws.readyState === WebSocket.OPEN) {
+          tab.ws.send(JSON.stringify({ type: 'input', data: seq }));
         }
-        term?.focus();
+        tab?.term?.focus();
       });
     }
+
+    syncKeybarVisibility();
   }
 
   return {
     open,
+    toggle,
     close,
     disconnect,
     syncRunners,
     syncTheme,
     bindEvents,
+    closePopovers,
+    hasOpenPopover: () => openPopover !== null,
     isOpen: () => isOpen,
-    isConnected: () => connected,
+    isConnected: () => tabs.some((t) => t.connected),
+    getTabCount: () => tabs.length,
   };
 }

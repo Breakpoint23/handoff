@@ -23,6 +23,20 @@ import {
   renderTerminalBusyBannerHtml,
   renderTerminalAuditHtml,
 } from '../public/js/terminal.js';
+import {
+  TERMINAL_QUICK_SNIPPETS,
+  clampTerminalFontSize,
+  readTerminalFontSize,
+  writeTerminalFontSize,
+  shouldAutoShowKeybar,
+  isTerminalToggleShortcut,
+  buildSafeCdCommand,
+  chunkTerminalPaste,
+  formatTargetPillLabel,
+  renderTerminalTabsHtml,
+  renderTargetPopoverHtml,
+  renderQuickSnippetsHtml,
+} from '../public/js/modules/terminal-ui.js';
 
 function waitFor(predicate, { timeoutMs = 5000, intervalMs = 20 } = {}) {
   return new Promise((resolve, reject) => {
@@ -597,4 +611,166 @@ test('Vendored xterm.js assets are served locally with strict CSP and UI termina
   assert.ok(auditHtml.includes('203.0.113.5'));
   assert.ok(auditHtml.includes('client_closed'));
   assert.ok(!auditHtml.includes('<img src=x onerror=1>'));
+});
+
+test('Web Terminal Phase 1 UI helpers: 1-line header, live cd quoting, desktop keybar toggle, font size, Ctrl+Backtick, multi-tab cap, quick snippets & strict CSP', () => {
+  const indexHtml = fs.readFileSync(path.resolve('public/index.html'), 'utf8');
+  // Strict CSP: zero inline on* event handlers anywhere in public/index.html
+  assert.ok(!/\son[a-z]+\s*=/i.test(indexHtml), 'Found forbidden inline event handler in index.html');
+  for (const id of [
+    'btnTerminalTargetPill',
+    'terminalTargetPopover',
+    'terminalTabList',
+    'btnTerminalSnippets',
+    'terminalSnippetsPopover',
+    'btnTerminalKeybarToggle',
+    'btnTerminalOverflow',
+    'terminalOverflowPopover',
+    'btnTerminalFontDec',
+    'btnTerminalFontInc',
+    'btnTerminalCopy',
+    'btnTerminalPaste',
+    'btnTerminalClear',
+    'settingsTerminalGraceSelect',
+    'btnRevokeTerminalGrace',
+  ]) {
+    assert.ok(indexHtml.includes(`id="${id}"`), `Missing expected terminal Phase 1 element #${id}`);
+  }
+  assert.ok(
+    indexHtml.includes('class="term-keybar hidden" id="terminalKeyBar"'),
+    'Keybar should start hidden by default on desktop'
+  );
+
+  // Live cd POSIX-safe quoting & control-char injection rejection
+  assert.equal(buildSafeCdCommand('/home/dev/github/handoff'), "cd -- '/home/dev/github/handoff'\n");
+  assert.equal(
+    buildSafeCdCommand("/home/dev/bob's repo"),
+    "cd -- '/home/dev/bob'\\''s repo'\n"
+  );
+  assert.equal(buildSafeCdCommand('/tmp/ok\nrm -rf /'), '');
+  assert.equal(buildSafeCdCommand('/tmp/ok\rwhoami'), '');
+  assert.equal(buildSafeCdCommand('/tmp/ok\0bad'), '');
+  assert.equal(buildSafeCdCommand(''), '');
+
+  // Target pill & popover hide runner picker when <= 1 runner exists
+  const singleRunner = [
+    {
+      id: 'vps-1',
+      name: 'prod-vps',
+      isOnline: true,
+      terminalConnected: true,
+      terminalEnabled: true,
+      activeSessions: 1,
+      maxSessions: 2,
+      projectPaths: { handoff: '/home/dev/github/handoff', general: '/home/dev/github' },
+      projectsDir: '/home/dev/github',
+    },
+  ];
+  assert.equal(
+    formatTargetPillLabel({ runner: singleRunner[0], project: 'handoff', showRunner: false }),
+    'handoff'
+  );
+  assert.equal(
+    formatTargetPillLabel({ runner: singleRunner[0], project: 'handoff', showRunner: true }),
+    'prod-vps · handoff'
+  );
+
+  const singlePopoverHtml = renderTargetPopoverHtml({
+    runners: singleRunner,
+    selectedRunnerId: 'vps-1',
+    selectedProject: 'handoff',
+    connected: true,
+    cwd: '/home/dev/github/handoff',
+  });
+  assert.ok(!singlePopoverHtml.includes('data-term-pick-runner'));
+  assert.ok(singlePopoverHtml.includes('click to live cd'));
+  assert.ok(singlePopoverHtml.includes('term-cd-badge'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(singlePopoverHtml));
+
+  const multiPopoverHtml = renderTargetPopoverHtml({
+    runners: [
+      singleRunner[0],
+      { ...singleRunner[0], id: 'vps-2', name: 'staging-vps', activeSessions: 0 },
+    ],
+    selectedRunnerId: 'vps-1',
+    selectedProject: 'handoff',
+    connected: false,
+  });
+  assert.ok(multiPopoverHtml.includes('data-term-pick-runner="vps-1"'));
+  assert.ok(multiPopoverHtml.includes('data-term-pick-runner="vps-2"'));
+
+  // Desktop-hidden keybar with mobile/touch auto-show and user override
+  assert.equal(shouldAutoShowKeybar({ isTouch: false, viewportWidth: 1440 }), false);
+  assert.equal(shouldAutoShowKeybar({ isTouch: true, viewportWidth: 1440 }), true);
+  assert.equal(shouldAutoShowKeybar({ isTouch: false, viewportWidth: 640 }), true);
+  assert.equal(shouldAutoShowKeybar({ isTouch: false, viewportWidth: 1440, userOverride: true }), true);
+  assert.equal(shouldAutoShowKeybar({ isTouch: true, viewportWidth: 390, userOverride: false }), false);
+
+  // Font size clamping & localStorage persistence
+  const mem = new Map();
+  const mockStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+  };
+  assert.equal(clampTerminalFontSize(6), 10);
+  assert.equal(clampTerminalFontSize(30), 22);
+  assert.equal(readTerminalFontSize({ storage: mockStorage, viewportWidth: 1280 }), 13);
+  writeTerminalFontSize(16, mockStorage);
+  assert.equal(readTerminalFontSize({ storage: mockStorage, viewportWidth: 1280 }), 16);
+
+  // Ctrl+Backtick shortcut matching
+  assert.equal(isTerminalToggleShortcut({ ctrlKey: true, code: 'Backquote', key: '`' }), true);
+  assert.equal(isTerminalToggleShortcut({ ctrlKey: true, key: '`' }), true);
+  assert.equal(isTerminalToggleShortcut({ metaKey: true, code: 'Backquote', key: '`' }), false);
+  assert.equal(isTerminalToggleShortcut({ ctrlKey: false, code: 'Backquote', key: '`' }), false);
+  assert.equal(isTerminalToggleShortcut({ ctrlKey: true, shiftKey: true, code: 'Backquote', key: '~' }), false);
+
+  // Multi-tab strip up to maxSessions=2
+  const oneTabHtml = renderTerminalTabsHtml(
+    [{ id: 't1', label: 'Shell 1', project: 'handoff', connected: true }],
+    't1',
+    { maxSessions: 2 }
+  );
+  assert.ok(oneTabHtml.includes('Shell 1'));
+  assert.ok(oneTabHtml.includes('id="btnTerminalNewTab"'));
+  assert.ok(!oneTabHtml.includes('disabled'));
+
+  const twoTabsHtml = renderTerminalTabsHtml(
+    [
+      { id: 't1', label: 'Shell 1', project: 'handoff', connected: true },
+      { id: 't2', label: 'Shell 2', project: 'general', connected: false },
+    ],
+    't2',
+    { maxSessions: 2 }
+  );
+  assert.ok(twoTabsHtml.includes('Shell 1'));
+  assert.ok(twoTabsHtml.includes('Shell 2'));
+  assert.ok(twoTabsHtml.includes('disabled'));
+
+  // Quick snippets popover escaping & coverage
+  assert.ok(TERMINAL_QUICK_SNIPPETS.some((s) => s.command.includes('git status')));
+  assert.ok(TERMINAL_QUICK_SNIPPETS.some((s) => s.command.includes('npm test')));
+  assert.ok(TERMINAL_QUICK_SNIPPETS.some((s) => s.command.includes('journalctl')));
+  assert.ok(TERMINAL_QUICK_SNIPPETS.some((s) => s.command.includes('systemctl')));
+  const safeSnippetsHtml = renderQuickSnippetsHtml(TERMINAL_QUICK_SNIPPETS, { connected: true });
+  assert.ok(safeSnippetsHtml.includes('data-snippet-run="git_status"'));
+  assert.ok(safeSnippetsHtml.includes('data-snippet-insert="git_status"'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(safeSnippetsHtml));
+
+  const xssSnippetsHtml = renderQuickSnippetsHtml(
+    [{ id: 'xss', label: '<b>bad</b>', command: '<img src=x onerror=1>' }],
+    { connected: true }
+  );
+  assert.ok(!xssSnippetsHtml.includes('<img src=x onerror=1>'));
+  assert.ok(xssSnippetsHtml.includes('&lt;img src=x onerror=1&gt;'));
+  assert.ok(!xssSnippetsHtml.includes('<b>bad</b>'));
+
+  // Large clipboard paste chunking stays under relay frame limit
+  const big = '🚀'.repeat(400); // 1600 bytes
+  const chunks = chunkTerminalPaste(big, 500);
+  assert.ok(chunks.length >= 4);
+  assert.equal(chunks.join(''), big);
+  for (const c of chunks) {
+    assert.ok(Buffer.byteLength(c, 'utf8') <= 500);
+  }
 });

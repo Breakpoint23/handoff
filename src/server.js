@@ -344,6 +344,7 @@ export function createAppServer({
       authenticated: Boolean(session),
       isRunner: false,
       username: session?.u || cfg.auth?.username || 'admin',
+      sessionNonce: session?.n || '',
       secret,
       passwordHash,
     };
