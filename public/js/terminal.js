@@ -1,18 +1,26 @@
 /**
- * Handoff v2 Web Terminal UI Controller (FEAT-022 / FEAT-033)
+ * Handoff v2 Web Terminal UI Controller (FEAT-022 / FEAT-033 / FEAT-032)
  *
- * Uses self-hosted vendored @xterm/xterm + @xterm/addon-fit ESM modules from
- * public/vendor/ (zero third-party CDN, strict CSP compliant).
+ * Uses self-hosted vendored @xterm/xterm + fit/search/web-links ESM modules
+ * from public/vendor/ (zero third-party CDN, strict CSP compliant).
  */
 
 import {
   MOBILE_TERMINAL_KEYS,
   TERMINAL_QUICK_SNIPPETS,
   TERMINAL_HEIGHT_STORAGE_KEY,
+  TERMINAL_RIGHT_DOCK_MIN_VIEWPORT,
   MIN_TERMINAL_FONT_SIZE,
   MAX_TERMINAL_FONT_SIZE,
   escapeHtml,
   clampTerminalDrawerHeight,
+  clampTerminalDrawerWidth,
+  normalizeTerminalDock,
+  readTerminalDock,
+  writeTerminalDock,
+  resolveEffectiveTerminalDock,
+  readTerminalDrawerWidth,
+  writeTerminalDrawerWidth,
   clampTerminalFontSize,
   readTerminalFontSize,
   writeTerminalFontSize,
@@ -20,6 +28,10 @@ import {
   getTerminalSnippetById,
   shouldAutoShowKeybar,
   isTerminalToggleShortcut,
+  isTerminalSearchShortcut,
+  formatSearchMatchCount,
+  sanitizeExternalHttpUrl,
+  openSafeTerminalLink,
   buildSafeCdCommand,
   resolveProjectDirectory,
   chunkTerminalPaste,
@@ -40,6 +52,13 @@ export {
   TERMINAL_QUICK_SNIPPETS,
   escapeHtml,
   clampTerminalDrawerHeight,
+  clampTerminalDrawerWidth,
+  normalizeTerminalDock,
+  readTerminalDock,
+  writeTerminalDock,
+  resolveEffectiveTerminalDock,
+  readTerminalDrawerWidth,
+  writeTerminalDrawerWidth,
   clampTerminalFontSize,
   encodeTerminalKeySequence,
   buildTerminalWsUrl,
@@ -50,6 +69,10 @@ export {
   buildSafeCdCommand,
   shouldAutoShowKeybar,
   isTerminalToggleShortcut,
+  isTerminalSearchShortcut,
+  formatSearchMatchCount,
+  sanitizeExternalHttpUrl,
+  openSafeTerminalLink,
   chunkTerminalPaste,
 };
 
@@ -71,15 +94,41 @@ function getXtermTheme() {
   };
 }
 
+function getSearchDecorations() {
+  const isLight = document.documentElement.dataset.theme === 'light';
+  if (isLight) {
+    return {
+      matchBackground: '#fde68a',
+      matchBorder: '#d97706',
+      matchOverviewRuler: '#f59e0b',
+      activeMatchBackground: '#fb923c',
+      activeMatchBorder: '#c2410c',
+      activeMatchColorOverviewRuler: '#ea580c',
+    };
+  }
+  return {
+    matchBackground: '#4b3f19',
+    matchBorder: '#d97706',
+    matchOverviewRuler: '#f59e0b',
+    activeMatchBackground: '#9a3412',
+    activeMatchBorder: '#fb923c',
+    activeMatchColorOverviewRuler: '#f97316',
+  };
+}
+
 let xtermModulesPromise = null;
 async function loadVendoredXterm() {
   if (!xtermModulesPromise) {
     xtermModulesPromise = Promise.all([
       import('../vendor/xterm.mjs'),
       import('../vendor/addon-fit.mjs'),
-    ]).then(([xtermMod, fitMod]) => ({
+      import('../vendor/addon-search.mjs'),
+      import('../vendor/addon-web-links.mjs'),
+    ]).then(([xtermMod, fitMod, searchMod, webLinksMod]) => ({
       Terminal: xtermMod.Terminal,
       FitAddon: fitMod.FitAddon,
+      SearchAddon: searchMod.SearchAddon,
+      WebLinksAddon: webLinksMod.WebLinksAddon,
     }));
   }
   return xtermModulesPromise;
@@ -98,9 +147,15 @@ export function createTerminalController({
   let isOpen = false;
   let isCollapsed = false;
   let isMaximized = false;
+  let isSearchOpenState = false;
+  let searchCaseSensitive = false;
   let openPopover = null; // null | 'target' | 'snippets' | 'overflow'
   let keybarOverride = null; // null (auto) | true | false
   let fontSize = readTerminalFontSize();
+  let preferredDock = readTerminalDock();
+  let customWidthPx = readTerminalDrawerWidth({
+    viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 1440,
+  });
   let customHeightPx = null;
   try {
     const savedHeight = Number(localStorage.getItem(TERMINAL_HEIGHT_STORAGE_KEY));
@@ -348,6 +403,9 @@ export function createTerminalController({
       cwd: resolveProjectDirectory(runner, resolvedProject),
       term: null,
       fitAddon: null,
+      searchAddon: null,
+      webLinksAddon: null,
+      searchResultsDisposable: null,
       paneEl: null,
       ws: null,
       keepaliveTimer: null,
@@ -418,13 +476,14 @@ export function createTerminalController({
     syncVisibleTabPanes();
 
     if (!tab.term) {
-      const { Terminal, FitAddon } = await loadVendoredXterm();
+      const { Terminal, FitAddon, SearchAddon, WebLinksAddon } = await loadVendoredXterm();
       // Guard if tab was closed while async module load resolved
       if (!tabs.includes(tab)) {
         tab.paneEl?.remove();
         return null;
       }
       const term = new Terminal({
+        allowProposedApi: true,
         cursorBlink: true,
         fontSize,
         fontFamily: 'var(--mono), "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace',
@@ -432,12 +491,30 @@ export function createTerminalController({
         theme: getXtermTheme(),
       });
       const fitAddon = new FitAddon();
+      const searchAddon = new SearchAddon();
+      const webLinksAddon = new WebLinksAddon((_event, uri) => {
+        openSafeTerminalLink(uri);
+      });
       term.loadAddon(fitAddon);
+      term.loadAddon(searchAddon);
+      term.loadAddon(webLinksAddon);
       term.open(tab.paneEl);
 
-      // Let Ctrl+` bubble to global handler instead of sending NUL (^@) to the shell
+      tab.searchResultsDisposable = searchAddon.onDidChangeResults((ev) => {
+        if (tab.id !== activeTabId || !isSearchOpenState) return;
+        updateSearchMatchCount(ev?.resultIndex ?? -1, ev?.resultCount ?? 0);
+      });
+
+      // Let Ctrl+` bubble to global handler and intercept Ctrl/Cmd+F for inline search
       term.attachCustomKeyEventHandler((ev) => {
         if (isTerminalToggleShortcut(ev)) {
+          return false;
+        }
+        if (isTerminalSearchShortcut(ev)) {
+          if (ev.type === 'keydown') {
+            ev.preventDefault();
+            openSearch();
+          }
           return false;
         }
         return true;
@@ -454,6 +531,8 @@ export function createTerminalController({
 
       tab.term = term;
       tab.fitAddon = fitAddon;
+      tab.searchAddon = searchAddon;
+      tab.webLinksAddon = webLinksAddon;
 
       if (!resizeObserver && typeof ResizeObserver !== 'undefined') {
         resizeObserver = new ResizeObserver(() => fitAndSendResize());
@@ -518,25 +597,55 @@ export function createTerminalController({
   }
 
   async function selectTab(tabId) {
+    const prevTab = getActiveTab();
     const tab = tabs.find((t) => t.id === tabId);
     if (!tab) return;
+    if (prevTab && prevTab.id !== tab.id) {
+      try {
+        prevTab.searchAddon?.clearDecorations?.();
+      } catch {
+        // Ignore
+      }
+    }
     activeTabId = tab.id;
     syncVisibleTabPanes();
     renderHeader();
     updateBusyBanner();
     await ensureTabMounted(tab);
     fitAndSendResize(tab);
-    tab.term?.focus();
+    if (isSearchOpenState) {
+      runSearch('next', { incremental: true });
+    } else {
+      tab.term?.focus();
+    }
   }
 
   function disposeTab(tab) {
     if (!tab) return;
     disconnectTab(tab, 'tab_closed', true);
     try {
+      tab.searchResultsDisposable?.dispose?.();
+    } catch {
+      // Ignore
+    }
+    try {
+      tab.searchAddon?.dispose?.();
+    } catch {
+      // Ignore
+    }
+    try {
+      tab.webLinksAddon?.dispose?.();
+    } catch {
+      // Ignore
+    }
+    try {
       tab.term?.dispose?.();
     } catch {
       // Ignore
     }
+    tab.searchResultsDisposable = null;
+    tab.searchAddon = null;
+    tab.webLinksAddon = null;
     tab.term = null;
     tab.fitAddon = null;
     tab.paneEl?.remove?.();
@@ -565,7 +674,11 @@ export function createTerminalController({
     if (active) {
       await ensureTabMounted(active);
       fitAndSendResize(active);
-      active.term?.focus();
+      if (isSearchOpenState) {
+        runSearch('next', { incremental: true });
+      } else {
+        active.term?.focus();
+      }
     }
   }
 
@@ -907,27 +1020,208 @@ export function createTerminalController({
     }
   }
 
+  function updateSearchMatchCount(resultIndex, resultCount) {
+    const countEl = el('terminalSearchCount');
+    if (!countEl) return;
+    const query = el('terminalSearchInput')?.value || '';
+    const text = formatSearchMatchCount(resultIndex, resultCount, query);
+    countEl.textContent = text;
+    countEl.classList.toggle('no-match', Boolean(query) && Number(resultCount) <= 0);
+  }
+
+  function syncSearchControls() {
+    const bar = el('terminalSearchBar');
+    const toggleBtn = el('btnTerminalSearch');
+    const caseBtn = el('btnTerminalSearchCase');
+    bar?.classList.toggle('hidden', !isSearchOpenState);
+    if (toggleBtn) {
+      toggleBtn.setAttribute('aria-pressed', String(isSearchOpenState));
+      toggleBtn.classList.toggle('active', isSearchOpenState);
+    }
+    if (caseBtn) {
+      caseBtn.setAttribute('aria-pressed', String(searchCaseSensitive));
+      caseBtn.classList.toggle('active', searchCaseSensitive);
+    }
+  }
+
+  function runSearch(direction = 'next', { incremental = false } = {}) {
+    const input = el('terminalSearchInput');
+    const query = input?.value || '';
+    const tab = getActiveTab();
+    if (!query) {
+      try {
+        tab?.searchAddon?.clearDecorations?.();
+      } catch {
+        // Ignore
+      }
+      updateSearchMatchCount(-1, 0);
+      return false;
+    }
+    if (!tab?.searchAddon) {
+      updateSearchMatchCount(-1, 0);
+      return false;
+    }
+    const opts = {
+      caseSensitive: searchCaseSensitive,
+      incremental,
+      decorations: getSearchDecorations(),
+    };
+    let found = false;
+    try {
+      found =
+        direction === 'prev'
+          ? Boolean(tab.searchAddon.findPrevious(query, opts))
+          : Boolean(tab.searchAddon.findNext(query, opts));
+    } catch {
+      found = false;
+    }
+    if (!found) {
+      updateSearchMatchCount(-1, 0);
+    }
+    return found;
+  }
+
+  function openSearch() {
+    if (!isOpen || isCollapsed) return;
+    closePopovers();
+    isSearchOpenState = true;
+    syncSearchControls();
+    const input = el('terminalSearchInput');
+    if (input) {
+      if (!input.value) {
+        const sel = getActiveTab()?.term?.getSelection?.() || '';
+        const cleanSel = sel.trim();
+        if (cleanSel && !cleanSel.includes('\n') && cleanSel.length <= 120) {
+          input.value = cleanSel;
+        }
+      }
+      input.focus();
+      input.select();
+      if (input.value) {
+        runSearch('next', { incremental: true });
+      } else {
+        updateSearchMatchCount(-1, 0);
+      }
+    }
+  }
+
+  function closeSearch({ focusTerminal = true } = {}) {
+    if (!isSearchOpenState) return;
+    isSearchOpenState = false;
+    syncSearchControls();
+    for (const tab of tabs) {
+      try {
+        tab.searchAddon?.clearDecorations?.();
+      } catch {
+        // Ignore
+      }
+    }
+    updateSearchMatchCount(-1, 0);
+    if (focusTerminal && isOpen && !isCollapsed) {
+      getActiveTab()?.term?.focus();
+    }
+  }
+
+  function toggleSearch() {
+    if (isSearchOpenState) closeSearch();
+    else openSearch();
+  }
+
+  function getEffectiveDock() {
+    return resolveEffectiveTerminalDock(
+      preferredDock,
+      typeof window !== 'undefined' ? window.innerWidth : 1280
+    );
+  }
+
+  function canUseRightDock() {
+    return (typeof window !== 'undefined' ? window.innerWidth : 1280) >= TERMINAL_RIGHT_DOCK_MIN_VIEWPORT;
+  }
+
+  function toggleDock() {
+    if (!canUseRightDock()) return;
+    closePopovers();
+    const nextDock = getEffectiveDock() === 'right' ? 'bottom' : 'right';
+    preferredDock = writeTerminalDock(nextDock);
+    isCollapsed = false;
+    isMaximized = false;
+    renderDrawerState();
+    getActiveTab()?.term?.focus();
+  }
+
   function renderDrawerState() {
     const drawer = el('terminalDrawer');
+    const resizeHandle = el('terminalResizeHandle');
+    const dockBtn = el('btnTerminalDockToggle');
     const collapseBtn = el('btnTerminalCollapse');
     const maxBtn = el('btnTerminalMaximize');
     if (!drawer) return;
+
+    const effectiveDock = getEffectiveDock();
+    const isRight = effectiveDock === 'right';
+    const desktopSplitEligible = canUseRightDock();
+
     drawer.classList.toggle('hidden', !isOpen);
     drawer.classList.toggle('collapsed', isCollapsed);
     drawer.classList.toggle('maximized', isMaximized && !isCollapsed);
+    drawer.classList.toggle('dock-right', isRight);
     drawer.setAttribute('aria-hidden', String(!isOpen));
-    if (!isCollapsed && !isMaximized && customHeightPx !== null) {
-      drawer.style.height = `${clampTerminalDrawerHeight(customHeightPx, window.innerHeight)}px`;
-    } else {
+
+    if (resizeHandle) {
+      resizeHandle.setAttribute('aria-orientation', isRight ? 'vertical' : 'horizontal');
+      resizeHandle.setAttribute(
+        'aria-label',
+        isRight ? 'Drag to resize terminal width' : 'Drag to resize terminal height'
+      );
+      resizeHandle.title = isRight
+        ? 'Drag to resize terminal width (double-click to reset)'
+        : 'Drag to resize terminal height (double-click to reset)';
+    }
+
+    if (isRight) {
       drawer.style.height = '';
+      if (!isCollapsed && !isMaximized) {
+        const resolvedWidth = clampTerminalDrawerWidth(customWidthPx, window.innerWidth);
+        drawer.style.width = `${resolvedWidth}px`;
+        document.documentElement.style.setProperty('--terminal-dock-right-width', `${resolvedWidth}px`);
+      } else {
+        drawer.style.width = '';
+      }
+    } else {
+      drawer.style.width = '';
+      if (!isCollapsed && !isMaximized && customHeightPx !== null) {
+        drawer.style.height = `${clampTerminalDrawerHeight(customHeightPx, window.innerHeight)}px`;
+      } else {
+        drawer.style.height = '';
+      }
+    }
+
+    const pushRight = Boolean(isOpen && isRight && !isCollapsed && !isMaximized);
+    document.body.classList.toggle('terminal-docked-right', pushRight);
+
+    if (dockBtn) {
+      dockBtn.classList.toggle('hidden', !desktopSplitEligible);
+      dockBtn.textContent = isRight ? '⬓' : '◨';
+      dockBtn.title = isRight ? 'Dock terminal to bottom' : 'Dock terminal to right side';
+      dockBtn.setAttribute('aria-pressed', String(isRight));
+      dockBtn.classList.toggle('active', isRight);
     }
     if (collapseBtn) {
-      collapseBtn.textContent = isCollapsed ? '▲' : '▼';
+      collapseBtn.textContent = isCollapsed ? '▲' : isRight ? '▸' : '▼';
       collapseBtn.title = isCollapsed ? 'Expand terminal (Ctrl+`)' : 'Collapse terminal (Ctrl+`)';
     }
     if (maxBtn) {
       maxBtn.textContent = isMaximized ? '❐' : '▢';
-      maxBtn.title = isMaximized ? 'Restore drawer height' : 'Maximize terminal drawer';
+      maxBtn.title = isMaximized
+        ? isRight
+          ? 'Restore right split width'
+          : 'Restore drawer height'
+        : isRight
+          ? 'Maximize terminal panel'
+          : 'Maximize terminal drawer';
+    }
+    if (isCollapsed || !isOpen) {
+      closeSearch({ focusTerminal: false });
     }
     if (isOpen && !isCollapsed) {
       setTimeout(() => fitAndSendResize(), 40);
@@ -970,6 +1264,7 @@ export function createTerminalController({
 
   function close() {
     closePopovers();
+    closeSearch({ focusTerminal: false });
     for (const tab of Array.from(tabs)) {
       disposeTab(tab);
     }
@@ -988,6 +1283,9 @@ export function createTerminalController({
       if (tab.term) {
         tab.term.options.theme = theme;
       }
+    }
+    if (isSearchOpenState && (el('terminalSearchInput')?.value || '')) {
+      runSearch('next', { incremental: true });
     }
   }
 
@@ -1165,6 +1463,58 @@ export function createTerminalController({
       renderDrawerState();
     });
 
+    el('btnTerminalSearch')?.addEventListener('click', () => {
+      closePopovers();
+      toggleSearch();
+    });
+
+    el('btnTerminalDockToggle')?.addEventListener('click', () => {
+      toggleDock();
+    });
+
+    el('terminalSearchInput')?.addEventListener('input', () => {
+      runSearch('next', { incremental: true });
+    });
+
+    el('terminalSearchInput')?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        runSearch(e.shiftKey ? 'prev' : 'next');
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        closeSearch();
+      }
+    });
+
+    el('btnTerminalSearchCase')?.addEventListener('click', () => {
+      searchCaseSensitive = !searchCaseSensitive;
+      syncSearchControls();
+      runSearch('next', { incremental: true });
+      el('terminalSearchInput')?.focus();
+    });
+
+    el('btnTerminalSearchPrev')?.addEventListener('click', () => {
+      runSearch('prev');
+      el('terminalSearchInput')?.focus();
+    });
+
+    el('btnTerminalSearchNext')?.addEventListener('click', () => {
+      runSearch('next');
+      el('terminalSearchInput')?.focus();
+    });
+
+    el('btnTerminalSearchClose')?.addEventListener('click', () => {
+      closeSearch();
+    });
+
+    el('terminalDrawer')?.addEventListener('keydown', (e) => {
+      if (isTerminalSearchShortcut(e)) {
+        e.preventDefault();
+        openSearch();
+      }
+    });
+
     el('btnTerminalClose')?.addEventListener('click', () => {
       close();
     });
@@ -1177,14 +1527,20 @@ export function createTerminalController({
 
     window.addEventListener('resize', () => {
       syncKeybarVisibility();
+      if (isOpen) {
+        renderDrawerState();
+      }
       fitAndSendResize();
     });
 
-    // Drag-to-resize terminal drawer height (desktop mouse + mobile touch)
+    // Drag-to-resize terminal drawer height (bottom) or width (right split)
     const resizeHandle = el('terminalResizeHandle');
     if (resizeHandle) {
       let dragging = false;
+      let dragOrientation = 'bottom';
+      let dragStartX = 0;
       let dragStartY = 0;
+      let dragStartWidth = 0;
       let dragStartHeight = 0;
       let dragRafId = null;
 
@@ -1201,6 +1557,7 @@ export function createTerminalController({
         dragging = false;
         const drawer = el('terminalDrawer');
         drawer?.classList.remove('resizing');
+        document.body.classList.remove('terminal-resizing');
         try {
           if (e?.pointerId !== undefined && resizeHandle.hasPointerCapture?.(e.pointerId)) {
             resizeHandle.releasePointerCapture(e.pointerId);
@@ -1208,13 +1565,20 @@ export function createTerminalController({
         } catch {
           // Ignore pointer capture errors
         }
-        if (customHeightPx !== null) {
+        if (dragOrientation === 'right') {
+          if (customWidthPx !== null) {
+            customWidthPx = writeTerminalDrawerWidth(customWidthPx, {
+              viewportWidth: window.innerWidth,
+            });
+          }
+        } else if (customHeightPx !== null) {
           try {
             localStorage.setItem(TERMINAL_HEIGHT_STORAGE_KEY, String(customHeightPx));
           } catch {
             // Ignore storage errors
           }
         }
+        renderDrawerState();
         fitAndSendResize();
       };
 
@@ -1224,11 +1588,19 @@ export function createTerminalController({
         if (!drawer || isCollapsed) return;
         e.preventDefault();
         dragging = true;
+        dragOrientation = getEffectiveDock();
+        dragStartX = e.clientX;
         dragStartY = e.clientY;
-        dragStartHeight = drawer.getBoundingClientRect().height;
+        const rect = drawer.getBoundingClientRect();
+        dragStartWidth = rect.width;
+        dragStartHeight = rect.height;
         isMaximized = false;
         drawer.classList.remove('maximized');
         drawer.classList.add('resizing');
+        document.body.classList.add('terminal-resizing');
+        if (dragOrientation === 'right') {
+          document.body.classList.add('terminal-docked-right');
+        }
         try {
           resizeHandle.setPointerCapture?.(e.pointerId);
         } catch {
@@ -1240,10 +1612,18 @@ export function createTerminalController({
         if (!dragging) return;
         const drawer = el('terminalDrawer');
         if (!drawer) return;
-        const deltaY = dragStartY - e.clientY;
-        const nextHeight = clampTerminalDrawerHeight(dragStartHeight + deltaY, window.innerHeight);
-        customHeightPx = nextHeight;
-        drawer.style.height = `${nextHeight}px`;
+        if (dragOrientation === 'right') {
+          const deltaX = dragStartX - e.clientX;
+          const nextWidth = clampTerminalDrawerWidth(dragStartWidth + deltaX, window.innerWidth);
+          customWidthPx = nextWidth;
+          drawer.style.width = `${nextWidth}px`;
+          document.documentElement.style.setProperty('--terminal-dock-right-width', `${nextWidth}px`);
+        } else {
+          const deltaY = dragStartY - e.clientY;
+          const nextHeight = clampTerminalDrawerHeight(dragStartHeight + deltaY, window.innerHeight);
+          customHeightPx = nextHeight;
+          drawer.style.height = `${nextHeight}px`;
+        }
         scheduleFit();
       });
 
@@ -1251,12 +1631,16 @@ export function createTerminalController({
       resizeHandle.addEventListener('pointercancel', finishDrag);
 
       resizeHandle.addEventListener('dblclick', () => {
-        customHeightPx = null;
         isMaximized = false;
-        try {
-          localStorage.removeItem(TERMINAL_HEIGHT_STORAGE_KEY);
-        } catch {
-          // Ignore
+        if (getEffectiveDock() === 'right') {
+          customWidthPx = writeTerminalDrawerWidth(null);
+        } else {
+          customHeightPx = null;
+          try {
+            localStorage.removeItem(TERMINAL_HEIGHT_STORAGE_KEY);
+          } catch {
+            // Ignore
+          }
         }
         renderDrawerState();
       });
@@ -1334,6 +1718,7 @@ export function createTerminalController({
     }
 
     syncKeybarVisibility();
+    syncSearchControls();
   }
 
   return {
@@ -1345,7 +1730,12 @@ export function createTerminalController({
     syncTheme,
     bindEvents,
     closePopovers,
+    openSearch,
+    closeSearch,
+    toggleDock,
     hasOpenPopover: () => openPopover !== null,
+    isSearchOpen: () => isSearchOpenState,
+    getDockPosition: () => getEffectiveDock(),
     isOpen: () => isOpen,
     isConnected: () => tabs.some((t) => t.connected),
     getTabCount: () => tabs.length,
