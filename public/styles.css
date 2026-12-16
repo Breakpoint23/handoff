@@ -3591,6 +3591,9 @@ kbd {
   max-width: 140px;
   padding: 0 7px;
 }
+.terminal-drawer.dock-right .term-grace-pill {
+  padding: 0 7px;
+}
 .terminal-drawer.dock-right.maximized {
   width: min(88vw, calc(100vw - 64px));
   max-width: none;
@@ -3840,6 +3843,38 @@ body.terminal-resizing .drawer-workbench {
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent);
+}
+.term-grace-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  background: rgba(245, 158, 11, 0.12);
+  color: var(--warn, #f59e0b);
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: border-color 0.12s, background 0.12s, color 0.12s;
+}
+.term-grace-pill:hover:not(:disabled) {
+  border-color: var(--danger, #ef4444);
+  background: rgba(239, 68, 68, 0.14);
+  color: var(--danger, #ef4444);
+}
+.term-grace-pill:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+.term-grace-icon {
+  font-size: 11px;
+  line-height: 1;
 }
 .term-connect-btn {
   height: 26px;
@@ -4270,6 +4305,10 @@ body.terminal-resizing .drawer-workbench {
   .term-target-pill {
     max-width: 120px;
     padding: 0 7px;
+  }
+  .term-grace-pill {
+    padding: 0 6px;
+    font-size: 10.5px;
   }
   .term-tab-btn {
     padding: 0 5px;

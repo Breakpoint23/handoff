@@ -3483,6 +3483,7 @@ function bindEvents() {
     showToast,
     openModal,
     closeModal,
+    onTerminalGraceChanged: (res) => terminalController?.syncGraceState?.(res),
   });
   securitySettings.bindEvents();
 

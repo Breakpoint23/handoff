@@ -37,6 +37,11 @@ import {
   chunkTerminalPaste,
   buildTerminalWsUrl,
   getTerminalEligibleRunners,
+  shouldAutoConnectNewTab,
+  hasActiveTerminalTab,
+  computeGraceExpiresAtMs,
+  formatTerminalGracePill,
+  formatGraceConnectStatusLine,
   formatTargetPillLabel,
   collectProjectSlugs,
   renderTerminalTabsHtml,
@@ -63,6 +68,11 @@ export {
   encodeTerminalKeySequence,
   buildTerminalWsUrl,
   getTerminalEligibleRunners,
+  shouldAutoConnectNewTab,
+  hasActiveTerminalTab,
+  computeGraceExpiresAtMs,
+  formatTerminalGracePill,
+  formatGraceConnectStatusLine,
   detectActiveProjectAgents,
   renderTerminalBusyBannerHtml,
   renderTerminalAuditHtml,
@@ -76,8 +86,8 @@ export {
   chunkTerminalPaste,
 };
 
-function getXtermTheme() {
-  const isLight = document.documentElement.dataset.theme === 'light';
+function getXtermTheme(doc = typeof document !== 'undefined' ? document : null) {
+  const isLight = doc?.documentElement?.dataset?.theme === 'light';
   if (isLight) {
     return {
       background: '#f8fafc',
@@ -94,8 +104,8 @@ function getXtermTheme() {
   };
 }
 
-function getSearchDecorations() {
-  const isLight = document.documentElement.dataset.theme === 'light';
+function getSearchDecorations(doc = typeof document !== 'undefined' ? document : null) {
+  const isLight = doc?.documentElement?.dataset?.theme === 'light';
   if (isLight) {
     return {
       matchBackground: '#fde68a',
@@ -141,8 +151,14 @@ export function createTerminalController({
   openModal,
   closeModal,
   onOpenSecuritySettings = null,
+  loadXtermFn = loadVendoredXterm,
+  WebSocketClass = typeof WebSocket !== 'undefined' ? WebSocket : null,
+  documentRef = typeof document !== 'undefined' ? document : null,
+  windowRef = typeof window !== 'undefined' ? window : null,
+  nowFn = () => Date.now(),
 }) {
-  const el = (id) => document.getElementById(id);
+  const el = (id) => documentRef?.getElementById?.(id) || null;
+  const wsOpenState = () => WebSocketClass?.OPEN ?? 1;
 
   let isOpen = false;
   let isCollapsed = false;
@@ -154,7 +170,7 @@ export function createTerminalController({
   let fontSize = readTerminalFontSize();
   let preferredDock = readTerminalDock();
   let customWidthPx = readTerminalDrawerWidth({
-    viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 1440,
+    viewportWidth: windowRef?.innerWidth ?? 1440,
   });
   let customHeightPx = null;
   try {
@@ -169,6 +185,11 @@ export function createTerminalController({
   let resizeObserver = null;
   let latestReadiness = null;
   let pendingStepUpTarget = null;
+  let graceExpiresAtMs = 0;
+  let graceTickTimer = null;
+  let pendingRevokePromise = null;
+  let graceRevokeInFlight = false;
+  let graceSeq = 0;
   let nextTabSeq = 1;
   const tabs = [];
   let activeTabId = '';
@@ -176,11 +197,137 @@ export function createTerminalController({
   function isTouchViewport() {
     try {
       return Boolean(
-        window.matchMedia?.('(pointer: coarse)')?.matches || navigator.maxTouchPoints > 0
+        windowRef?.matchMedia?.('(pointer: coarse)')?.matches ||
+          (typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0)
       );
     } catch {
       return false;
     }
+  }
+
+  function stopGraceTimer() {
+    if (graceTickTimer) {
+      clearInterval(graceTickTimer);
+      graceTickTimer = null;
+    }
+  }
+
+  function isGraceActive() {
+    return graceExpiresAtMs > nowFn();
+  }
+
+  function renderGracePill() {
+    const pillBtn = el('btnTerminalGraceLock');
+    const labelEl = el('terminalGraceLabel');
+    const info = formatTerminalGracePill({ expiresAtMs: graceExpiresAtMs, nowMs: nowFn() });
+    if (!info.visible) {
+      graceExpiresAtMs = 0;
+      stopGraceTimer();
+    }
+    if (pillBtn) {
+      pillBtn.classList.toggle('hidden', !info.visible);
+      pillBtn.disabled = graceRevokeInFlight;
+      if (info.visible) {
+        pillBtn.title = info.title;
+        pillBtn.setAttribute('aria-label', info.title);
+      }
+    }
+    if (labelEl) {
+      labelEl.textContent = info.visible ? info.label : '';
+    }
+  }
+
+  function ensureGraceTimer() {
+    if (!isGraceActive() || !isOpen) {
+      stopGraceTimer();
+      return;
+    }
+    if (!graceTickTimer) {
+      graceTickTimer = setInterval(() => {
+        renderGracePill();
+      }, 15_000);
+      if (graceTickTimer.unref) graceTickTimer.unref();
+    }
+  }
+
+  function applyGraceFromResponse(payload) {
+    graceExpiresAtMs = computeGraceExpiresAtMs(payload, nowFn());
+    renderGracePill();
+    ensureGraceTimer();
+  }
+
+  function syncGraceState(payload) {
+    graceSeq += 1;
+    applyGraceFromResponse(payload);
+  }
+
+  async function refreshGraceReadiness() {
+    if (typeof api?.getTerminalReadiness !== 'function') return;
+    if (pendingRevokePromise) {
+      await pendingRevokePromise;
+    }
+    const seq = ++graceSeq;
+    try {
+      const readiness = await api.getTerminalReadiness();
+      if (seq !== graceSeq || !isOpen) return;
+      latestReadiness = readiness;
+      applyGraceFromResponse(readiness);
+    } catch {
+      // Ignore transient readiness errors when opening drawer
+    }
+  }
+
+  async function revokeGrace({ showFeedback = false } = {}) {
+    graceSeq += 1;
+    graceExpiresAtMs = 0;
+    stopGraceTimer();
+    if (latestReadiness && typeof latestReadiness === 'object') {
+      latestReadiness = {
+        ...latestReadiness,
+        stepUpGraceActive: false,
+        stepUpGraceExpiresAt: null,
+        stepUpGraceRemainingSeconds: 0,
+      };
+    }
+    if (typeof api?.revokeTerminalGrace !== 'function') {
+      renderGracePill();
+      return true;
+    }
+    graceRevokeInFlight = true;
+    renderGracePill();
+    const prev = pendingRevokePromise || Promise.resolve();
+    let ok = true;
+    const task = prev
+      .catch(() => {})
+      .then(async () => {
+        try {
+          const res = await api.revokeTerminalGrace();
+          if (res && typeof res === 'object') {
+            applyGraceFromResponse(res);
+          }
+          if (showFeedback) {
+            showToast('Web Terminal step-up session locked', 'info');
+          }
+        } catch (err) {
+          ok = false;
+          if (showFeedback) {
+            showToast(err?.message || 'Could not lock terminal grace session.', 'error');
+          }
+        }
+      })
+      .finally(() => {
+        if (pendingRevokePromise === task) {
+          pendingRevokePromise = null;
+        }
+        graceRevokeInFlight = false;
+        renderGracePill();
+      });
+    pendingRevokePromise = task;
+    await task;
+    if (!ok && showFeedback && isOpen) {
+      void refreshGraceReadiness();
+    }
+    return ok;
   }
 
   function getRunners() {
@@ -304,7 +451,7 @@ export function createTerminalController({
     const toggleBtn = el('btnTerminalKeybarToggle');
     const show = shouldAutoShowKeybar({
       isTouch: isTouchViewport(),
-      viewportWidth: window.innerWidth,
+      viewportWidth: windowRef?.innerWidth ?? 1280,
       userOverride: keybarOverride,
     });
     if (keyBar) keyBar.classList.toggle('hidden', !show);
@@ -360,6 +507,7 @@ export function createTerminalController({
       const maxSessions = getRunnerMaxSessions(tab?.runnerId || runner?.id || '');
       tabList.innerHTML = renderTerminalTabsHtml(tabs, activeTabId, { maxSessions });
     }
+    renderGracePill();
     renderOverflowState();
     if (openPopover === 'target') renderTargetPopover();
     if (openPopover === 'snippets') renderSnippetsPopover();
@@ -450,7 +598,7 @@ export function createTerminalController({
     if (targetTab.id !== activeTabId) return;
     try {
       targetTab.fitAddon.fit();
-      if (targetTab.ws && targetTab.ws.readyState === WebSocket.OPEN) {
+      if (targetTab.ws && targetTab.ws.readyState === wsOpenState()) {
         targetTab.ws.send(
           JSON.stringify({ type: 'resize', cols: targetTab.term.cols, rows: targetTab.term.rows })
         );
@@ -466,7 +614,7 @@ export function createTerminalController({
     if (!host) return null;
 
     if (!tab.paneEl) {
-      const pane = document.createElement('div');
+      const pane = documentRef.createElement('div');
       pane.className = 'term-tab-pane';
       pane.dataset.termPane = tab.id;
       host.appendChild(pane);
@@ -476,7 +624,7 @@ export function createTerminalController({
     syncVisibleTabPanes();
 
     if (!tab.term) {
-      const { Terminal, FitAddon, SearchAddon, WebLinksAddon } = await loadVendoredXterm();
+      const { Terminal, FitAddon, SearchAddon, WebLinksAddon } = await loadXtermFn();
       // Guard if tab was closed while async module load resolved
       if (!tabs.includes(tab)) {
         tab.paneEl?.remove();
@@ -488,7 +636,7 @@ export function createTerminalController({
         fontSize,
         fontFamily: 'var(--mono), "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace',
         scrollback: 3000,
-        theme: getXtermTheme(),
+        theme: getXtermTheme(documentRef),
       });
       const fitAddon = new FitAddon();
       const searchAddon = new SearchAddon();
@@ -521,7 +669,7 @@ export function createTerminalController({
       });
 
       term.onData((data) => {
-        if (tab.ws && tab.ws.readyState === WebSocket.OPEN) {
+        if (tab.ws && tab.ws.readyState === wsOpenState()) {
           tab.ws.send(JSON.stringify({ type: 'input', data }));
         }
       });
@@ -539,7 +687,7 @@ export function createTerminalController({
         resizeObserver.observe(host);
       }
     } else {
-      tab.term.options.theme = getXtermTheme();
+      tab.term.options.theme = getXtermTheme(documentRef);
       tab.term.options.fontSize = fontSize;
     }
 
@@ -561,7 +709,7 @@ export function createTerminalController({
       const socket = tab.ws;
       tab.ws = null;
       try {
-        if (socket.readyState === WebSocket.OPEN) {
+        if (socket.readyState === wsOpenState()) {
           socket.send(JSON.stringify({ type: 'close', reason }));
         }
         socket.close(1000, reason);
@@ -582,11 +730,17 @@ export function createTerminalController({
   }
 
   function disconnect(reason = 'client_closed', silent = false) {
-    disconnectTab(getActiveTab(), reason, silent);
+    const tab = getActiveTab();
+    const wasLive = Boolean(tab && (tab.connected || tab.connecting));
+    const hadGrace = isGraceActive();
+    disconnectTab(tab, reason, silent);
+    if (reason === 'user_disconnected' && !hasActiveTerminalTab(tabs) && (wasLive || hadGrace)) {
+      void revokeGrace();
+    }
   }
 
   function sendInputToTab(tab, data) {
-    if (!tab || !tab.ws || tab.ws.readyState !== WebSocket.OPEN) {
+    if (!tab || !tab.ws || tab.ws.readyState !== wsOpenState()) {
       return false;
     }
     const chunks = chunkTerminalPaste(data);
@@ -656,13 +810,21 @@ export function createTerminalController({
     const idx = tabs.findIndex((t) => t.id === tabId);
     if (idx === -1) return;
     const tab = tabs[idx];
+    const wasLive = Boolean(tab.connected || tab.connecting);
+    const hadGrace = isGraceActive();
     if (tabs.length === 1) {
       disconnectTab(tab, 'user_disconnected');
       renderHeader();
+      if (!hasActiveTerminalTab(tabs) && (wasLive || hadGrace)) {
+        void revokeGrace();
+      }
       return;
     }
     disposeTab(tab);
     tabs.splice(idx, 1);
+    if (!hasActiveTerminalTab(tabs) && (wasLive || hadGrace)) {
+      void revokeGrace();
+    }
     if (activeTabId === tabId) {
       const next = tabs[Math.max(0, idx - 1)] || tabs[0];
       activeTabId = next ? next.id : '';
@@ -690,12 +852,13 @@ export function createTerminalController({
       showToast(`Runner allows at most ${maxSessions} concurrent shell tabs.`, 'info');
       return;
     }
+    const shouldAutoConnect = shouldAutoConnectNewTab(tabs, runner);
     const tab = createTabRecord({
       runnerId: current?.runnerId || runner?.id || '',
       project: current?.project || '',
     });
     await selectTab(tab.id);
-    if (runner?.isOnline && runner?.terminalConnected) {
+    if (shouldAutoConnect) {
       await startConnectFlow(tab);
     }
   }
@@ -793,14 +956,22 @@ export function createTerminalController({
       return;
     }
 
+    if (pendingRevokePromise) {
+      await pendingRevokePromise;
+    }
+
     let readiness;
+    const readinessSeq = ++graceSeq;
     try {
       readiness = await api.getTerminalReadiness();
     } catch (err) {
       showToast(err.message || 'Failed to check Web Terminal readiness.', 'error');
       return;
     }
-    latestReadiness = readiness;
+    if (readinessSeq === graceSeq) {
+      latestReadiness = readiness;
+      applyGraceFromResponse(readiness);
+    }
 
     if (!readiness.ready) {
       openStepUpModalForTab(tab, runner, readiness);
@@ -810,20 +981,28 @@ export function createTerminalController({
     // Fast path: reuse active session-bound step-up grace window to mint a fresh single-use 30s ticket
     if (readiness.stepUpGraceActive) {
       try {
+        const ticketSeq = ++graceSeq;
         const res = await api.requestTerminalTicket({
           runnerId: tab.runnerId,
           project: tab.project,
         });
+        if (ticketSeq === graceSeq) {
+          applyGraceFromResponse(res);
+        }
         await connectTabWithTicket(tab, {
           runnerId: tab.runnerId,
           project: tab.project,
           cwd: resolveProjectDirectory(runner, tab.project),
           ticket: res.ticket,
+          viaGrace: res.stepUpMethod === 'grace',
+          graceRemainingSeconds: res.stepUpGraceRemainingSeconds,
         });
         return;
       } catch (err) {
         // Grace may have expired or been revoked between readiness check and ticket POST — fall back to step-up modal
-        if (err.status !== 401) {
+        if (err.status === 401) {
+          applyGraceFromResponse({ stepUpGraceActive: false });
+        } else {
           showToast(err.message || 'Failed to mint terminal ticket.', 'error');
           return;
         }
@@ -833,7 +1012,10 @@ export function createTerminalController({
     openStepUpModalForTab(tab, runner, readiness);
   }
 
-  async function connectTabWithTicket(tab, { runnerId, project, cwd, ticket }) {
+  async function connectTabWithTicket(
+    tab,
+    { runnerId, project, cwd, ticket, viaGrace = false, graceRemainingSeconds = 0 }
+  ) {
     if (!tab) return;
     await ensureTabMounted(tab);
     disconnectTab(tab, 'reconnecting', true);
@@ -849,16 +1031,20 @@ export function createTerminalController({
 
     const cols = tab.term?.cols || 80;
     const rows = tab.term?.rows || 24;
-    const wsUrl = buildTerminalWsUrl(window.location, {
-      runnerId,
-      ticket,
-      project,
-      cwd,
-      cols,
-      rows,
-    });
+    const wsUrl = buildTerminalWsUrl(
+      windowRef?.location || { protocol: 'http:', host: '127.0.0.1:3456' },
+      {
+        runnerId,
+        ticket,
+        project,
+        cwd,
+        cols,
+        rows,
+      }
+    );
 
-    const socket = new WebSocket(wsUrl);
+    const WsCtor = WebSocketClass || WebSocket;
+    const socket = new WsCtor(wsUrl);
     tab.ws = socket;
     let exitFrameSeen = false;
 
@@ -869,10 +1055,11 @@ export function createTerminalController({
       renderHeader();
       stopTabKeepalive(tab);
       tab.keepaliveTimer = setInterval(() => {
-        if (tab.ws === socket && socket.readyState === WebSocket.OPEN) {
-          socket.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+        if (tab.ws === socket && socket.readyState === wsOpenState()) {
+          socket.send(JSON.stringify({ type: 'ping', ts: nowFn() }));
         }
       }, 25_000);
+      if (tab.keepaliveTimer.unref) tab.keepaliveTimer.unref();
     });
 
     socket.addEventListener('message', (event) => {
@@ -894,6 +1081,14 @@ export function createTerminalController({
         renderHeader();
         updateBusyBanner();
         tab.term?.reset();
+        if (viaGrace) {
+          const remSecs =
+            Number(graceRemainingSeconds) > 0
+              ? Number(graceRemainingSeconds)
+              : formatTerminalGracePill({ expiresAtMs: graceExpiresAtMs, nowMs: nowFn() })
+                  .remainingSeconds;
+          tab.term?.writeln(formatGraceConnectStatusLine(remSecs));
+        }
         if (tab.id === activeTabId) {
           tab.term?.focus();
           fitAndSendResize(tab);
@@ -907,8 +1102,8 @@ export function createTerminalController({
       }
 
       if (msg.type === 'ping') {
-        if (socket.readyState === WebSocket.OPEN) {
-          socket.send(JSON.stringify({ type: 'pong', ts: msg.ts || Date.now() }));
+        if (socket.readyState === wsOpenState()) {
+          socket.send(JSON.stringify({ type: 'pong', ts: msg.ts || nowFn() }));
         }
         return;
       }
@@ -970,7 +1165,7 @@ export function createTerminalController({
     const runner = resolveBestRunner(tab.runnerId);
     const targetDir = resolveProjectDirectory(runner, projectSlug);
 
-    if (tab.connected && tab.ws && tab.ws.readyState === WebSocket.OPEN) {
+    if (tab.connected && tab.ws && tab.ws.readyState === wsOpenState()) {
       if (!targetDir) {
         showToast(`Project "${projectSlug}" has no mapped path on ${runner?.name || 'this runner'}.`, 'error');
         return;
@@ -1064,7 +1259,7 @@ export function createTerminalController({
     const opts = {
       caseSensitive: searchCaseSensitive,
       incremental,
-      decorations: getSearchDecorations(),
+      decorations: getSearchDecorations(documentRef),
     };
     let found = false;
     try {
@@ -1128,14 +1323,11 @@ export function createTerminalController({
   }
 
   function getEffectiveDock() {
-    return resolveEffectiveTerminalDock(
-      preferredDock,
-      typeof window !== 'undefined' ? window.innerWidth : 1280
-    );
+    return resolveEffectiveTerminalDock(preferredDock, windowRef?.innerWidth ?? 1280);
   }
 
   function canUseRightDock() {
-    return (typeof window !== 'undefined' ? window.innerWidth : 1280) >= TERMINAL_RIGHT_DOCK_MIN_VIEWPORT;
+    return (windowRef?.innerWidth ?? 1280) >= TERMINAL_RIGHT_DOCK_MIN_VIEWPORT;
   }
 
   function toggleDock() {
@@ -1181,23 +1373,26 @@ export function createTerminalController({
     if (isRight) {
       drawer.style.height = '';
       if (!isCollapsed && !isMaximized) {
-        const resolvedWidth = clampTerminalDrawerWidth(customWidthPx, window.innerWidth);
+        const resolvedWidth = clampTerminalDrawerWidth(customWidthPx, windowRef?.innerWidth ?? 1440);
         drawer.style.width = `${resolvedWidth}px`;
-        document.documentElement.style.setProperty('--terminal-dock-right-width', `${resolvedWidth}px`);
+        documentRef?.documentElement?.style?.setProperty(
+          '--terminal-dock-right-width',
+          `${resolvedWidth}px`
+        );
       } else {
         drawer.style.width = '';
       }
     } else {
       drawer.style.width = '';
       if (!isCollapsed && !isMaximized && customHeightPx !== null) {
-        drawer.style.height = `${clampTerminalDrawerHeight(customHeightPx, window.innerHeight)}px`;
+        drawer.style.height = `${clampTerminalDrawerHeight(customHeightPx, windowRef?.innerHeight ?? 900)}px`;
       } else {
         drawer.style.height = '';
       }
     }
 
     const pushRight = Boolean(isOpen && isRight && !isCollapsed && !isMaximized);
-    document.body.classList.toggle('terminal-docked-right', pushRight);
+    documentRef?.body?.classList?.toggle('terminal-docked-right', pushRight);
 
     if (dockBtn) {
       dockBtn.classList.toggle('hidden', !desktopSplitEligible);
@@ -1240,6 +1435,7 @@ export function createTerminalController({
     if (autoPromptConnect && !tab.connected && !tab.connecting) {
       await startConnectFlow(tab);
     } else {
+      void refreshGraceReadiness();
       tab.term?.focus();
     }
   }
@@ -1263,6 +1459,7 @@ export function createTerminalController({
   }
 
   function close() {
+    const shouldRevoke = isOpen || hasActiveTerminalTab(tabs) || isGraceActive();
     closePopovers();
     closeSearch({ focusTerminal: false });
     for (const tab of Array.from(tabs)) {
@@ -1274,11 +1471,15 @@ export function createTerminalController({
     isOpen = false;
     isCollapsed = false;
     isMaximized = false;
+    stopGraceTimer();
     renderDrawerState();
+    if (shouldRevoke) {
+      void revokeGrace();
+    }
   }
 
   function syncTheme() {
-    const theme = getXtermTheme();
+    const theme = getXtermTheme(documentRef);
     for (const tab of tabs) {
       if (tab.term) {
         tab.term.options.theme = theme;
@@ -1324,12 +1525,17 @@ export function createTerminalController({
     el('btnTerminalKeybarToggle')?.addEventListener('click', () => {
       const currentlyShown = shouldAutoShowKeybar({
         isTouch: isTouchViewport(),
-        viewportWidth: window.innerWidth,
+        viewportWidth: windowRef?.innerWidth ?? 1280,
         userOverride: keybarOverride,
       });
       keybarOverride = !currentlyShown;
       syncKeybarVisibility();
       getActiveTab()?.term?.focus();
+    });
+
+    el('btnTerminalGraceLock')?.addEventListener('click', () => {
+      closePopovers();
+      void revokeGrace({ showFeedback: true });
     });
 
     el('terminalTargetPopover')?.addEventListener('click', (e) => {
@@ -1519,13 +1725,13 @@ export function createTerminalController({
       close();
     });
 
-    document.addEventListener('click', (e) => {
+    documentRef?.addEventListener?.('click', (e) => {
       if (!openPopover) return;
       if (e.target.closest('.term-popover-anchor')) return;
       closePopovers();
     });
 
-    window.addEventListener('resize', () => {
+    windowRef?.addEventListener?.('resize', () => {
       syncKeybarVisibility();
       if (isOpen) {
         renderDrawerState();
@@ -1677,7 +1883,11 @@ export function createTerminalController({
 
       if (submitBtn) submitBtn.disabled = true;
       try {
+        const ticketSeq = ++graceSeq;
         const res = await api.requestTerminalTicket(payload);
+        if (ticketSeq === graceSeq) {
+          applyGraceFromResponse(res);
+        }
         // Immediately scrub sensitive fields from DOM
         if (pwInput) pwInput.value = '';
         if (totpInput) totpInput.value = '';
@@ -1689,6 +1899,8 @@ export function createTerminalController({
           project: pendingStepUpTarget.project,
           cwd: pendingStepUpTarget.cwd,
           ticket: res.ticket,
+          viaGrace: res.stepUpMethod === 'grace',
+          graceRemainingSeconds: res.stepUpGraceRemainingSeconds,
         });
       } catch (err) {
         if (errEl) errEl.textContent = err.message || 'Verification failed.';
@@ -1710,7 +1922,7 @@ export function createTerminalController({
         const seq = encodeTerminalKeySequence(btn.dataset.termKey);
         if (!seq) return;
         const tab = getActiveTab();
-        if (tab?.ws && tab.ws.readyState === WebSocket.OPEN) {
+        if (tab?.ws && tab.ws.readyState === wsOpenState()) {
           tab.ws.send(JSON.stringify({ type: 'input', data: seq }));
         }
         tab?.term?.focus();
@@ -1719,6 +1931,7 @@ export function createTerminalController({
 
     syncKeybarVisibility();
     syncSearchControls();
+    renderGracePill();
   }
 
   return {
@@ -1726,6 +1939,11 @@ export function createTerminalController({
     toggle,
     close,
     disconnect,
+    addNewTab,
+    closeTab,
+    startConnectFlow,
+    revokeGrace,
+    syncGraceState,
     syncRunners,
     syncTheme,
     bindEvents,
@@ -1738,6 +1956,7 @@ export function createTerminalController({
     getDockPosition: () => getEffectiveDock(),
     isOpen: () => isOpen,
     isConnected: () => tabs.some((t) => t.connected),
+    isGraceActive,
     getTabCount: () => tabs.length,
   };
 }

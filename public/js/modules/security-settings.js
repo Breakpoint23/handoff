@@ -143,7 +143,13 @@ export function mountSafeQrSvg(container, qrSvgString) {
   }
 }
 
-export function createSecuritySettingsController({ api, showToast, openModal, closeModal }) {
+export function createSecuritySettingsController({
+  api,
+  showToast,
+  openModal,
+  closeModal,
+  onTerminalGraceChanged = null,
+}) {
   let latestStatus = null;
   let pendingEnrollment = null;
   let shownRecoveryCodes = [];
@@ -367,7 +373,8 @@ export function createSecuritySettingsController({ api, showToast, openModal, cl
       if (!Number.isFinite(minutes)) return;
       select.disabled = true;
       try {
-        await api.updateTerminalSecurity({ stepUpGraceMinutes: minutes });
+        const res = await api.updateTerminalSecurity({ stepUpGraceMinutes: minutes });
+        onTerminalGraceChanged?.(res);
         showToast(
           minutes === 0
             ? 'Web Terminal set to strict every-connect verification'
@@ -387,7 +394,8 @@ export function createSecuritySettingsController({ api, showToast, openModal, cl
       const btn = el('btnRevokeTerminalGrace');
       if (btn) btn.disabled = true;
       try {
-        await api.revokeTerminalGrace();
+        const res = await api.revokeTerminalGrace();
+        onTerminalGraceChanged?.(res);
         showToast('Web Terminal step-up session locked', 'info');
         await refreshStatus();
       } catch (err) {

@@ -15,6 +15,7 @@ import { createRunnerTerminalClient } from '../src/core/runner-terminal-client.j
 import { startRunnerLoop } from '../src/core/runner.js';
 import { MemoryDbStore, startTestServer } from './helpers/memory-db-store.js';
 import {
+  createTerminalController,
   MOBILE_TERMINAL_KEYS,
   encodeTerminalKeySequence,
   buildTerminalWsUrl,
@@ -44,6 +45,11 @@ import {
   openSafeTerminalLink,
   buildSafeCdCommand,
   chunkTerminalPaste,
+  shouldAutoConnectNewTab,
+  hasActiveTerminalTab,
+  computeGraceExpiresAtMs,
+  formatTerminalGracePill,
+  formatGraceConnectStatusLine,
   formatTargetPillLabel,
   renderTerminalTabsHtml,
   renderTargetPopoverHtml,
@@ -903,4 +909,498 @@ test('Web Terminal Phase 2: Bottom/Right split dock helpers, mobile fallback, ve
 
   assert.equal(openSafeTerminalLink('javascript:alert(1)', { documentRef: mockDoc }), false);
   assert.equal(createdAnchors.length, 1);
+});
+
+test('BUG-004: Web Terminal grace helpers, + tab auto-connect guard, header lock pill & strict CSP', () => {
+  const indexHtml = fs.readFileSync(path.resolve('public/index.html'), 'utf8');
+  assert.ok(!/\son[a-z]+\s*=/i.test(indexHtml), 'Found forbidden inline event handler in index.html');
+  assert.ok(indexHtml.includes('id="btnTerminalGraceLock"'), 'Missing #btnTerminalGraceLock in index.html');
+  assert.ok(indexHtml.includes('id="terminalGraceLabel"'), 'Missing #terminalGraceLabel in index.html');
+  assert.ok(
+    indexHtml.includes('class="term-grace-pill hidden"'),
+    'Header grace lock pill should start hidden by default'
+  );
+  assert.ok(!/id="btnTerminalGraceLock"[^>]*style=/i.test(indexHtml), 'Inline style forbidden on lock pill');
+
+  const onlineRunner = { id: 'vps-1', isOnline: true, terminalConnected: true };
+  const offlineRunner = { id: 'vps-1', isOnline: false, terminalConnected: false };
+
+  // + tab auto-connect guard
+  assert.equal(shouldAutoConnectNewTab([], onlineRunner), false);
+  assert.equal(shouldAutoConnectNewTab([{ id: 't1', connected: false, connecting: false }], onlineRunner), false);
+  assert.equal(shouldAutoConnectNewTab([{ id: 't1', connected: false, connecting: true }], onlineRunner), false);
+  assert.equal(shouldAutoConnectNewTab([{ id: 't1', connected: true, connecting: false }], offlineRunner), false);
+  assert.equal(shouldAutoConnectNewTab([{ id: 't1', connected: true, connecting: false }], onlineRunner), true);
+
+  // Active tab detection
+  assert.equal(hasActiveTerminalTab([{ id: 't1', connected: false, connecting: false }]), false);
+  assert.equal(hasActiveTerminalTab([{ id: 't1', connected: true, connecting: false }]), true);
+  assert.equal(hasActiveTerminalTab([{ id: 't1', connected: false, connecting: true }]), true);
+  assert.equal(hasActiveTerminalTab([{ id: 't1', connected: true, connecting: false }], 't1'), false);
+
+  // Clock-skew-safe grace expiry computation
+  const now = 1_700_000_000_000;
+  assert.equal(computeGraceExpiresAtMs(null, now), 0);
+  assert.equal(computeGraceExpiresAtMs({ stepUpGraceActive: false, stepUpGraceRemainingSeconds: 600 }, now), 0);
+  assert.equal(
+    computeGraceExpiresAtMs({ stepUpGraceActive: true, stepUpGraceRemainingSeconds: 1140 }, now),
+    now + 1140 * 1000
+  );
+  assert.equal(
+    computeGraceExpiresAtMs({ active: true, expiresAt: new Date(now + 300_000).toISOString() }, now),
+    now + 300_000
+  );
+
+  // Header lock pill formatting
+  const hiddenPill = formatTerminalGracePill({ expiresAtMs: now - 1000, nowMs: now });
+  assert.equal(hiddenPill.visible, false);
+  assert.equal(hiddenPill.label, '');
+
+  const activePill = formatTerminalGracePill({ expiresAtMs: now + 18 * 60_000 + 5_000, nowMs: now });
+  assert.equal(activePill.visible, true);
+  assert.equal(activePill.label, '19m');
+  assert.match(activePill.title, /19m left/i);
+  assert.match(activePill.title, /click to lock now/i);
+
+  const subMinPill = formatTerminalGracePill({ expiresAtMs: now + 42_000, nowMs: now });
+  assert.equal(subMinPill.visible, true);
+  assert.equal(subMinPill.label, '<1m');
+
+  // xterm grace connection notice
+  const line18m = formatGraceConnectStatusLine(18 * 60);
+  assert.match(line18m, /verified step-up grace session/i);
+  assert.match(line18m, /18m left/i);
+  const lineSubMin = formatGraceConnectStatusLine(35);
+  assert.match(lineSubMin, /<1m left/i);
+});
+
+test('BUG-004: Controller revokes grace on last disconnect/close, guards + tab, renders lock pill & prints xterm grace line', async () => {
+  const store = new MemoryDbStore();
+  const password = 'terminal-grace-password-456';
+  let fakeNow = Date.parse('2026-12-16T06:00:00Z');
+  const { server, baseUrl } = await startTestServer(
+    store,
+    {
+      runnerToken: 'runner-tok-grace',
+      auth: {
+        username: 'admin',
+        passwordHash: hashPassword(password),
+        sessionSecret: 'b'.repeat(64),
+      },
+    },
+    {
+      nodeEnv: 'development',
+      nowFn: () => fakeNow,
+    }
+  );
+
+  function createMockEl(id) {
+    const classes = new Set();
+    const attrs = new Map();
+    const listeners = new Map();
+    return {
+      id,
+      innerHTML: '',
+      textContent: '',
+      value: '',
+      title: '',
+      disabled: false,
+      required: false,
+      dataset: {},
+      style: { setProperty() {} },
+      children: [],
+      classList: {
+        add(...cs) {
+          cs.forEach((c) => classes.add(c));
+        },
+        remove(...cs) {
+          cs.forEach((c) => classes.delete(c));
+        },
+        toggle(c, force) {
+          if (force === undefined) {
+            if (classes.has(c)) classes.delete(c);
+            else classes.add(c);
+          } else if (force) {
+            classes.add(c);
+          } else {
+            classes.delete(c);
+          }
+        },
+        contains(c) {
+          return classes.has(c);
+        },
+      },
+      setAttribute(k, v) {
+        attrs.set(k, String(v));
+      },
+      getAttribute(k) {
+        return attrs.get(k) ?? null;
+      },
+      appendChild(child) {
+        this.children.push(child);
+        return child;
+      },
+      remove() {},
+      focus() {},
+      select() {},
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      dispatch(type, event = {}) {
+        for (const fn of listeners.get(type) || []) {
+          fn(event);
+        }
+      },
+    };
+  }
+
+  const elements = new Map();
+  for (const id of [
+    'terminalDrawer',
+    'terminalViewport',
+    'terminalTabList',
+    'terminalTargetDot',
+    'terminalTargetLabel',
+    'btnTerminalTargetPill',
+    'btnTerminalConnect',
+    'btnTerminalGraceLock',
+    'terminalGraceLabel',
+    'terminalBusyBanner',
+    'terminalKeyBar',
+    'btnTerminalKeybarToggle',
+    'terminalSearchBar',
+    'terminalSearchInput',
+    'terminalSearchCount',
+    'btnTerminalSearch',
+    'btnTerminalSearchCase',
+    'btnTerminalDockToggle',
+    'btnTerminalCollapse',
+    'btnTerminalMaximize',
+    'btnTerminalDisconnect',
+    'terminalOverflowDisconnectDivider',
+    'terminalFontSizeValue',
+    'btnTerminalFontDec',
+    'btnTerminalFontInc',
+    'terminalStepUpError',
+    'terminalStepUpBlocked',
+    'terminalStepUpForm',
+    'terminalStepUpMeta',
+    'terminalStepUpNote',
+    'terminalStepUpPasswordField',
+    'terminalStepUpTotpField',
+    'terminalStepUpPassword',
+    'terminalStepUpTotp',
+    'btnTerminalStepUpSubmit',
+  ]) {
+    elements.set(id, createMockEl(id));
+  }
+  elements.get('btnTerminalGraceLock').classList.add('hidden');
+
+  const mockDocument = {
+    documentElement: { dataset: { theme: 'dark' }, style: { setProperty() {} } },
+    body: createMockEl('body'),
+    getElementById: (id) => elements.get(id) || null,
+    createElement: (tag) => createMockEl(tag),
+    addEventListener() {},
+  };
+  const mockWindow = {
+    innerWidth: 1440,
+    innerHeight: 900,
+    location: new URL(baseUrl),
+    addEventListener() {},
+  };
+
+  const createdTerms = [];
+  const fakeLoadXterm = async () => ({
+    Terminal: class FakeTerminal {
+      constructor() {
+        this.cols = 100;
+        this.rows = 30;
+        this.options = {};
+        this.events = [];
+        createdTerms.push(this);
+      }
+      loadAddon() {}
+      open() {}
+      attachCustomKeyEventHandler() {}
+      onData() {}
+      reset() {
+        this.events.push({ type: 'reset' });
+      }
+      writeln(line) {
+        this.events.push({ type: 'writeln', line });
+      }
+      write(data) {
+        this.events.push({ type: 'write', data });
+      }
+      focus() {}
+      dispose() {}
+    },
+    FitAddon: class {
+      fit() {}
+    },
+    SearchAddon: class {
+      onDidChangeResults() {
+        return { dispose() {} };
+      }
+      clearDecorations() {}
+      dispose() {}
+    },
+    WebLinksAddon: class {
+      dispose() {}
+    },
+  });
+
+  const createdSockets = [];
+  class FakeWebSocket {
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor(url) {
+      this.url = url;
+      this.readyState = FakeWebSocket.OPEN;
+      this.sent = [];
+      this.listeners = new Map();
+      createdSockets.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    emit(type, ev = {}) {
+      for (const fn of this.listeners.get(type) || []) {
+        fn(ev);
+      }
+    }
+    send(payload) {
+      this.sent.push(payload);
+    }
+    close() {
+      this.readyState = FakeWebSocket.CLOSED;
+    }
+  }
+
+  try {
+    // 1. Login to real server to obtain browser session cookie
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password }),
+    });
+    assert.equal(loginRes.status, 200);
+    const cookie = loginRes.headers.get('set-cookie').split(';')[0];
+
+    let revokeCalls = 0;
+    let ticketCalls = 0;
+    let readinessCalls = 0;
+    let openedModals = [];
+    let toasts = [];
+    let delayNextRevoke = null;
+
+    const api = {
+      async getTerminalReadiness() {
+        readinessCalls += 1;
+        const r = await fetch(`${baseUrl}/api/auth/terminal-readiness`, {
+          headers: { Cookie: cookie },
+        });
+        return r.json();
+      },
+      async requestTerminalTicket(body) {
+        ticketCalls += 1;
+        const r = await fetch(`${baseUrl}/api/auth/terminal-ticket`, {
+          method: 'POST',
+          headers: { Cookie: cookie, Origin: baseUrl, 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const data = await r.json();
+        if (!r.ok) {
+          const err = new Error(data.error || 'Failed');
+          err.status = r.status;
+          throw err;
+        }
+        return data;
+      },
+      async revokeTerminalGrace() {
+        revokeCalls += 1;
+        if (delayNextRevoke) {
+          const waiter = delayNextRevoke;
+          delayNextRevoke = null;
+          await waiter;
+        }
+        const r = await fetch(`${baseUrl}/api/auth/terminal-grace/revoke`, {
+          method: 'POST',
+          headers: { Cookie: cookie },
+        });
+        return r.json();
+      },
+    };
+
+    const state = {
+      project: 'handoff',
+      projects: [{ slug: 'handoff', name: 'Handoff' }],
+      runners: {
+        runners: [
+          {
+            id: 'vps-1',
+            name: 'VPS 1',
+            is_online: true,
+            capabilities: {
+              terminalEnabled: true,
+              terminalConnected: true,
+              terminalMaxSessions: 3,
+              projects: ['handoff'],
+              projectPaths: { handoff: '/home/dev/github/handoff' },
+              projectsDir: '/home/dev/github',
+            },
+          },
+        ],
+        active: [],
+      },
+    };
+
+    const ctrl = createTerminalController({
+      api,
+      getState: () => state,
+      showToast: (msg, kind) => toasts.push({ msg, kind }),
+      openModal: (id) => openedModals.push(id),
+      closeModal: () => {},
+      loadXtermFn: fakeLoadXterm,
+      WebSocketClass: FakeWebSocket,
+      documentRef: mockDocument,
+      windowRef: mockWindow,
+      nowFn: () => fakeNow,
+    });
+    ctrl.bindEvents();
+
+    const lockPill = elements.get('btnTerminalGraceLock');
+    const lockLabel = elements.get('terminalGraceLabel');
+
+    // 2. Open drawer while no grace is active -> pill stays hidden
+    await ctrl.open({ project: 'handoff' });
+    await waitFor(() => readinessCalls >= 1);
+    assert.equal(lockPill.classList.contains('hidden'), true);
+
+    // 3. Clicking + while Tab 1 is disconnected opens an idle tab without minting a ticket or opening a WS
+    const ticketsBeforeIdlePlus = ticketCalls;
+    const socketsBeforeIdlePlus = createdSockets.length;
+    await ctrl.addNewTab();
+    assert.equal(ctrl.getTabCount(), 2);
+    assert.equal(ticketCalls, ticketsBeforeIdlePlus);
+    assert.equal(createdSockets.length, socketsBeforeIdlePlus);
+
+    // Close extra idle tab so we start cleanly with 1 tab
+    await ctrl.closeTab('term-tab-2');
+    assert.equal(ctrl.getTabCount(), 1);
+
+    // 4. Connect Tab 1 via password step-up -> activates 20m grace and shows header lock pill
+    await ctrl.startConnectFlow();
+    assert.equal(openedModals.at(-1), 'terminalStepUpModal');
+    elements.get('terminalStepUpPassword').value = password;
+    elements.get('terminalStepUpForm').dispatch('submit', { preventDefault() {} });
+    await waitFor(() => createdSockets.length === 1);
+    const ws1 = createdSockets[0];
+    ws1.emit('open');
+    ws1.emit('message', {
+      data: JSON.stringify({ type: 'ready', cwd: '/home/dev/github/handoff' }),
+    });
+    assert.equal(ctrl.isConnected(), true);
+    assert.equal(ctrl.isGraceActive(), true);
+    assert.equal(lockPill.classList.contains('hidden'), false);
+    assert.equal(lockLabel.textContent, '20m');
+
+    // 5. Clicking + while Tab 1 IS connected auto-connects Tab 2 via grace and prints xterm notice AFTER reset()
+    fakeNow += 2 * 60_000; // 18m remaining
+    await ctrl.addNewTab();
+    await waitFor(() => createdSockets.length === 2);
+    const ws2 = createdSockets[1];
+    ws2.emit('open');
+    ws2.emit('message', {
+      data: JSON.stringify({ type: 'ready', cwd: '/home/dev/github/handoff' }),
+    });
+    assert.equal(ctrl.getTabCount(), 2);
+    const tab2Term = createdTerms.at(-1);
+    const resetIdx = tab2Term.events.findIndex((e) => e.type === 'reset');
+    const graceLineIdx = tab2Term.events.findIndex(
+      (e) => e.type === 'writeln' && /verified step-up grace session/i.test(e.line)
+    );
+    assert.ok(resetIdx >= 0, 'Expected term.reset() on ready');
+    assert.ok(graceLineIdx > resetIdx, 'Grace status line must be printed AFTER term.reset()');
+    assert.match(tab2Term.events[graceLineIdx].line, /18m left/);
+
+    // 6. Disconnecting Tab 2 while Tab 1 is still connected MUST keep 20m grace active
+    const revokesBeforeFirstDisc = revokeCalls;
+    ctrl.disconnect('user_disconnected');
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(revokeCalls, revokesBeforeFirstDisc);
+    assert.equal(ctrl.isGraceActive(), true);
+    assert.equal(lockPill.classList.contains('hidden'), false);
+    const readyStillActive = await api.getTerminalReadiness();
+    assert.equal(readyStillActive.stepUpGraceActive, true);
+
+    // 7. Closing Tab 2 (idle) and disconnecting Tab 1 (last connected tab) MUST revoke grace on server
+    await ctrl.closeTab('term-tab-3');
+    // Test race protection: delay the revoke response and immediately call startConnectFlow()
+    let releaseRevoke;
+    delayNextRevoke = new Promise((resolve) => {
+      releaseRevoke = resolve;
+    });
+    ctrl.disconnect('user_disconnected');
+    assert.equal(ctrl.isGraceActive(), false);
+    assert.equal(lockPill.classList.contains('hidden'), true);
+
+    openedModals = [];
+    const reconnectPromise = ctrl.startConnectFlow();
+    releaseRevoke();
+    await reconnectPromise;
+    assert.equal(revokeCalls, revokesBeforeFirstDisc + 1);
+    assert.equal(openedModals.at(-1), 'terminalStepUpModal', 'Reconnect after last disconnect must prompt step-up');
+    const readyAfterLastDisc = await api.getTerminalReadiness();
+    assert.equal(readyAfterLastDisc.stepUpGraceActive, false);
+
+    // 8. Even if grace is somehow active on server while all tabs are disconnected, + MUST NOT silently auto-connect
+    const manualGraceRes = await api.requestTerminalTicket({
+      runnerId: 'vps-1',
+      project: 'handoff',
+      password,
+    });
+    assert.equal(manualGraceRes.stepUpGraceActive, true);
+    const ticketsBeforeGuardedPlus = ticketCalls;
+    const socketsBeforeGuardedPlus = createdSockets.length;
+    await ctrl.addNewTab();
+    assert.equal(ticketCalls, ticketsBeforeGuardedPlus, '+ must not mint ticket when no tab is connected');
+    assert.equal(createdSockets.length, socketsBeforeGuardedPlus, '+ must not open WS when no tab is connected');
+
+    // 9. Clicking header lock pill immediately locks grace while keeping live shell connected
+    // Connect the active tab (uses the active server grace explicitly via Connect)
+    await ctrl.startConnectFlow();
+    await waitFor(() => createdSockets.length === socketsBeforeGuardedPlus + 1);
+    const ws3 = createdSockets.at(-1);
+    ws3.emit('open');
+    ws3.emit('message', { data: JSON.stringify({ type: 'ready', cwd: '/home/dev/github/handoff' }) });
+    assert.equal(ctrl.isConnected(), true);
+    assert.equal(lockPill.classList.contains('hidden'), false);
+
+    const revokesBeforePillClick = revokeCalls;
+    lockPill.dispatch('click');
+    await waitFor(() => revokeCalls === revokesBeforePillClick + 1);
+    assert.equal(ctrl.isGraceActive(), false);
+    assert.equal(lockPill.classList.contains('hidden'), true);
+    assert.equal(ctrl.isConnected(), true, 'Clicking lock pill must keep live shell connected');
+    assert.equal((await api.getTerminalReadiness()).stepUpGraceActive, false);
+    assert.ok(toasts.some((t) => /step-up session locked/i.test(t.msg)));
+
+    // 10. Closing the drawer via X (close()) revokes active grace on the server
+    await api.requestTerminalTicket({ runnerId: 'vps-1', project: 'handoff', password });
+    ctrl.syncGraceState({ stepUpGraceActive: true, stepUpGraceRemainingSeconds: 1200 });
+    assert.equal(lockPill.classList.contains('hidden'), false);
+    const revokesBeforeClose = revokeCalls;
+    ctrl.close();
+    await waitFor(() => revokeCalls === revokesBeforeClose + 1);
+    assert.equal(ctrl.isOpen(), false);
+    assert.equal(ctrl.isGraceActive(), false);
+    assert.equal(lockPill.classList.contains('hidden'), true);
+    assert.equal((await api.getTerminalReadiness()).stepUpGraceActive, false);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
