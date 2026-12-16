@@ -942,7 +942,7 @@ function buildReadOnlyDenyReason({ isAgent, detail }) {
   if (isAgent) {
     return `Blocked in Advisor (read-only) mode: ${detail}. Switch to Hands-On mode or dispatch a dedicated ticket to make repository changes.`;
   }
-  return `Blocked in Plan (read-only) mode: ${detail}. Approve the plan or switch to Work mode to modify files or run mutating commands.`;
+  return `Blocked in read-only sandbox mode: ${detail}. Switch to an unsandboxed Work session to modify files or run mutating commands.`;
 }
 
 /**
@@ -957,10 +957,12 @@ function buildReadOnlyDenyReason({ isAgent, detail }) {
 export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
   const isAgent = Boolean(context.isAgent);
   const action = String(context.action || 'message').trim().toLowerCase();
+  // Ticket Plan mode is prompt-driven (no hard runner-side auto-deny unless explicitly sandboxed);
+  // Project/Workspace Agent Advisor mode remains hard read-only for concurrency safety.
   const isReadOnly =
     context.readOnly !== undefined
       ? Boolean(context.readOnly)
-      : action === 'plan' || Boolean(context.sandbox);
+      : Boolean(context.sandbox) || (isAgent && action === 'plan');
   const dispatchPolicy =
     String(context.dispatchPolicy || 'approval').trim().toLowerCase() === 'direct'
       ? 'direct'
@@ -1072,7 +1074,7 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       }
       if (isReadOnly) {
         const reason =
-          'Blocked in Plan (read-only) mode: do not invoke Handoff proposal CLI during Plan runs — output your plan directly and Handoff will post the Plan Approval card.';
+          'Blocked in read-only sandbox mode: do not invoke Handoff proposal CLI during read-only runs — output your response directly.';
         return {
           decision: 'deny',
           rule: 'plan_deny_handoff_cli',

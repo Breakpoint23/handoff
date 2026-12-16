@@ -130,6 +130,7 @@ test('Orchestrator & Runner prompts adapt to action and existing plans', () => {
   });
   assert.match(planPrompt, /PLAN FIRST/);
   assert.match(planPrompt, /READ-ONLY/);
+  assert.equal(planPrompt.includes('NEEDS APPROVAL:'), false);
 
   const args = buildAgyStreamArgs({
     prompt: 'hello',

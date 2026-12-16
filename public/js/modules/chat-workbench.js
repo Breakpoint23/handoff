@@ -20,7 +20,7 @@ export const TICKET_CHAT_MODES = [
     icon: '📋',
     label: 'Plan',
     short: 'Plan',
-    description: 'Zero-nag read-only exploration & plan',
+    description: 'Explore freely & output a detailed plan before editing',
   },
   {
     action: 'work',
@@ -73,7 +73,7 @@ export const AGENT_CHAT_MODES = [
 
 const TICKET_CHAT_PLACEHOLDERS = {
   message: 'Chat with the agent or send a follow-up (resumes linked conversation)…',
-  plan: 'Ask the agent to explore read-only (zero-nag) and propose a plan before editing code…',
+  plan: 'Ask the agent to investigate the codebase and propose a plan before editing code…',
   work: 'Implement on a feature branch and open a PR / Merge Approval card…',
   orchestrate: 'Multi-agent pipeline: Explore → Implement → Independent Reviewer (flash)…',
   merge: 'Manual merge fallback: verify tests, merge branch into default branch, and push…',

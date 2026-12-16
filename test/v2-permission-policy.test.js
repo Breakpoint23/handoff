@@ -198,8 +198,8 @@ test('permission-policy strictly rejects shell injection, chaining, redirection,
   ];
 
   for (const cmd of blockedCommands) {
-    // In read-only Plan mode -> must auto-DENY cleanly
-    const planRes = evaluatePermissionRequest(shellReq(cmd), {
+    // In explicitly sandboxed read-only mode -> must auto-DENY cleanly
+    const sandboxRes = evaluatePermissionRequest(shellReq(cmd), {
       isAgent: false,
       action: 'plan',
       sandbox: true,
@@ -207,13 +207,43 @@ test('permission-policy strictly rejects shell injection, chaining, redirection,
       cwd: TOOL_ROOT,
     });
     assert.equal(
-      planRes.decision,
+      sandboxRes.decision,
       'deny',
-      `Expected DENY in Plan mode for: ${cmd} (got ${planRes.decision}: ${planRes.reason})`
+      `Expected DENY in sandboxed read-only mode for: ${cmd} (got ${sandboxRes.decision}: ${sandboxRes.reason})`
     );
-    assert.equal(planRes.resolution?.outcome, 'selected');
-    assert.equal(planRes.resolution?.optionId, 'reject_once');
-    assert.match(planRes.reason, /Plan \(read-only\) mode/i);
+    assert.equal(sandboxRes.resolution?.outcome, 'selected');
+    assert.equal(sandboxRes.resolution?.optionId, 'reject_once');
+    assert.match(sandboxRes.reason, /read-only sandbox mode/i);
+
+    // In Advisor (read-only Project Agent) mode -> must auto-DENY cleanly
+    const advisorRes = evaluatePermissionRequest(shellReq(cmd), {
+      isAgent: true,
+      action: 'message',
+      sandbox: true,
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+    });
+    assert.equal(
+      advisorRes.decision,
+      'deny',
+      `Expected DENY in Advisor mode for: ${cmd} (got ${advisorRes.decision}: ${advisorRes.reason})`
+    );
+    assert.equal(advisorRes.resolution?.optionId, 'reject_once');
+    assert.match(advisorRes.reason, /Advisor \(read-only\) mode/i);
+
+    // In prompt-driven Ticket Plan mode (default sandbox=false) -> falls back to ASK (never hard-denies chained exploration)
+    const promptPlanRes = evaluatePermissionRequest(shellReq(cmd), {
+      isAgent: false,
+      action: 'plan',
+      sandbox: false,
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+    });
+    assert.equal(
+      promptPlanRes.decision,
+      'ask',
+      `Expected ASK in prompt-driven Plan mode for: ${cmd} (got ${promptPlanRes.decision}: ${promptPlanRes.reason})`
+    );
 
     // In writable Work mode -> must ASK user (never auto-allow!)
     const workRes = evaluatePermissionRequest(shellReq(cmd), {
@@ -231,7 +261,7 @@ test('permission-policy strictly rejects shell injection, chaining, redirection,
   }
 });
 
-test('permission-policy auto-denies file edits in Plan & Advisor modes and asks in Work & Hands-On modes', () => {
+test('permission-policy auto-denies file edits in Advisor & sandboxed modes and asks in prompt-driven Plan, Work & Hands-On modes', () => {
   const editTools = [
     fileReq('write_file', 'src/a.js', 'write'),
     fileReq('edit_file', 'src/a.js', 'edit'),
@@ -241,15 +271,19 @@ test('permission-policy auto-denies file edits in Plan & Advisor modes and asks 
   ];
 
   for (const req of editTools) {
-    const planDecision = evaluatePermissionRequest(req, { isAgent: false, action: 'plan', sandbox: true });
-    assert.equal(planDecision.decision, 'deny');
-    assert.equal(planDecision.resolution?.optionId, 'reject_once');
-    assert.match(planDecision.reason, /Plan \(read-only\) mode/i);
+    const sandboxDecision = evaluatePermissionRequest(req, { isAgent: false, action: 'plan', sandbox: true });
+    assert.equal(sandboxDecision.decision, 'deny');
+    assert.equal(sandboxDecision.resolution?.optionId, 'reject_once');
+    assert.match(sandboxDecision.reason, /read-only sandbox mode/i);
 
     const advisorDecision = evaluatePermissionRequest(req, { isAgent: true, action: 'message', sandbox: true });
     assert.equal(advisorDecision.decision, 'deny');
     assert.equal(advisorDecision.resolution?.optionId, 'reject_once');
     assert.match(advisorDecision.reason, /Advisor \(read-only\) mode/i);
+
+    // Prompt-driven Ticket Plan (default sandbox=false) asks instead of hard auto-denying
+    const promptPlanDecision = evaluatePermissionRequest(req, { isAgent: false, action: 'plan', sandbox: false });
+    assert.equal(promptPlanDecision.decision, 'ask');
 
     const workDecision = evaluatePermissionRequest(req, { isAgent: false, action: 'work', sandbox: false });
     assert.equal(workDecision.decision, 'ask');
@@ -261,7 +295,7 @@ test('permission-policy auto-denies file edits in Plan & Advisor modes and asks 
   // Read-only non-shell tools are auto-approved across modes
   const readDecision = evaluatePermissionRequest(
     fileReq('read_file', 'src/server.js', 'read'),
-    { isAgent: false, action: 'plan', sandbox: true }
+    { isAgent: false, action: 'plan', sandbox: false }
   );
   assert.equal(readDecision.decision, 'allow');
   assert.equal(readDecision.resolution?.optionId, 'allow_once');
@@ -487,7 +521,7 @@ rl.on('line', (line) => {
   return scriptPath;
 }
 
-test('Runner integration: Plan mode silently auto-allows read-only shell and cleanly auto-denies edits/mutations with zero permission cards', async () => {
+test('Runner integration: Prompt-driven Ticket Plan runs unsandboxed in normal mode, auto-allows read-only, does not hard-deny chained commands, and emits a Plan proposal card', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-gate-plan-'));
   const projectDir = path.join(tmpDir, 'demo-app');
   fs.mkdirSync(projectDir, { recursive: true });
@@ -498,7 +532,7 @@ test('Runner integration: Plan mode silently auto-allows read-only shell and cle
   const item = await store.createItem({
     project: 'demo-app',
     type: 'feature',
-    title: 'Zero-nag Plan verification',
+    title: 'Prompt-driven Plan verification',
   });
 
   const runnerToken = 'gate-secret';
@@ -516,56 +550,81 @@ test('Runner integration: Plan mode silently auto-allows read-only shell and cle
       body: JSON.stringify({ action: 'plan', message: 'Explore and plan' }),
     });
     assert.equal(dispatchRes.status, 201);
+    const { session } = await dispatchRes.json();
+    assert.equal(session.sandbox, false, 'Prompt-driven Ticket Plan must default to sandbox=false');
 
     const permSteps = [
       { toolName: 'run_command', kind: 'execute', command: 'rg -n "foo" src/ | head -n 5' },
       { toolName: 'run_command', kind: 'execute', command: 'git log -n 5 --oneline' },
-      { toolName: 'write_file', kind: 'write', filePath: 'src/hack.js' },
-      { toolName: 'run_command', kind: 'execute', command: 'git push origin v2' },
+      { toolName: 'run_command', kind: 'execute', command: 'git status --short && git log -n 3 --oneline' },
     ];
 
-    await startRunnerLoop({
+    let capturedAcpOpts = null;
+    const runnerPromise = startRunnerLoop({
       config: {
         serverUrl: baseUrl,
         runnerToken,
         runnerId: 'gate-runner',
         projectPaths: { 'demo-app': projectDir },
-        runner: { maxConcurrency: 1, transport: 'acp' },
+        runner: { maxConcurrency: 1, mode: 'auto', transport: 'acp' },
       },
       once: true,
       transport: 'acp',
+      permissionWaitMs: 5000,
       logsDir: path.join(tmpDir, 'logs'),
-      acpSpawnFn: (opts) =>
-        spawnAcpAgent({
+      acpSpawnFn: (opts) => {
+        capturedAcpOpts = opts;
+        return spawnAcpAgent({
           ...opts,
           command: process.execPath,
           args: [mockScript],
           env: { ...opts.env, MOCK_PERM_STEPS: JSON.stringify(permSteps) },
-        }),
+        });
+      },
       logger: { log() {}, error() {} },
     });
 
+    // Chained command is NOT hard auto-denied in prompt-driven Plan mode; it falls back to normal ACP permission if requested
+    let chainedPerm = null;
+    for (let i = 0; i < 60; i++) {
+      const { proposals } = await (await fetch(`${baseUrl}/api/proposals?status=pending`)).json();
+      chainedPerm = proposals.find((p) => p.session_id === session.id && p.payload?.kind === 'acp_permission');
+      if (chainedPerm) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(chainedPerm, 'Non-allowlisted chained command in prompt-driven Plan should ask rather than auto-deny');
+    assert.equal(chainedPerm.payload.command, 'git status --short && git log -n 3 --oneline');
+
+    const approveRes = await fetch(`${baseUrl}/api/proposals/${chainedPerm.id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ optionId: 'allow_once' }),
+    });
+    assert.equal(approveRes.status, 200);
+
+    await runnerPromise;
+
+    assert.equal(capturedAcpOpts.sandbox, false, 'Prompt-driven Ticket Plan must not pass --sandbox');
+    assert.equal(capturedAcpOpts.mode, 'auto', 'Prompt-driven Ticket Plan should inherit normal runner mode (auto)');
+    assert.ok(!capturedAcpOpts.prompt.includes('NEEDS APPROVAL:'), 'Plan prompt must omit NEEDS APPROVAL blocker CLI rule');
+
     const chat = await (await fetch(`${baseUrl}/api/items/${item.id}/chat`)).json();
-    // Zero acp_permission proposals created! Only the final auto-plan proposal.
     const acpPerms = chat.proposals.filter((p) => p.payload?.kind === 'acp_permission');
-    assert.equal(acpPerms.length, 0, 'Plan mode must not spam ACP permission cards');
-    assert.equal(chat.proposals.some((p) => p.mode === 'plan'), true);
+    assert.equal(acpPerms.length, 1, 'Read-only commands auto-allowed silently; only chained command asked');
+    assert.equal(chat.proposals.some((p) => p.mode === 'plan'), true, 'Plan run must still emit a Plan Approval card');
 
     const planMsg = chat.messages.find((m) => m.kind === 'plan' && m.content.includes('OUTCOMES:'));
     assert.ok(planMsg, 'Plan response should complete cleanly');
     const parsedOutcomes = JSON.parse(planMsg.content.slice(planMsg.content.indexOf('OUTCOMES:') + 9));
     assert.deepEqual(
       parsedOutcomes.map((o) => o.optionId),
-      ['allow_once', 'allow_once', 'reject_once', 'reject_once']
+      ['allow_once', 'allow_once', 'allow_once']
     );
 
-    // Explanatory auto-denied tool_result messages recorded for steps 2 and 3
     const autoDeniedMsgs = chat.messages.filter(
       (m) => m.kind === 'tool_result' && m.metadata?.auto_denied === true
     );
-    assert.equal(autoDeniedMsgs.length, 2);
-    assert.match(autoDeniedMsgs[0].content, /Plan \(read-only\) mode/i);
-    assert.match(autoDeniedMsgs[1].content, /Plan \(read-only\) mode/i);
+    assert.equal(autoDeniedMsgs.length, 0, 'Prompt-driven Plan must not auto-deny exploration commands');
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });

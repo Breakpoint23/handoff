@@ -594,7 +594,7 @@ export class MemoryDbStore {
 
     const isAgent = item.type === ITEM_AGENT_TYPE;
     const isSandbox =
-      sandbox !== undefined ? Boolean(sandbox) : action === 'plan' || (isAgent && action === 'message');
+      sandbox !== undefined ? Boolean(sandbox) : isAgent && (action === 'message' || action === 'plan');
     const sessionMeta =
       metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? { ...metadata } : {};
     const explicitDeliveryPolicy = normalizeDeliveryPolicy(
