@@ -25,11 +25,23 @@ import {
 } from '../public/js/terminal.js';
 import {
   TERMINAL_QUICK_SNIPPETS,
+  TERMINAL_RIGHT_DOCK_MIN_VIEWPORT,
   clampTerminalFontSize,
   readTerminalFontSize,
   writeTerminalFontSize,
+  clampTerminalDrawerWidth,
+  normalizeTerminalDock,
+  readTerminalDock,
+  writeTerminalDock,
+  resolveEffectiveTerminalDock,
+  readTerminalDrawerWidth,
+  writeTerminalDrawerWidth,
   shouldAutoShowKeybar,
   isTerminalToggleShortcut,
+  isTerminalSearchShortcut,
+  formatSearchMatchCount,
+  sanitizeExternalHttpUrl,
+  openSafeTerminalLink,
   buildSafeCdCommand,
   chunkTerminalPaste,
   formatTargetPillLabel,
@@ -551,6 +563,8 @@ test('Vendored xterm.js assets are served locally with strict CSP and UI termina
     for (const [asset, expectedType] of [
       ['/vendor/xterm.mjs', 'application/javascript'],
       ['/vendor/addon-fit.mjs', 'application/javascript'],
+      ['/vendor/addon-search.mjs', 'application/javascript'],
+      ['/vendor/addon-web-links.mjs', 'application/javascript'],
       ['/vendor/xterm.css', 'text/css'],
     ]) {
       const res = await fetch(`${baseUrl}${asset}`);
@@ -773,4 +787,120 @@ test('Web Terminal Phase 1 UI helpers: 1-line header, live cd quoting, desktop k
   for (const c of chunks) {
     assert.ok(Buffer.byteLength(c, 'utf8') <= 500);
   }
+});
+
+test('Web Terminal Phase 2: Bottom/Right split dock helpers, mobile fallback, vendored search/web-links addons & strict CSP', async () => {
+  const indexHtml = fs.readFileSync(path.resolve('public/index.html'), 'utf8');
+  // Strict CSP: zero inline on* handlers and zero external CDN links
+  assert.ok(!/\son[a-z]+\s*=/i.test(indexHtml), 'Found forbidden inline event handler in index.html');
+  assert.ok(!/https?:\/\/[^\s"']*(cdn|unpkg|jsdelivr|cloudflare)/i.test(indexHtml));
+  for (const id of [
+    'btnTerminalSearch',
+    'btnTerminalDockToggle',
+    'terminalSearchBar',
+    'terminalSearchInput',
+    'terminalSearchCount',
+    'btnTerminalSearchCase',
+    'btnTerminalSearchPrev',
+    'btnTerminalSearchNext',
+    'btnTerminalSearchClose',
+  ]) {
+    assert.ok(indexHtml.includes(`id="${id}"`), `Missing expected terminal Phase 2 element #${id}`);
+  }
+
+  // Self-hosted vendored addon ESM imports & strict CSP hygiene
+  const [searchMod, webLinksMod] = await Promise.all([
+    import('../public/vendor/addon-search.mjs'),
+    import('../public/vendor/addon-web-links.mjs'),
+  ]);
+  assert.equal(typeof searchMod.SearchAddon, 'function');
+  assert.equal(typeof webLinksMod.WebLinksAddon, 'function');
+
+  for (const vendorFile of ['public/vendor/addon-search.mjs', 'public/vendor/addon-web-links.mjs']) {
+    const src = fs.readFileSync(path.resolve(vendorFile), 'utf8');
+    assert.ok(!/\beval\s*\(|new\s+Function\s*\(/.test(src), `Unsafe dynamic eval found in ${vendorFile}`);
+    assert.ok(!/https?:\/\/[^\s"']*(cdn|unpkg|jsdelivr|cloudflare)/i.test(src));
+  }
+
+  // Dock preference normalization, persistence & narrow-viewport fallback
+  const mem = new Map();
+  const mockStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k),
+  };
+
+  assert.equal(normalizeTerminalDock('right'), 'right');
+  assert.equal(normalizeTerminalDock('RIGHT'), 'right');
+  assert.equal(normalizeTerminalDock('bottom'), 'bottom');
+  assert.equal(normalizeTerminalDock('left'), 'bottom');
+  assert.equal(normalizeTerminalDock(''), 'bottom');
+
+  assert.equal(readTerminalDock({ storage: mockStorage }), 'bottom');
+  assert.equal(writeTerminalDock('right', mockStorage), 'right');
+  assert.equal(readTerminalDock({ storage: mockStorage }), 'right');
+
+  assert.equal(resolveEffectiveTerminalDock('right', TERMINAL_RIGHT_DOCK_MIN_VIEWPORT), 'right');
+  assert.equal(resolveEffectiveTerminalDock('right', 1440), 'right');
+  assert.equal(resolveEffectiveTerminalDock('right', TERMINAL_RIGHT_DOCK_MIN_VIEWPORT - 1), 'bottom');
+  assert.equal(resolveEffectiveTerminalDock('right', 390), 'bottom');
+  assert.equal(resolveEffectiveTerminalDock('bottom', 1440), 'bottom');
+
+  // Right-dock width clamping, persistence & reset
+  assert.equal(clampTerminalDrawerWidth(200, 1440), 340);
+  assert.equal(clampTerminalDrawerWidth(520, 1440), 520);
+  assert.equal(clampTerminalDrawerWidth(1400, 1440), 1080);
+  const defaultWidth = clampTerminalDrawerWidth(null, 1440);
+  assert.ok(defaultWidth >= 340 && defaultWidth <= 540);
+
+  assert.equal(readTerminalDrawerWidth({ storage: mockStorage, viewportWidth: 1440 }), null);
+  assert.equal(writeTerminalDrawerWidth(610, { storage: mockStorage, viewportWidth: 1440 }), 610);
+  assert.equal(readTerminalDrawerWidth({ storage: mockStorage, viewportWidth: 1440 }), 610);
+  assert.equal(writeTerminalDrawerWidth(null, { storage: mockStorage, viewportWidth: 1440 }), null);
+  assert.equal(readTerminalDrawerWidth({ storage: mockStorage, viewportWidth: 1440 }), null);
+
+  // Ctrl+F / Cmd+F shortcut matching & match count formatting
+  assert.equal(isTerminalSearchShortcut({ ctrlKey: true, key: 'f' }), true);
+  assert.equal(isTerminalSearchShortcut({ metaKey: true, code: 'KeyF', key: 'f' }), true);
+  assert.equal(isTerminalSearchShortcut({ ctrlKey: true, shiftKey: true, key: 'F' }), false);
+  assert.equal(isTerminalSearchShortcut({ ctrlKey: true, altKey: true, key: 'f' }), false);
+  assert.equal(isTerminalSearchShortcut({ key: 'f' }), false);
+
+  assert.equal(formatSearchMatchCount(-1, 0, ''), '');
+  assert.equal(formatSearchMatchCount(-1, 0, 'err'), 'No matches');
+  assert.equal(formatSearchMatchCount(0, 5, 'err'), '1 / 5');
+  assert.equal(formatSearchMatchCount(2, 12, 'err'), '3 / 12');
+  assert.equal(formatSearchMatchCount(-1, 1, 'err'), '1 match');
+  assert.equal(formatSearchMatchCount(-1, 4, 'err'), '4 matches');
+
+  // Safe external http/https web-links sanitization & noopener noreferrer opening
+  assert.equal(
+    sanitizeExternalHttpUrl('https://github.com/Breakpoint23/handoff/pull/3?tab=files#diff'),
+    'https://github.com/Breakpoint23/handoff/pull/3?tab=files#diff'
+  );
+  assert.equal(sanitizeExternalHttpUrl('http://127.0.0.1:3456/health'), 'http://127.0.0.1:3456/health');
+  assert.equal(sanitizeExternalHttpUrl('javascript:alert(1)'), '');
+  assert.equal(sanitizeExternalHttpUrl('data:text/html,<script>alert(1)</script>'), '');
+  assert.equal(sanitizeExternalHttpUrl('file:///etc/passwd'), '');
+  assert.equal(sanitizeExternalHttpUrl('https://example.com/\nfoo'), '');
+  assert.equal(sanitizeExternalHttpUrl('not a url'), '');
+
+  const createdAnchors = [];
+  const mockDoc = {
+    createElement(tag) {
+      const node = { tag, href: '', target: '', rel: '', clicked: false, click() { this.clicked = true; } };
+      createdAnchors.push(node);
+      return node;
+    },
+  };
+  assert.equal(openSafeTerminalLink('https://example.com/docs', { documentRef: mockDoc }), true);
+  assert.equal(createdAnchors.length, 1);
+  assert.equal(createdAnchors[0].tag, 'a');
+  assert.equal(createdAnchors[0].href, 'https://example.com/docs');
+  assert.equal(createdAnchors[0].target, '_blank');
+  assert.equal(createdAnchors[0].rel, 'noopener noreferrer');
+  assert.equal(createdAnchors[0].clicked, true);
+
+  assert.equal(openSafeTerminalLink('javascript:alert(1)', { documentRef: mockDoc }), false);
+  assert.equal(createdAnchors.length, 1);
 });

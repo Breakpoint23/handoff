@@ -4029,6 +4029,10 @@ function bindEvents() {
       return;
     }
     if (e.key === 'Escape') {
+      if (terminalController?.isSearchOpen?.()) {
+        terminalController.closeSearch();
+        return;
+      }
       if (terminalController?.hasOpenPopover?.()) {
         terminalController.closePopovers();
         return;

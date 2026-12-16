@@ -60,7 +60,11 @@ const KEY_SEQ_MAP = new Map(MOBILE_TERMINAL_KEYS.map((k) => [k.id, k.seq]));
 const SNIPPET_MAP = new Map(TERMINAL_QUICK_SNIPPETS.map((s) => [s.id, s]));
 
 export const TERMINAL_HEIGHT_STORAGE_KEY = 'handoff_terminal_height_px';
+export const TERMINAL_WIDTH_STORAGE_KEY = 'handoff_terminal_width_px';
+export const TERMINAL_DOCK_STORAGE_KEY = 'handoff_terminal_dock';
 export const TERMINAL_FONT_SIZE_KEY = 'handoff_terminal_font_size';
+export const TERMINAL_RIGHT_DOCK_MIN_VIEWPORT = 1024;
+export const MIN_TERMINAL_RIGHT_WIDTH = 340;
 export const MIN_TERMINAL_FONT_SIZE = 10;
 export const MAX_TERMINAL_FONT_SIZE = 22;
 
@@ -91,6 +95,98 @@ export function clampTerminalDrawerHeight(
   const raw = Number(heightPx);
   if (!Number.isFinite(raw)) return Math.round(vh * 0.44);
   return Math.round(Math.max(minPx, Math.min(maxPx, raw)));
+}
+
+export function normalizeTerminalDock(dock) {
+  return String(dock || '').trim().toLowerCase() === 'right' ? 'right' : 'bottom';
+}
+
+export function readTerminalDock({ storage = getDefaultStorage() } = {}) {
+  try {
+    const saved = storage?.getItem?.(TERMINAL_DOCK_STORAGE_KEY);
+    if (saved) return normalizeTerminalDock(saved);
+  } catch {
+    // Ignore storage errors
+  }
+  return 'bottom';
+}
+
+export function writeTerminalDock(dock, storage = getDefaultStorage()) {
+  const normalized = normalizeTerminalDock(dock);
+  try {
+    storage?.setItem?.(TERMINAL_DOCK_STORAGE_KEY, normalized);
+  } catch {
+    // Ignore storage errors
+  }
+  return normalized;
+}
+
+export function resolveEffectiveTerminalDock(
+  preferredDock,
+  viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1280
+) {
+  const normalized = normalizeTerminalDock(preferredDock);
+  const vw = Number(viewportWidth);
+  if (normalized === 'right' && Number.isFinite(vw) && vw >= TERMINAL_RIGHT_DOCK_MIN_VIEWPORT) {
+    return 'right';
+  }
+  return 'bottom';
+}
+
+export function clampTerminalDrawerWidth(
+  widthPx,
+  viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1440
+) {
+  const vw = Math.max(360, Number(viewportWidth) || 1440);
+  const minPx = Math.min(MIN_TERMINAL_RIGHT_WIDTH, Math.floor(vw * 0.45));
+  const maxPx = Math.max(minPx, Math.floor(vw * 0.75));
+  const raw = widthPx === null || widthPx === undefined || widthPx === '' ? NaN : Number(widthPx);
+  if (!Number.isFinite(raw)) {
+    return Math.round(Math.max(minPx, Math.min(540, vw * 0.42)));
+  }
+  return Math.round(Math.max(minPx, Math.min(maxPx, raw)));
+}
+
+export function readTerminalDrawerWidth({
+  storage = getDefaultStorage(),
+  viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1440,
+} = {}) {
+  try {
+    const saved = storage?.getItem?.(TERMINAL_WIDTH_STORAGE_KEY);
+    if (saved !== null && saved !== undefined && saved !== '') {
+      const parsed = Number(saved);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return clampTerminalDrawerWidth(parsed, viewportWidth);
+      }
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return null;
+}
+
+export function writeTerminalDrawerWidth(
+  widthPx,
+  {
+    storage = getDefaultStorage(),
+    viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1440,
+  } = {}
+) {
+  if (widthPx === null || widthPx === undefined) {
+    try {
+      storage?.removeItem?.(TERMINAL_WIDTH_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+    return null;
+  }
+  const clamped = clampTerminalDrawerWidth(widthPx, viewportWidth);
+  try {
+    storage?.setItem?.(TERMINAL_WIDTH_STORAGE_KEY, String(clamped));
+  } catch {
+    // Ignore storage errors
+  }
+  return clamped;
 }
 
 export function clampTerminalFontSize(sizePx, fallback = 13) {
@@ -150,6 +246,52 @@ export function isTerminalToggleShortcut(event) {
   if (!event) return false;
   if (!event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return false;
   return event.code === 'Backquote' || event.key === '`';
+}
+
+export function isTerminalSearchShortcut(event) {
+  if (!event) return false;
+  if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey) return false;
+  return event.code === 'KeyF' || String(event.key || '').toLowerCase() === 'f';
+}
+
+export function formatSearchMatchCount(resultIndex, resultCount, query = '') {
+  if (!String(query || '')) return '';
+  const count = Number(resultCount);
+  if (!Number.isFinite(count) || count <= 0) return 'No matches';
+  const idx = Number(resultIndex);
+  if (!Number.isFinite(idx) || idx < 0) {
+    return `${count} match${count === 1 ? '' : 'es'}`;
+  }
+  return `${idx + 1} / ${count}`;
+}
+
+export function sanitizeExternalHttpUrl(uri) {
+  if (typeof uri !== 'string') return '';
+  const trimmed = uri.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.href;
+  } catch {
+    return '';
+  }
+}
+
+export function openSafeTerminalLink(
+  uri,
+  { documentRef = typeof document !== 'undefined' ? document : null } = {}
+) {
+  const safeHref = sanitizeExternalHttpUrl(uri);
+  if (!safeHref || !documentRef || typeof documentRef.createElement !== 'function') {
+    return false;
+  }
+  const anchor = documentRef.createElement('a');
+  anchor.href = safeHref;
+  anchor.target = '_blank';
+  anchor.rel = 'noopener noreferrer';
+  anchor.click();
+  return true;
 }
 
 export function buildSafeCdCommand(dirPath) {
