@@ -10,6 +10,7 @@ import {
   normalizeTurnResult,
   copySkillFile,
 } from './base.js';
+import { probeCodexModels } from './model-discovery.js';
 
 export const CODEX_DEFAULT_MODELS = [
   {
@@ -122,7 +123,12 @@ export class CodexCliAdapter extends HarnessAdapter {
       fsImpl.existsSync(path.join(home, '.codex', 'config.toml')) ||
       fsImpl.existsSync(path.join(home, '.config', 'codex', 'auth.json'));
     const hasApiEnv = Boolean(mergedEnv.OPENAI_API_KEY || mergedEnv.CODEX_API_KEY);
-    const models = await this.listModels();
+    const discovered = await probeCodexModels({
+      env,
+      fsImpl,
+      defaultModels: this.defaultModels,
+    });
+    const models = discovered.models;
 
     return {
       id: this.id,
@@ -134,14 +140,21 @@ export class CodexCliAdapter extends HarnessAdapter {
       transports: [...this.transports],
       defaultTransport: this.defaultTransport,
       interactivePermissions: false,
+      defaultModel: discovered.defaultModel || this.getDefaultModel(models),
       fastModel: this.getFastModel(models),
+      modelDiscoverySource: discovered.source,
       models,
       error: probe.installed ? '' : probe.stderr || '',
     };
   }
 
-  async listModels() {
-    return this.defaultModels.map((m) => ({ ...m }));
+  async listModels({ env = {}, fsImpl = fs } = {}) {
+    const discovered = await probeCodexModels({
+      env,
+      fsImpl,
+      defaultModels: this.defaultModels,
+    });
+    return discovered.models;
   }
 
   async runTurn({

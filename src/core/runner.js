@@ -361,6 +361,7 @@ export async function startRunnerLoop({
   agentCommand = 'agy',
   harnessRegistry = null,
   detectHarnessesFn = null,
+  harnessProbeIntervalMs,
   probeQuotasFn = null,
   quotaProbeIntervalMs,
   discoverReposFn = null,
@@ -397,6 +398,15 @@ export async function startRunnerLoop({
   const quotaIntervalMs = Math.max(
     1000,
     Number(quotaProbeIntervalMs || config.runner?.quotaProbeIntervalMs || DEFAULT_QUOTA_PROBE_INTERVAL_MS)
+  );
+  const harnessRefreshMs = Math.max(
+    1000,
+    Number(
+      harnessProbeIntervalMs ||
+        config.runner?.harnessProbeIntervalMs ||
+        process.env.HANDOFF_HARNESS_PROBE_MS ||
+        5 * 60 * 1000
+    )
   );
   const scanReposIntervalMs = Math.max(
     5000,
@@ -470,13 +480,63 @@ export async function startRunnerLoop({
   let ghStatusCache = { installed: false, authenticated: false, version: '' };
   let harnessDetectionCache = {
     defaultHarness: configuredDefaultHarness,
+    defaultModel: '',
     harnesses: registry.getStaticCatalog(),
     installedIds: [],
+    probedAt: null,
   };
   const runtimeQuotaSignals = new Map(); // harnessId -> latest quotaAlert
   let quotaProbeCache = null;
   let discoveredReposCache = { roots: [], repos: [], scannedAt: null };
   let provisioningBusy = false;
+
+  async function refreshHarnessDetection() {
+    try {
+      const detected = detectHarnessesFn
+        ? await detectHarnessesFn({
+            registry,
+            overrides: harnessOverrides,
+            defaultHarness: configuredDefaultHarness,
+          })
+        : await registry.detectAll({
+            overrides: harnessOverrides,
+            defaultHarness: configuredDefaultHarness,
+          });
+      const harnessesList = Array.isArray(detected?.harnesses)
+        ? detected.harnesses
+        : registry.getStaticCatalog();
+      const resolvedDefault = detected?.defaultHarness || configuredDefaultHarness;
+      const defaultEntry =
+        harnessesList.find((h) => h.id === resolvedDefault) || harnessesList[0] || null;
+      const resolvedDefaultModel =
+        detected?.defaultModel ||
+        defaultEntry?.defaultModel ||
+        defaultEntry?.models?.find((m) => m.isDefault)?.id ||
+        defaultEntry?.models?.[0]?.id ||
+        '';
+      harnessDetectionCache = {
+        defaultHarness: resolvedDefault,
+        defaultModel: resolvedDefaultModel,
+        harnesses: harnessesList,
+        installedIds: Array.isArray(detected?.installedIds)
+          ? detected.installedIds
+          : harnessesList.filter((h) => h.installed).map((h) => h.id),
+        probedAt: detected?.probedAt || new Date().toISOString(),
+      };
+    } catch {
+      const fallbackList = harnessDetectionCache.harnesses?.length
+        ? harnessDetectionCache.harnesses
+        : registry.getStaticCatalog();
+      harnessDetectionCache = {
+        defaultHarness: harnessDetectionCache.defaultHarness || configuredDefaultHarness,
+        defaultModel: harnessDetectionCache.defaultModel || '',
+        harnesses: fallbackList,
+        installedIds: harnessDetectionCache.installedIds || [],
+        probedAt: harnessDetectionCache.probedAt || new Date().toISOString(),
+      };
+    }
+    return harnessDetectionCache;
+  }
 
   async function refreshDiscoveredRepos(cwdByProject = latestCwdByProject, liveCfg = null) {
     const effectiveCfg = liveCfg || getLiveConfig();
@@ -629,6 +689,8 @@ export async function startRunnerLoop({
           discoveredAt: discoveredReposCache.scannedAt || null,
           agent: agentCommand,
           defaultHarness: harnessDetectionCache.defaultHarness || configuredDefaultHarness,
+          defaultModel: harnessDetectionCache.defaultModel || '',
+          modelsProbedAt: harnessDetectionCache.probedAt || null,
           harnesses: harnessDetectionCache.harnesses || [],
           installedHarnesses: harnessDetectionCache.installedIds || [],
           quota: quotaProbeCache || null,
@@ -1148,7 +1210,13 @@ export async function startRunnerLoop({
         .catch(() => {});
     };
 
+    let resolvedSessionModel = String(sessionModel || '').trim();
     const handleEvents = (events) => {
+      for (const ev of events || []) {
+        if (ev && ev.type === 'model_resolved' && ev.model && String(ev.model).trim()) {
+          resolvedSessionModel = String(ev.model).trim();
+        }
+      }
       pendingEvents.push(...events);
       if (events.some((e) => e.type !== 'delta' && e.type !== 'thought_delta')) {
         flushEvents();
@@ -1474,6 +1542,7 @@ export async function startRunnerLoop({
             status: finalStatus,
             exitCode: runRes.code,
             harness: sessionHarness,
+            model: String(runRes.model || resolvedSessionModel || '').trim(),
             externalSessionId: resolvedExternalSessionId,
             agyConversationId: resolvedAgyConversationId,
             usage: runRes.usage || null,
@@ -1595,20 +1664,7 @@ export async function startRunnerLoop({
     ghStatusCache = { installed: false, authenticated: false, version: '' };
   }
 
-  try {
-    harnessDetectionCache = detectHarnessesFn
-      ? await detectHarnessesFn({ registry, overrides: harnessOverrides, defaultHarness: configuredDefaultHarness })
-      : await registry.detectAll({
-          overrides: harnessOverrides,
-          defaultHarness: configuredDefaultHarness,
-        });
-  } catch {
-    harnessDetectionCache = {
-      defaultHarness: configuredDefaultHarness,
-      harnesses: registry.getStaticCatalog(),
-      installedIds: [],
-    };
-  }
+  await refreshHarnessDetection();
 
   await refreshQuotaProbes();
 
@@ -1691,6 +1747,18 @@ export async function startRunnerLoop({
       // Handled in repo scan/heartbeat
     }
   }, scanReposIntervalMs);
+  const harnessProbeTimer = setInterval(async () => {
+    if (restartInProgress || runnerStatus === 'restarting') return;
+    try {
+      await refreshHarnessDetection();
+      if (restartInProgress || runnerStatus === 'restarting') return;
+      const { cwdByProject, liveCfg } = await discoverMappedProjects();
+      if (restartInProgress || runnerStatus === 'restarting') return;
+      await sendHeartbeat(cwdByProject, liveCfg);
+    } catch {
+      // Handled in harness probe/heartbeat
+    }
+  }, harnessRefreshMs);
 
   return await new Promise((resolve) => {
     let settled = false;
@@ -1701,6 +1769,7 @@ export async function startRunnerLoop({
       clearInterval(hbTimer);
       clearInterval(quotaTimer);
       clearInterval(repoScanTimer);
+      clearInterval(harnessProbeTimer);
       process.removeListener('SIGINT', shutdown);
       process.removeListener('SIGTERM', shutdown);
       resolve(result);
@@ -1713,6 +1782,7 @@ export async function startRunnerLoop({
       clearInterval(hbTimer);
       clearInterval(quotaTimer);
       clearInterval(repoScanTimer);
+      clearInterval(harnessProbeTimer);
       terminalClient.stop('runner_shutdown');
       logger.log('\n[runner] Stopping…');
       if (inFlightPromises.size > 0) {

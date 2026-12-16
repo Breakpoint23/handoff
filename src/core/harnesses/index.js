@@ -62,6 +62,18 @@ export {
   upsertManagedMarkdownBlock,
   syncHarnessSkills,
 } from './skill-sync.js';
+export {
+  applyDefaultModelFlag,
+  parseAgyModelsOutput,
+  readAgyConfiguredDefaultModel,
+  probeAgyModels,
+  parseCodexConfigDefaultModel,
+  parseCodexModelsCache,
+  probeCodexModels,
+  probeClaudeModels,
+  probeGeminiModels,
+  probeOpenCodeDefaultModel,
+} from './model-discovery.js';
 
 export class HarnessRegistry {
   constructor(adapters = []) {
@@ -107,7 +119,9 @@ export class HarnessRegistry {
       transports: [...adapter.transports],
       defaultTransport: adapter.defaultTransport,
       interactivePermissions: adapter.defaultTransport === 'acp',
+      defaultModel: adapter.getDefaultModel(),
       fastModel: adapter.getFastModel(),
+      modelDiscoverySource: 'static',
       models: adapter.defaultModels.map((m) => ({ ...m })),
       availableRunners: [],
     }));
@@ -140,7 +154,9 @@ export class HarnessRegistry {
             transports: [...adapter.transports],
             defaultTransport: override.transport || adapter.defaultTransport,
             interactivePermissions: (override.transport || adapter.defaultTransport) === 'acp',
+            defaultModel: adapter.getDefaultModel(),
             fastModel: adapter.getFastModel(),
+            modelDiscoverySource: 'static',
             models: adapter.defaultModels.map((m) => ({ ...m })),
             error: err?.message || String(err),
           };
@@ -154,10 +170,19 @@ export class HarnessRegistry {
       ? preferred
       : installedIds[0] || preferred;
 
+    const defaultEntry = detected.find((h) => h.id === resolvedDefault) || detected[0] || null;
+    const defaultModel =
+      defaultEntry?.defaultModel ||
+      defaultEntry?.models?.find((m) => m.isDefault)?.id ||
+      defaultEntry?.models?.[0]?.id ||
+      '';
+
     return {
       defaultHarness: resolvedDefault,
+      defaultModel,
       harnesses: detected,
       installedIds,
+      probedAt: new Date().toISOString(),
     };
   }
 }

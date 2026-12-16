@@ -1974,7 +1974,7 @@ export class DbStore {
 
   async updateSessionRuntime(
     sessionId,
-    { pid, agyConversationId, externalSessionId, cwd, metadata } = {}
+    { pid, agyConversationId, externalSessionId, model = '', cwd, metadata } = {}
   ) {
     const existing = await this.getSession(sessionId);
     if (!existing) throw new Error(`Session "${sessionId}" not found.`);
@@ -1982,6 +1982,7 @@ export class DbStore {
     const effectiveHarness = normalizeHarnessId(existing.harness, DEFAULT_HARNESS_ID);
     const extId = String(externalSessionId || agyConversationId || '').trim();
     const agyId = effectiveHarness === DEFAULT_HARNESS_ID ? extId : String(agyConversationId || '').trim();
+    const resolvedModel = String(model || '').trim();
 
     const res = await this.pool.query(
       `UPDATE agent_sessions
@@ -1990,6 +1991,7 @@ export class DbStore {
            agy_conversation_id = CASE WHEN $4 <> '' THEN $4 ELSE agy_conversation_id END,
            cwd = CASE WHEN $5 <> '' THEN $5 ELSE cwd END,
            metadata = $6::jsonb,
+           model = CASE WHEN $7 <> '' THEN $7 ELSE model END,
            updated_at = NOW()
        WHERE id = $1
        RETURNING *`,
@@ -2000,6 +2002,7 @@ export class DbStore {
         agyId,
         String(cwd || ''),
         JSON.stringify(nextMeta),
+        resolvedModel,
       ]
     );
 
@@ -2020,6 +2023,7 @@ export class DbStore {
       exitCode = 0,
       agyConversationId = '',
       externalSessionId = '',
+      model = '',
       usage = null,
       numTurns = 0,
       durationMs = 0,
@@ -2048,6 +2052,7 @@ export class DbStore {
       const effectiveHarness = normalizeHarnessId(prev.harness, DEFAULT_HARNESS_ID);
       const extId = String(externalSessionId || agyConversationId || '').trim();
       const agyId = effectiveHarness === DEFAULT_HARNESS_ID ? extId : String(agyConversationId || '').trim();
+      const resolvedModel = String(model || '').trim();
       const nextMeta = { ...(prev.metadata || {}), ...(metadata || {}) };
       const updRes = await client.query(
         `UPDATE agent_sessions
@@ -2063,6 +2068,7 @@ export class DbStore {
              num_turns = $11,
              duration_ms = $12,
              metadata = $13::jsonb,
+             model = CASE WHEN $14 <> '' THEN $14 ELSE model END,
              finished_at = NOW(),
              updated_at = NOW()
          WHERE id = $1
@@ -2081,6 +2087,7 @@ export class DbStore {
           Number(numTurns || prev.num_turns || 0),
           Number(durationMs || prev.duration_ms || 0),
           JSON.stringify(nextMeta),
+          resolvedModel,
         ]
       );
 
@@ -2598,8 +2605,8 @@ export class DbStore {
       overrideMessage,
       continueAgent,
       followUpAction = '',
-      harness = '',
-      model = '',
+      harness,
+      model,
     } = {}
   ) {
     return withTransaction(this.pool, async (client) => {
@@ -2646,13 +2653,23 @@ export class DbStore {
           overrideMessage !== undefined && String(overrideMessage).trim()
             ? String(overrideMessage).trim()
             : String(payload.message || note || '').trim();
+        const reqHarness = String(payload.harness || '').trim();
+        const reqModel = String(payload.model || '').trim();
+        const effectiveHarness = harness !== undefined ? String(harness || '').trim() : reqHarness;
+        const harnessChanged = effectiveHarness !== reqHarness;
+        const effectiveModel =
+          model !== undefined
+            ? String(model || '').trim()
+            : harnessChanged
+              ? ''
+              : reqModel;
 
         const dispatched = await this._enqueueSessionWithClient(client, {
           itemId: targetId,
           action: effectiveAction,
           message: effectiveMessage,
-          harness: payload.harness || '',
-          model: payload.model || '',
+          harness: effectiveHarness,
+          model: effectiveModel,
           targetRunnerId: payload.target_runner_id ?? payload.targetRunnerId ?? undefined,
           author,
           deliveryPolicy: payload.delivery_policy || payload.deliveryPolicy || '',
@@ -2672,7 +2689,14 @@ export class DbStore {
           target_item_id: targetItem.id,
           action: effectiveAction,
           requested_action: reqAction,
-          overridden: effectiveAction !== reqAction,
+          harness: dispatchedSession.harness || effectiveHarness,
+          requested_harness: reqHarness,
+          model: dispatchedSession.model || effectiveModel,
+          requested_model: reqModel,
+          overridden:
+            effectiveAction !== reqAction ||
+            harnessChanged ||
+            effectiveModel !== reqModel,
           dispatched_session_id: dispatchedSession.id,
           decidedBy: String(author || 'user'),
           decidedAt: new Date().toISOString(),

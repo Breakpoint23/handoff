@@ -349,8 +349,8 @@ export async function runCrossHarnessOrchestration({
             if (ev.type === 'delta' || ev.type === 'thought_delta') {
               return { ...ev, subagentKey: stageKey, senderName: `${role} (${target.harness})` };
             }
-            if (ev.type === 'conversation_id') {
-              // Only propagate coordinator conversation_id from the implement stage when it matches the session harness
+            if (ev.type === 'conversation_id' || ev.type === 'model_resolved') {
+              // Only propagate coordinator conversation_id/model from the implement stage when it matches the session harness
               if (stageKey === 'stage-implement' && target.harness === sessionHarness) {
                 return ev;
               }
@@ -408,11 +408,12 @@ export async function runCrossHarnessOrchestration({
         ? 'failed'
         : 'completed';
 
+    const resolvedStageModel = res.model || target.model || '';
     stageRecords.push({
       stage: stageKey,
       role,
       harness: target.harness,
-      model: target.model || '',
+      model: resolvedStageModel,
       transport: target.transport,
       status: stageStatus,
       durationMs: res.durationMs || 0,
@@ -427,7 +428,7 @@ export async function runCrossHarnessOrchestration({
         subagentKey: stageKey,
         role,
         harness: target.harness,
-        model: target.model || '',
+        model: resolvedStageModel,
         status: stageStatus,
         conversationId: res.externalSessionId || '',
         externalSessionId: res.externalSessionId || '',
@@ -627,6 +628,9 @@ export async function runCrossHarnessOrchestration({
       response = lines.join('\n');
     }
 
+    const implStageRecord =
+      [...stageRecords].reverse().find((s) => s.stage.startsWith('stage-implement') && s.model) ||
+      null;
     return {
       ...normalizeTurnResult(
         {
@@ -634,6 +638,7 @@ export async function runCrossHarnessOrchestration({
           code: overallOk ? 0 : lastExitCode || 1,
           error: lastError,
           stderr: lastStderr,
+          model: implStageRecord?.model || implement.model || '',
           externalSessionId: lastExternalSessionId,
           conversationId: lastExternalSessionId,
           response,

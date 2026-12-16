@@ -11,6 +11,7 @@ import {
   normalizeTurnResult,
   copySkillFile,
 } from './base.js';
+import { probeGeminiModels } from './model-discovery.js';
 
 export const GEMINI_CLI_DEFAULT_MODELS = [
   {
@@ -103,7 +104,12 @@ export class GeminiCliAdapter extends HarnessAdapter {
     const hasApiEnv = Boolean(
       mergedEnv.GEMINI_API_KEY || mergedEnv.GOOGLE_API_KEY || mergedEnv.GOOGLE_CLOUD_PROJECT
     );
-    const models = await this.listModels();
+    const discovered = await probeGeminiModels({
+      env,
+      fsImpl,
+      defaultModels: this.defaultModels,
+    });
+    const models = discovered.models;
 
     return {
       id: this.id,
@@ -115,14 +121,21 @@ export class GeminiCliAdapter extends HarnessAdapter {
       transports: [...this.transports],
       defaultTransport: this.defaultTransport,
       interactivePermissions: this.defaultTransport === 'acp',
+      defaultModel: discovered.defaultModel || this.getDefaultModel(models),
       fastModel: this.getFastModel(models),
+      modelDiscoverySource: discovered.source,
       models,
       error: probe.installed ? '' : probe.stderr || '',
     };
   }
 
-  async listModels() {
-    return this.defaultModels.map((m) => ({ ...m }));
+  async listModels({ env = {}, fsImpl = fs } = {}) {
+    const discovered = await probeGeminiModels({
+      env,
+      fsImpl,
+      defaultModels: this.defaultModels,
+    });
+    return discovered.models;
   }
 
   async runTurn({

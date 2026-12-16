@@ -354,7 +354,9 @@ export class CustomHarnessAdapter extends HarnessAdapter {
       transports: [...this.transports],
       defaultTransport: this.defaultTransport,
       interactivePermissions: this.defaultTransport === 'acp',
+      defaultModel: this.getDefaultModel(models),
       fastModel: this.getFastModel(models),
+      modelDiscoverySource: 'config',
       models,
       error: probe.installed ? '' : probe.stderr || '',
     };

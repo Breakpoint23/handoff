@@ -294,6 +294,43 @@ export function selectAcpModeUpdate(sessionResult = {}, desiredMode = '') {
   return null;
 }
 
+function sanitizeResolvedModel(value) {
+  if (typeof value !== 'string') return '';
+  const clean = value.trim();
+  if (!clean) return '';
+  const lower = clean.toLowerCase();
+  if (lower === 'auto' || lower === 'default' || lower === 'inherit') return '';
+  return clean;
+}
+
+/**
+ * Extract the active/resolved model ID from an ACP session result or config update payload.
+ */
+export function extractAcpCurrentModel(sessionResult = {}) {
+  if (!sessionResult || typeof sessionResult !== 'object') return '';
+  if (Array.isArray(sessionResult.configOptions)) {
+    const modelOpt = sessionResult.configOptions.find(
+      (c) => String(c.category || c.id || '').toLowerCase() === 'model'
+    );
+    const val = sanitizeResolvedModel(String(modelOpt?.currentValue || modelOpt?.value || ''));
+    if (val) return val;
+  }
+  const fromModels = sanitizeResolvedModel(
+    String(sessionResult.models?.currentModelId || sessionResult.models?.current_model_id || '')
+  );
+  if (fromModels) return fromModels;
+  return sanitizeResolvedModel(
+    String(
+      sessionResult.currentModelId ||
+        sessionResult.current_model_id ||
+        sessionResult.modelId ||
+        sessionResult.model_id ||
+        (typeof sessionResult.model === 'string' ? sessionResult.model : '') ||
+        ''
+    )
+  );
+}
+
 /**
  * Find the matching ACP model/config update for a requested model string.
  */
@@ -368,6 +405,7 @@ export class AcpUpdateTranslator {
     );
     this.accumulatedText = '';
     this.usage = null;
+    this.resolvedModel = '';
     this.toolCalls = new Map(); // toolCallId -> { toolName, title, kind, rawInput, locations, startedAt, emittedStart, emittedEnd }
     this.subagentCalls = new Map(); // toolCallId -> { subagentKey, role, model, startedAt }
     this.subagentCounter = 0;
@@ -468,6 +506,37 @@ export class AcpUpdateTranslator {
       const u = extractAcpUsage(update);
       if (u) this.usage = u;
       return out;
+    }
+
+    if (
+      kind === 'config_option_update' ||
+      kind === 'config_options_update' ||
+      kind === 'current_model_update' ||
+      kind === 'model_update'
+    ) {
+      let nextModel = extractAcpCurrentModel(update);
+      if (!nextModel && String(update.configId || update.id || '').toLowerCase() === 'model') {
+        nextModel = sanitizeResolvedModel(String(update.value || update.currentValue || ''));
+      }
+      if (nextModel && nextModel !== this.resolvedModel) {
+        this.resolvedModel = nextModel;
+        out.push({ type: 'model_resolved', model: nextModel });
+      }
+      return out;
+    }
+
+    const metaModel = sanitizeResolvedModel(
+      String(
+        update._meta?.antigravity?.model ||
+          update._meta?.opencode?.model ||
+          update._meta?.gemini?.model ||
+          update._meta?.model ||
+          ''
+      )
+    );
+    if (metaModel && metaModel !== this.resolvedModel) {
+      this.resolvedModel = metaModel;
+      out.push({ type: 'model_resolved', model: metaModel });
     }
 
     if (kind === 'tool_call') {
@@ -946,6 +1015,7 @@ export async function spawnAcpAgent({
   let stopReason = '';
   let promptUsage = null;
   let numTurns = 0;
+  let resolvedModel = '';
 
   try {
     // 1. Initialize ACP handshake
@@ -1023,6 +1093,7 @@ export async function spawnAcpAgent({
 
     activeSessionId = String(sessionResult?.sessionId || effectiveResumeId || '');
     permissionMode = String(sessionResult?.modes?.currentModeId || '');
+    resolvedModel = extractAcpCurrentModel(sessionResult);
 
     if (activeSessionId && onEvents) {
       onEvents([
@@ -1053,14 +1124,27 @@ export async function spawnAcpAgent({
     const modelUpdate = selectAcpModelUpdate(sessionResult, model);
     if (modelUpdate && activeSessionId) {
       try {
-        await sendRequest(
+        const setModelRes = await sendRequest(
           modelUpdate.method,
           { sessionId: activeSessionId, ...modelUpdate.params },
           15000
         );
+        resolvedModel = String(
+          extractAcpCurrentModel(setModelRes) || modelUpdate.modelId || resolvedModel
+        ).trim();
       } catch (err) {
         logStream.write(`[runner] ${modelUpdate.method} skipped: ${err.message}\n`);
       }
+    }
+
+    if (resolvedModel && onEvents) {
+      onEvents([
+        {
+          type: 'model_resolved',
+          model: resolvedModel,
+          harness,
+        },
+      ]);
     }
 
     // 4. Execute the prompt turn (blocks until agent finishes turn; permission callbacks fire concurrently)
@@ -1070,6 +1154,29 @@ export async function spawnAcpAgent({
         prompt: [{ type: 'text', text: String(prompt || '') }],
       });
       stopReason = String(promptRes?.stopReason || '');
+      const promptModel = sanitizeResolvedModel(
+        String(
+          extractAcpCurrentModel(promptRes) ||
+            promptRes?._meta?.antigravity?.model ||
+            promptRes?._meta?.opencode?.model ||
+            promptRes?._meta?.gemini?.model ||
+            promptRes?._meta?.model ||
+            translator.resolvedModel ||
+            ''
+        )
+      );
+      if (promptModel && promptModel !== resolvedModel) {
+        resolvedModel = promptModel;
+        if (onEvents) {
+          onEvents([
+            {
+              type: 'model_resolved',
+              model: resolvedModel,
+              harness,
+            },
+          ]);
+        }
+      }
       promptUsage =
         extractAcpUsage(promptRes?.usage) ||
         extractAcpUsage(promptRes?._meta?.antigravity?.turnUsage) ||
@@ -1151,6 +1258,7 @@ export async function spawnAcpAgent({
     error: runError || (stopReason === 'error' ? 'ACP turn ended with error' : ''),
     stderr: stderrBuf.trim(),
     harness,
+    model: resolvedModel || translator.resolvedModel || '',
     externalSessionId: activeSessionId,
     conversationId: activeSessionId,
     permissionMode,

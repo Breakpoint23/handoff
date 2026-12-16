@@ -11,9 +11,10 @@ import {
   normalizeTurnResult,
   copySkillFile,
 } from './base.js';
+import { probeAgyModels } from './model-discovery.js';
 
 export const AGY_DEFAULT_MODELS = [
-  { id: 'pro', name: 'Pro (High)', provider: 'antigravity', tier: 'pro' },
+  { id: 'pro', name: 'Pro (High)', provider: 'antigravity', tier: 'pro', isDefault: true },
   { id: 'flash', name: 'Flash (Fast)', provider: 'antigravity', tier: 'fast', isFast: true },
   { id: 'flash_lite', name: 'Flash Lite', provider: 'antigravity', tier: 'fast', isFast: true },
 ];
@@ -76,7 +77,15 @@ export class AgyAdapter extends HarnessAdapter {
     const hasLocalState =
       fsImpl.existsSync(path.join(home, '.gemini', 'antigravity-cli')) ||
       fsImpl.existsSync(path.join(home, '.gemini', 'config'));
-    const models = await this.listModels({ command: cmd, execFn, env });
+    const discovered = await probeAgyModels({
+      command: cmd,
+      execFn,
+      env,
+      fsImpl,
+      defaultModels: this.defaultModels,
+      installed: probe.installed,
+    });
+    const models = discovered.models;
     return {
       id: this.id,
       name: this.name,
@@ -87,14 +96,25 @@ export class AgyAdapter extends HarnessAdapter {
       transports: [...this.transports],
       defaultTransport: this.defaultTransport,
       interactivePermissions: true,
+      defaultModel: discovered.defaultModel || this.getDefaultModel(models),
       fastModel: this.getFastModel(models),
+      modelDiscoverySource: discovered.source,
       models,
       error: probe.installed ? '' : probe.stderr || '',
     };
   }
 
-  async listModels() {
-    return this.defaultModels.map((m) => ({ ...m }));
+  async listModels({ command, execFn = defaultExecCommand, env = {}, fsImpl = fs } = {}) {
+    const cmd = this.getCommand(command);
+    const discovered = await probeAgyModels({
+      command: cmd,
+      execFn,
+      env,
+      fsImpl,
+      defaultModels: this.defaultModels,
+      installed: true,
+    });
+    return discovered.models;
   }
 
   async runTurn({

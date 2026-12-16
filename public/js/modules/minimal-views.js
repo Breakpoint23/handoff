@@ -508,7 +508,7 @@ function renderHarnessQuotaChipHtml(h, quotaHarnesses) {
     }
   }
   const modelsCount = (h.models || []).length;
-  const title = `${h.name || h.id} ${h.version || ''} · ${modelsCount} models${qSnap?.summary ? ` · ${qSnap.summary}` : ''}`;
+  const title = `${h.name || h.id} ${h.version || ''} · ${modelsCount} models${h.defaultModel ? ` · default: ${h.defaultModel}` : ''}${qSnap?.summary ? ` · ${qSnap.summary}` : ''}`;
   return `<span class="label-chip" title="${escapeHtml(title)}">${escapeHtml(h.id)}${h.authenticated ? ' ✓' : ''}${modelsCount ? ` (${modelsCount})` : ''}${escapeHtml(qTag)}</span>`;
 }
 

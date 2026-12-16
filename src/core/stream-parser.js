@@ -146,6 +146,7 @@ export class AgyStreamParser {
   constructor() {
     this.buffer = '';
     this.conversationId = '';
+    this.resolvedModel = '';
     this.permissionMode = '';
     this.accumulatedText = '';
     this.finalResponse = '';
@@ -206,6 +207,21 @@ export class AgyStreamParser {
     }
   }
 
+  _captureModel(candidate, out) {
+    if (!candidate || typeof candidate !== 'string') return;
+    const clean = candidate.trim();
+    if (!clean) return;
+    const lower = clean.toLowerCase();
+    if (lower === 'auto' || lower === 'default' || lower === 'inherit') return;
+    if (clean !== this.resolvedModel) {
+      this.resolvedModel = clean;
+      out.push({
+        type: 'model_resolved',
+        model: this.resolvedModel,
+      });
+    }
+  }
+
   handleObject(obj) {
     const out = [];
     const evType = String(obj.event || obj.type || '').toLowerCase();
@@ -227,6 +243,56 @@ export class AgyStreamParser {
       obj.init?.conversation_id ||
       '';
     this._captureConversationId(convId, out);
+
+    // 1.5 Capture resolved model ID across agy, claude, codex, gemini, and opencode envelopes
+    // Skip explicit subagent lifecycle events and Claude Code sidechain/child-turn envelopes
+    const isChildTurnEnvelope = Boolean(
+      evType === 'subagent' ||
+        evType === 'subagent_start' ||
+        evType === 'subagent_end' ||
+        obj.parent_tool_use_id ||
+        obj.parentToolUseId ||
+        obj.subagent_id ||
+        obj.isSidechain ||
+        obj.is_sidechain
+    );
+    if (!isChildTurnEnvelope) {
+      let partModel = '';
+      if (obj.part && typeof obj.part === 'object') {
+        const rawPartModel = String(
+          obj.part.modelID || obj.part.modelId || obj.part.model || ''
+        ).trim();
+        const partProvider = String(obj.part.providerID || obj.part.providerId || '').trim();
+        if (rawPartModel) {
+          partModel =
+            partProvider && !rawPartModel.includes('/')
+              ? `${partProvider}/${rawPartModel}`
+              : rawPartModel;
+        }
+      }
+      const statsModelsObj = obj.stats?.models || obj.result?.stats?.models;
+      const statsFirstModel =
+        !this.resolvedModel && statsModelsObj && typeof statsModelsObj === 'object' && !Array.isArray(statsModelsObj)
+          ? Object.keys(statsModelsObj).find((k) => k && k.trim()) || ''
+          : '';
+      const modelCandidate =
+        (typeof obj.model === 'string' ? obj.model : '') ||
+        (typeof obj.model_id === 'string' ? obj.model_id : '') ||
+        (typeof obj.modelId === 'string' ? obj.modelId : '') ||
+        (typeof obj.init?.model === 'string' ? obj.init.model : '') ||
+        (typeof obj.init?.model_id === 'string' ? obj.init.model_id : '') ||
+        (typeof obj.init?.modelId === 'string' ? obj.init.modelId : '') ||
+        (typeof obj.thread?.model === 'string' ? obj.thread.model : '') ||
+        (typeof obj.turn?.model === 'string' ? obj.turn.model : '') ||
+        (typeof obj.item?.model === 'string' ? obj.item.model : '') ||
+        (typeof obj.message?.model === 'string' ? obj.message.model : '') ||
+        (typeof obj.result?.model === 'string' ? obj.result.model : '') ||
+        (typeof obj.result?.model_id === 'string' ? obj.result.model_id : '') ||
+        (typeof obj.result?.modelId === 'string' ? obj.result.modelId : '') ||
+        partModel ||
+        statsFirstModel;
+      this._captureModel(modelCandidate, out);
+    }
 
     // 1a. Handle Codex CLI JSONL envelopes (`thread.started`, `turn.started`, `item.started`, `item.completed`, `turn.completed`, `turn.failed`)
     if (evType === 'thread.started' || evType === 'turn.started') {
@@ -813,6 +879,7 @@ export class AgyStreamParser {
     return {
       externalSessionId: this.conversationId,
       conversationId: this.conversationId,
+      model: this.resolvedModel,
       permissionMode: this.permissionMode,
       response: (this.finalResponse || this.accumulatedText || '').trim(),
       usage: this.usage,

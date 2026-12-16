@@ -876,11 +876,15 @@ export class MemoryDbStore {
     };
   }
 
-  async updateSessionRuntime(sessionId, { pid, agyConversationId, externalSessionId, cwd, metadata }) {
+  async updateSessionRuntime(
+    sessionId,
+    { pid, agyConversationId, externalSessionId, model = '', cwd, metadata } = {}
+  ) {
     const s = this.sessions.get(sessionId);
     if (!s) return null;
     const effectiveHarness = normalizeHarnessId(s.harness, DEFAULT_HARNESS_ID);
     const extId = String(externalSessionId || agyConversationId || '').trim();
+    const resolvedModel = String(model || '').trim();
     if (pid !== undefined) s.pid = pid;
     if (extId) {
       s.external_session_id = extId;
@@ -891,6 +895,7 @@ export class MemoryDbStore {
         item.chat_harness = effectiveHarness;
       }
     }
+    if (resolvedModel) s.model = resolvedModel;
     if (cwd) s.cwd = cwd;
     if (metadata) s.metadata = { ...(s.metadata || {}), ...metadata };
     return s;
@@ -949,6 +954,7 @@ export class MemoryDbStore {
       exitCode = 0,
       agyConversationId = '',
       externalSessionId = '',
+      model = '',
       usage = null,
       numTurns = 0,
       durationMs = 0,
@@ -962,6 +968,7 @@ export class MemoryDbStore {
     }
     const effectiveHarness = normalizeHarnessId(s.harness, DEFAULT_HARNESS_ID);
     const extId = String(externalSessionId || agyConversationId || '').trim();
+    const resolvedModel = String(model || '').trim();
     s.status = status;
     s.exit_code = exitCode;
     if (extId) {
@@ -973,6 +980,7 @@ export class MemoryDbStore {
         item.chat_harness = effectiveHarness;
       }
     }
+    if (resolvedModel) s.model = resolvedModel;
     if (usage) s.usage = usage;
     if (metadata && typeof metadata === 'object') {
       s.metadata = { ...(s.metadata || {}), ...metadata };
@@ -1330,8 +1338,8 @@ export class MemoryDbStore {
       overrideMessage,
       continueAgent,
       followUpAction = '',
-      harness = '',
-      model = '',
+      harness,
+      model,
     } = {}
   ) {
     const prop = this.proposals.get(proposalId);
@@ -1366,12 +1374,22 @@ export class MemoryDbStore {
         overrideMessage !== undefined && String(overrideMessage).trim()
           ? String(overrideMessage).trim()
           : prop.payload.message || '';
+      const reqHarness = String(prop.payload.harness || '').trim();
+      const reqModel = String(prop.payload.model || '').trim();
+      const effectiveHarness = harness !== undefined ? String(harness || '').trim() : reqHarness;
+      const harnessChanged = effectiveHarness !== reqHarness;
+      const effectiveModel =
+        model !== undefined
+          ? String(model || '').trim()
+          : harnessChanged
+            ? ''
+            : reqModel;
       const dispatched = await this.enqueueSession({
         itemId: targetId,
         action: effectiveAction,
         message: effectiveMsg,
-        harness: prop.payload.harness || '',
-        model: prop.payload.model || '',
+        harness: effectiveHarness,
+        model: effectiveModel,
         targetRunnerId: prop.payload.target_runner_id ?? prop.payload.targetRunnerId ?? undefined,
         author,
         deliveryPolicy: prop.payload.delivery_policy || prop.payload.deliveryPolicy || '',
@@ -1391,7 +1409,14 @@ export class MemoryDbStore {
         target_item_id: targetItem.id,
         action: effectiveAction,
         requested_action: reqAction,
-        overridden: effectiveAction !== reqAction,
+        harness: dispatchedSession.harness || effectiveHarness,
+        requested_harness: reqHarness,
+        model: dispatchedSession.model || effectiveModel,
+        requested_model: reqModel,
+        overridden:
+          effectiveAction !== reqAction ||
+          harnessChanged ||
+          effectiveModel !== reqModel,
         dispatched_session_id: dispatchedSession.id,
         decidedBy: String(author || 'user'),
         decidedAt: new Date().toISOString(),

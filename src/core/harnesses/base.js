@@ -149,6 +149,7 @@ export function normalizeTurnResult(result = {}, harnessId = DEFAULT_HARNESS_ID)
     error: result.error || '',
     stderr: result.stderr || '',
     harness: harnessId,
+    model: String(result.model || result.resolvedModel || '').trim(),
     externalSessionId: extId,
     conversationId: extId,
     permissionMode: result.permissionMode || '',
@@ -218,6 +219,12 @@ export class HarnessAdapter {
     const list = Array.isArray(models) && models.length ? models : this.defaultModels;
     const fast = list.find((m) => m.isFast || m.tier === 'fast');
     return fast?.id || '';
+  }
+
+  getDefaultModel(models = null) {
+    const list = Array.isArray(models) && models.length ? models : this.defaultModels;
+    const def = list.find((m) => m.isDefault);
+    return def?.id || list[0]?.id || '';
   }
 
   getResumeCommandHint(sessionId) {

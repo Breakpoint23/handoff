@@ -10,10 +10,12 @@ import { escapeHtml, renderMarkdown, bindMarkdownEvents } from './markdown-previ
 import {
   getHarnessInfo,
   getFastModelForHarness,
+  getDefaultModelForHarness,
   buildResumeCommand,
   resolveInitialChatSelection,
   populateHarnessSelect,
   populateModelSelect,
+  renderDispatchModelOptionsHtml,
 } from './modules/harness-picker.js';
 import {
   formatQuotaStatusMeta,
@@ -33,6 +35,7 @@ import {
   getComposerModeMeta,
   getChatInputPlaceholder,
   renderModePopoverOptionsHtml,
+  formatShortModelName,
   formatHarnessModelPill,
   renderDrawerHeaderSummaryHtml,
   shouldHandleInspectorShortcut,
@@ -851,7 +854,12 @@ function renderProposalActionButtons(
   prop,
   { sizeClass = 'btn-xs', openItemId = '', showNoteInput = false } = {}
 ) {
-  return renderProposalActionButtonsHtml(prop, { sizeClass, openItemId, showNoteInput });
+  return renderProposalActionButtonsHtml(prop, {
+    sizeClass,
+    openItemId,
+    showNoteInput,
+    harnessesCatalog: state.harnesses,
+  });
 }
 
 function renderInboxCard(item, projMap, proposalsByItem) {
@@ -1891,6 +1899,22 @@ function bindProposalActionButtons(container) {
       }
     });
   });
+  container.querySelectorAll('[data-dispatch-harness]').forEach((harnessEl) => {
+    harnessEl.addEventListener('change', () => {
+      const propId = harnessEl.dataset.dispatchHarness;
+      const modelEl = container.querySelector(`[data-dispatch-model="${CSS.escape(propId)}"]`);
+      if (!modelEl) return;
+      const nextHarness = harnessEl.value || '';
+      const reqHarness = harnessEl.dataset.requestedHarness || '';
+      const reqModel = harnessEl.dataset.requestedModel || '';
+      const nextModel = nextHarness === reqHarness ? reqModel : '';
+      modelEl.innerHTML = renderDispatchModelOptionsHtml(state.harnesses, nextHarness, {
+        selected: nextModel,
+        escapeHtml,
+      });
+      modelEl.value = nextModel;
+    });
+  });
   container.querySelectorAll('[data-approve]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       setGroupDisabled(btn, true);
@@ -2008,13 +2032,21 @@ function bindProposalActionButtons(container) {
     btn.addEventListener('click', async () => {
       const propId = btn.dataset.approveDispatch;
       const selectEl = container.querySelector(`[data-dispatch-override="${CSS.escape(propId)}"]`);
+      const harnessEl = container.querySelector(`[data-dispatch-harness="${CSS.escape(propId)}"]`);
+      const modelEl = container.querySelector(`[data-dispatch-model="${CSS.escape(propId)}"]`);
       const overrideAction = selectEl ? selectEl.value : '';
+      const approveOpts = { overrideAction };
+      if (harnessEl) approveOpts.harness = harnessEl.value || '';
+      if (modelEl) approveOpts.model = modelEl.value || '';
       setGroupDisabled(btn, true);
       try {
-        const res = await api.approveProposal(propId, { overrideAction });
+        const res = await api.approveProposal(propId, approveOpts);
         const targetId = res?.targetItem?.id || 'item';
         const act = res?.dispatchedSession?.action || overrideAction || 'plan';
-        showToast(`Dispatched ${targetId} (${actionLabel(act)})`, 'success');
+        const dispHarness = res?.dispatchedSession?.harness || '';
+        const dispModel = res?.dispatchedSession?.model || '';
+        const metaTag = [actionLabel(act), dispHarness, dispModel].filter(Boolean).join(' · ');
+        showToast(`Dispatched ${targetId} (${metaTag})`, 'success');
         await refreshData();
         if (state.activeItemId) await loadItemChat(state.activeItemId);
       } catch (err) {
@@ -2301,12 +2333,17 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
   const stopBtn = $('btnStopSession');
   if (activeCoord) {
     const activeHarnessTag = activeCoord.harness ? ` · ${activeCoord.harness}` : '';
+    const activeModelTag = activeCoord.model ? ` · ${formatShortModelName(activeCoord.model)}` : '';
+    const activeRuntimeTag = `${activeHarnessTag}${activeModelTag}`;
     pill.textContent =
       activeCoord.status === 'running'
-        ? `● Running · ${actionLabel(activeCoord.action, { isAgent })}${activeHarnessTag}`
+        ? `● Running · ${actionLabel(activeCoord.action, { isAgent })}${activeRuntimeTag}`
         : activeCoord.status === 'queued'
-          ? `⏳ Queued · ${actionLabel(activeCoord.action, { isAgent })}${activeHarnessTag}`
-          : `✋ Waiting approval${activeHarnessTag}`;
+          ? `⏳ Queued · ${actionLabel(activeCoord.action, { isAgent })}${activeRuntimeTag}`
+          : `✋ Waiting approval${activeRuntimeTag}`;
+    pill.title = activeCoord.model
+      ? `Harness: ${activeCoord.harness || 'agy'} · Resolved model: ${activeCoord.model}`
+      : `Harness: ${activeCoord.harness || 'agy'}`;
     pill.className = `session-live-pill ${activeCoord.status === 'queued' ? 'queued' : activeCoord.status === 'waiting_approval' ? 'waiting' : ''}`;
     pill.classList.remove('hidden');
     stopBtn.classList.toggle(
@@ -2751,6 +2788,7 @@ function syncChatHarnessPill() {
   const pillInfo = formatHarnessModelPill({
     harness: state.chatHarness || 'agy',
     model: state.chatModel || '',
+    defaultModel: getDefaultModelForHarness(state.harnesses, state.chatHarness),
     isFast: state.agentFastModel,
     switchingFrom,
   });
@@ -2971,7 +3009,7 @@ function syncChatHarnessPicker({ resetSelection = false } = {}) {
   state.chatHarness = harnessSel.value || state.chatHarness || 'agy';
   populateModelSelect(modelSel, state.harnesses, state.chatHarness, {
     selected: state.chatModel,
-    defaultLabel: 'Harness default',
+    defaultLabel: 'Auto',
   });
   state.chatModel = modelSel.value || '';
   const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness);
@@ -4151,7 +4189,7 @@ function bindEvents() {
     state.agentFastModel = Boolean(fastModel && state.chatModel === fastModel);
     populateModelSelect($('chatModelSelect'), state.harnesses, state.chatHarness, {
       selected: state.chatModel,
-      defaultLabel: 'Harness default',
+      defaultLabel: 'Auto',
     });
     syncChatHarnessSwitchHint();
     renderComposerQuotaBanner();
@@ -4170,7 +4208,7 @@ function bindEvents() {
     state.chatModel = state.agentFastModel ? fastModel : '';
     populateModelSelect($('chatModelSelect'), state.harnesses, state.chatHarness, {
       selected: state.chatModel,
-      defaultLabel: 'Harness default',
+      defaultLabel: 'Auto',
     });
     syncChatHarnessPill();
     showToast(

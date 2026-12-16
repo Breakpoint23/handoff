@@ -10,6 +10,7 @@ import {
   normalizeTurnResult,
   copySkillFile,
 } from './base.js';
+import { probeClaudeModels } from './model-discovery.js';
 
 export const CLAUDE_DEFAULT_MODELS = [
   {
@@ -104,7 +105,12 @@ export class ClaudeCodeAdapter extends HarnessAdapter {
         mergedEnv.CLAUDE_CODE_OAUTH_TOKEN ||
         mergedEnv.ANTHROPIC_AUTH_TOKEN
     );
-    const models = await this.listModels();
+    const discovered = await probeClaudeModels({
+      env,
+      fsImpl,
+      defaultModels: this.defaultModels,
+    });
+    const models = discovered.models;
 
     return {
       id: this.id,
@@ -116,14 +122,21 @@ export class ClaudeCodeAdapter extends HarnessAdapter {
       transports: [...this.transports],
       defaultTransport: this.defaultTransport,
       interactivePermissions: false,
+      defaultModel: discovered.defaultModel || this.getDefaultModel(models),
       fastModel: this.getFastModel(models),
+      modelDiscoverySource: discovered.source,
       models,
       error: probe.installed ? '' : probe.stderr || '',
     };
   }
 
-  async listModels() {
-    return this.defaultModels.map((m) => ({ ...m }));
+  async listModels({ env = {}, fsImpl = fs } = {}) {
+    const discovered = await probeClaudeModels({
+      env,
+      fsImpl,
+      defaultModels: this.defaultModels,
+    });
+    return discovered.models;
   }
 
   async runTurn({

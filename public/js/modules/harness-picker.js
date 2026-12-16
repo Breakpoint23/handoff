@@ -10,9 +10,10 @@ export const FALLBACK_HARNESSES = [
     name: 'Antigravity (agy)',
     installed: false,
     authenticated: false,
+    defaultModel: 'pro',
     fastModel: 'flash',
     models: [
-      { id: 'pro', name: 'Pro (High)', tier: 'pro' },
+      { id: 'pro', name: 'Pro (High)', tier: 'pro', isDefault: true },
       { id: 'flash', name: 'Flash (Fast)', tier: 'fast', isFast: true },
       { id: 'flash_lite', name: 'Flash Lite', tier: 'fast', isFast: true },
     ],
@@ -22,9 +23,10 @@ export const FALLBACK_HARNESSES = [
     name: 'OpenCode',
     installed: false,
     authenticated: false,
+    defaultModel: 'google/gemini-2.5-pro',
     fastModel: 'google/gemini-2.5-flash',
     models: [
-      { id: 'google/gemini-2.5-pro', name: 'Gemini 2.5 Pro (Google)', tier: 'pro' },
+      { id: 'google/gemini-2.5-pro', name: 'Gemini 2.5 Pro (Google)', tier: 'pro', isDefault: true },
       { id: 'google/gemini-2.5-flash', name: 'Gemini 2.5 Flash (Google)', tier: 'fast', isFast: true },
       { id: 'google/gemini-2.5-flash-lite', name: 'Gemini 2.5 Flash Lite (Google)', tier: 'fast', isFast: true },
     ],
@@ -34,9 +36,10 @@ export const FALLBACK_HARNESSES = [
     name: 'Gemini CLI',
     installed: false,
     authenticated: false,
+    defaultModel: 'gemini-2.5-pro',
     fastModel: 'gemini-2.5-flash',
     models: [
-      { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', tier: 'pro' },
+      { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', tier: 'pro', isDefault: true },
       { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', tier: 'fast', isFast: true },
       { id: 'gemini-2.5-flash-lite', name: 'Gemini 2.5 Flash Lite', tier: 'fast', isFast: true },
     ],
@@ -46,9 +49,10 @@ export const FALLBACK_HARNESSES = [
     name: 'Claude Code',
     installed: false,
     authenticated: false,
+    defaultModel: 'claude-sonnet-4-5',
     fastModel: 'claude-haiku-4-5',
     models: [
-      { id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', tier: 'pro' },
+      { id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', tier: 'pro', isDefault: true },
       { id: 'claude-opus-4-1', name: 'Claude Opus 4.1', tier: 'pro' },
       { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5', tier: 'fast', isFast: true },
     ],
@@ -58,9 +62,10 @@ export const FALLBACK_HARNESSES = [
     name: 'Codex CLI',
     installed: false,
     authenticated: false,
+    defaultModel: 'gpt-5.3-codex',
     fastModel: 'gpt-5.1-codex-mini',
     models: [
-      { id: 'gpt-5.3-codex', name: 'GPT-5.3 Codex', tier: 'pro' },
+      { id: 'gpt-5.3-codex', name: 'GPT-5.3 Codex', tier: 'pro', isDefault: true },
       { id: 'gpt-5.2-codex', name: 'GPT-5.2 Codex', tier: 'pro' },
       { id: 'gpt-5.1-codex-mini', name: 'GPT-5.1 Codex Mini', tier: 'fast', isFast: true },
       { id: 'o4-mini', name: 'o4-mini', tier: 'fast', isFast: true },
@@ -95,6 +100,101 @@ export function getFastModelForHarness(harnessesCatalog, harnessId) {
       /(?:^|[-_/])(flash|lite|mini|haiku)(?:$|[-_/\d])/i.test(m.id)
   );
   return fast?.id || (info?.id === 'agy' ? 'flash' : '');
+}
+
+export function getDefaultModelForHarness(harnessesCatalog, harnessId) {
+  const info = getHarnessInfo(harnessesCatalog, harnessId);
+  if (info?.defaultModel) return String(info.defaultModel).trim();
+  const models = getModelsForHarness(harnessesCatalog, harnessId);
+  const def = models.find((m) => m.isDefault);
+  return def?.id || '';
+}
+
+export function formatAutoModelLabel(harnessesCatalog, harnessId, prefix = 'Auto') {
+  const defModel = getDefaultModelForHarness(harnessesCatalog, harnessId);
+  if (defModel) {
+    const slashIdx = defModel.lastIndexOf('/');
+    const shortName =
+      slashIdx >= 0 && slashIdx < defModel.length - 1 ? defModel.slice(slashIdx + 1) : defModel;
+    return `${prefix} (${shortName})`;
+  }
+  return `${prefix} (runner default)`;
+}
+
+function defaultEscapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/**
+ * Pure HTML builder for inline Dispatch Approval harness <option> list (strictly CSP-safe, zero DOM deps).
+ */
+export function renderDispatchHarnessOptionsHtml(
+  harnessesCatalog,
+  { selected = '', escapeHtml = defaultEscapeHtml } = {}
+) {
+  const list = getHarnessList(harnessesCatalog);
+  const cleanSelected = String(selected || '').trim();
+  const defaultHarness = String(harnessesCatalog?.defaultHarness || list[0]?.id || 'agy').trim();
+  const opts = [
+    `<option value="" ${!cleanSelected ? 'selected' : ''}>${escapeHtml(`Auto (${defaultHarness})`)}</option>`,
+  ];
+  let matched = !cleanSelected;
+  for (const h of list) {
+    const id = String(h.id || '').trim();
+    if (!id) continue;
+    const isSel = cleanSelected && id.toLowerCase() === cleanSelected.toLowerCase();
+    if (isSel) matched = true;
+    const dot = h.installed ? '● ' : '○ ';
+    const label = `${dot}${h.name || id}`;
+    opts.push(
+      `<option value="${escapeHtml(id)}" ${isSel ? 'selected' : ''}>${escapeHtml(label)}</option>`
+    );
+  }
+  if (cleanSelected && !matched) {
+    opts.push(
+      `<option value="${escapeHtml(cleanSelected)}" selected>${escapeHtml(cleanSelected)}</option>`
+    );
+  }
+  return opts.join('');
+}
+
+/**
+ * Pure HTML builder for inline Dispatch Approval model <option> list (strictly CSP-safe, zero DOM deps).
+ */
+export function renderDispatchModelOptionsHtml(
+  harnessesCatalog,
+  harnessId = '',
+  { selected = '', escapeHtml = defaultEscapeHtml } = {}
+) {
+  const effectiveHarness = String(harnessId || harnessesCatalog?.defaultHarness || 'agy').trim();
+  const models = getModelsForHarness(harnessesCatalog, effectiveHarness);
+  const cleanSelected = String(selected || '').trim();
+  const autoLabel = formatAutoModelLabel(harnessesCatalog, effectiveHarness, 'Auto');
+  const opts = [
+    `<option value="" ${!cleanSelected ? 'selected' : ''}>${escapeHtml(autoLabel)}</option>`,
+  ];
+  let matched = !cleanSelected;
+  for (const m of models) {
+    const id = String(m.id || '').trim();
+    if (!id) continue;
+    const isSel = cleanSelected && id === cleanSelected;
+    if (isSel) matched = true;
+    const label = m.name && m.name !== id ? `${m.name} (${id})` : id;
+    opts.push(
+      `<option value="${escapeHtml(id)}" ${isSel ? 'selected' : ''}>${escapeHtml(label)}</option>`
+    );
+  }
+  if (cleanSelected && !matched) {
+    opts.push(
+      `<option value="${escapeHtml(cleanSelected)}" selected>${escapeHtml(cleanSelected)}</option>`
+    );
+  }
+  return opts.join('');
 }
 
 export function buildResumeCommand(harnessId, sessionId) {
@@ -192,7 +292,7 @@ export function populateModelSelect(
   selectEl,
   harnessesCatalog,
   harnessId,
-  { selected = '', defaultLabel = 'Default model' } = {}
+  { selected = '', defaultLabel = 'Auto' } = {}
 ) {
   if (!selectEl) return;
   const effectiveHarness = harnessId || harnessesCatalog?.defaultHarness || 'agy';
@@ -201,7 +301,13 @@ export function populateModelSelect(
 
   const defOpt = document.createElement('option');
   defOpt.value = '';
-  defOpt.textContent = defaultLabel;
+  const shouldEnrichDefault =
+    defaultLabel === 'Auto' ||
+    defaultLabel === 'Harness default' ||
+    defaultLabel === 'Default model';
+  defOpt.textContent = shouldEnrichDefault
+    ? formatAutoModelLabel(harnessesCatalog, effectiveHarness, defaultLabel === 'Default model' ? 'Default' : 'Auto')
+    : defaultLabel;
   frag.appendChild(defOpt);
 
   let foundSelected = !selected;

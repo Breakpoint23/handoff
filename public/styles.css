@@ -2773,6 +2773,13 @@ kbd {
   background: var(--bg-elev);
   color: var(--text);
   border: 1px solid var(--border-strong);
+  max-width: 185px;
+}
+.dispatch-harness-select {
+  max-width: 155px;
+}
+.dispatch-model-select {
+  max-width: 195px;
 }
 .chat-approval-card.is-dispatch-proposal {
   border-color: rgba(99, 102, 241, 0.45);

@@ -202,14 +202,16 @@ export function formatShortModelName(modelId) {
 export function formatHarnessModelPill({
   harness = 'agy',
   model = '',
+  defaultModel = '',
   isFast = false,
   switchingFrom = '',
 } = {}) {
   const hId = String(harness || 'agy').trim() || 'agy';
   const rawModel = String(model || '').trim();
+  const probedDefault = String(defaultModel || '').trim();
   const shortModel = formatShortModelName(rawModel);
   const label = `${hId} · ${shortModel}${isFast ? ' ⚡' : ''}`;
-  const fullModel = rawModel || 'harness default';
+  const fullModel = rawModel || (probedDefault ? `auto (${probedDefault})` : 'harness default');
   const switchNote =
     switchingFrom && switchingFrom !== hId
       ? ` (fresh session — switching from ${switchingFrom})`

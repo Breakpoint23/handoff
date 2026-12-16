@@ -1149,8 +1149,8 @@ export function createAppServer({
             continueAgent,
             followUpAction:
               body.followUpAction ?? body.follow_up_action ?? (body.startWork ? 'work' : ''),
-            harness: body.harness || '',
-            model: body.model || '',
+            harness: body.harness !== undefined ? String(body.harness || '') : undefined,
+            model: body.model !== undefined ? String(body.model || '') : undefined,
           });
           notifyPermissionWaiters(result.proposal.id, result.proposal.session_id);
           let followUp = result.followUp || null;
@@ -1556,6 +1556,7 @@ export function createAppServer({
             pid: body.pid,
             externalSessionId: body.externalSessionId ?? body.external_session_id,
             agyConversationId: body.agyConversationId,
+            model: body.model || '',
             cwd: body.cwd,
             metadata: body.metadata,
           });
@@ -1621,6 +1622,18 @@ export function createAppServer({
               });
               hub.emitItem(session.item_id, 'session_update', { session: updated });
               hub.emitGlobal('item_updated', { itemId: session.item_id });
+              continue;
+            }
+
+            if (ev.type === 'model_resolved' && ev.model) {
+              const resolvedModel = String(ev.model).trim();
+              if (resolvedModel) {
+                const updated = await store.updateSessionRuntime(sessionId, {
+                  model: resolvedModel,
+                });
+                hub.emitItem(session.item_id, 'session_update', { session: updated });
+                hub.emitGlobal('runner_updated', { sessionId });
+              }
               continue;
             }
 
@@ -1813,6 +1826,7 @@ export function createAppServer({
             exitCode: body.exitCode ?? 0,
             externalSessionId: body.externalSessionId ?? body.external_session_id ?? '',
             agyConversationId: body.agyConversationId || '',
+            model: body.model || '',
             usage: body.usage || null,
             numTurns: body.numTurns || 0,
             durationMs: body.durationMs || 0,
