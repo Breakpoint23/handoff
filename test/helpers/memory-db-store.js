@@ -18,6 +18,7 @@ import {
   diffItems,
 } from '../../src/core/markdown.js';
 import { DEFAULT_HARNESS_ID, normalizeHarnessId } from '../../src/core/harnesses/base.js';
+import { normalizeOrchestrationConfig } from '../../src/core/orchestrator.js';
 import { aggregateUsageSessions } from '../../src/core/quota.js';
 import {
   RUNNER_CONTROL_SETTING_KEY,
@@ -823,6 +824,7 @@ export class MemoryDbStore {
 
     const item = await this.getItem(candidate.item_id);
     const isAgent = item?.type === ITEM_AGENT_TYPE;
+    const harnessSettings = await this.getHarnessSettings();
     return {
       session: candidate,
       item,
@@ -830,6 +832,7 @@ export class MemoryDbStore {
       recentMessages: await this.listMessages(candidate.item_id),
       projectContext: isAgent ? await this.getAgentContextSnapshot(item.project, candidate.id) : null,
       dispatchPolicy: isAgent ? await this.getEffectiveDispatchPolicy(item.project) : 'approval',
+      harnessSettings,
     };
   }
 
@@ -1944,10 +1947,11 @@ export class MemoryDbStore {
     return {
       defaultHarness: normalizeHarnessId(raw.defaultHarness, DEFAULT_HARNESS_ID),
       defaultModel: String(raw.defaultModel || '').trim(),
+      orchestration: normalizeOrchestrationConfig(raw.orchestration),
     };
   }
 
-  async updateHarnessSettings({ defaultHarness, defaultModel, project, harness, model } = {}) {
+  async updateHarnessSettings({ defaultHarness, defaultModel, orchestration, project, harness, model } = {}) {
     const current = await this.getHarnessSettings();
     const next = {
       defaultHarness:
@@ -1956,6 +1960,19 @@ export class MemoryDbStore {
           : current.defaultHarness,
       defaultModel:
         defaultModel !== undefined ? String(defaultModel || '').trim() : current.defaultModel,
+      orchestration:
+        orchestration !== undefined
+          ? normalizeOrchestrationConfig({
+              ...current.orchestration,
+              ...(orchestration && typeof orchestration === 'object' ? orchestration : {}),
+              stages: {
+                ...(current.orchestration?.stages || {}),
+                ...(orchestration?.stages && typeof orchestration.stages === 'object'
+                  ? orchestration.stages
+                  : {}),
+              },
+            })
+          : current.orchestration,
     };
     await this.setSetting('harness_settings', next);
     if (project) {

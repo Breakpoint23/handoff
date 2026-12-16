@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Ubuntu 24.04 LTS / Linux VPS installer for Handoff v2 Host Agent Runner (systemd) + Global agy Skill.
+# Ubuntu 24.04 LTS / Linux VPS installer for Handoff v2 Host Agent Runner (systemd) + Universal Harness Skill Sync.
 #
 # Usage:
 #   HANDOFF_SERVER_URL=https://handoff.yourdomain.com \
@@ -42,49 +42,15 @@ systemctl_cmd() {
 }
 
 install_global_skill() {
-  local skill_dir="$HOME/.gemini/config/skills/handoff"
-  local skill_file="$skill_dir/SKILL.md"
-  local cli_path="$REPO_ROOT/bin/handoff.js"
-  mkdir -p "$skill_dir"
+  local node_bin
+  node_bin="$(command -v node || true)"
+  if [[ -z "$node_bin" ]]; then
+    echo "[handoff-vps] Warning: 'node' not found; skipping universal harness skill sync." >&2
+    return 0
+  fi
 
-  cat > "$skill_file" <<EOF
----
-name: handoff
-description: >-
-  Use this skill to read, log, or update bugs, feature requests, and project tasks
-  in the user's PostgreSQL-backed Handoff v2 workbench. Activate when the user asks
-  to check open issues/tasks/backlog, report a bug or feature idea, or propose
-  plans, status updates, and completion notes for review.
----
-
-# Handoff v2 Tracker Skill
-
-Handoff v2 stores items, live chats, sub-agent runs, and proposals in PostgreSQL behind the Coolify-hosted Handoff API.
-
-## CLI Command
-\`\`\`bash
-node $cli_path <command> [options]
-\`\`\`
-
-## Standard Workflow
-1. \`node $cli_path projects --json\`
-2. \`node $cli_path list --project <slug> --json\`
-3. \`node $cli_path show <ID>\`
-4. Propose a new item:
-   \`node $cli_path propose-create --project <slug> --type bug --title '...' --priority medium --status todo --body '...' --author agent:agy\`
-5. Propose an update / completion summary (use single quotes, avoid backticks/shell expansions):
-   \`node $cli_path propose-update <ID> --status done --branch <git-branch> --append-note 'Fixed in commit <sha>. Verified with <tests>.' --author agent:agy\`
-6. When blocked mid-run:
-   \`node $cli_path propose-update <ID> --mode approval --status in_progress --append-note 'NEEDS APPROVAL: <exact question & options>' --author agent:agy\`
-7. Start & map a new project on the VPS (creates sibling dir, uses \`gh\` CLI for GitHub create/clone, registers in Handoff, and hot-reloads on the runner):
-   - New private GitHub repo: \`node $cli_path init-project --name 'My App' --description 'Short summary' --private --json\`
-   - Clone existing repo: \`node $cli_path init-project --name 'My App' --repo owner/repo --json\`
-   - Local-only git repo: \`node $cli_path init-project --name 'My App' --local-only --json\`
-   - Queue provisioning on remote VPS runner: \`node $cli_path init-project --name 'My App' --private --remote --json\`
-   - Provision existing unmapped project: \`node $cli_path provision-project <slug> --json\`
-EOF
-
-  echo "[handoff-vps] Installed global agy skill at $skill_file"
+  echo "[handoff-vps] Syncing Handoff skills & AGENTS.md instructions for all detected harnesses..."
+  "$node_bin" "$REPO_ROOT/bin/handoff.js" sync-skills --home "$HOME"
 }
 
 do_install() {
@@ -102,12 +68,17 @@ do_install() {
       --name "$RUNNER_NAME"
   fi
 
-  local agy_bin
-  agy_bin="$(command -v agy || true)"
   local extra_paths=("$(dirname "$node_bin")" "$HOME/.local/bin" "/usr/local/bin" "/usr/bin" "/bin")
-  if [[ -n "$agy_bin" ]]; then
-    extra_paths=("$(dirname "$agy_bin")" "${extra_paths[@]}")
-  fi
+  local candidate_bin candidate_dir
+  for candidate_bin in agy opencode gemini claude codex aider goose amp; do
+    candidate_dir="$(command -v "$candidate_bin" 2>/dev/null || true)"
+    if [[ -n "$candidate_dir" ]]; then
+      candidate_dir="$(dirname "$candidate_dir")"
+      if [[ " ${extra_paths[*]} " != *" $candidate_dir "* ]]; then
+        extra_paths=("$candidate_dir" "${extra_paths[@]}")
+      fi
+    fi
+  done
   local joined_path
   joined_path="$(IFS=:; echo "${extra_paths[*]}")"
 

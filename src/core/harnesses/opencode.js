@@ -248,13 +248,15 @@ export class OpenCodeAdapter extends HarnessAdapter {
 
   async installSkill({
     sourcePath = path.join(TOOL_ROOT, 'skills', 'handoff', 'SKILL.md'),
-    targetDir = path.join(os.homedir(), '.config', 'opencode', 'skills', 'handoff'),
+    homeDir = os.homedir(),
+    targetDir = '',
     content = '',
     fsImpl = fs,
   } = {}) {
+    const resolvedDir = targetDir || path.join(homeDir, '.config', 'opencode', 'skills', 'handoff');
     return copySkillFile({
       sourcePath,
-      targetPath: path.join(targetDir, 'SKILL.md'),
+      targetPath: path.join(resolvedDir, 'SKILL.md'),
       content,
       fsImpl,
       harnessId: this.id,

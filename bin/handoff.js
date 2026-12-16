@@ -15,6 +15,10 @@ import {
   startRunnerLoop,
   resolveProjectPath,
 } from '../src/core/runner.js';
+import {
+  createDefaultHarnessRegistry,
+  syncHarnessSkills,
+} from '../src/core/harnesses/index.js';
 import { formatCompactNumber, formatDuration } from '../src/core/stream-parser.js';
 
 function parseArgs(argv) {
@@ -51,18 +55,19 @@ Usage:
   handoff list [--project <slug>] [--type bug|feature] [--status <status>] [--priority <p>] [--q <search>] [--json]
   handoff show <ID> [--json]
   handoff proposals [--status pending|all] [--json]
-  handoff message <ID> "<text>" [--action message|plan|work|orchestrate|merge] [--delivery-policy pr_approval|branch_only] [--harness agy|opencode|gemini] [--model <m>]
-  handoff dispatch <ID> [--action plan|work|orchestrate|merge|message] [--delivery-policy pr_approval|branch_only] [--message "<msg>"] [--harness agy|opencode|gemini] [--model <m>] [--branch "<branch>"] [--code-pr "<url>"]
+  handoff message <ID> "<text>" [--action message|plan|work|orchestrate|merge] [--delivery-policy pr_approval|branch_only] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model <m>]
+  handoff dispatch <ID> [--action plan|work|orchestrate|merge|message] [--delivery-policy pr_approval|branch_only] [--message "<msg>"] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model <m>] [--branch "<branch>"] [--code-pr "<url>"]
   handoff status [--json]
 
 Propose changes for user review (saved in PostgreSQL & posted inline in chat):
   handoff propose-create --project <slug> --type <bug|feature> --title "<title>" [--priority medium] [--status todo] [--labels a,b] [--body "<md>"] [--from-item <ID>] [--author agent]
   handoff propose-update <ID> [--mode update|plan|approval|merge] [--status <status>] [--priority <p>] [--title "<title>"] [--labels a,b] [--branch "<branch>"] [--code-pr "<url>"] [--chat-id "<id>"] [--append-note "<note>"] [--author agent]
   handoff propose-merge <ITEM-ID> --branch <branch> --target <target> [--pr <url>] [--batch-items <ID1,ID2>] [--verification "<verdict>"] --summary "<text>" [--author agent]
-  handoff propose-dispatch <TARGET-ID> [--action plan|work|orchestrate|merge|message] [--delivery-policy pr_approval|branch_only] [--message "<msg>"] [--harness agy|opencode|gemini] [--model "<m>"] [--from-item <AGENT-ID>] [--author agent:project]
+  handoff propose-dispatch <TARGET-ID> [--action plan|work|orchestrate|merge|message] [--delivery-policy pr_approval|branch_only] [--message "<msg>"] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model "<m>"] [--from-item <AGENT-ID>] [--author agent:project]
 
 Host Runner & Setup:
   handoff configure [--url https://handoff.example.com] [--token <runner-token>] [--name <runner-name>] [--projects-dir <dir>]
+  handoff sync-skills [--all] [--home <dir>] [--agents-md <path1,path2>] [--no-agents-md] [--json]
   handoff init-project [<name>] [--name "<Name>"] [--slug <slug>] [--repo <owner/repo|url>] [--private|--public|--local-only] [--owner <org>] [--path <dir>] [--branch main] [--description "<desc>"] [--color "#6366f1"] [--remote] [--runner <id>] [--existing] [--json]
   handoff provision-project <slug> [--repo <owner/repo|url>] [--private|--public|--local-only] [--path <dir>] [--branch main] [--runner <id>] [--json]
   handoff map-project [<slug> <local-path> [--create] | --unmap <slug>]
@@ -684,6 +689,45 @@ async function main() {
       const nextPaths = { ...(cfg.projectPaths || {}), [slug]: resolvedPath };
       saveConfig({ projectPaths: nextPaths });
       console.log(`Mapped project "${slug}" -> ${resolvedPath}`);
+      return;
+    }
+
+    case 'sync-skills': {
+      const registry = createDefaultHarnessRegistry({
+        overrides: cfg.runner?.harnesses || {},
+      });
+      const extraAgentsMd =
+        typeof flags['agents-md'] === 'string'
+          ? flags['agents-md']
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+      const result = await syncHarnessSkills({
+        registry,
+        overrides: cfg.runner?.harnesses || {},
+        homeDir: typeof flags.home === 'string' && flags.home.trim() ? flags.home.trim() : undefined,
+        includeAll: Boolean(flags.all),
+        syncAgentsMd: !flags['no-agents-md'],
+        agentsMdPaths: extraAgentsMd,
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        if (result.installed.length === 0) {
+          console.log('No harnesses detected. Pass --all to install skills for every registered harness.');
+        } else {
+          for (const item of result.installed) {
+            console.log(`Synced skill for ${item.harness} -> ${item.path} (${item.reason})`);
+          }
+        }
+        for (const doc of result.agentsMd) {
+          console.log(`Synced AGENTS.md (${doc.action}) -> ${doc.path}`);
+        }
+        for (const err of result.errors) {
+          console.error(`Warning (${err.harness}): ${err.error}`);
+        }
+      }
       return;
     }
 

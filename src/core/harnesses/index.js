@@ -1,7 +1,14 @@
-import { DEFAULT_HARNESS_ID, normalizeHarnessId } from './base.js';
+import { BUILTIN_HARNESS_IDS, DEFAULT_HARNESS_ID, normalizeHarnessId } from './base.js';
 import { AgyAdapter } from './agy.js';
 import { OpenCodeAdapter } from './opencode.js';
 import { GeminiCliAdapter } from './gemini.js';
+import { ClaudeCodeAdapter } from './claude.js';
+import { CodexCliAdapter } from './codex.js';
+import {
+  CustomHarnessAdapter,
+  createCustomHarnessAdapter,
+  isCustomHarnessConfig,
+} from './custom.js';
 
 export {
   HarnessAdapter,
@@ -28,6 +35,33 @@ export {
   buildGeminiAcpArgs,
   buildGeminiStreamArgs,
 } from './gemini.js';
+export {
+  ClaudeCodeAdapter,
+  CLAUDE_DEFAULT_MODELS,
+  buildClaudeStreamArgs,
+} from './claude.js';
+export {
+  CodexCliAdapter,
+  CODEX_DEFAULT_MODELS,
+  buildCodexStreamArgs,
+} from './codex.js';
+export {
+  CustomHarnessAdapter,
+  PlainTextOutputParser,
+  CUSTOM_HARNESS_TEMPLATES,
+  interpolateArgTemplate,
+  buildCustomArgs,
+  createCustomHarnessAdapter,
+  isCustomHarnessConfig,
+} from './custom.js';
+export {
+  HANDOFF_SKILL_START_MARKER,
+  HANDOFF_SKILL_END_MARKER,
+  renderHandoffSkillContent,
+  buildAgentsMdBlock,
+  upsertManagedMarkdownBlock,
+  syncHarnessSkills,
+} from './skill-sync.js';
 
 export class HarnessRegistry {
   constructor(adapters = []) {
@@ -130,9 +164,39 @@ export class HarnessRegistry {
 
 export function createDefaultHarnessRegistry(options = {}) {
   const overrides = options.overrides || {};
-  return new HarnessRegistry([
+  const registry = new HarnessRegistry([
     new AgyAdapter(overrides.agy || {}),
     new OpenCodeAdapter(overrides.opencode || {}),
     new GeminiCliAdapter(overrides.gemini || {}),
+    new ClaudeCodeAdapter(overrides.claude || {}),
+    new CodexCliAdapter(overrides.codex || {}),
   ]);
+
+  // Register custom CLI/ACP harnesses declared in overrides (e.g. runner.harnesses.aider / goose / amp / custom)
+  for (const [rawId, spec] of Object.entries(overrides)) {
+    const id = normalizeHarnessId(rawId);
+    if (!id || BUILTIN_HARNESS_IDS.includes(id)) continue;
+    if (isCustomHarnessConfig(id, spec)) {
+      registry.register(createCustomHarnessAdapter(id, spec));
+    }
+  }
+
+  // Also support explicit `customHarnesses` array or map
+  if (Array.isArray(options.customHarnesses)) {
+    for (const spec of options.customHarnesses) {
+      if (spec instanceof CustomHarnessAdapter) {
+        registry.register(spec);
+      } else if (spec && typeof spec === 'object' && (spec.id || spec.template)) {
+        registry.register(createCustomHarnessAdapter(spec.id || spec.template, spec));
+      }
+    }
+  } else if (options.customHarnesses && typeof options.customHarnesses === 'object') {
+    for (const [rawId, spec] of Object.entries(options.customHarnesses)) {
+      const id = normalizeHarnessId(rawId);
+      if (!id) continue;
+      registry.register(createCustomHarnessAdapter(id, spec));
+    }
+  }
+
+  return registry;
 }

@@ -562,6 +562,7 @@ export function createAppServer({
             const harnessSettings = await store.updateHarnessSettings({
               defaultHarness: body.defaultHarness ?? body.default_harness,
               defaultModel: body.defaultModel ?? body.default_model,
+              orchestration: body.orchestration,
               project: body.project,
               harness: body.harness,
               model: body.model,
@@ -807,7 +808,15 @@ export function createAppServer({
                 mode: body.mode || cfg.runner?.mode || 'auto',
                 sandbox: body.sandbox,
                 deliveryPolicy: body.deliveryPolicy ?? body.delivery_policy,
-                metadata: body.metadata && typeof body.metadata === 'object' ? body.metadata : undefined,
+                metadata:
+                  body.metadata || body.orchestration
+                    ? {
+                        ...(body.metadata && typeof body.metadata === 'object' ? body.metadata : {}),
+                        ...(body.orchestration && typeof body.orchestration === 'object'
+                          ? { orchestration: body.orchestration }
+                          : {}),
+                      }
+                    : undefined,
                 author: authState.username || 'user',
               });
               hub.emitItem(result.item.id, 'message', { message: result.message });
@@ -868,7 +877,15 @@ export function createAppServer({
             mode: body.mode || cfg.runner?.mode || 'auto',
             sandbox: body.sandbox,
             deliveryPolicy: body.deliveryPolicy ?? body.delivery_policy,
-            metadata: body.metadata && typeof body.metadata === 'object' ? body.metadata : undefined,
+            metadata:
+              body.metadata || body.orchestration
+                ? {
+                    ...(body.metadata && typeof body.metadata === 'object' ? body.metadata : {}),
+                    ...(body.orchestration && typeof body.orchestration === 'object'
+                      ? { orchestration: body.orchestration }
+                      : {}),
+                  }
+                : undefined,
             author: body.author || authState.username || 'user',
           });
           hub.emitItem(result.item.id, 'message', { message: result.message });
@@ -1584,6 +1601,7 @@ export function createAppServer({
                   metadata: {
                     parent_session_id: sessionId,
                     subagent_key: ev.subagentKey,
+                    harness: sub.harness || ev.harness || session.harness || DEFAULT_HARNESS_ID,
                     model: ev.model || '',
                     status: sub.status,
                   },
@@ -1599,7 +1617,7 @@ export function createAppServer({
                 itemId: session.item_id,
                 sessionId: ev.subagentSessionId || sessionId,
                 senderType: ev.senderType || 'agent',
-                senderName: ev.senderName || 'agy',
+                senderName: ev.senderName || session.harness || DEFAULT_HARNESS_ID,
                 kind: ev.kind || 'text',
                 content: ev.content || '',
                 metadata: ev.metadata || {},
@@ -1643,7 +1661,11 @@ export function createAppServer({
             sessionId: session.id,
             title: `Permission: ${title}`,
             summary,
-            author: body.author || (session.action === 'orchestrate' ? 'agent:agy-orchestrator' : 'agent:agy'),
+            author:
+              body.author ||
+              (session.action === 'orchestrate'
+                ? `agent:${session.harness || DEFAULT_HARNESS_ID}-orchestrator`
+                : `agent:${session.harness || DEFAULT_HARNESS_ID}`),
             payload: {
               kind: 'acp_permission',
               toolCallId: String(body.toolCallId || ''),

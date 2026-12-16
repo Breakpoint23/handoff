@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  BUILTIN_HARNESS_IDS,
   DEFAULT_HARNESS_ID,
   defaultExecCommand,
   normalizeHarnessId,
@@ -15,6 +16,8 @@ const HARNESS_DISPLAY_NAMES = {
   agy: 'Antigravity (agy)',
   opencode: 'OpenCode',
   gemini: 'Gemini CLI',
+  claude: 'Claude Code',
+  codex: 'Codex CLI',
 };
 
 const STATUS_PRIORITY = {
@@ -1029,7 +1032,7 @@ export async function probeAllHarnessQuotas({
     if (!h || !h.id) continue;
     harnessEntries.set(normalizeHarnessId(h.id), h);
   }
-  for (const builtinId of ['agy', 'opencode', 'gemini']) {
+  for (const builtinId of BUILTIN_HARNESS_IDS) {
     if (!harnessEntries.has(builtinId)) {
       harnessEntries.set(builtinId, { id: builtinId, installed: false, authenticated: false, command: builtinId });
     }
@@ -1213,7 +1216,7 @@ export function buildQuotaStatus({
     });
   }
 
-  for (const builtinId of ['agy', 'opencode', 'gemini']) {
+  for (const builtinId of BUILTIN_HARNESS_IDS) {
     if (!byId.has(builtinId)) {
       byId.set(builtinId, {
         harness: builtinId,

@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 
 export const DEFAULT_HARNESS_ID = 'agy';
 
-export const BUILTIN_HARNESS_IDS = ['agy', 'opencode', 'gemini'];
+export const BUILTIN_HARNESS_IDS = ['agy', 'opencode', 'gemini', 'claude', 'codex'];
 
 /**
  * Normalize a harness identifier (lowercase slug). Returns fallback when empty.
@@ -18,6 +18,8 @@ export function normalizeHarnessId(value, fallback = '') {
   if (clean === 'antigravity') return 'agy';
   if (clean === 'gemini-cli' || clean === 'geminicli') return 'gemini';
   if (clean === 'open-code') return 'opencode';
+  if (clean === 'claude-code' || clean === 'claudecode' || clean === 'anthropic-claude') return 'claude';
+  if (clean === 'codex-cli' || clean === 'codexcli' || clean === 'openai-codex') return 'codex';
   return clean;
 }
 
@@ -95,7 +97,7 @@ export async function probeBinary({
 }
 
 const FAST_MODEL_PATTERN = /(?:^|[-_/])(flash|lite|mini|haiku)(?:$|[-_/\d])/i;
-const PRO_MODEL_PATTERN = /(?:^|[-_/])(pro|opus|ultra|sonnet|reasoning)(?:$|[-_/\d])/i;
+const PRO_MODEL_PATTERN = /(?:^|[-_/])(pro|opus|ultra|sonnet|reasoning|codex)(?:$|[-_/\d])/i;
 
 /**
  * Normalize a model entry into a consistent descriptor for UI/API consumers.

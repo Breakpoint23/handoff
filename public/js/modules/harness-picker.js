@@ -41,6 +41,31 @@ export const FALLBACK_HARNESSES = [
       { id: 'gemini-2.5-flash-lite', name: 'Gemini 2.5 Flash Lite', tier: 'fast', isFast: true },
     ],
   },
+  {
+    id: 'claude',
+    name: 'Claude Code',
+    installed: false,
+    authenticated: false,
+    fastModel: 'claude-haiku-4-5',
+    models: [
+      { id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', tier: 'pro' },
+      { id: 'claude-opus-4-1', name: 'Claude Opus 4.1', tier: 'pro' },
+      { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5', tier: 'fast', isFast: true },
+    ],
+  },
+  {
+    id: 'codex',
+    name: 'Codex CLI',
+    installed: false,
+    authenticated: false,
+    fastModel: 'gpt-5.1-codex-mini',
+    models: [
+      { id: 'gpt-5.3-codex', name: 'GPT-5.3 Codex', tier: 'pro' },
+      { id: 'gpt-5.2-codex', name: 'GPT-5.2 Codex', tier: 'pro' },
+      { id: 'gpt-5.1-codex-mini', name: 'GPT-5.1 Codex Mini', tier: 'fast', isFast: true },
+      { id: 'o4-mini', name: 'o4-mini', tier: 'fast', isFast: true },
+    ],
+  },
 ];
 
 export function getHarnessList(harnessesCatalog) {
@@ -78,7 +103,10 @@ export function buildResumeCommand(harnessId, sessionId) {
   const h = String(harnessId || 'agy').trim().toLowerCase();
   if (h === 'opencode') return `opencode -s ${id}`;
   if (h === 'gemini') return `gemini --resume ${id}`;
-  return `agy --resume ${id}`;
+  if (h === 'claude') return `claude --resume ${id}`;
+  if (h === 'codex') return `codex resume ${id}`;
+  if (h === 'agy') return `agy --resume ${id}`;
+  return `${h} --resume ${id}`;
 }
 
 /**

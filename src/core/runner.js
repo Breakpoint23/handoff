@@ -13,6 +13,10 @@ import {
 } from './markdown.js';
 import { buildOrchestratorPrompt } from './orchestrator.js';
 import {
+  resolveOrchestrationPipeline,
+  runCrossHarnessOrchestration,
+} from './cross-harness-orchestrator.js';
+import {
   buildProjectAgentPrompt,
   collectLocalGitSnapshot,
   collectWorkspaceGitSnapshots,
@@ -903,6 +907,7 @@ export async function startRunnerLoop({
       recentMessages,
       projectContext = null,
       dispatchPolicy = 'approval',
+      harnessSettings = null,
     } = claimed;
     const isAgent = item?.type === ITEM_AGENT_TYPE;
     const isWorkspaceAgent = isAgent && item.project === 'general';
@@ -1072,11 +1077,21 @@ export async function startRunnerLoop({
     };
 
     const handleSpawn = (child, controller = null) => {
+      const prev = activeChildren.get(session.id);
+      const alreadyCancelled = Boolean(prev?.cancelled);
       activeChildren.set(session.id, {
         child,
-        cancelled: false,
+        cancelled: alreadyCancelled,
         cancel: controller?.cancel || null,
       });
+      if (alreadyCancelled) {
+        try {
+          if (typeof controller?.cancel === 'function') controller.cancel();
+          else child?.kill?.('SIGTERM');
+        } catch {
+          // Ignore
+        }
+      }
       client
         .request(`/api/runner/sessions/${session.id}/runtime`, {
           method: 'POST',
@@ -1191,31 +1206,77 @@ export async function startRunnerLoop({
       return { outcome: 'cancelled' };
     };
 
+    const useCrossHarnessOrchestrator =
+      session.action === 'orchestrate' && !isAgent;
+    const orchestrationPipeline = useCrossHarnessOrchestrator
+      ? resolveOrchestrationPipeline({
+          session,
+          item,
+          recentMessages,
+          config: liveCfg,
+          harnessSettings,
+          registry,
+          harnessDetectionCache,
+          harnessOverrides,
+          configuredDefaultHarness,
+          effectiveTransport,
+          effectiveModel,
+          agentCommand,
+          allowUninstalled: Boolean(spawnFn || acpSpawnFn !== spawnAcpAgent),
+        })
+      : null;
+
     let runRes;
     let wasCancelled = false;
     try {
       try {
-        runRes = await adapter.runTurn({
-          command: sessionCommand,
-          transport: sessionTransport,
-          cwd,
-          logFile,
-          env: runEnv,
-          prompt,
-          mode: sessionMode,
-          model: sessionModel,
-          resumeSessionId: resumeChatId,
-          resumeChatId,
-          addDir: sessionAddDir,
-          addDirs: sessionAddDirs,
-          sandbox: sessionSandbox,
-          timeoutSeconds: effectiveTimeout,
-          onSpawn: handleSpawn,
-          onEvents: handleEvents,
-          onPermissionRequest: handlePermissionRequest,
-          acpSpawnFn,
-          streamSpawnFn: effectiveSpawnFn,
-        });
+        if (orchestrationPipeline && orchestrationPipeline.engine === 'runner') {
+          runRes = await runCrossHarnessOrchestration({
+            pipeline: orchestrationPipeline,
+            session,
+            item,
+            project,
+            recentMessages,
+            cwd,
+            logsDir,
+            env: runEnv,
+            cliPath,
+            mode: sessionMode,
+            timeoutSeconds: effectiveTimeout,
+            resumeChatId,
+            addDir: sessionAddDir,
+            addDirs: sessionAddDirs,
+            onSpawn: handleSpawn,
+            onEvents: handleEvents,
+            onPermissionRequest: handlePermissionRequest,
+            isCancelled: () => Boolean(activeChildren.get(session.id)?.cancelled),
+            acpSpawnFn,
+            streamSpawnFn: effectiveSpawnFn,
+            logger,
+          });
+        } else {
+          runRes = await adapter.runTurn({
+            command: sessionCommand,
+            transport: sessionTransport,
+            cwd,
+            logFile,
+            env: runEnv,
+            prompt,
+            mode: sessionMode,
+            model: sessionModel,
+            resumeSessionId: resumeChatId,
+            resumeChatId,
+            addDir: sessionAddDir,
+            addDirs: sessionAddDirs,
+            sandbox: sessionSandbox,
+            timeoutSeconds: effectiveTimeout,
+            onSpawn: handleSpawn,
+            onEvents: handleEvents,
+            onPermissionRequest: handlePermissionRequest,
+            acpSpawnFn,
+            streamSpawnFn: effectiveSpawnFn,
+          });
+        }
       } catch (err) {
         logger.error(`[runner] Adapter runTurn threw for ${item.id} (${session.id.slice(0, 8)}): ${err.message}`);
         runRes = {
@@ -1244,20 +1305,23 @@ export async function startRunnerLoop({
     const shouldInspectQuota =
       !wasCancelled &&
       (!runRes.ok || runRes.stopReason === 'error' || Boolean(runRes.error) || !hasRealResponse);
-    const quotaAlert = shouldInspectQuota
-      ? classifyQuotaError({
-          error: runRes.error,
-          stderr: runRes.stderr,
-          response: !runRes.ok || !hasRealResponse ? runRes.response : '',
-          code: runRes.code,
-          stopReason: runRes.stopReason,
-          harness: sessionHarness,
-          model: sessionModel,
-        })
-      : null;
+    const quotaAlert =
+      runRes.quotaAlert ||
+      (shouldInspectQuota
+        ? classifyQuotaError({
+            error: runRes.error,
+            stderr: runRes.stderr,
+            response: !runRes.ok || !hasRealResponse ? runRes.response : '',
+            code: runRes.code,
+            stopReason: runRes.stopReason,
+            harness: runRes.quotaHarness || sessionHarness,
+            model: sessionModel,
+          })
+        : null);
+    const quotaAlertHarness = runRes.quotaHarness || sessionHarness;
 
     if (quotaAlert) {
-      runtimeQuotaSignals.set(sessionHarness, quotaAlert);
+      runtimeQuotaSignals.set(quotaAlertHarness, quotaAlert);
       await refreshQuotaProbes();
       try {
         await sendHeartbeat(cwdByProject, liveCfg);
@@ -1369,7 +1433,10 @@ export async function startRunnerLoop({
             durationMs: runRes.durationMs || 0,
             deniedActions: deniedList,
             quotaAlert: quotaAlert || null,
-            metadata: quotaAlert ? { quota_alert: quotaAlert } : {},
+            metadata: {
+              ...(quotaAlert ? { quota_alert: quotaAlert } : {}),
+              ...(runRes.orchestrationMeta ? { orchestration: runRes.orchestrationMeta } : {}),
+            },
             finalMessage: responseText,
             messageKind,
             author: agentSenderName,
