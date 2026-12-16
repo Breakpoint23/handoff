@@ -728,11 +728,11 @@ test('End-to-end 2FA enrollment, login challenge, replay protection, step-up tic
 });
 
 test('Fail-closed terminal readiness rejects disabled auth and production HTTP on both REST and WS Upgrade', async () => {
-  // Case A: Auth disabled
+  // Case A: Auth disabled (and no runnerToken, matching fresh CI / local dev)
   const storeA = new MemoryDbStore();
   const { server: srvA, baseUrl: urlA } = await startTestServer(
     storeA,
-    { auth: { password: '', passwordHash: '' } },
+    { auth: { password: '', passwordHash: '' }, runnerToken: '' },
     { nodeEnv: 'development' }
   );
   try {

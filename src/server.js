@@ -343,6 +343,7 @@ export function createAppServer({
         authEnabled,
         authenticated: true,
         isRunner: true,
+        isRunnerToken: true,
         username: 'runner',
         secret: cfg.auth?.sessionSecret || ephemeralSecret,
         passwordHash,
@@ -354,6 +355,7 @@ export function createAppServer({
         authEnabled: false,
         authenticated: true,
         isRunner: !cfg.runnerToken, // Open in local dev when no runner token configured
+        isRunnerToken: false,
         username: cfg.auth?.username || 'admin',
         secret: cfg.auth?.sessionSecret || ephemeralSecret,
         passwordHash: '',
@@ -368,6 +370,7 @@ export function createAppServer({
       authEnabled: true,
       authenticated: Boolean(session),
       isRunner: false,
+      isRunnerToken: false,
       username: session?.u || cfg.auth?.username || 'admin',
       sessionNonce: session?.n || '',
       secret,
