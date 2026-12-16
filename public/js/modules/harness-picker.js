@@ -110,6 +110,82 @@ export function getDefaultModelForHarness(harnessesCatalog, harnessId) {
   return def?.id || '';
 }
 
+export const REASONING_EFFORT_OPTIONS = [
+  { id: 'none', label: 'None', short: 'none' },
+  { id: 'low', label: 'Low', short: 'low' },
+  { id: 'medium', label: 'Medium', short: 'med' },
+  { id: 'high', label: 'High', short: 'high' },
+  { id: 'xhigh', label: 'Extra High', short: 'xhigh' },
+  { id: 'max', label: 'Max', short: 'max' },
+];
+
+export const REASONING_EFFORT_LABELS = Object.fromEntries(
+  REASONING_EFFORT_OPTIONS.map((o) => [o.id, o.label])
+);
+
+export function normalizeUiEffort(value) {
+  const clean = String(value || '').trim().toLowerCase();
+  if (!clean || clean === 'auto' || clean === 'default' || clean === 'inherit') return '';
+  if (clean === 'extra-high' || clean === 'extra_high' || clean === 'extrahigh') return 'xhigh';
+  return REASONING_EFFORT_OPTIONS.some((o) => o.id === clean) ? clean : '';
+}
+
+export function formatEffortBadge(effort) {
+  const clean = normalizeUiEffort(effort);
+  if (!clean) return '';
+  return clean;
+}
+
+export function formatAutoEffortLabel(effectiveEffort = '', prefix = 'Auto') {
+  const clean = normalizeUiEffort(effectiveEffort);
+  if (clean) {
+    return `${prefix} (${REASONING_EFFORT_LABELS[clean] || clean})`;
+  }
+  return `${prefix} (default)`;
+}
+
+export function renderDispatchEffortOptionsHtml({
+  selected = '',
+  defaultEffort = '',
+  escapeHtml = defaultEscapeHtml,
+} = {}) {
+  const cleanSelected = normalizeUiEffort(selected);
+  const autoLabel = formatAutoEffortLabel(defaultEffort, 'Effort: Auto');
+  const opts = [
+    `<option value="" ${!cleanSelected ? 'selected' : ''}>${escapeHtml(autoLabel)}</option>`,
+  ];
+  for (const opt of REASONING_EFFORT_OPTIONS) {
+    const isSel = cleanSelected === opt.id;
+    opts.push(
+      `<option value="${escapeHtml(opt.id)}" ${isSel ? 'selected' : ''}>${escapeHtml(`Effort: ${opt.label}`)}</option>`
+    );
+  }
+  return opts.join('');
+}
+
+export function populateEffortSelect(
+  selectEl,
+  { selected = '', defaultLabel = 'Auto (default)' } = {}
+) {
+  if (!selectEl) return;
+  const cleanSelected = normalizeUiEffort(selected);
+  const frag = document.createDocumentFragment();
+  const defOpt = document.createElement('option');
+  defOpt.value = '';
+  defOpt.textContent = defaultLabel;
+  frag.appendChild(defOpt);
+
+  for (const opt of REASONING_EFFORT_OPTIONS) {
+    const el = document.createElement('option');
+    el.value = opt.id;
+    el.textContent = `${opt.label} (${opt.id})`;
+    frag.appendChild(el);
+  }
+  selectEl.innerHTML = '';
+  selectEl.appendChild(frag);
+  selectEl.value = cleanSelected || '';
+}
+
 export function formatAutoModelLabel(harnessesCatalog, harnessId, prefix = 'Auto') {
   const defModel = getDefaultModelForHarness(harnessesCatalog, harnessId);
   if (defModel) {
@@ -210,7 +286,8 @@ export function buildResumeCommand(harnessId, sessionId) {
 }
 
 /**
- * Determine initial harness + model selection when opening an item or project agent drawer.
+ * Determine initial harness + model + reasoning effort selection when opening an item or project agent drawer.
+ * Honors sticky per-chat/agent channel preferences (`chat_pref_harness`, `chat_model`, `chat_effort`) first.
  */
 export function resolveInitialChatSelection({
   item = null,
@@ -221,7 +298,12 @@ export function resolveInitialChatSelection({
   harnessesCatalog = null,
 } = {}) {
   const latestCoord = (Array.isArray(sessions) ? sessions : []).find((s) => !s.parent_session_id);
+  const stickyHarness = String(item?.chat_pref_harness || '').trim().toLowerCase();
+  const stickyModel = String(item?.chat_model || '').trim();
+  const stickyEffort = normalizeUiEffort(item?.chat_effort || '');
+
   const harness =
+    stickyHarness ||
     latestCoord?.harness ||
     item?.chat_harness ||
     project?.default_harness ||
@@ -229,13 +311,16 @@ export function resolveInitialChatSelection({
     harnessesCatalog?.defaultHarness ||
     'agy';
 
+  const stickyMatchesHarness = !stickyHarness || stickyHarness === harness;
   let model = '';
   const latestWasExplicit =
     latestCoord &&
     latestCoord.harness === harness &&
     latestCoord.model &&
     (!latestCoord.metadata?.model_source || latestCoord.metadata.model_source === 'dispatch');
-  if (latestWasExplicit) {
+  if (stickyModel && stickyMatchesHarness) {
+    model = stickyModel;
+  } else if (latestWasExplicit) {
     model = latestCoord.model;
   } else if (
     !modelSettings &&
@@ -251,7 +336,25 @@ export function resolveInitialChatSelection({
     model = harnessSettings.defaultModel;
   }
 
-  return { harness, model };
+  let effort = '';
+  const latestEffortExplicit =
+    latestCoord &&
+    latestCoord.harness === harness &&
+    normalizeUiEffort(latestCoord.reasoning_effort) &&
+    latestCoord.metadata?.effort_source === 'dispatch';
+  if (stickyEffort && stickyMatchesHarness) {
+    effort = stickyEffort;
+  } else if (latestEffortExplicit) {
+    effort = normalizeUiEffort(latestCoord.reasoning_effort);
+  }
+
+  const isSticky = Boolean((stickyModel || stickyEffort) && stickyMatchesHarness);
+  return {
+    harness,
+    model,
+    ...(effort ? { effort } : {}),
+    ...(isSticky ? { isSticky: true } : {}),
+  };
 }
 
 /**

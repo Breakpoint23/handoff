@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { normalizeUsage } from './stream-parser.js';
+import { cleanReasoningEffort } from './model-policy.js';
 
 const SUBAGENT_TOOL_NAMES = new Set([
   'invoke_subagent',
@@ -388,6 +389,110 @@ export function selectAcpModelUpdate(sessionResult = {}, desiredModel = '') {
   return null;
 }
 
+const EFFORT_CONFIG_KEYS = new Set([
+  'reasoning_effort',
+  'reasoning-effort',
+  'reasoningeffort',
+  'reasoning',
+  'effort',
+  'thought_level',
+  'thought-level',
+  'thoughtlevel',
+  'thinking_level',
+  'thinking-level',
+  'thinkinglevel',
+  'thinking',
+]);
+
+function isEffortConfigOption(opt) {
+  if (!opt || typeof opt !== 'object') return false;
+  const cat = String(opt.category || '').trim().toLowerCase();
+  const id = String(opt.id || opt.configId || '').trim().toLowerCase();
+  if (EFFORT_CONFIG_KEYS.has(cat) || EFFORT_CONFIG_KEYS.has(id)) return true;
+  return (
+    cat.includes('effort') ||
+    cat.includes('thought_level') ||
+    cat.includes('reasoning') ||
+    id.includes('effort') ||
+    id.includes('thought_level') ||
+    id.includes('reasoning')
+  );
+}
+
+/**
+ * Extract the active/resolved reasoning effort from an ACP session result or config update payload.
+ */
+export function extractAcpCurrentEffort(sessionResult = {}) {
+  if (!sessionResult || typeof sessionResult !== 'object') return '';
+  if (Array.isArray(sessionResult.configOptions)) {
+    const effortOpt = sessionResult.configOptions.find(isEffortConfigOption);
+    const val = cleanReasoningEffort(String(effortOpt?.currentValue || effortOpt?.value || ''));
+    if (val) return val;
+  }
+  const direct = cleanReasoningEffort(
+    String(
+      sessionResult.reasoningEffort ||
+        sessionResult.reasoning_effort ||
+        sessionResult.effort ||
+        sessionResult.thoughtLevel ||
+        sessionResult.thought_level ||
+        sessionResult._meta?.antigravity?.effort ||
+        sessionResult._meta?.antigravity?.reasoningEffort ||
+        sessionResult._meta?.effort ||
+        sessionResult._meta?.reasoning_effort ||
+        ''
+    )
+  );
+  return direct;
+}
+
+/**
+ * Find the matching ACP `session/set_config_option` update for a requested reasoning effort level
+ * (`none`, `low`, `medium`, `high`, `xhigh`, `max`).
+ */
+export function selectAcpEffortUpdate(sessionResult = {}, desiredEffort = '') {
+  const target = cleanReasoningEffort(desiredEffort);
+  if (!target) return null;
+  if (!Array.isArray(sessionResult.configOptions)) return null;
+
+  const effortOpt = sessionResult.configOptions.find(isEffortConfigOption);
+  if (!effortOpt || !effortOpt.id || !Array.isArray(effortOpt.options)) return null;
+
+  const aliasMap = {
+    none: new Set(['none', 'off', 'disabled', '0']),
+    low: new Set(['low', 'minimal', 'min']),
+    medium: new Set(['medium', 'med', 'normal', 'balanced', 'default']),
+    high: new Set(['high']),
+    xhigh: new Set(['xhigh', 'extra_high', 'extra-high', 'extrahigh', 'very_high', 'very-high']),
+    max: new Set(['max', 'maximum']),
+  };
+  const aliases = aliasMap[target] || new Set([target]);
+
+  const exactMatch = (candidate) => {
+    if (!candidate) return false;
+    const val = String(candidate.value ?? candidate.id ?? '').trim().toLowerCase();
+    const name = String(candidate.name ?? '').trim().toLowerCase();
+    return val === target || name === target;
+  };
+  const aliasMatch = (candidate) => {
+    if (!candidate) return false;
+    const val = String(candidate.value ?? candidate.id ?? '').trim().toLowerCase();
+    const name = String(candidate.name ?? '').trim().toLowerCase();
+    const cleanVal = cleanReasoningEffort(val);
+    const cleanName = cleanReasoningEffort(name);
+    return aliases.has(val) || aliases.has(name) || cleanVal === target || cleanName === target;
+  };
+
+  const hit = effortOpt.options.find(exactMatch) || effortOpt.options.find(aliasMatch);
+  if (!hit) return null;
+  if (String(hit.value) === String(effortOpt.currentValue || '')) return null;
+  return {
+    method: 'session/set_config_option',
+    params: { configId: effortOpt.id, value: hit.value },
+    effort: cleanReasoningEffort(hit.value) || target,
+  };
+}
+
 /**
  * Translate a single ACP `session/update` notification payload into Handoff runner events.
  */
@@ -406,6 +511,7 @@ export class AcpUpdateTranslator {
     this.accumulatedText = '';
     this.usage = null;
     this.resolvedModel = '';
+    this.resolvedEffort = '';
     this.toolCalls = new Map(); // toolCallId -> { toolName, title, kind, rawInput, locations, startedAt, emittedStart, emittedEnd }
     this.subagentCalls = new Map(); // toolCallId -> { subagentKey, role, model, startedAt }
     this.subagentCounter = 0;
@@ -512,7 +618,9 @@ export class AcpUpdateTranslator {
       kind === 'config_option_update' ||
       kind === 'config_options_update' ||
       kind === 'current_model_update' ||
-      kind === 'model_update'
+      kind === 'model_update' ||
+      kind === 'effort_update' ||
+      kind === 'reasoning_effort_update'
     ) {
       let nextModel = extractAcpCurrentModel(update);
       if (!nextModel && String(update.configId || update.id || '').toLowerCase() === 'model') {
@@ -521,6 +629,14 @@ export class AcpUpdateTranslator {
       if (nextModel && nextModel !== this.resolvedModel) {
         this.resolvedModel = nextModel;
         out.push({ type: 'model_resolved', model: nextModel });
+      }
+      let nextEffort = extractAcpCurrentEffort(update);
+      if (!nextEffort && isEffortConfigOption({ id: update.configId || update.id, category: update.category })) {
+        nextEffort = cleanReasoningEffort(String(update.value || update.currentValue || ''));
+      }
+      if (nextEffort && nextEffort !== this.resolvedEffort) {
+        this.resolvedEffort = nextEffort;
+        out.push({ type: 'effort_resolved', effort: nextEffort });
       }
       return out;
     }
@@ -537,6 +653,19 @@ export class AcpUpdateTranslator {
     if (metaModel && metaModel !== this.resolvedModel) {
       this.resolvedModel = metaModel;
       out.push({ type: 'model_resolved', model: metaModel });
+    }
+    const metaEffort = cleanReasoningEffort(
+      String(
+        update._meta?.antigravity?.effort ||
+          update._meta?.antigravity?.reasoningEffort ||
+          update._meta?.effort ||
+          update._meta?.reasoning_effort ||
+          ''
+      )
+    );
+    if (metaEffort && metaEffort !== this.resolvedEffort) {
+      this.resolvedEffort = metaEffort;
+      out.push({ type: 'effort_resolved', effort: metaEffort });
     }
 
     if (kind === 'tool_call') {
@@ -722,6 +851,8 @@ export async function spawnAcpAgent({
   prompt,
   mode = 'auto',
   model = '',
+  reasoningEffort = '',
+  effort = '',
   resumeChatId = '',
   resumeSessionId = '',
   addDir = '',
@@ -1016,6 +1147,8 @@ export async function spawnAcpAgent({
   let promptUsage = null;
   let numTurns = 0;
   let resolvedModel = '';
+  let resolvedEffort = '';
+  const requestedEffort = cleanReasoningEffort(reasoningEffort || effort);
 
   try {
     // 1. Initialize ACP handshake
@@ -1094,6 +1227,7 @@ export async function spawnAcpAgent({
     activeSessionId = String(sessionResult?.sessionId || effectiveResumeId || '');
     permissionMode = String(sessionResult?.modes?.currentModeId || '');
     resolvedModel = extractAcpCurrentModel(sessionResult);
+    resolvedEffort = extractAcpCurrentEffort(sessionResult);
 
     if (activeSessionId && onEvents) {
       onEvents([
@@ -1106,7 +1240,7 @@ export async function spawnAcpAgent({
       ]);
     }
 
-    // 3. Apply requested mode & model if supported
+    // 3. Apply requested mode, model & reasoning effort if supported
     const modeUpdate = selectAcpModeUpdate(sessionResult, mode);
     if (modeUpdate && activeSessionId) {
       try {
@@ -1121,6 +1255,7 @@ export async function spawnAcpAgent({
       }
     }
 
+    let latestSessionConfig = sessionResult;
     const modelUpdate = selectAcpModelUpdate(sessionResult, model);
     if (modelUpdate && activeSessionId) {
       try {
@@ -1129,11 +1264,32 @@ export async function spawnAcpAgent({
           { sessionId: activeSessionId, ...modelUpdate.params },
           15000
         );
+        if (setModelRes && Array.isArray(setModelRes.configOptions)) {
+          latestSessionConfig = { ...sessionResult, configOptions: setModelRes.configOptions };
+        }
         resolvedModel = String(
           extractAcpCurrentModel(setModelRes) || modelUpdate.modelId || resolvedModel
         ).trim();
+        const postModelEffort = extractAcpCurrentEffort(setModelRes);
+        if (postModelEffort) resolvedEffort = postModelEffort;
       } catch (err) {
         logStream.write(`[runner] ${modelUpdate.method} skipped: ${err.message}\n`);
+      }
+    }
+
+    const effortUpdate = selectAcpEffortUpdate(latestSessionConfig, requestedEffort);
+    if (effortUpdate && activeSessionId) {
+      try {
+        const setEffortRes = await sendRequest(
+          effortUpdate.method,
+          { sessionId: activeSessionId, ...effortUpdate.params },
+          15000
+        );
+        resolvedEffort = String(
+          extractAcpCurrentEffort(setEffortRes) || effortUpdate.effort || resolvedEffort
+        ).trim();
+      } catch (err) {
+        logStream.write(`[runner] ${effortUpdate.method} (effort) skipped: ${err.message}\n`);
       }
     }
 
@@ -1142,6 +1298,15 @@ export async function spawnAcpAgent({
         {
           type: 'model_resolved',
           model: resolvedModel,
+          ...(resolvedEffort ? { effort: resolvedEffort } : {}),
+          harness,
+        },
+      ]);
+    } else if (resolvedEffort && onEvents) {
+      onEvents([
+        {
+          type: 'effort_resolved',
+          effort: resolvedEffort,
           harness,
         },
       ]);
@@ -1172,6 +1337,21 @@ export async function spawnAcpAgent({
             {
               type: 'model_resolved',
               model: resolvedModel,
+              harness,
+            },
+          ]);
+        }
+      }
+      const promptEffort = cleanReasoningEffort(
+        extractAcpCurrentEffort(promptRes) || translator.resolvedEffort || ''
+      );
+      if (promptEffort && promptEffort !== resolvedEffort) {
+        resolvedEffort = promptEffort;
+        if (onEvents) {
+          onEvents([
+            {
+              type: 'effort_resolved',
+              effort: resolvedEffort,
               harness,
             },
           ]);
@@ -1259,6 +1439,8 @@ export async function spawnAcpAgent({
     stderr: stderrBuf.trim(),
     harness,
     model: resolvedModel || translator.resolvedModel || '',
+    reasoningEffort: resolvedEffort || translator.resolvedEffort || requestedEffort || '',
+    effort: resolvedEffort || translator.resolvedEffort || requestedEffort || '',
     externalSessionId: activeSessionId,
     conversationId: activeSessionId,
     permissionMode,

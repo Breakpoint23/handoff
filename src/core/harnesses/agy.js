@@ -12,6 +12,7 @@ import {
   copySkillFile,
 } from './base.js';
 import { probeAgyModels } from './model-discovery.js';
+import { cleanReasoningEffort } from '../model-policy.js';
 
 export const AGY_DEFAULT_MODELS = [
   { id: 'pro', name: 'Pro (High)', provider: 'antigravity', tier: 'pro', isDefault: true },
@@ -23,6 +24,8 @@ export function buildAgyStreamArgs({
   prompt,
   mode = 'auto',
   model = '',
+  reasoningEffort = '',
+  effort = '',
   timeoutSeconds = 0,
   addDir = TOOL_ROOT,
   addDirs = [],
@@ -31,11 +34,13 @@ export function buildAgyStreamArgs({
   sandbox = false,
 }) {
   const resumeId = String(resumeSessionId || resumeChatId || '').trim();
+  const cleanEffort = cleanReasoningEffort(reasoningEffort || effort);
   const args = ['-p', prompt];
   if (resumeId) args.push('--resume', resumeId);
   if (mode) args.push('--mode', mode);
   if (sandbox) args.push('--sandbox');
   if (model) args.push('--model', model);
+  if (cleanEffort) args.push('--effort', cleanEffort);
   args.push('--output-format', 'stream-json');
   if (timeoutSeconds && Number(timeoutSeconds) > 0) {
     args.push('--print-timeout', `${Number(timeoutSeconds)}s`);
@@ -126,6 +131,8 @@ export class AgyAdapter extends HarnessAdapter {
     prompt,
     mode = 'auto',
     model = '',
+    reasoningEffort = '',
+    effort = '',
     resumeSessionId = '',
     resumeChatId = '',
     addDir = '',
@@ -140,6 +147,7 @@ export class AgyAdapter extends HarnessAdapter {
   }) {
     const cmd = this.getCommand(command);
     const resumeId = String(resumeSessionId || resumeChatId || '').trim();
+    const cleanEffort = cleanReasoningEffort(reasoningEffort || effort);
     const useAcp = String(transport || 'acp').toLowerCase() !== 'stream-json';
 
     const rawRes = useAcp
@@ -153,6 +161,8 @@ export class AgyAdapter extends HarnessAdapter {
           prompt,
           mode,
           model,
+          reasoningEffort: cleanEffort,
+          effort: cleanEffort,
           resumeChatId: resumeId,
           resumeSessionId: resumeId,
           addDir,
@@ -170,6 +180,7 @@ export class AgyAdapter extends HarnessAdapter {
             prompt,
             mode,
             model,
+            reasoningEffort: cleanEffort,
             timeoutSeconds,
             addDir,
             addDirs,
@@ -184,7 +195,11 @@ export class AgyAdapter extends HarnessAdapter {
           onEvents,
         });
 
-    return normalizeTurnResult(rawRes, this.id);
+    const normalized = normalizeTurnResult(rawRes, this.id);
+    if (!normalized.reasoningEffort && cleanEffort) {
+      normalized.reasoningEffort = cleanEffort;
+    }
+    return normalized;
   }
 
   async installSkill({

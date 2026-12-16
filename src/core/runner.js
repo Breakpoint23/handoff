@@ -43,6 +43,7 @@ import { detectRunnerSupervisor, runSafeRunnerSelfUpdate } from './runner-contro
 import { evaluatePermissionRequest } from './permission-policy.js';
 import {
   resolveEffectiveModel,
+  resolveEffectiveEffort,
   resolveOrchestratorSubagentModels,
 } from './model-policy.js';
 
@@ -1072,6 +1073,8 @@ export async function startRunnerLoop({
       (sessionHarness === configuredDefaultHarness ? effectiveModel : '');
     const effectiveSessionModelInfo = resolveEffectiveModel({
       explicitModel: session.model || resolvedModels?.model || '',
+      stickyModel: item?.chat_model || '',
+      stickyHarness: item?.chat_pref_harness || '',
       harness: sessionHarness,
       defaultHarness: workspaceDefaultHarness,
       action: session.action,
@@ -1083,6 +1086,21 @@ export async function startRunnerLoop({
       runnerDefaultModel: runnerModelFallback,
     });
     const sessionModel = effectiveSessionModelInfo.model;
+
+    const effectiveSessionEffortInfo = resolveEffectiveEffort({
+      explicitEffort: session.reasoning_effort || resolvedModels?.effort || '',
+      stickyEffort: item?.chat_effort || '',
+      stickyHarness: item?.chat_pref_harness || '',
+      harness: sessionHarness,
+      defaultHarness: workspaceDefaultHarness,
+      action: session.action,
+      isAgent,
+      project,
+      projectSlug: item?.project || session.project || '',
+      modelSettings,
+      harnessSettings,
+    });
+    const sessionEffort = effectiveSessionEffortInfo.effort;
 
     const resolvedSubagentModels = resolveOrchestratorSubagentModels({
       harness: sessionHarness,
@@ -1143,7 +1161,7 @@ export async function startRunnerLoop({
 
     const logFile = path.join(logsDir, `${session.id}.log`);
     logger.log(
-      `[runner] Executing ${item.id} (${item.project} · ${session.action} · ${sessionHarness}/${sessionTransport}${sessionModel ? ` · ${sessionModel}` : ''}${sessionSandbox ? ', sandbox' : ''}) in ${cwd}`
+      `[runner] Executing ${item.id} (${item.project} · ${session.action} · ${sessionHarness}/${sessionTransport}${sessionModel ? ` · ${sessionModel}` : ''}${sessionEffort ? ` · effort=${sessionEffort}` : ''}${sessionSandbox ? ', sandbox' : ''}) in ${cwd}`
     );
 
     if (dryRun) {
@@ -1255,10 +1273,16 @@ export async function startRunnerLoop({
     };
 
     let resolvedSessionModel = String(sessionModel || '').trim();
+    let resolvedSessionEffort = String(sessionEffort || '').trim();
     const handleEvents = (events) => {
       for (const ev of events || []) {
         if (ev && ev.type === 'model_resolved' && ev.model && String(ev.model).trim()) {
           resolvedSessionModel = String(ev.model).trim();
+          if (ev.effort && String(ev.effort).trim()) {
+            resolvedSessionEffort = String(ev.effort).trim();
+          }
+        } else if (ev && ev.type === 'effort_resolved' && ev.effort && String(ev.effort).trim()) {
+          resolvedSessionEffort = String(ev.effort).trim();
         }
       }
       pendingEvents.push(...events);
@@ -1426,6 +1450,8 @@ export async function startRunnerLoop({
             prompt,
             mode: sessionMode,
             model: sessionModel,
+            reasoningEffort: sessionEffort,
+            effort: sessionEffort,
             resumeSessionId: resumeChatId,
             resumeChatId,
             addDir: sessionAddDir,
@@ -1589,6 +1615,7 @@ export async function startRunnerLoop({
             exitCode: runRes.code,
             harness: sessionHarness,
             model: String(runRes.model || resolvedSessionModel || '').trim(),
+            reasoningEffort: String(runRes.reasoningEffort || resolvedSessionEffort || '').trim(),
             externalSessionId: resolvedExternalSessionId,
             agyConversationId: resolvedAgyConversationId,
             usage: runRes.usage || null,

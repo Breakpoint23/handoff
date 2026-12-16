@@ -39,11 +39,13 @@ export {
   ClaudeCodeAdapter,
   CLAUDE_DEFAULT_MODELS,
   buildClaudeStreamArgs,
+  mapClaudeReasoningEffort,
 } from './claude.js';
 export {
   CodexCliAdapter,
   CODEX_DEFAULT_MODELS,
   buildCodexStreamArgs,
+  mapCodexReasoningEffort,
 } from './codex.js';
 export {
   CustomHarnessAdapter,

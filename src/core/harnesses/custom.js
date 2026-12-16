@@ -14,6 +14,7 @@ import {
   normalizeTurnResult,
   copySkillFile,
 } from './base.js';
+import { cleanReasoningEffort } from '../model-policy.js';
 
 /**
  * Lightweight plain-text stream parser for custom CLIs (e.g. Aider) that write
@@ -174,6 +175,8 @@ export function buildCustomArgs(
     transport = '',
     prompt = '',
     model = '',
+    reasoningEffort = '',
+    effort = '',
     mode = 'auto',
     sandbox = false,
     resumeSessionId = '',
@@ -185,10 +188,13 @@ export function buildCustomArgs(
 ) {
   const effectiveTransport = String(transport || spec.defaultTransport || 'stream-json').toLowerCase();
   const resumeId = String(resumeSessionId || resumeChatId || '').trim();
+  const cleanEffort = cleanReasoningEffort(reasoningEffort || effort);
   const isReadOnly = Boolean(sandbox || mode === 'plan');
   const vars = {
     prompt: String(prompt || ''),
     model: String(model || ''),
+    effort: cleanEffort,
+    reasoningEffort: cleanEffort,
     mode: String(mode || 'auto'),
     sandbox: isReadOnly ? 'true' : 'false',
     resumeSessionId: resumeId,
@@ -203,6 +209,13 @@ export function buildCustomArgs(
     if (model && spec.acpModelFlag && !baseAcp.some((a) => String(a).includes('{{model}}'))) {
       args.push(spec.acpModelFlag, model);
     }
+    if (
+      cleanEffort &&
+      spec.acpEffortFlag &&
+      !baseAcp.some((a) => String(a).includes('{{effort}}') || String(a).includes('{{reasoningEffort}}'))
+    ) {
+      args.push(spec.acpEffortFlag, cleanEffort);
+    }
     return args;
   }
 
@@ -214,6 +227,9 @@ export function buildCustomArgs(
         : [spec.promptFlag || '-p', '{{prompt}}'].filter(Boolean);
 
   const hasModelToken = template.some((a) => String(a).includes('{{model}}'));
+  const hasEffortToken = template.some(
+    (a) => String(a).includes('{{effort}}') || String(a).includes('{{reasoningEffort}}')
+  );
   const hasResumeToken = template.some(
     (a) => String(a).includes('{{resumeSessionId}}') || String(a).includes('{{sessionId}}')
   );
@@ -223,6 +239,9 @@ export function buildCustomArgs(
 
   if (model && spec.modelFlag && !hasModelToken) {
     args.push(spec.modelFlag, model);
+  }
+  if (cleanEffort && spec.effortFlag && !hasEffortToken) {
+    args.push(spec.effortFlag, cleanEffort);
   }
   if (resumeId && spec.resumeFlag && !hasResumeToken) {
     args.push(spec.resumeFlag, resumeId);
@@ -375,6 +394,8 @@ export class CustomHarnessAdapter extends HarnessAdapter {
     prompt,
     mode = 'auto',
     model = '',
+    reasoningEffort = '',
+    effort = '',
     resumeSessionId = '',
     resumeChatId = '',
     addDir = '',
@@ -389,6 +410,7 @@ export class CustomHarnessAdapter extends HarnessAdapter {
   }) {
     const cmd = this.getCommand(command);
     const resumeId = String(resumeSessionId || resumeChatId || '').trim();
+    const cleanEffort = cleanReasoningEffort(reasoningEffort || effort);
     const useAcp =
       String(transport || this.defaultTransport).toLowerCase() === 'acp' &&
       this.transports.includes('acp');
@@ -402,6 +424,7 @@ export class CustomHarnessAdapter extends HarnessAdapter {
             transport: 'acp',
             prompt,
             model,
+            reasoningEffort: cleanEffort,
             mode: sandbox ? 'plan' : mode,
             sandbox,
             resumeSessionId: resumeId,
@@ -415,6 +438,8 @@ export class CustomHarnessAdapter extends HarnessAdapter {
           prompt,
           mode: sandbox ? 'plan' : mode,
           model,
+          reasoningEffort: cleanEffort,
+          effort: cleanEffort,
           resumeChatId: resumeId,
           resumeSessionId: resumeId,
           sandbox,
@@ -430,6 +455,7 @@ export class CustomHarnessAdapter extends HarnessAdapter {
             transport: 'stream-json',
             prompt,
             model,
+            reasoningEffort: cleanEffort,
             mode: sandbox ? 'plan' : mode,
             sandbox,
             resumeSessionId: resumeId,
@@ -449,7 +475,11 @@ export class CustomHarnessAdapter extends HarnessAdapter {
               : () => new NdjsonStreamParser(),
         });
 
-    return normalizeTurnResult(rawRes, this.id);
+    const normalized = normalizeTurnResult(rawRes, this.id);
+    if (!normalized.reasoningEffort && cleanEffort) {
+      normalized.reasoningEffort = cleanEffort;
+    }
+    return normalized;
   }
 
   async installSkill({

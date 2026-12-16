@@ -11,6 +11,7 @@ import {
   copySkillFile,
 } from './base.js';
 import { probeClaudeModels } from './model-discovery.js';
+import { cleanReasoningEffort } from '../model-policy.js';
 
 export const CLAUDE_DEFAULT_MODELS = [
   {
@@ -36,11 +37,23 @@ export const CLAUDE_DEFAULT_MODELS = [
 ];
 
 /**
+ * Map canonical Handoff reasoning effort to Claude Code CLI `--effort` (`low`, `medium`, `high`, `max`).
+ */
+export function mapClaudeReasoningEffort(effort = '') {
+  const clean = cleanReasoningEffort(effort);
+  if (!clean || clean === 'none') return '';
+  if (clean === 'xhigh') return 'max';
+  return clean;
+}
+
+/**
  * Build CLI args for headless Claude Code (`claude -p ... --output-format stream-json --verbose`).
  */
 export function buildClaudeStreamArgs({
   prompt,
   model = '',
+  reasoningEffort = '',
+  effort = '',
   resumeSessionId = '',
   resumeChatId = '',
   mode = 'auto',
@@ -49,9 +62,11 @@ export function buildClaudeStreamArgs({
   addDirs = [],
 } = {}) {
   const resumeId = String(resumeSessionId || resumeChatId || '').trim();
+  const claudeEffort = mapClaudeReasoningEffort(reasoningEffort || effort);
   const args = ['-p', String(prompt || ''), '--output-format', 'stream-json', '--verbose'];
   if (resumeId) args.push('--resume', resumeId);
   if (model) args.push('--model', model);
+  if (claudeEffort) args.push('--effort', claudeEffort);
 
   if (sandbox || mode === 'plan') {
     args.push('--permission-mode', 'plan');
@@ -147,6 +162,8 @@ export class ClaudeCodeAdapter extends HarnessAdapter {
     prompt,
     mode = 'auto',
     model = '',
+    reasoningEffort = '',
+    effort = '',
     resumeSessionId = '',
     resumeChatId = '',
     addDir = '',
@@ -159,6 +176,7 @@ export class ClaudeCodeAdapter extends HarnessAdapter {
   }) {
     const cmd = this.getCommand(command);
     const resumeId = String(resumeSessionId || resumeChatId || '').trim();
+    const claudeEffort = mapClaudeReasoningEffort(reasoningEffort || effort);
 
     const rawRes = await streamSpawnFn({
       harness: this.id,
@@ -166,6 +184,7 @@ export class ClaudeCodeAdapter extends HarnessAdapter {
       args: buildClaudeStreamArgs({
         prompt,
         model,
+        reasoningEffort: claudeEffort,
         resumeSessionId: resumeId,
         mode: sandbox ? 'plan' : mode,
         sandbox,
@@ -180,7 +199,11 @@ export class ClaudeCodeAdapter extends HarnessAdapter {
       onEvents,
     });
 
-    return normalizeTurnResult(rawRes, this.id);
+    const normalized = normalizeTurnResult(rawRes, this.id);
+    if (!normalized.reasoningEffort && claudeEffort) {
+      normalized.reasoningEffort = claudeEffort;
+    }
+    return normalized;
   }
 
   async installSkill({

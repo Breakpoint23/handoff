@@ -11,6 +11,7 @@ import {
   copySkillFile,
 } from './base.js';
 import { probeCodexModels } from './model-discovery.js';
+import { cleanReasoningEffort } from '../model-policy.js';
 
 export const CODEX_DEFAULT_MODELS = [
   {
@@ -43,11 +44,24 @@ export const CODEX_DEFAULT_MODELS = [
 ];
 
 /**
+ * Map canonical Handoff reasoning effort to OpenAI Codex CLI `model_reasoning_effort`.
+ * Codex supports `none`, `minimal`, `low`, `medium`, `high`, `xhigh` (`max` maps to `xhigh`).
+ */
+export function mapCodexReasoningEffort(effort = '') {
+  const clean = cleanReasoningEffort(effort);
+  if (!clean) return '';
+  if (clean === 'max') return 'xhigh';
+  return clean;
+}
+
+/**
  * Build CLI args for headless OpenAI Codex CLI (`codex exec --json` / `codex exec resume --json`).
  */
 export function buildCodexStreamArgs({
   prompt,
   model = '',
+  reasoningEffort = '',
+  effort = '',
   resumeSessionId = '',
   resumeChatId = '',
   mode = 'auto',
@@ -58,9 +72,11 @@ export function buildCodexStreamArgs({
 } = {}) {
   const resumeId = String(resumeSessionId || resumeChatId || '').trim();
   const isReadOnly = Boolean(sandbox || mode === 'plan');
+  const codexEffort = mapCodexReasoningEffort(reasoningEffort || effort);
   const args = resumeId ? ['exec', 'resume', '--json'] : ['exec', '--json'];
 
   if (model) args.push('-m', model);
+  if (codexEffort) args.push('-c', `model_reasoning_effort="${codexEffort}"`);
 
   if (isReadOnly) {
     if (resumeId) {
@@ -165,6 +181,8 @@ export class CodexCliAdapter extends HarnessAdapter {
     prompt,
     mode = 'auto',
     model = '',
+    reasoningEffort = '',
+    effort = '',
     resumeSessionId = '',
     resumeChatId = '',
     addDir = '',
@@ -177,6 +195,7 @@ export class CodexCliAdapter extends HarnessAdapter {
   }) {
     const cmd = this.getCommand(command);
     const resumeId = String(resumeSessionId || resumeChatId || '').trim();
+    const codexEffort = mapCodexReasoningEffort(reasoningEffort || effort);
 
     const rawRes = await streamSpawnFn({
       harness: this.id,
@@ -184,6 +203,7 @@ export class CodexCliAdapter extends HarnessAdapter {
       args: buildCodexStreamArgs({
         prompt,
         model,
+        reasoningEffort: codexEffort,
         resumeSessionId: resumeId,
         mode: sandbox ? 'plan' : mode,
         sandbox,
@@ -198,7 +218,11 @@ export class CodexCliAdapter extends HarnessAdapter {
       onEvents,
     });
 
-    return normalizeTurnResult(rawRes, this.id);
+    const normalized = normalizeTurnResult(rawRes, this.id);
+    if (!normalized.reasoningEffort && codexEffort) {
+      normalized.reasoningEffort = codexEffort;
+    }
+    return normalized;
   }
 
   async installSkill({

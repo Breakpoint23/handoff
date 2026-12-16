@@ -108,6 +108,8 @@ export const api = {
     request(`./api/projects/${encodeURIComponent(slug || 'general')}/agent`),
   resetItemChat: (id) =>
     request(`./api/items/${encodeURIComponent(id)}/reset-chat`, { method: 'POST' }),
+  updateItemChatPreferences: (id, data) =>
+    request(`./api/items/${encodeURIComponent(id)}/chat-preferences`, { method: 'PUT', body: data }),
   sendItemMessage: (id, data) =>
     request(`./api/items/${encodeURIComponent(id)}/messages`, { method: 'POST', body: data }),
   cancelSession: (sessionId) =>

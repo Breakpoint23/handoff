@@ -12,6 +12,7 @@ import {
   copySkillFile,
 } from './base.js';
 import { probeGeminiModels } from './model-discovery.js';
+import { cleanReasoningEffort } from '../model-policy.js';
 
 export const GEMINI_CLI_DEFAULT_MODELS = [
   {
@@ -147,6 +148,8 @@ export class GeminiCliAdapter extends HarnessAdapter {
     prompt,
     mode = 'auto',
     model = '',
+    reasoningEffort = '',
+    effort = '',
     resumeSessionId = '',
     resumeChatId = '',
     sandbox = false,
@@ -159,6 +162,7 @@ export class GeminiCliAdapter extends HarnessAdapter {
   }) {
     const cmd = this.getCommand(command);
     const resumeId = String(resumeSessionId || resumeChatId || '').trim();
+    const cleanEffort = cleanReasoningEffort(reasoningEffort || effort);
     const useAcp = String(transport || this.defaultTransport).toLowerCase() === 'acp';
 
     const rawRes = useAcp
@@ -172,6 +176,8 @@ export class GeminiCliAdapter extends HarnessAdapter {
           prompt,
           mode: sandbox ? 'plan' : mode,
           model,
+          reasoningEffort: cleanEffort,
+          effort: cleanEffort,
           resumeChatId: resumeId,
           resumeSessionId: resumeId,
           sandbox,
@@ -198,7 +204,11 @@ export class GeminiCliAdapter extends HarnessAdapter {
           onEvents,
         });
 
-    return normalizeTurnResult(rawRes, this.id);
+    const normalized = normalizeTurnResult(rawRes, this.id);
+    if (!normalized.reasoningEffort && cleanEffort) {
+      normalized.reasoningEffort = cleanEffort;
+    }
+    return normalized;
   }
 
   async installSkill({

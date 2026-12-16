@@ -296,13 +296,21 @@
               <span class="chat-harness-label">Model</span>
               <select id="chatModelSelect" class="chat-harness-select" aria-label="Select model"></select>
             </label>
+            <label class="chat-harness-field">
+              <span class="chat-harness-label">Effort</span>
+              <select id="chatEffortSelect" class="chat-harness-select" aria-label="Select reasoning effort"></select>
+            </label>
             <label class="chat-harness-field hidden" id="chatTargetRunnerField">
               <span class="chat-harness-label">Runner</span>
               <select id="chatTargetRunnerSelect" class="chat-harness-select" aria-label="Select host runner"></select>
             </label>
+            <div class="chat-harness-hint hidden" id="chatStickyHint"></div>
             <div class="chat-harness-hint hidden" id="chatRunnerRoutingHint"></div>
             <div class="chat-harness-hint hidden" id="chatHarnessSwitchHint"></div>
             <div class="chat-harness-popover-foot">
+              <button type="button" class="btn btn-ghost btn-xs chat-harness-reset-btn hidden" id="btnResetChatPrefs" title="Clear sticky per-chat model & effort and return to Policy Auto">
+                ↺ Reset to Auto
+              </button>
               <button type="button" class="btn btn-ghost btn-xs chat-harness-policy-btn" id="btnOpenModelPolicy">
                 ◈ Model Policy &amp; Defaults…
               </button>
@@ -421,6 +429,14 @@
               <button type="submit" class="btn btn-primary btn-sm">Save Details</button>
             </div>
           </div>
+
+          <section class="drawer-session-history-section" id="drawerSessionHistorySection">
+            <div class="field-header">
+              <span>Session History &amp; Token Usage</span>
+              <span class="muted small" id="drawerSessionHistorySummary"></span>
+            </div>
+            <div class="session-history-list" id="drawerSessionHistoryList"></div>
+          </section>
         </form>
 
         <!-- Agent Mode Overview & Controls -->

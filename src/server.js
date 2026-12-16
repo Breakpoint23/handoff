@@ -899,6 +899,10 @@ export function createAppServer({
                 chatId: body.chatId ?? body.chat_id,
                 harness: body.harness || '',
                 model: body.model || '',
+                reasoningEffort: body.reasoningEffort ?? body.reasoning_effort ?? body.effort ?? '',
+                persistPreferences: Boolean(
+                  body.persistPreferences ?? body.persist_preferences ?? body.stickyPreferences
+                ),
                 targetRunnerId: body.targetRunnerId ?? body.target_runner_id,
                 mode: body.mode || cfg.runner?.mode || 'auto',
                 sandbox: body.sandbox,
@@ -945,6 +949,21 @@ export function createAppServer({
           }
         }
 
+        const chatPrefsMatch = pathname.match(/^\/api\/items\/([^/]+)\/chat-preferences$/);
+        if (chatPrefsMatch && (method === 'PUT' || method === 'PATCH')) {
+          const itemId = chatPrefsMatch[1];
+          const body = await readJsonBody(req);
+          const item = await store.updateItemChatPreferences(itemId, {
+            harness: body.harness ?? body.chat_pref_harness ?? body.chatPrefHarness,
+            model: body.model ?? body.chat_model ?? body.chatModel,
+            effort: body.effort ?? body.chat_effort ?? body.chatEffort,
+            reasoningEffort: body.reasoningEffort ?? body.reasoning_effort,
+            reset: Boolean(body.reset),
+          });
+          hub.emitGlobal('item_updated', { item });
+          return sendJson(res, 200, { item });
+        }
+
         const resetChatMatch = pathname.match(/^\/api\/items\/([^/]+)\/reset-chat$/);
         if (resetChatMatch && method === 'POST') {
           const itemId = resetChatMatch[1];
@@ -969,6 +988,8 @@ export function createAppServer({
             chatId: body.chatId ?? body.chat_id,
             harness: body.harness || '',
             model: body.model || '',
+            reasoningEffort: body.reasoningEffort ?? body.reasoning_effort ?? body.effort ?? '',
+            persistPreferences: Boolean(body.persistPreferences ?? body.persist_preferences),
             targetRunnerId: body.targetRunnerId ?? body.target_runner_id,
             mode: body.mode || cfg.runner?.mode || 'auto',
             sandbox: body.sandbox,
@@ -1123,6 +1144,7 @@ export function createAppServer({
             message: body.message,
             harness: body.harness,
             model: body.model,
+            effort: body.effort ?? body.reasoningEffort ?? body.reasoning_effort,
             target_runner_id: body.targetRunnerId ?? body.target_runner_id,
             batch_items: body.batchItems ?? body.batch_items,
             verification: body.verification ?? body.verdict,
@@ -1200,6 +1222,14 @@ export function createAppServer({
               body.followUpAction ?? body.follow_up_action ?? (body.startWork ? 'work' : ''),
             harness: body.harness !== undefined ? String(body.harness || '') : undefined,
             model: body.model !== undefined ? String(body.model || '') : undefined,
+            effort:
+              body.effort !== undefined
+                ? String(body.effort || '')
+                : body.reasoningEffort !== undefined
+                  ? String(body.reasoningEffort || '')
+                  : body.reasoning_effort !== undefined
+                    ? String(body.reasoning_effort || '')
+                    : undefined,
           });
           notifyPermissionWaiters(result.proposal.id, result.proposal.session_id);
           let followUp = result.followUp || null;
@@ -1216,6 +1246,7 @@ export function createAppServer({
               message: body.note || 'Plan approved! Proceed with implementation.',
               harness: body.harness || '',
               model: body.model || '',
+              reasoningEffort: body.reasoningEffort ?? body.reasoning_effort ?? body.effort ?? '',
               author: authState.username || 'user',
             });
             hub.emitItem(result.item.id, 'message', { message: followUp.message });
@@ -1273,6 +1304,7 @@ export function createAppServer({
             followUpAction: body.followUpAction ?? body.follow_up_action ?? '',
             harness: body.harness || '',
             model: body.model || '',
+            effort: body.effort ?? body.reasoningEffort ?? body.reasoning_effort ?? '',
           });
           notifyPermissionWaiters(result.proposal.id, result.proposal.session_id);
           for (const sp of result.supersededProposals || []) {
@@ -1676,9 +1708,23 @@ export function createAppServer({
 
             if (ev.type === 'model_resolved' && ev.model) {
               const resolvedModel = String(ev.model).trim();
-              if (resolvedModel) {
+              const resolvedEffort = String(ev.effort || ev.reasoningEffort || '').trim();
+              if (resolvedModel || resolvedEffort) {
                 const updated = await store.updateSessionRuntime(sessionId, {
                   model: resolvedModel,
+                  ...(resolvedEffort ? { reasoningEffort: resolvedEffort } : {}),
+                });
+                hub.emitItem(session.item_id, 'session_update', { session: updated });
+                hub.emitGlobal('runner_updated', { sessionId });
+              }
+              continue;
+            }
+
+            if (ev.type === 'effort_resolved' && (ev.effort || ev.reasoningEffort)) {
+              const resolvedEffort = String(ev.effort || ev.reasoningEffort || '').trim();
+              if (resolvedEffort) {
+                const updated = await store.updateSessionRuntime(sessionId, {
+                  reasoningEffort: resolvedEffort,
                 });
                 hub.emitItem(session.item_id, 'session_update', { session: updated });
                 hub.emitGlobal('runner_updated', { sessionId });
@@ -1876,6 +1922,7 @@ export function createAppServer({
             externalSessionId: body.externalSessionId ?? body.external_session_id ?? '',
             agyConversationId: body.agyConversationId || '',
             model: body.model || '',
+            reasoningEffort: body.reasoningEffort ?? body.reasoning_effort ?? body.effort ?? '',
             usage: body.usage || null,
             numTurns: body.numTurns || 0,
             durationMs: body.durationMs || 0,
@@ -1921,6 +1968,7 @@ export function createAppServer({
                 action: session.action,
                 harness: harnessLabel,
                 model: session.model || undefined,
+                effort: session.reasoning_effort || undefined,
                 usage: session.usage,
                 duration_ms: session.duration_ms,
                 num_turns: session.num_turns,
@@ -1949,6 +1997,7 @@ export function createAppServer({
                 action: session.action,
                 harness: harnessLabel,
                 model: session.model || undefined,
+                effort: session.reasoning_effort || undefined,
                 quota_alert: quotaAlert,
                 failover_options: failoverOptions,
               },

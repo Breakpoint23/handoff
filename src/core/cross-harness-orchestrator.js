@@ -17,6 +17,7 @@ import { formatCompactNumber, formatDuration } from './stream-parser.js';
 import { classifyQuotaError } from './quota.js';
 import {
   resolveEffectiveModel,
+  resolveEffectiveEffort,
   resolveOrchestratorSubagentModels,
 } from './model-policy.js';
 
@@ -178,6 +179,23 @@ export function resolveOrchestrationPipeline({
         stageName === 'explore' ? subagentModels.researchModel : subagentModels.reviewModel;
     }
 
+    const resolvedStageEffort =
+      stageName === 'implement'
+        ? resolveEffectiveEffort({
+            explicitEffort: resolvedHarness === sessionHarness ? String(session?.reasoning_effort || '').trim() : '',
+            stickyEffort: item?.chat_effort || '',
+            stickyHarness: item?.chat_pref_harness || '',
+            harness: resolvedHarness,
+            defaultHarness: workspaceDefaultHarness,
+            action: 'orchestrate',
+            isAgent: false,
+            project,
+            projectSlug: item?.project || session?.project || '',
+            modelSettings,
+            harnessSettings,
+          }).effort
+        : '';
+
     const transport =
       override.transport ||
       (resolvedHarness === DEFAULT_HARNESS_ID ? effectiveTransport : '') ||
@@ -196,6 +214,7 @@ export function resolveOrchestrationPipeline({
       harness: resolvedHarness,
       requestedHarness,
       model: resolvedModel,
+      reasoningEffort: resolvedStageEffort,
       transport,
       command,
       adapter,
@@ -356,6 +375,8 @@ export async function runCrossHarnessOrchestration({
         prompt,
         mode: stageMode,
         model: target.model,
+        reasoningEffort: target.reasoningEffort || '',
+        effort: target.reasoningEffort || '',
         resumeSessionId: stageResumeId,
         resumeChatId: stageResumeId,
         addDir: stageAddDir,
@@ -369,8 +390,8 @@ export async function runCrossHarnessOrchestration({
             if (ev.type === 'delta' || ev.type === 'thought_delta') {
               return { ...ev, subagentKey: stageKey, senderName: `${role} (${target.harness})` };
             }
-            if (ev.type === 'conversation_id' || ev.type === 'model_resolved') {
-              // Only propagate coordinator conversation_id/model from the implement stage when it matches the session harness
+            if (ev.type === 'conversation_id' || ev.type === 'model_resolved' || ev.type === 'effort_resolved') {
+              // Only propagate coordinator conversation_id/model/effort from the implement stage when it matches the session harness
               if (stageKey === 'stage-implement' && target.harness === sessionHarness) {
                 return ev;
               }
@@ -429,11 +450,13 @@ export async function runCrossHarnessOrchestration({
         : 'completed';
 
     const resolvedStageModel = res.model || target.model || '';
+    const resolvedStageEffort = res.reasoningEffort || target.reasoningEffort || '';
     stageRecords.push({
       stage: stageKey,
       role,
       harness: target.harness,
       model: resolvedStageModel,
+      reasoningEffort: resolvedStageEffort,
       transport: target.transport,
       status: stageStatus,
       durationMs: res.durationMs || 0,
@@ -659,6 +682,7 @@ export async function runCrossHarnessOrchestration({
           error: lastError,
           stderr: lastStderr,
           model: implStageRecord?.model || implement.model || '',
+          reasoningEffort: implStageRecord?.reasoningEffort || implement.reasoningEffort || '',
           externalSessionId: lastExternalSessionId,
           conversationId: lastExternalSessionId,
           response,

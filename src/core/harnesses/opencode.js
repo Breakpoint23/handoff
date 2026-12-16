@@ -13,6 +13,7 @@ import {
   copySkillFile,
 } from './base.js';
 import { applyDefaultModelFlag, probeOpenCodeDefaultModel } from './model-discovery.js';
+import { cleanReasoningEffort } from '../model-policy.js';
 
 export const OPENCODE_DEFAULT_MODELS = [
   {
@@ -206,6 +207,8 @@ export class OpenCodeAdapter extends HarnessAdapter {
     prompt,
     mode = 'auto',
     model = '',
+    reasoningEffort = '',
+    effort = '',
     resumeSessionId = '',
     resumeChatId = '',
     sandbox = false,
@@ -218,6 +221,7 @@ export class OpenCodeAdapter extends HarnessAdapter {
   }) {
     const cmd = this.getCommand(command);
     const resumeId = String(resumeSessionId || resumeChatId || '').trim();
+    const cleanEffort = cleanReasoningEffort(reasoningEffort || effort);
     const useAcp = String(transport || this.defaultTransport).toLowerCase() !== 'stream-json';
 
     const rawRes = useAcp
@@ -231,6 +235,8 @@ export class OpenCodeAdapter extends HarnessAdapter {
           prompt,
           mode: sandbox ? 'plan' : mode,
           model,
+          reasoningEffort: cleanEffort,
+          effort: cleanEffort,
           resumeChatId: resumeId,
           resumeSessionId: resumeId,
           sandbox,
@@ -256,7 +262,11 @@ export class OpenCodeAdapter extends HarnessAdapter {
           onEvents,
         });
 
-    return normalizeTurnResult(rawRes, this.id);
+    const normalized = normalizeTurnResult(rawRes, this.id);
+    if (!normalized.reasoningEffort && cleanEffort) {
+      normalized.reasoningEffort = cleanEffort;
+    }
+    return normalized;
   }
 
   async installSkill({

@@ -150,6 +150,7 @@ export function normalizeTurnResult(result = {}, harnessId = DEFAULT_HARNESS_ID)
     stderr: result.stderr || '',
     harness: harnessId,
     model: String(result.model || result.resolvedModel || '').trim(),
+    reasoningEffort: String(result.reasoningEffort || result.reasoning_effort || result.effort || '').trim(),
     externalSessionId: extId,
     conversationId: extId,
     permissionMode: result.permissionMode || '',

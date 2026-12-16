@@ -203,24 +203,148 @@ export function formatHarnessModelPill({
   harness = 'agy',
   model = '',
   defaultModel = '',
+  effort = '',
+  defaultEffort = '',
   isFast = false,
+  isSticky = false,
   switchingFrom = '',
 } = {}) {
   const hId = String(harness || 'agy').trim() || 'agy';
   const rawModel = String(model || '').trim();
   const probedDefault = String(defaultModel || '').trim();
+  const rawEffort = String(effort || '').trim().toLowerCase();
+  const policyEffort = String(defaultEffort || '').trim().toLowerCase();
   const shortModel = formatShortModelName(rawModel);
-  const label = `${hId} · ${shortModel}${isFast ? ' ⚡' : ''}`;
+  const effortSuffix = rawEffort ? ` · ${rawEffort}` : '';
+  const label = `${hId} · ${shortModel}${effortSuffix}${isFast ? ' ⚡' : ''}`;
   const fullModel = rawModel || (probedDefault ? `auto (${probedDefault})` : 'harness default');
+  const fullEffort = rawEffort || (policyEffort ? `auto (${policyEffort})` : 'default');
+  const stickyNote = isSticky ? ' · Sticky per-chat' : '';
   const switchNote =
     switchingFrom && switchingFrom !== hId
       ? ` (fresh session — switching from ${switchingFrom})`
       : '';
   return {
     label,
-    title: `Harness: ${hId} · Model: ${fullModel}${isFast ? ' (Fast)' : ''}${switchNote}`,
+    title: `Harness: ${hId} · Model: ${fullModel}${isFast ? ' (Fast)' : ''} · Effort: ${fullEffort}${stickyNote}${switchNote}`,
     isSwitching: Boolean(switchingFrom && switchingFrom !== hId),
+    isSticky: Boolean(isSticky),
   };
+}
+
+export function formatCompactTokens(n) {
+  const num = Number(n || 0);
+  if (!Number.isFinite(num) || num <= 0) return '0';
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`;
+  if (num >= 1_000) return `${(num / 1_000).toFixed(1)}k`;
+  return String(Math.round(num));
+}
+
+export function formatUsageBreakdownTitle(usage = null) {
+  if (!usage || typeof usage !== 'object') return '';
+  const parts = [];
+  const total = Number(usage.total_tokens || 0);
+  const input = Number(usage.input_tokens || 0);
+  const output = Number(usage.output_tokens || 0);
+  const thinking = Number(usage.thinking_tokens || 0);
+  const cached = Number(usage.cache_read_tokens || 0);
+  if (total > 0) parts.push(`Total: ${formatCompactTokens(total)}`);
+  if (input > 0) parts.push(`In: ${formatCompactTokens(input)}`);
+  if (output > 0) parts.push(`Out: ${formatCompactTokens(output)}`);
+  if (thinking > 0) parts.push(`Think: ${formatCompactTokens(thinking)}`);
+  if (cached > 0) parts.push(`Cached: ${formatCompactTokens(cached)}`);
+  return parts.join(' · ');
+}
+
+export function summarizeChatSessionsTelemetry(sessions = [], item = null) {
+  const coordSessions = (Array.isArray(sessions) ? sessions : []).filter((s) => s && !s.parent_session_id);
+  const latest = coordSessions[0] || null;
+  const totals = {
+    input_tokens: 0,
+    output_tokens: 0,
+    thinking_tokens: 0,
+    cache_read_tokens: 0,
+    total_tokens: 0,
+  };
+  for (const s of coordSessions) {
+    const u = s.usage || {};
+    totals.input_tokens += Number(u.input_tokens || 0);
+    totals.output_tokens += Number(u.output_tokens || 0);
+    totals.thinking_tokens += Number(u.thinking_tokens || 0);
+    totals.cache_read_tokens += Number(u.cache_read_tokens || 0);
+    totals.total_tokens += Number(u.total_tokens || 0);
+  }
+  const stickyModel = String(item?.chat_model || '').trim();
+  const stickyEffort = String(item?.chat_effort || '').trim();
+  const resolvedHarness = latest?.harness || item?.chat_pref_harness || item?.chat_harness || '';
+  const resolvedModel = latest?.model || stickyModel || '';
+  const resolvedEffort = latest?.reasoning_effort || stickyEffort || '';
+  return {
+    runsCount: coordSessions.length,
+    harness: resolvedHarness,
+    model: resolvedModel,
+    effort: resolvedEffort,
+    isSticky: Boolean(stickyModel || stickyEffort),
+    usage: totals,
+  };
+}
+
+export function renderSessionHistoryHtml(
+  sessions = [],
+  {
+    escapeHtml = defaultEscapeHtml,
+    formatRelative = (ts) => String(ts || ''),
+    formatDuration = (ms) => (ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`),
+    limit = 10,
+  } = {}
+) {
+  const coordSessions = (Array.isArray(sessions) ? sessions : [])
+    .filter((s) => s && !s.parent_session_id)
+    .slice(0, Math.max(1, Number(limit) || 10));
+
+  if (coordSessions.length === 0) {
+    return '<div class="muted small">No sessions recorded yet.</div>';
+  }
+
+  return coordSessions
+    .map((s) => {
+      const statusKey = sanitizeClassToken(s.status, 'completed');
+      const harness = String(s.harness || 'agy').trim();
+      const model = String(s.model || '').trim();
+      const effort = String(s.reasoning_effort || '').trim();
+      const modelShort = model ? formatShortModelName(model) : 'default';
+      const usage = s.usage || {};
+      const totalTok = Number(usage.total_tokens || 0);
+      const thinkTok = Number(usage.thinking_tokens || 0);
+      const usageTitle = formatUsageBreakdownTitle(usage);
+      const durText = Number(s.duration_ms || 0) > 0 ? formatDuration(s.duration_ms) : '';
+      const timeText = formatRelative(s.finished_at || s.started_at || s.created_at || '');
+      const metaParts = [];
+      if (totalTok > 0) {
+        metaParts.push(`${formatCompactTokens(totalTok)} tok${thinkTok > 0 ? ` (${formatCompactTokens(thinkTok)} think)` : ''}`);
+      }
+      if (durText) metaParts.push(durText);
+      if (timeText) metaParts.push(timeText);
+
+      return `
+        <div class="session-history-row status-${statusKey}">
+          <div class="session-history-top">
+            <span class="session-history-status-dot status-${statusKey}" aria-hidden="true"></span>
+            <span class="type-pill">${escapeHtml(s.action || 'message')}</span>
+            <span class="model-effort-badge" title="${escapeHtml(`${harness}${model ? ` · ${model}` : ''}${effort ? ` · effort=${effort}` : ''}`)}">
+              ${escapeHtml(harness)} · ${escapeHtml(modelShort)}${effort ? ` <span class="effort-pill">${escapeHtml(effort)}</span>` : ''}
+            </span>
+            <span class="muted small session-history-status">${escapeHtml(s.status || '')}</span>
+          </div>
+          ${
+            metaParts.length > 0
+              ? `<div class="session-history-meta muted small" title="${escapeHtml(usageTitle)}">${escapeHtml(metaParts.join(' · '))}</div>`
+              : ''
+          }
+        </div>
+      `;
+    })
+    .join('');
 }
 
 function sanitizeClassToken(val, fallback) {
@@ -237,9 +361,28 @@ export function renderDrawerHeaderSummaryHtml({
   activeRunsCount = 0,
   openItemsCount = 0,
   projectName = '',
+  sessions = [],
   escapeHtml = defaultEscapeHtml,
 } = {}) {
   if (!item) return '';
+
+  const telemetry = summarizeChatSessionsTelemetry(sessions, item);
+  const telemetryChips = [];
+  if (telemetry.model || telemetry.effort) {
+    const modelLabel = telemetry.model ? formatShortModelName(telemetry.model) : 'auto';
+    const effortPart = telemetry.effort ? ` · ${telemetry.effort}` : '';
+    const pinPrefix = telemetry.isSticky ? '📌 ' : '◈ ';
+    const chipTitle = `${telemetry.isSticky ? 'Sticky preference' : 'Resolved model'}: ${telemetry.harness || 'agy'} · ${telemetry.model || 'auto'}${telemetry.effort ? ` · effort=${telemetry.effort}` : ''}`;
+    telemetryChips.push(
+      `<span class="drawer-summary-chip drawer-summary-model ${telemetry.isSticky ? 'is-sticky' : ''}" title="${escapeHtml(chipTitle)}">${escapeHtml(`${pinPrefix}${modelLabel}${effortPart}`)}</span>`
+    );
+  }
+  if (telemetry.usage.total_tokens > 0) {
+    const breakdownTitle = formatUsageBreakdownTitle(telemetry.usage);
+    telemetryChips.push(
+      `<span class="drawer-summary-chip drawer-summary-tokens" title="${escapeHtml(`${breakdownTitle} (${telemetry.runsCount} run${telemetry.runsCount === 1 ? '' : 's'})`)}">⚡ ${escapeHtml(formatCompactTokens(telemetry.usage.total_tokens))} tok</span>`
+    );
+  }
 
   if (isAgent) {
     const isWs = item.project === 'general';
@@ -253,6 +396,7 @@ export function renderDrawerHeaderSummaryHtml({
       `<span class="drawer-summary-chip drawer-summary-scope">${escapeHtml(scopeLabel)}</span>`,
       `<span class="drawer-summary-chip">${escapeHtml(`${openNum} open`)}</span>`,
       `<span class="${runsClass}">${escapeHtml(`${runsPrefix}${runsText}`)}</span>`,
+      ...telemetryChips,
     ].join('');
   }
 
@@ -284,6 +428,7 @@ export function renderDrawerHeaderSummaryHtml({
     );
   }
 
+  parts.push(...telemetryChips);
   return parts.join('');
 }
 

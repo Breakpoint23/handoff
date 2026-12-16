@@ -29,9 +29,12 @@ import {
   getRunnerRestartView,
 } from '../../src/core/runner-control.js';
 import {
+  cleanModelId,
+  cleanReasoningEffort,
   normalizeModelSettings,
   applyModelSettingsUpdate,
   resolveEffectiveModel,
+  resolveEffectiveEffort,
   resolveOrchestratorSubagentModels,
 } from '../../src/core/model-policy.js';
 
@@ -104,6 +107,9 @@ export class MemoryDbStore {
       code_pr: '',
       chat_id: '',
       chat_harness: '',
+      chat_pref_harness: '',
+      chat_model: '',
+      chat_effort: '',
       created_at: now,
       updated_at: now,
     };
@@ -154,6 +160,9 @@ export class MemoryDbStore {
     return {
       ...item,
       chat_harness: item.chat_harness || (item.chat_id ? DEFAULT_HARNESS_ID : ''),
+      chat_pref_harness: item.chat_pref_harness || '',
+      chat_model: item.chat_model || '',
+      chat_effort: item.chat_effort || '',
       active_session: active
         ? {
             id: active.id,
@@ -161,6 +170,7 @@ export class MemoryDbStore {
             status: active.status,
             harness: active.harness || DEFAULT_HARNESS_ID,
             model: active.model || '',
+            reasoning_effort: active.reasoning_effort || '',
             runner_id: active.runner_id || null,
             target_runner_id: active.target_runner_id || '',
             started_at: active.started_at,
@@ -423,6 +433,19 @@ export class MemoryDbStore {
       await this.createProject({ name: project, slug: project });
     }
     const now = new Date().toISOString();
+    const chatId = String(input.chat_id || input.chatId || '').trim();
+    const chatHarness = chatId
+      ? normalizeHarnessId(input.chat_harness ?? input.chatHarness ?? '', DEFAULT_HARNESS_ID)
+      : '';
+    const chatModel = cleanModelId(input.chat_model ?? input.chatModel ?? '', { treatInheritAsEmpty: true });
+    const chatEffort = cleanReasoningEffort(input.chat_effort ?? input.chatEffort ?? '', {
+      strict: Boolean(String(input.chat_effort ?? input.chatEffort ?? '').trim()),
+    });
+    let chatPrefHarness = normalizeHarnessId(input.chat_pref_harness ?? input.chatPrefHarness ?? '');
+    if ((chatModel || chatEffort) && !chatPrefHarness) {
+      const globalHarness = await this.getHarnessSettings();
+      chatPrefHarness = chatHarness || globalHarness.defaultHarness || DEFAULT_HARNESS_ID;
+    }
     const item = {
       id,
       project,
@@ -435,7 +458,11 @@ export class MemoryDbStore {
       body: input.body || '',
       code_branch: input.code_branch || '',
       code_pr: input.code_pr || '',
-      chat_id: input.chat_id || '',
+      chat_id: chatId,
+      chat_harness: chatHarness,
+      chat_pref_harness: chatPrefHarness,
+      chat_model: chatModel,
+      chat_effort: chatEffort,
       created_at: input.created_at || now,
       updated_at: input.updated_at || now,
     };
@@ -463,6 +490,45 @@ export class MemoryDbStore {
       : explicitChatHarness !== undefined
         ? normalizeHarnessId(explicitChatHarness)
         : existing.chat_harness || '';
+    const rawPrefHarness =
+      updates.chat_pref_harness !== undefined
+        ? updates.chat_pref_harness
+        : updates.chatPrefHarness !== undefined
+          ? updates.chatPrefHarness
+          : undefined;
+    const rawChatModel =
+      updates.chat_model !== undefined
+        ? updates.chat_model
+        : updates.chatModel !== undefined
+          ? updates.chatModel
+          : undefined;
+    const rawChatEffort =
+      updates.chat_effort !== undefined
+        ? updates.chat_effort
+        : updates.chatEffort !== undefined
+          ? updates.chatEffort
+          : undefined;
+    merged.chat_pref_harness =
+      rawPrefHarness !== undefined
+        ? normalizeHarnessId(rawPrefHarness)
+        : existing.chat_pref_harness || '';
+    merged.chat_model =
+      rawChatModel !== undefined
+        ? cleanModelId(rawChatModel, { treatInheritAsEmpty: true })
+        : existing.chat_model || '';
+    merged.chat_effort =
+      rawChatEffort !== undefined
+        ? cleanReasoningEffort(rawChatEffort, { strict: true })
+        : existing.chat_effort || '';
+    if ((merged.chat_model || merged.chat_effort) && !merged.chat_pref_harness) {
+      const proj = this.projects.get(merged.project) || {};
+      const globalHarness = await this.getHarnessSettings();
+      merged.chat_pref_harness =
+        merged.chat_harness ||
+        normalizeHarnessId(proj.default_harness || '') ||
+        globalHarness.defaultHarness ||
+        DEFAULT_HARNESS_ID;
+    }
     merged.updated_at = new Date().toISOString();
     this.items.set(existing.id, merged);
     if (CLOSED_ITEM_STATUSES.includes(merged.status)) {
@@ -487,6 +553,58 @@ export class MemoryDbStore {
     }
     this.items.delete(item.id);
     return { deleted: item.id };
+  }
+
+  async updateItemChatPreferences(
+    id,
+    { harness, model, effort, reasoningEffort, reset = false } = {}
+  ) {
+    const item = await this.getItem(id);
+    if (!item) throw new Error(`Item "${id}" not found.`);
+    const raw = this.items.get(item.id);
+    let nextPrefHarness = raw.chat_pref_harness || '';
+    let nextChatModel = raw.chat_model || '';
+    let nextChatEffort = raw.chat_effort || '';
+
+    if (reset) {
+      nextPrefHarness = '';
+      nextChatModel = '';
+      nextChatEffort = '';
+    } else {
+      const harnessProvided = harness !== undefined;
+      const modelProvided = model !== undefined;
+      const effortRaw = reasoningEffort !== undefined ? reasoningEffort : effort;
+      const effortProvided = effortRaw !== undefined;
+
+      if (harnessProvided) {
+        const cleanH = normalizeHarnessId(harness);
+        if (cleanH && nextPrefHarness && cleanH !== nextPrefHarness && !modelProvided) {
+          nextChatModel = '';
+        }
+        nextPrefHarness = cleanH;
+      }
+      if (modelProvided) {
+        nextChatModel = cleanModelId(model, { treatInheritAsEmpty: true });
+      }
+      if (effortProvided) {
+        nextChatEffort = cleanReasoningEffort(effortRaw, { strict: true });
+      }
+      if ((nextChatModel || nextChatEffort) && !nextPrefHarness) {
+        const proj = this.projects.get(raw.project) || {};
+        const globalHarness = await this.getHarnessSettings();
+        nextPrefHarness =
+          normalizeHarnessId(raw.chat_harness || '') ||
+          normalizeHarnessId(proj.default_harness || '') ||
+          globalHarness.defaultHarness ||
+          DEFAULT_HARNESS_ID;
+      }
+    }
+
+    raw.chat_pref_harness = nextPrefHarness;
+    raw.chat_model = nextChatModel;
+    raw.chat_effort = nextChatEffort;
+    raw.updated_at = new Date().toISOString();
+    return this._hydrateItem(raw);
   }
 
   async resetItemChat(itemId, { author = 'user' } = {}) {
@@ -573,6 +691,9 @@ export class MemoryDbStore {
     mode = 'auto',
     harness = '',
     model = '',
+    reasoningEffort = '',
+    effort = '',
+    persistPreferences = false,
     targetRunnerId,
     target_runner_id,
     sandbox,
@@ -600,15 +721,32 @@ export class MemoryDbStore {
         : trimmedTargetRunner || String(proj.preferred_runner_id || '').trim();
 
     const explicitHarness = normalizeHarnessId(harness);
+    const stickyHarness = normalizeHarnessId(item.chat_pref_harness || '');
     const projectHarness = normalizeHarnessId(proj.default_harness);
     const effectiveHarness =
-      explicitHarness || projectHarness || globalHarness.defaultHarness || DEFAULT_HARNESS_ID;
+      explicitHarness ||
+      stickyHarness ||
+      projectHarness ||
+      globalHarness.defaultHarness ||
+      DEFAULT_HARNESS_ID;
 
     const isAgent = item.type === ITEM_AGENT_TYPE;
     const modelSettings = await this.getModelSettings();
-    const explicitModel = String(model || '').trim();
+    const explicitModel = cleanModelId(model, { treatInheritAsEmpty: true });
+    const rawExplicitEffort = reasoningEffort !== undefined && reasoningEffort !== '' ? reasoningEffort : effort;
+    const explicitEffort = cleanReasoningEffort(rawExplicitEffort, { strict: Boolean(rawExplicitEffort) });
+
+    if (persistPreferences) {
+      rawItem.chat_pref_harness = effectiveHarness;
+      rawItem.chat_model = explicitModel;
+      rawItem.chat_effort = explicitEffort;
+      rawItem.updated_at = new Date().toISOString();
+    }
+
     const resolvedModelInfo = resolveEffectiveModel({
       explicitModel,
+      stickyModel: rawItem.chat_model || '',
+      stickyHarness: rawItem.chat_pref_harness || '',
       harness: effectiveHarness,
       defaultHarness: globalHarness.defaultHarness,
       action,
@@ -619,6 +757,21 @@ export class MemoryDbStore {
       harnessSettings: globalHarness,
     });
     const effectiveModel = resolvedModelInfo.model;
+
+    const resolvedEffortInfo = resolveEffectiveEffort({
+      explicitEffort,
+      stickyEffort: rawItem.chat_effort || '',
+      stickyHarness: rawItem.chat_pref_harness || '',
+      harness: effectiveHarness,
+      defaultHarness: globalHarness.defaultHarness,
+      action,
+      isAgent,
+      project: proj,
+      projectSlug: item.project,
+      modelSettings,
+      harnessSettings: globalHarness,
+    });
+    const effectiveEffort = resolvedEffortInfo.effort;
 
     if (codeBranch !== undefined) rawItem.code_branch = String(codeBranch || '').trim();
     if (codePr !== undefined) rawItem.code_pr = String(codePr || '').trim();
@@ -651,6 +804,12 @@ export class MemoryDbStore {
     } else {
       delete sessionMeta.explicit_model;
     }
+    sessionMeta.effort_source = resolvedEffortInfo.source;
+    if (explicitEffort) {
+      sessionMeta.explicit_effort = explicitEffort;
+    } else {
+      delete sessionMeta.explicit_effort;
+    }
     const explicitDeliveryPolicy = normalizeDeliveryPolicy(
       deliveryPolicy ?? sessionMeta.delivery_policy ?? sessionMeta.deliveryPolicy,
       ''
@@ -675,6 +834,7 @@ export class MemoryDbStore {
       agy_conversation_id: resumeAgyId,
       role: 'coordinator',
       model: effectiveModel,
+      reasoning_effort: effectiveEffort,
       action,
       user_message: message,
       mode,
@@ -717,6 +877,7 @@ export class MemoryDbStore {
         harness: effectiveHarness,
         sandbox: isSandbox || undefined,
         model: effectiveModel || undefined,
+        effort: effectiveEffort || undefined,
         target_runner_id: effectiveTargetRunnerId || undefined,
         delivery_policy: effectiveDeliveryPolicy || undefined,
       },
@@ -896,6 +1057,26 @@ export class MemoryDbStore {
       (!hasRecordedSource && candidate.model ? candidate.model : '');
     const resolvedModelInfo = resolveEffectiveModel({
       explicitModel,
+      stickyModel: item?.chat_model || '',
+      stickyHarness: item?.chat_pref_harness || '',
+      harness: sessionHarness,
+      defaultHarness: harnessSettings.defaultHarness,
+      action: candidate.action,
+      isAgent,
+      project,
+      projectSlug: candidate.project || item?.project || '',
+      modelSettings,
+      harnessSettings,
+    });
+    const hasRecordedEffortSource = Boolean(candidate.metadata?.effort_source);
+    const explicitEffort =
+      candidate.metadata?.explicit_effort ||
+      (candidate.metadata?.effort_source === 'dispatch' ? candidate.reasoning_effort : '') ||
+      (!hasRecordedEffortSource && candidate.reasoning_effort ? candidate.reasoning_effort : '');
+    const resolvedEffortInfo = resolveEffectiveEffort({
+      explicitEffort,
+      stickyEffort: item?.chat_effort || '',
+      stickyHarness: item?.chat_pref_harness || '',
       harness: sessionHarness,
       defaultHarness: harnessSettings.defaultHarness,
       action: candidate.action,
@@ -906,9 +1087,11 @@ export class MemoryDbStore {
       harnessSettings,
     });
     candidate.model = resolvedModelInfo.model;
+    candidate.reasoning_effort = resolvedEffortInfo.effort;
     candidate.metadata = {
       ...(candidate.metadata && typeof candidate.metadata === 'object' ? candidate.metadata : {}),
       model_source: resolvedModelInfo.source,
+      effort_source: resolvedEffortInfo.source,
     };
 
     const orchestratorModels = resolveOrchestratorSubagentModels({
@@ -929,6 +1112,8 @@ export class MemoryDbStore {
       resolvedModels: {
         model: resolvedModelInfo.model,
         source: resolvedModelInfo.source,
+        effort: resolvedEffortInfo.effort,
+        effortSource: resolvedEffortInfo.source,
         actionKey: resolvedModelInfo.actionKey,
         harness: sessionHarness,
         researchModel: orchestratorModels.researchModel,
@@ -941,13 +1126,14 @@ export class MemoryDbStore {
 
   async updateSessionRuntime(
     sessionId,
-    { pid, agyConversationId, externalSessionId, model = '', cwd, metadata } = {}
+    { pid, agyConversationId, externalSessionId, model = '', reasoningEffort = '', effort = '', cwd, metadata } = {}
   ) {
     const s = this.sessions.get(sessionId);
     if (!s) return null;
     const effectiveHarness = normalizeHarnessId(s.harness, DEFAULT_HARNESS_ID);
     const extId = String(externalSessionId || agyConversationId || '').trim();
     const resolvedModel = String(model || '').trim();
+    const resolvedEffort = cleanReasoningEffort(reasoningEffort || effort);
     if (pid !== undefined) s.pid = pid;
     if (extId) {
       s.external_session_id = extId;
@@ -959,6 +1145,7 @@ export class MemoryDbStore {
       }
     }
     if (resolvedModel) s.model = resolvedModel;
+    if (resolvedEffort) s.reasoning_effort = resolvedEffort;
     if (cwd) s.cwd = cwd;
     if (metadata) s.metadata = { ...(s.metadata || {}), ...metadata };
     return s;
@@ -1018,6 +1205,8 @@ export class MemoryDbStore {
       agyConversationId = '',
       externalSessionId = '',
       model = '',
+      reasoningEffort = '',
+      effort = '',
       usage = null,
       numTurns = 0,
       durationMs = 0,
@@ -1032,6 +1221,7 @@ export class MemoryDbStore {
     const effectiveHarness = normalizeHarnessId(s.harness, DEFAULT_HARNESS_ID);
     const extId = String(externalSessionId || agyConversationId || '').trim();
     const resolvedModel = String(model || '').trim();
+    const resolvedEffort = cleanReasoningEffort(reasoningEffort || effort);
     s.status = status;
     s.exit_code = exitCode;
     if (extId) {
@@ -1044,6 +1234,7 @@ export class MemoryDbStore {
       }
     }
     if (resolvedModel) s.model = resolvedModel;
+    if (resolvedEffort) s.reasoning_effort = resolvedEffort;
     if (usage) s.usage = usage;
     if (metadata && typeof metadata === 'object') {
       s.metadata = { ...(s.metadata || {}), ...metadata };
@@ -1117,6 +1308,11 @@ export class MemoryDbStore {
         target_status: targetItem.status,
         action: normalizedPayload.action || 'plan',
         message: normalizedPayload.message || '',
+        harness: normalizeHarnessId(normalizedPayload.harness || ''),
+        model: String(normalizedPayload.model || '').trim(),
+        effort: cleanReasoningEffort(
+          normalizedPayload.effort ?? normalizedPayload.reasoning_effort ?? normalizedPayload.reasoningEffort ?? ''
+        ),
         target_runner_id: String(
           normalizedPayload.target_runner_id ?? normalizedPayload.targetRunnerId ?? ''
         ).trim(),
@@ -1403,6 +1599,8 @@ export class MemoryDbStore {
       followUpAction = '',
       harness,
       model,
+      effort,
+      reasoningEffort,
     } = {}
   ) {
     const prop = this.proposals.get(proposalId);
@@ -1439,6 +1637,9 @@ export class MemoryDbStore {
           : prop.payload.message || '';
       const reqHarness = String(prop.payload.harness || '').trim();
       const reqModel = String(prop.payload.model || '').trim();
+      const reqEffort = cleanReasoningEffort(
+        prop.payload.effort ?? prop.payload.reasoning_effort ?? prop.payload.reasoningEffort ?? ''
+      );
       const effectiveHarness = harness !== undefined ? String(harness || '').trim() : reqHarness;
       const harnessChanged = effectiveHarness !== reqHarness;
       const effectiveModel =
@@ -1447,12 +1648,18 @@ export class MemoryDbStore {
           : harnessChanged
             ? ''
             : reqModel;
+      const rawOverrideEffort = reasoningEffort !== undefined ? reasoningEffort : effort;
+      const effectiveEffort =
+        rawOverrideEffort !== undefined
+          ? cleanReasoningEffort(rawOverrideEffort, { strict: Boolean(String(rawOverrideEffort).trim()) })
+          : reqEffort;
       const dispatched = await this.enqueueSession({
         itemId: targetId,
         action: effectiveAction,
         message: effectiveMsg,
         harness: effectiveHarness,
         model: effectiveModel,
+        reasoningEffort: effectiveEffort,
         targetRunnerId: prop.payload.target_runner_id ?? prop.payload.targetRunnerId ?? undefined,
         author,
         deliveryPolicy: prop.payload.delivery_policy || prop.payload.deliveryPolicy || '',
@@ -1476,10 +1683,13 @@ export class MemoryDbStore {
         requested_harness: reqHarness,
         model: dispatchedSession.model || effectiveModel,
         requested_model: reqModel,
+        effort: dispatchedSession.reasoning_effort || effectiveEffort,
+        requested_effort: reqEffort,
         overridden:
           effectiveAction !== reqAction ||
           harnessChanged ||
-          effectiveModel !== reqModel,
+          effectiveModel !== reqModel ||
+          effectiveEffort !== reqEffort,
         dispatched_session_id: dispatchedSession.id,
         decidedBy: String(author || 'user'),
         decidedAt: new Date().toISOString(),
@@ -1528,6 +1738,11 @@ export class MemoryDbStore {
         codePr: codePr || undefined,
         harness: harness || prop.payload.harness || mergeTargetRow.chat_harness || '',
         model: model || prop.payload.model || '',
+        reasoningEffort:
+          (reasoningEffort !== undefined ? reasoningEffort : effort) ||
+          prop.payload.effort ||
+          prop.payload.reasoning_effort ||
+          '',
         author,
         deliveryPolicy: DEFAULT_DELIVERY_POLICY,
         metadata: {
@@ -1606,6 +1821,7 @@ export class MemoryDbStore {
           message: continueMessage,
           harness: harness || resultItem.chat_harness || '',
           model: model || '',
+          reasoningEffort: (reasoningEffort !== undefined ? reasoningEffort : effort) || '',
           author,
           excludeProposalIds: [proposalId],
         });
@@ -1712,6 +1928,8 @@ export class MemoryDbStore {
       followUpAction = '',
       harness = '',
       model = '',
+      effort = '',
+      reasoningEffort = '',
     } = {}
   ) {
     const prop = this.proposals.get(proposalId);
@@ -1769,6 +1987,8 @@ export class MemoryDbStore {
           codePr: codePr || undefined,
           harness: harness || prop.payload.harness || targetItem.chat_harness || '',
           model: model || prop.payload.model || '',
+          reasoningEffort:
+            (reasoningEffort || effort) || prop.payload.effort || prop.payload.reasoning_effort || '',
           author,
           deliveryPolicy: DEFAULT_DELIVERY_POLICY,
           metadata: {
