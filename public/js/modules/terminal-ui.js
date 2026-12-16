@@ -378,6 +378,68 @@ export function getTerminalEligibleRunners(runnersDash) {
   });
 }
 
+export function shouldAutoConnectNewTab(existingTabs, runner) {
+  if (!runner?.isOnline || !runner?.terminalConnected) return false;
+  if (!Array.isArray(existingTabs) || existingTabs.length === 0) return false;
+  return existingTabs.some((tab) => Boolean(tab?.connected));
+}
+
+export function hasActiveTerminalTab(tabs, excludeTabId = '') {
+  if (!Array.isArray(tabs) || tabs.length === 0) return false;
+  return tabs.some(
+    (tab) => tab && tab.id !== excludeTabId && Boolean(tab.connected || tab.connecting)
+  );
+}
+
+export function computeGraceExpiresAtMs(payload, nowMs = Date.now()) {
+  if (!payload || typeof payload !== 'object') return 0;
+  const active = Boolean(payload.stepUpGraceActive ?? payload.active);
+  if (!active) return 0;
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const rawRem = payload.stepUpGraceRemainingSeconds ?? payload.remainingSeconds;
+  const remSecs = Number(rawRem);
+  if (Number.isFinite(remSecs) && remSecs > 0) {
+    return now + Math.ceil(remSecs) * 1000;
+  }
+  const rawIso = payload.stepUpGraceExpiresAt ?? payload.expiresAt;
+  if (rawIso) {
+    const parsed = Date.parse(String(rawIso));
+    if (Number.isFinite(parsed) && parsed > now) return parsed;
+  }
+  return 0;
+}
+
+export function formatTerminalGracePill({ expiresAtMs = 0, nowMs = Date.now() } = {}) {
+  const exp = Number(expiresAtMs);
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  if (!Number.isFinite(exp) || exp <= now) {
+    return {
+      visible: false,
+      remainingSeconds: 0,
+      remainingMinutes: 0,
+      label: '',
+      title: '',
+    };
+  }
+  const remainingSeconds = Math.max(1, Math.ceil((exp - now) / 1000));
+  const remainingMinutes = Math.max(1, Math.ceil(remainingSeconds / 60));
+  const label = remainingSeconds < 60 ? '<1m' : `${remainingMinutes}m`;
+  return {
+    visible: true,
+    remainingSeconds,
+    remainingMinutes,
+    label,
+    title: `Terminal step-up unlocked (${label} left) — click to lock now`,
+  };
+}
+
+export function formatGraceConnectStatusLine(remainingSeconds) {
+  const secs = Math.max(0, Math.floor(Number(remainingSeconds) || 0));
+  const timeDetail =
+    secs > 0 ? ` · ${secs < 60 ? '<1m' : `${Math.ceil(secs / 60)}m`} left` : '';
+  return `\x1b[90m[Connected via verified step-up grace session${timeDetail} — click header lock pill to lock]\x1b[0m`;
+}
+
 export function formatTargetPillLabel({ runner = null, project = '', showRunner = false } = {}) {
   if (!runner) return 'No runner';
   const projLabel = String(project || 'general').trim() || 'general';

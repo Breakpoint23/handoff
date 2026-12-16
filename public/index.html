@@ -807,6 +807,16 @@
           <div class="term-tabs" id="terminalTabList" role="tablist" aria-label="Terminal shell tabs"></div>
         </div>
         <div class="term-header-right">
+          <button
+            type="button"
+            class="term-grace-pill hidden"
+            id="btnTerminalGraceLock"
+            title="Terminal step-up unlocked — click to lock now"
+            aria-label="Lock terminal step-up grace session"
+          >
+            <span class="term-grace-icon" aria-hidden="true">🔓</span>
+            <span class="term-grace-label" id="terminalGraceLabel"></span>
+          </button>
           <button type="button" class="btn btn-primary btn-xs term-connect-btn" id="btnTerminalConnect">Connect</button>
           <button
             type="button"
