@@ -2,8 +2,25 @@ import { isRequestHttps } from './auth.js';
 
 /**
  * Security helpers: CSWSH WebSocket Origin validation, fail-closed Web Terminal
- * readiness checks, and strict Content-Security-Policy / HTTP security headers.
+ * readiness checks, step-up grace normalization, and strict CSP / HTTP security headers.
  */
+
+export const DEFAULT_TERMINAL_STEPUP_GRACE_MINUTES = 20;
+export const MAX_TERMINAL_STEPUP_GRACE_MINUTES = 60;
+
+export function normalizeStepUpGraceMinutes(
+  value,
+  fallback = DEFAULT_TERMINAL_STEPUP_GRACE_MINUTES
+) {
+  const safeFallback =
+    Number.isFinite(Number(fallback)) && Number(fallback) >= 0
+      ? Math.min(MAX_TERMINAL_STEPUP_GRACE_MINUTES, Math.floor(Number(fallback)))
+      : DEFAULT_TERMINAL_STEPUP_GRACE_MINUTES;
+  if (value === undefined || value === null || value === '') return safeFallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return safeFallback;
+  return Math.max(0, Math.min(MAX_TERMINAL_STEPUP_GRACE_MINUTES, Math.floor(n)));
+}
 
 export function normalizeOrigin(raw) {
   if (typeof raw !== 'string') return null;

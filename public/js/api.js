@@ -59,6 +59,10 @@ export const api = {
   getTerminalReadiness: () => request('./api/auth/terminal-readiness'),
   requestTerminalTicket: (data) =>
     request('./api/auth/terminal-ticket', { method: 'POST', body: data }),
+  updateTerminalSecurity: (data) =>
+    request('./api/auth/terminal-security', { method: 'PUT', body: data }),
+  revokeTerminalGrace: () =>
+    request('./api/auth/terminal-grace/revoke', { method: 'POST' }),
   getTerminalStatus: () => request('./api/terminal/status'),
   listTerminalSessions: ({ limit = 30, runnerId = '', status = '' } = {}) => {
     const params = new URLSearchParams();

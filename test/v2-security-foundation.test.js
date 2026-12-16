@@ -22,6 +22,7 @@ import {
   normalizeOrigin,
   validateWebSocketOrigin,
   checkTerminalReadiness,
+  normalizeStepUpGraceMinutes,
   buildCspHeader,
   buildSecurityHeaders,
 } from '../src/core/security.js';
@@ -809,15 +810,281 @@ test('Security settings UI helpers render status checklist and escape untrusted 
       isHttps: true,
       isProduction: true,
       stepUpMethod: 'totp',
+      stepUpGraceMinutes: 20,
     },
   });
   assert.ok(html.includes('2FA Enabled'));
+  assert.ok(html.includes('20m grace'));
   assert.ok(html.includes('8 recovery codes left'));
   assert.ok(html.includes('HANDOFF_SESSION_SECRET'));
   assert.ok(!html.includes('<script>alert(1)</script>'));
   assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
 
+  const strictHtml = renderSecurityStatusSummaryHtml({
+    authEnabled: true,
+    username: 'admin',
+    enabled: false,
+    terminalReadiness: {
+      ready: true,
+      isHttps: true,
+      isProduction: false,
+      stepUpMethod: 'password',
+      stepUpGraceMinutes: 0,
+    },
+  });
+  assert.ok(strictHtml.includes('strict every-connect'));
+
   const recHtml = renderRecoveryCodesHtml(['AAAAA-BBBBB', '<img src=x onerror=1>']);
   assert.ok(recHtml.includes('AAAAA-BBBBB'));
   assert.ok(!recHtml.includes('<img src=x onerror=1>'));
+});
+
+test('Configurable 20-minute Web Terminal step-up grace window supports multi-tab tickets, session isolation, expiry, strict 0m mode, and revocation', async () => {
+  assert.equal(normalizeStepUpGraceMinutes(undefined), 20);
+  assert.equal(normalizeStepUpGraceMinutes(0), 0);
+  assert.equal(normalizeStepUpGraceMinutes(999), 60);
+  assert.equal(normalizeStepUpGraceMinutes(-5), 0);
+
+  let fakeNow = Date.UTC(2026, 11, 16, 12, 0, 0);
+  const password = 'grace-window-password-123';
+  const runnerToken = 'runner-tok-grace-test';
+  const store = new MemoryDbStore();
+
+  const { server, baseUrl } = await startTestServer(
+    store,
+    {
+      runnerToken,
+      auth: {
+        username: 'admin',
+        passwordHash: hashPassword(password),
+        sessionSecret: 'grace-test-secret-0123456789abcdef',
+      },
+    },
+    {
+      nodeEnv: 'development',
+      nowFn: () => fakeNow,
+      stepUpLimiter: createStepUpRateLimiter({
+        maxAttempts: 5,
+        windowMs: 5 * 60 * 1000,
+        nowFn: () => fakeNow,
+      }),
+    }
+  );
+
+  try {
+    // Login session A and session B (two distinct browser sessions / nonces)
+    const loginA = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password }),
+    });
+    assert.equal(loginA.status, 200);
+    const cookieA = loginA.headers.get('set-cookie').split(';')[0];
+
+    const loginB = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password }),
+    });
+    assert.equal(loginB.status, 200);
+    const cookieB = loginB.headers.get('set-cookie').split(';')[0];
+    assert.notEqual(cookieA, cookieB);
+
+    // 1. Default grace is 20m, inactive before step-up
+    const ready0 = await (
+      await fetch(`${baseUrl}/api/auth/terminal-readiness`, { headers: { Cookie: cookieA } })
+    ).json();
+    assert.equal(ready0.stepUpGraceMinutes, 20);
+    assert.equal(ready0.stepUpGraceActive, false);
+
+    // Without prior step-up, credential-less ticket request MUST fail 401
+    const noStepUp = await fetch(`${baseUrl}/api/auth/terminal-ticket`, {
+      method: 'POST',
+      headers: { Cookie: cookieA, Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runnerId: 'vps-1', project: 'handoff' }),
+    });
+    assert.equal(noStepUp.status, 401);
+    assert.equal((await noStepUp.json()).code, 'STEP_UP_REQUIRED');
+
+    // 2. Password step-up succeeds and activates 20-minute grace for session A only
+    const stepUpRes = await fetch(`${baseUrl}/api/auth/terminal-ticket`, {
+      method: 'POST',
+      headers: { Cookie: cookieA, Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runnerId: 'vps-1', project: 'handoff', password }),
+    });
+    assert.equal(stepUpRes.status, 201);
+    const stepUpData = await stepUpRes.json();
+    assert.equal(stepUpData.stepUpMethod, 'password');
+    assert.equal(stepUpData.stepUpGraceActive, true);
+    assert.equal(stepUpData.stepUpGraceMinutes, 20);
+    assert.ok(stepUpData.stepUpGraceRemainingSeconds >= 1190);
+
+    // Readiness reflects active grace for A, but NOT for session B
+    const readyA = await (
+      await fetch(`${baseUrl}/api/auth/terminal-readiness`, { headers: { Cookie: cookieA } })
+    ).json();
+    assert.equal(readyA.stepUpGraceActive, true);
+
+    const readyB = await (
+      await fetch(`${baseUrl}/api/auth/terminal-readiness`, { headers: { Cookie: cookieB } })
+    ).json();
+    assert.equal(readyB.stepUpGraceActive, false);
+
+    // 3. Session A can mint a 2nd tab ticket within 20m without re-entering credentials
+    fakeNow += 10 * 60_000; // +10 minutes
+    const tab2Res = await fetch(`${baseUrl}/api/auth/terminal-ticket`, {
+      method: 'POST',
+      headers: { Cookie: cookieA, Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runnerId: 'vps-1', project: 'other-repo' }),
+    });
+    assert.equal(tab2Res.status, 201);
+    const tab2Data = await tab2Res.json();
+    assert.equal(tab2Data.stepUpMethod, 'grace');
+    assert.ok(tab2Data.ticket);
+    assert.notEqual(tab2Data.ticket, stepUpData.ticket);
+
+    // Session B CANNOT piggyback on session A's grace
+    const tabB = await fetch(`${baseUrl}/api/auth/terminal-ticket`, {
+      method: 'POST',
+      headers: { Cookie: cookieB, Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runnerId: 'vps-1' }),
+    });
+    assert.equal(tabB.status, 401);
+
+    // Explicit wrong password MUST still fail 401 even when grace is active
+    const badPwDuringGrace = await fetch(`${baseUrl}/api/auth/terminal-ticket`, {
+      method: 'POST',
+      headers: { Cookie: cookieA, Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runnerId: 'vps-1', password: 'wrong-password' }),
+    });
+    assert.equal(badPwDuringGrace.status, 401);
+
+    // 4. Advancing past 20m expires the grace window
+    fakeNow += 10 * 60_000 + 1000; // total 20m 1s
+    const expiredGrace = await fetch(`${baseUrl}/api/auth/terminal-ticket`, {
+      method: 'POST',
+      headers: { Cookie: cookieA, Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runnerId: 'vps-1' }),
+    });
+    assert.equal(expiredGrace.status, 401);
+
+    // 5. Re-authenticate, then manually revoke via Lock Now
+    const reAuth = await fetch(`${baseUrl}/api/auth/terminal-ticket`, {
+      method: 'POST',
+      headers: { Cookie: cookieA, Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runnerId: 'vps-1', password }),
+    });
+    assert.equal(reAuth.status, 201);
+
+    const revokeRes = await fetch(`${baseUrl}/api/auth/terminal-grace/revoke`, {
+      method: 'POST',
+      headers: { Cookie: cookieA },
+    });
+    assert.equal(revokeRes.status, 200);
+    assert.equal((await revokeRes.json()).stepUpGraceActive, false);
+
+    const afterRevoke = await fetch(`${baseUrl}/api/auth/terminal-ticket`, {
+      method: 'POST',
+      headers: { Cookie: cookieA, Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runnerId: 'vps-1' }),
+    });
+    assert.equal(afterRevoke.status, 401);
+
+    // 6. Toggle strict mode (0 min) in Security Settings
+    const runnerDenied = await fetch(`${baseUrl}/api/auth/terminal-security`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${runnerToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stepUpGraceMinutes: 0 }),
+    });
+    assert.equal(runnerDenied.status, 403);
+
+    const badMinutes = await fetch(`${baseUrl}/api/auth/terminal-security`, {
+      method: 'PUT',
+      headers: { Cookie: cookieA, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stepUpGraceMinutes: 999 }),
+    });
+    assert.equal(badMinutes.status, 400);
+
+    const setStrict = await fetch(`${baseUrl}/api/auth/terminal-security`, {
+      method: 'PUT',
+      headers: { Cookie: cookieA, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stepUpGraceMinutes: 0 }),
+    });
+    assert.equal(setStrict.status, 200);
+    assert.equal((await setStrict.json()).stepUpGraceMinutes, 0);
+
+    const strictStepUp = await fetch(`${baseUrl}/api/auth/terminal-ticket`, {
+      method: 'POST',
+      headers: { Cookie: cookieA, Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runnerId: 'vps-1', password }),
+    });
+    assert.equal(strictStepUp.status, 201);
+    assert.equal((await strictStepUp.json()).stepUpGraceActive, false);
+
+    const strictSecond = await fetch(`${baseUrl}/api/auth/terminal-ticket`, {
+      method: 'POST',
+      headers: { Cookie: cookieA, Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runnerId: 'vps-1' }),
+    });
+    assert.equal(strictSecond.status, 401);
+
+    // 7. Re-enable 20m grace, verify TOTP step-up grace + logout revocation
+    const set20 = await fetch(`${baseUrl}/api/auth/terminal-security`, {
+      method: 'PUT',
+      headers: { Cookie: cookieA, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ stepUpGraceMinutes: 20 }),
+    });
+    assert.equal(set20.status, 200);
+
+    const enroll = await (
+      await fetch(`${baseUrl}/api/auth/2fa/enroll`, {
+        method: 'POST',
+        headers: { Cookie: cookieA, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      })
+    ).json();
+    const code1 = generateTotp(enroll.secret, { timestampMs: fakeNow });
+    const verifyEnroll = await fetch(`${baseUrl}/api/auth/2fa/verify-enrollment`, {
+      method: 'POST',
+      headers: { Cookie: cookieA, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: code1 }),
+    });
+    assert.equal(verifyEnroll.status, 200);
+
+    fakeNow += 30_000;
+    const code2 = generateTotp(enroll.secret, { timestampMs: fakeNow });
+    const totpTicket = await fetch(`${baseUrl}/api/auth/terminal-ticket`, {
+      method: 'POST',
+      headers: { Cookie: cookieA, Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runnerId: 'vps-1', totpCode: code2 }),
+    });
+    assert.equal(totpTicket.status, 201);
+    assert.equal((await totpTicket.json()).stepUpGraceActive, true);
+
+    // 2nd ticket works via TOTP grace
+    const totpGraceTicket = await fetch(`${baseUrl}/api/auth/terminal-ticket`, {
+      method: 'POST',
+      headers: { Cookie: cookieA, Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runnerId: 'vps-1' }),
+    });
+    assert.equal(totpGraceTicket.status, 201);
+    assert.equal((await totpGraceTicket.json()).stepUpMethod, 'grace');
+
+    // Logout immediately revokes grace for cookieA
+    const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: cookieA },
+    });
+    assert.equal(logoutRes.status, 200);
+
+    // Even if someone replayed the still-unexpired cookieA token, grace is gone
+    const afterLogout = await fetch(`${baseUrl}/api/auth/terminal-ticket`, {
+      method: 'POST',
+      headers: { Cookie: cookieA, Origin: baseUrl, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ runnerId: 'vps-1' }),
+    });
+    assert.equal(afterLogout.status, 401);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

@@ -7,6 +7,14 @@ import { renderTerminalAuditHtml } from '../terminal.js';
  * and safe DOMParser SVG mounting for pure-JS QR codes.
  */
 
+function formatGraceRemaining(seconds) {
+  const secs = Math.max(0, Math.floor(Number(seconds) || 0));
+  if (secs <= 0) return '0s';
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.ceil(secs / 60);
+  return `${mins}m`;
+}
+
 export function renderSecurityStatusSummaryHtml(status) {
   if (!status) {
     return '<p class="muted small">Loading security settings…</p>';
@@ -54,7 +62,11 @@ export function renderSecurityStatusSummaryHtml(status) {
       ok: Boolean(readiness.ready),
       label: 'Web Terminal Security Gate',
       detail: readiness.ready
-        ? `Ready (step-up via ${escapeHtml(readiness.stepUpMethod || 'password')})`
+        ? `Ready (step-up via ${escapeHtml(readiness.stepUpMethod || 'password')} · ${
+            Number(readiness.stepUpGraceMinutes || 0) > 0
+              ? `${Number(readiness.stepUpGraceMinutes)}m grace`
+              : 'strict every-connect'
+          })`
         : escapeHtml(readiness.reason || 'Blocked (fail-closed)'),
     },
   ];
@@ -149,6 +161,10 @@ export function createSecuritySettingsController({ api, showToast, openModal, cl
     const enrollVerifyBox = el('settings2faVerifyBox');
     const manageBox = el('settings2faManageBox');
     const recoverySlot = el('settings2faRecoverySlot');
+    const graceCard = el('settingsTerminalGraceCard');
+    const graceSelect = el('settingsTerminalGraceSelect');
+    const graceBadge = el('settingsTerminalGraceBadge');
+    const revokeGraceBtn = el('btnRevokeTerminalGrace');
 
     if (summaryEl) {
       summaryEl.innerHTML = renderSecurityStatusSummaryHtml(latestStatus);
@@ -170,6 +186,40 @@ export function createSecuritySettingsController({ api, showToast, openModal, cl
     }
     if (manageBox) {
       manageBox.classList.toggle('hidden', !authEnabled || !enabled);
+    }
+    if (graceCard) {
+      graceCard.classList.toggle('hidden', !authEnabled);
+      const sec = latestStatus?.terminalSecurity || latestStatus?.terminalReadiness || {};
+      const mins = Number.isFinite(Number(sec.stepUpGraceMinutes))
+        ? Number(sec.stepUpGraceMinutes)
+        : 20;
+      const active = Boolean(sec.active ?? sec.stepUpGraceActive);
+      const remSecs = Number(sec.remainingSeconds ?? sec.stepUpGraceRemainingSeconds ?? 0);
+      if (graceSelect) {
+        const valStr = String(mins);
+        if (!Array.from(graceSelect.options).some((o) => o.value === valStr)) {
+          const opt = document.createElement('option');
+          opt.value = valStr;
+          opt.textContent = `${mins} minutes (Custom)`;
+          graceSelect.appendChild(opt);
+        }
+        graceSelect.value = valStr;
+      }
+      if (graceBadge) {
+        if (mins <= 0) {
+          graceBadge.textContent = 'Strict (0m)';
+          graceBadge.className = 'sec-pill sec-pill-muted';
+        } else if (active) {
+          graceBadge.textContent = `Active · ${formatGraceRemaining(remSecs)} left`;
+          graceBadge.className = 'sec-pill sec-pill-ok';
+        } else {
+          graceBadge.textContent = `${mins}m Grace · Locked`;
+          graceBadge.className = 'sec-pill sec-pill-muted';
+        }
+      }
+      if (revokeGraceBtn) {
+        revokeGraceBtn.classList.toggle('hidden', !active);
+      }
     }
     if (recoverySlot) {
       recoverySlot.innerHTML = renderRecoveryCodesHtml(shownRecoveryCodes);
@@ -307,6 +357,43 @@ export function createSecuritySettingsController({ api, showToast, openModal, cl
         await refreshStatus();
       } catch (err) {
         setError(err.message || 'Could not disable 2FA.');
+      }
+    });
+
+    el('settingsTerminalGraceSelect')?.addEventListener('change', async (e) => {
+      setError('');
+      const select = e.currentTarget;
+      const minutes = Number(select?.value);
+      if (!Number.isFinite(minutes)) return;
+      select.disabled = true;
+      try {
+        await api.updateTerminalSecurity({ stepUpGraceMinutes: minutes });
+        showToast(
+          minutes === 0
+            ? 'Web Terminal set to strict every-connect verification'
+            : `Web Terminal step-up grace set to ${minutes} minutes`,
+          'success'
+        );
+        await refreshStatus();
+      } catch (err) {
+        setError(err.message || 'Could not update terminal grace window.');
+      } finally {
+        select.disabled = false;
+      }
+    });
+
+    el('btnRevokeTerminalGrace')?.addEventListener('click', async () => {
+      setError('');
+      const btn = el('btnRevokeTerminalGrace');
+      if (btn) btn.disabled = true;
+      try {
+        await api.revokeTerminalGrace();
+        showToast('Web Terminal step-up session locked', 'info');
+        await refreshStatus();
+      } catch (err) {
+        setError(err.message || 'Could not lock terminal grace session.');
+      } finally {
+        if (btn) btn.disabled = false;
       }
     });
 

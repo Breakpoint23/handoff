@@ -3544,6 +3544,30 @@ export class DbStore {
     return true;
   }
 
+  async getTerminalSecuritySettings({ defaultStepUpGraceMinutes = 20 } = {}, client = this.pool) {
+    const raw = await this.getSetting('terminal_security_settings', null, client);
+    const hasSaved = raw && typeof raw === 'object' && raw.stepUpGraceMinutes !== undefined;
+    const rawVal = hasSaved ? raw.stepUpGraceMinutes : defaultStepUpGraceMinutes;
+    const n = Number(rawVal);
+    const stepUpGraceMinutes = Number.isFinite(n) ? Math.max(0, Math.min(60, Math.floor(n))) : 20;
+    return {
+      stepUpGraceMinutes,
+      configured: Boolean(hasSaved),
+    };
+  }
+
+  async updateTerminalSecuritySettings({ stepUpGraceMinutes } = {}, client = this.pool) {
+    const n = Number(stepUpGraceMinutes);
+    if (!Number.isFinite(n) || n < 0 || n > 60) {
+      const err = new Error('stepUpGraceMinutes must be a number between 0 and 60.');
+      err.status = 400;
+      throw err;
+    }
+    const next = { stepUpGraceMinutes: Math.floor(n) };
+    await this.setSetting('terminal_security_settings', next, client);
+    return { ...next, configured: true };
+  }
+
   // ---- Web Terminal Audit Log (FEAT-022) ----
 
   _mapTerminalSessionRow(r) {

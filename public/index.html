@@ -112,7 +112,7 @@
         </div>
         <div class="footer-actions">
           <button class="btn btn-ghost btn-sm" id="btnRefresh" title="Refresh data">↻ Refresh</button>
-          <button class="btn btn-ghost btn-sm" id="btnOpenTerminal" title="Open VPS Web Terminal">&gt;_ Term</button>
+          <button class="btn btn-ghost btn-sm" id="btnOpenTerminal" title="Toggle VPS Web Terminal (Ctrl+`)">&gt;_ Term</button>
           <button class="btn btn-ghost btn-sm" id="btnAgentPrompt" title="AI Agent / Runner setup">✦ Agent</button>
           <button class="btn btn-ghost btn-sm" id="btnSecuritySettings" title="Security &amp; 2FA Settings">⚙</button>
           <button class="btn btn-ghost btn-sm hidden" id="btnLogout" title="Sign out">⏻</button>
@@ -697,6 +697,33 @@
           </div>
         </div>
 
+        <div class="sec-card hidden" id="settingsTerminalGraceCard">
+          <div class="sec-status-header">
+            <div>
+              <div class="sec-card-title">Web Terminal Step-Up Grace Window</div>
+              <p class="muted small">
+                Reuse recent step-up verification when opening extra tabs or reconnecting in this browser session. Set to 0 for strict every-connect verification.
+              </p>
+            </div>
+            <span class="sec-pill sec-pill-muted" id="settingsTerminalGraceBadge">Strict</span>
+          </div>
+          <div class="sec-grace-controls">
+            <label class="field sec-grace-field">
+              <span>Grace Duration</span>
+              <select id="settingsTerminalGraceSelect" class="select-sm">
+                <option value="0">Strict — verify every connect (0 min)</option>
+                <option value="10">10 minutes</option>
+                <option value="20">20 minutes (Default)</option>
+                <option value="30">30 minutes</option>
+                <option value="60">60 minutes</option>
+              </select>
+            </label>
+            <button type="button" class="btn btn-ghost btn-sm hidden" id="btnRevokeTerminalGrace">
+              Lock Now
+            </button>
+          </div>
+        </div>
+
         <div class="sec-card" id="settingsTerminalAuditCard">
           <div class="sec-card-title">Recent Web Terminal Audit Log</div>
           <div id="settingsTerminalAuditSlot" class="muted small">Loading audit log…</div>
@@ -742,7 +769,7 @@
     </div>
   </div>
 
-  <!-- Collapsible Hardened Web Terminal Drawer (FEAT-022) -->
+  <!-- Collapsible Hardened Web Terminal Drawer (FEAT-022 / FEAT-033) -->
   <section class="terminal-drawer hidden" id="terminalDrawer" aria-hidden="true" aria-label="Web Terminal">
     <div
       class="term-resize-handle"
@@ -756,24 +783,102 @@
     </div>
     <div class="term-header">
       <div class="term-header-left">
-        <span class="term-title">&gt;_ VPS Terminal</span>
-        <select id="terminalRunnerSelect" class="select-sm term-select" title="Select host runner"></select>
-        <select id="terminalProjectSelect" class="select-sm term-select" title="Select project working directory"></select>
-        <button type="button" class="btn btn-primary btn-xs" id="btnTerminalConnect">Connect</button>
-        <button type="button" class="btn btn-danger-ghost btn-xs hidden" id="btnTerminalDisconnect">Disconnect</button>
-        <span class="term-status-pill idle" id="terminalStatusPill">Disconnected</span>
+        <div class="term-popover-anchor">
+          <button
+            type="button"
+            class="term-target-pill"
+            id="btnTerminalTargetPill"
+            aria-haspopup="dialog"
+            aria-expanded="false"
+            title="Select target project &amp; host runner"
+          >
+            <span class="term-dot idle" id="terminalTargetDot" aria-hidden="true"></span>
+            <span class="term-target-label" id="terminalTargetLabel">general</span>
+            <span class="term-target-caret" aria-hidden="true">▾</span>
+          </button>
+          <div
+            class="term-popover term-target-popover hidden"
+            id="terminalTargetPopover"
+            role="dialog"
+            aria-label="Select terminal target"
+          ></div>
+        </div>
+        <div class="term-tabs" id="terminalTabList" role="tablist" aria-label="Terminal shell tabs"></div>
       </div>
       <div class="term-header-right">
-        <button type="button" class="icon-btn" id="btnTerminalCollapse" title="Collapse terminal">▼</button>
-        <button type="button" class="icon-btn" id="btnTerminalMaximize" title="Maximize terminal drawer">▢</button>
-        <button type="button" class="icon-btn" id="btnTerminalClose" title="Close terminal">✕</button>
+        <button type="button" class="btn btn-primary btn-xs term-connect-btn" id="btnTerminalConnect">Connect</button>
+        <div class="term-popover-anchor">
+          <button
+            type="button"
+            class="icon-btn term-icon-btn"
+            id="btnTerminalSnippets"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            title="Quick command snippets"
+          >⌘</button>
+          <div
+            class="term-popover term-popover-right term-snippets-popover hidden"
+            id="terminalSnippetsPopover"
+            role="menu"
+            aria-label="Quick terminal snippets"
+          ></div>
+        </div>
+        <button
+          type="button"
+          class="icon-btn term-icon-btn"
+          id="btnTerminalKeybarToggle"
+          aria-pressed="false"
+          title="Toggle shortcut key bar"
+        >⌨</button>
+        <div class="term-popover-anchor">
+          <button
+            type="button"
+            class="icon-btn term-icon-btn"
+            id="btnTerminalOverflow"
+            aria-haspopup="menu"
+            aria-expanded="false"
+            title="Terminal options (font size, clear, copy/paste)"
+          >⋯</button>
+          <div
+            class="term-popover term-popover-right term-overflow-popover hidden"
+            id="terminalOverflowPopover"
+            role="menu"
+            aria-label="Terminal options"
+          >
+            <div class="term-overflow-font-row">
+              <span class="term-overflow-label">Font size</span>
+              <div class="term-font-stepper">
+                <button type="button" class="btn btn-ghost btn-xs" id="btnTerminalFontDec" title="Decrease font size">A-</button>
+                <span class="term-font-value" id="terminalFontSizeValue">13px</span>
+                <button type="button" class="btn btn-ghost btn-xs" id="btnTerminalFontInc" title="Increase font size">A+</button>
+              </div>
+            </div>
+            <div class="term-popover-divider"></div>
+            <button type="button" class="term-popover-item" id="btnTerminalCopy" role="menuitem">
+              <span class="term-popover-item-label">Copy selection</span>
+            </button>
+            <button type="button" class="term-popover-item" id="btnTerminalPaste" role="menuitem">
+              <span class="term-popover-item-label">Paste from clipboard</span>
+            </button>
+            <button type="button" class="term-popover-item" id="btnTerminalClear" role="menuitem">
+              <span class="term-popover-item-label">Clear screen</span>
+            </button>
+            <div class="term-popover-divider hidden" id="terminalOverflowDisconnectDivider"></div>
+            <button type="button" class="term-popover-item term-popover-danger hidden" id="btnTerminalDisconnect" role="menuitem">
+              <span class="term-popover-item-label">Disconnect shell</span>
+            </button>
+          </div>
+        </div>
+        <button type="button" class="icon-btn term-icon-btn" id="btnTerminalCollapse" title="Collapse terminal (Ctrl+`)">▼</button>
+        <button type="button" class="icon-btn term-icon-btn" id="btnTerminalMaximize" title="Maximize terminal drawer">▢</button>
+        <button type="button" class="icon-btn term-icon-btn" id="btnTerminalClose" title="Close &amp; disconnect all shells">✕</button>
       </div>
     </div>
     <div class="term-busy-banner hidden" id="terminalBusyBanner" role="alert"></div>
     <div class="term-body">
       <div class="term-viewport" id="terminalViewport"></div>
     </div>
-    <div class="term-keybar" id="terminalKeyBar" aria-label="Terminal shortcut keys"></div>
+    <div class="term-keybar hidden" id="terminalKeyBar" aria-label="Terminal shortcut keys"></div>
   </section>
 
   <!-- Web Terminal Step-Up Verification Modal -->
@@ -787,7 +892,7 @@
         <div class="muted small" id="terminalStepUpMeta"></div>
         <div class="sec-card sec-card-danger hidden" id="terminalStepUpBlocked"></div>
         <form id="terminalStepUpForm" class="sec-form">
-          <p class="muted small" style="margin:0;">
+          <p class="muted small" id="terminalStepUpNote" style="margin:0;">
             Confirm your identity to mint a single-use 30-second terminal ticket.
           </p>
           <label class="field hidden" id="terminalStepUpPasswordField">
