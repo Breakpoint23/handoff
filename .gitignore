@@ -6,6 +6,9 @@
 .fbt-config.json
 SESSION_HANDOFF.md
 .env
+Caddyfile
+docker-compose.caddy.yml
+docker-compose.tailscale.yml
 data/
 node_modules/
 .DS_Store

@@ -11,6 +11,8 @@ import {
   normalizeTurnResult,
   copySkillFile,
 } from './base.js';
+import { probeGeminiModels } from './model-discovery.js';
+import { cleanReasoningEffort } from '../model-policy.js';
 
 export const GEMINI_CLI_DEFAULT_MODELS = [
   {
@@ -103,7 +105,12 @@ export class GeminiCliAdapter extends HarnessAdapter {
     const hasApiEnv = Boolean(
       mergedEnv.GEMINI_API_KEY || mergedEnv.GOOGLE_API_KEY || mergedEnv.GOOGLE_CLOUD_PROJECT
     );
-    const models = await this.listModels();
+    const discovered = await probeGeminiModels({
+      env,
+      fsImpl,
+      defaultModels: this.defaultModels,
+    });
+    const models = discovered.models;
 
     return {
       id: this.id,
@@ -115,14 +122,21 @@ export class GeminiCliAdapter extends HarnessAdapter {
       transports: [...this.transports],
       defaultTransport: this.defaultTransport,
       interactivePermissions: this.defaultTransport === 'acp',
+      defaultModel: discovered.defaultModel || this.getDefaultModel(models),
       fastModel: this.getFastModel(models),
+      modelDiscoverySource: discovered.source,
       models,
       error: probe.installed ? '' : probe.stderr || '',
     };
   }
 
-  async listModels() {
-    return this.defaultModels.map((m) => ({ ...m }));
+  async listModels({ env = {}, fsImpl = fs } = {}) {
+    const discovered = await probeGeminiModels({
+      env,
+      fsImpl,
+      defaultModels: this.defaultModels,
+    });
+    return discovered.models;
   }
 
   async runTurn({
@@ -134,6 +148,8 @@ export class GeminiCliAdapter extends HarnessAdapter {
     prompt,
     mode = 'auto',
     model = '',
+    reasoningEffort = '',
+    effort = '',
     resumeSessionId = '',
     resumeChatId = '',
     sandbox = false,
@@ -146,6 +162,7 @@ export class GeminiCliAdapter extends HarnessAdapter {
   }) {
     const cmd = this.getCommand(command);
     const resumeId = String(resumeSessionId || resumeChatId || '').trim();
+    const cleanEffort = cleanReasoningEffort(reasoningEffort || effort);
     const useAcp = String(transport || this.defaultTransport).toLowerCase() === 'acp';
 
     const rawRes = useAcp
@@ -159,6 +176,8 @@ export class GeminiCliAdapter extends HarnessAdapter {
           prompt,
           mode: sandbox ? 'plan' : mode,
           model,
+          reasoningEffort: cleanEffort,
+          effort: cleanEffort,
           resumeChatId: resumeId,
           resumeSessionId: resumeId,
           sandbox,
@@ -185,18 +204,24 @@ export class GeminiCliAdapter extends HarnessAdapter {
           onEvents,
         });
 
-    return normalizeTurnResult(rawRes, this.id);
+    const normalized = normalizeTurnResult(rawRes, this.id);
+    if (!normalized.reasoningEffort && cleanEffort) {
+      normalized.reasoningEffort = cleanEffort;
+    }
+    return normalized;
   }
 
   async installSkill({
     sourcePath = path.join(TOOL_ROOT, 'skills', 'handoff', 'SKILL.md'),
-    targetDir = path.join(os.homedir(), '.gemini', 'skills', 'handoff'),
+    homeDir = os.homedir(),
+    targetDir = '',
     content = '',
     fsImpl = fs,
   } = {}) {
+    const resolvedDir = targetDir || path.join(homeDir, '.gemini', 'skills', 'handoff');
     return copySkillFile({
       sourcePath,
-      targetPath: path.join(targetDir, 'SKILL.md'),
+      targetPath: path.join(resolvedDir, 'SKILL.md'),
       content,
       fsImpl,
       harnessId: this.id,

@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 
 export const DEFAULT_HARNESS_ID = 'agy';
 
-export const BUILTIN_HARNESS_IDS = ['agy', 'opencode', 'gemini'];
+export const BUILTIN_HARNESS_IDS = ['agy', 'opencode', 'gemini', 'claude', 'codex'];
 
 /**
  * Normalize a harness identifier (lowercase slug). Returns fallback when empty.
@@ -18,6 +18,8 @@ export function normalizeHarnessId(value, fallback = '') {
   if (clean === 'antigravity') return 'agy';
   if (clean === 'gemini-cli' || clean === 'geminicli') return 'gemini';
   if (clean === 'open-code') return 'opencode';
+  if (clean === 'claude-code' || clean === 'claudecode' || clean === 'anthropic-claude') return 'claude';
+  if (clean === 'codex-cli' || clean === 'codexcli' || clean === 'openai-codex') return 'codex';
   return clean;
 }
 
@@ -95,7 +97,7 @@ export async function probeBinary({
 }
 
 const FAST_MODEL_PATTERN = /(?:^|[-_/])(flash|lite|mini|haiku)(?:$|[-_/\d])/i;
-const PRO_MODEL_PATTERN = /(?:^|[-_/])(pro|opus|ultra|sonnet|reasoning)(?:$|[-_/\d])/i;
+const PRO_MODEL_PATTERN = /(?:^|[-_/])(pro|opus|ultra|sonnet|reasoning|codex)(?:$|[-_/\d])/i;
 
 /**
  * Normalize a model entry into a consistent descriptor for UI/API consumers.
@@ -147,6 +149,8 @@ export function normalizeTurnResult(result = {}, harnessId = DEFAULT_HARNESS_ID)
     error: result.error || '',
     stderr: result.stderr || '',
     harness: harnessId,
+    model: String(result.model || result.resolvedModel || '').trim(),
+    reasoningEffort: String(result.reasoningEffort || result.reasoning_effort || result.effort || '').trim(),
     externalSessionId: extId,
     conversationId: extId,
     permissionMode: result.permissionMode || '',
@@ -216,6 +220,12 @@ export class HarnessAdapter {
     const list = Array.isArray(models) && models.length ? models : this.defaultModels;
     const fast = list.find((m) => m.isFast || m.tier === 'fast');
     return fast?.id || '';
+  }
+
+  getDefaultModel(models = null) {
+    const list = Array.isArray(models) && models.length ? models : this.defaultModels;
+    const def = list.find((m) => m.isDefault);
+    return def?.id || list[0]?.id || '';
   }
 
   getResumeCommandHint(sessionId) {

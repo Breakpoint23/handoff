@@ -65,7 +65,9 @@ export function buildHarnessCatalog(runners = [], { defaultHarness = DEFAULT_HAR
         transports: Array.isArray(raw.transports) ? [...raw.transports] : ['stream-json'],
         defaultTransport: raw.defaultTransport || 'stream-json',
         interactivePermissions: Boolean(raw.interactivePermissions),
+        defaultModel: raw.defaultModel || '',
         fastModel: raw.fastModel || '',
+        modelDiscoverySource: raw.modelDiscoverySource || 'static',
         models: [],
         availableRunners: [],
       };
@@ -80,6 +82,12 @@ export function buildHarnessCatalog(runners = [], { defaultHarness = DEFAULT_HAR
       if (raw.version && !existing.version) existing.version = String(raw.version);
       if (raw.fastModel) existing.fastModel = String(raw.fastModel);
       if (raw.interactivePermissions) existing.interactivePermissions = true;
+      if (raw.installed && raw.defaultModel) {
+        existing.defaultModel = String(raw.defaultModel).trim();
+      }
+      if (raw.installed && raw.modelDiscoverySource) {
+        existing.modelDiscoverySource = String(raw.modelDiscoverySource);
+      }
 
       // Merge runner-reported models when the harness is installed on this runner
       if (raw.installed && Array.isArray(raw.models) && raw.models.length > 0) {
@@ -95,6 +103,16 @@ export function buildHarnessCatalog(runners = [], { defaultHarness = DEFAULT_HAR
               existing.models.push(m);
             }
           }
+        }
+      }
+
+      if (existing.defaultModel && Array.isArray(existing.models) && existing.models.length > 0) {
+        const defLower = existing.defaultModel.toLowerCase();
+        if (existing.models.some((m) => m.id.toLowerCase() === defLower)) {
+          existing.models = existing.models.map((m) => ({
+            ...m,
+            isDefault: m.id.toLowerCase() === defLower,
+          }));
         }
       }
 

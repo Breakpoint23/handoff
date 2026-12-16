@@ -10,6 +10,11 @@
  */
 
 import { escapeHtml } from './minimal-views.js';
+import {
+  renderDispatchHarnessOptionsHtml,
+  renderDispatchModelOptionsHtml,
+  renderDispatchEffortOptionsHtml,
+} from './harness-picker.js';
 
 export const DEFAULT_STALE_HOURS = 24;
 const CLOSED_STATUSES = new Set(['done', 'wont_fix']);
@@ -212,7 +217,7 @@ export function classifyInboxItemAttention(item, proposalsByItem = new Map(), ct
 
 export function renderProposalActionButtonsHtml(
   prop,
-  { sizeClass = 'btn-xs', openItemId = '', showNoteInput = false } = {}
+  { sizeClass = 'btn-xs', openItemId = '', showNoteInput = false, harnessesCatalog = null } = {}
 ) {
   if (!prop?.id) return '';
   const propId = escapeHtml(prop.id);
@@ -250,6 +255,9 @@ export function renderProposalActionButtonsHtml(
   if (prop.mode === 'dispatch') {
     const targetId = String(payload.target_item_id || '').trim();
     const reqAction = payload.action || 'plan';
+    const reqHarness = String(payload.harness || '').trim();
+    const reqModel = String(payload.model || '').trim();
+    const reqEffort = String(payload.effort || payload.reasoning_effort || '').trim();
     const actions = [
       { value: 'plan', label: '📋 Plan' },
       { value: 'work', label: '▶ Work' },
@@ -258,7 +266,7 @@ export function renderProposalActionButtonsHtml(
       { value: 'message', label: '✉ Message' },
     ];
     const selectHtml = `
-      <select class="select-sm dispatch-override-select" data-dispatch-override="${propId}" data-dispatch-target="${escapeHtml(targetId)}" title="Override dispatch action before running">
+      <select class="select-sm dispatch-override-select" data-dispatch-override="${propId}" data-dispatch-target="${escapeHtml(targetId)}" aria-label="Override dispatch action" title="Override dispatch action before running">
         ${actions
           .map(
             (a) =>
@@ -267,11 +275,26 @@ export function renderProposalActionButtonsHtml(
           .join('')}
       </select>
     `;
+    const harnessSelectHtml = `
+      <select class="select-sm dispatch-override-select dispatch-harness-select" data-dispatch-harness="${propId}" data-requested-harness="${escapeHtml(reqHarness)}" data-requested-model="${escapeHtml(reqModel)}" aria-label="Override dispatch harness" title="Override harness before running">
+        ${renderDispatchHarnessOptionsHtml(harnessesCatalog, { selected: reqHarness, escapeHtml })}
+      </select>
+    `;
+    const modelSelectHtml = `
+      <select class="select-sm dispatch-override-select dispatch-model-select" data-dispatch-model="${propId}" aria-label="Override dispatch model" title="Override model before running">
+        ${renderDispatchModelOptionsHtml(harnessesCatalog, reqHarness, { selected: reqModel, escapeHtml })}
+      </select>
+    `;
+    const effortSelectHtml = `
+      <select class="select-sm dispatch-override-select dispatch-effort-select" data-dispatch-effort="${propId}" aria-label="Override reasoning effort" title="Override reasoning effort before running">
+        ${renderDispatchEffortOptionsHtml({ selected: reqEffort, escapeHtml })}
+      </select>
+    `;
     const runLabel = getDispatchButtonLabel(reqAction, targetId);
     const targetBtn = targetId
       ? `<button type="button" class="btn btn-ghost ${sizeClass}" data-open-item="${escapeHtml(targetId)}">Open ${escapeHtml(targetId)}</button>`
       : '';
-    return `${selectHtml}<button type="button" class="btn btn-primary ${sizeClass}" data-approve-dispatch="${propId}" data-dispatch-target="${escapeHtml(targetId)}">${escapeHtml(runLabel)}</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-dismiss="${propId}">Dismiss</button>${targetBtn}`;
+    return `${selectHtml}${harnessSelectHtml}${modelSelectHtml}${effortSelectHtml}<button type="button" class="btn btn-primary ${sizeClass}" data-approve-dispatch="${propId}" data-dispatch-target="${escapeHtml(targetId)}">${escapeHtml(runLabel)}</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-dismiss="${propId}">Dismiss</button>${targetBtn}`;
   }
 
   if (prop.mode === 'plan') {
@@ -328,7 +351,11 @@ export function formatProposalStatusLabel(prop, msg = null) {
     return `${status} · note only`;
   }
   if (mode === 'dispatch' && resolution?.action) {
-    return `${status} · ${resolution.action}${resolution.overridden ? ' (overridden)' : ''}`;
+    const parts = [status, resolution.action];
+    if (resolution.harness) parts.push(resolution.harness);
+    if (resolution.model) parts.push(resolution.model);
+    if (resolution.effort) parts.push(`effort:${resolution.effort}`);
+    return `${parts.join(' · ')}${resolution.overridden ? ' (overridden)' : ''}`;
   }
   if (resolution?.created_item_id) {
     return `${status} · ${resolution.created_item_id}`;

@@ -108,12 +108,14 @@ export const api = {
     request(`./api/projects/${encodeURIComponent(slug || 'general')}/agent`),
   resetItemChat: (id) =>
     request(`./api/items/${encodeURIComponent(id)}/reset-chat`, { method: 'POST' }),
+  updateItemChatPreferences: (id, data) =>
+    request(`./api/items/${encodeURIComponent(id)}/chat-preferences`, { method: 'PUT', body: data }),
   sendItemMessage: (id, data) =>
     request(`./api/items/${encodeURIComponent(id)}/messages`, { method: 'POST', body: data }),
   cancelSession: (sessionId) =>
     request(`./api/sessions/${encodeURIComponent(sessionId)}/cancel`, { method: 'POST' }),
 
-  // Agent Dispatch Policy & Harness Settings
+  // Agent Dispatch Policy, Harness & Model Policy Settings
   getAgentPolicy: () => request('./api/settings/agent-policy'),
   updateAgentPolicy: (data) =>
     request('./api/settings/agent-policy', { method: 'PUT', body: data }),
@@ -121,6 +123,9 @@ export const api = {
   getHarnessSettings: () => request('./api/settings/harness'),
   updateHarnessSettings: (data) =>
     request('./api/settings/harness', { method: 'PUT', body: data }),
+  getModelSettings: () => request('./api/settings/models'),
+  updateModelSettings: (data) =>
+    request('./api/settings/models', { method: 'PUT', body: data }),
 
   // DB-Native Proposals
   listProposals: (status = 'pending') =>
@@ -135,8 +140,16 @@ export const api = {
 
   // Runners, Quota & Telemetry
   getRunnerDashboard: () => request('./api/runners/dashboard'),
+  listDiscoveredRepos: () => request('./api/repos/discovered'),
+  importDiscoveredRepos: (repos) =>
+    request('./api/repos/import', { method: 'POST', body: { repos } }),
   restartRunner: (id, data = {}) =>
     request(`./api/runners/${encodeURIComponent(id)}/restart`, { method: 'POST', body: data }),
+  listPairingTokens: () => request('./api/pairing-tokens'),
+  createPairingToken: (data = {}) =>
+    request('./api/pairing-tokens', { method: 'POST', body: data }),
+  revokePairingToken: (id) =>
+    request(`./api/pairing-tokens/${encodeURIComponent(id)}/revoke`, { method: 'POST' }),
   getQuota: () => request('./api/quota'),
   getUsageSummary: ({ days = 7, range = '', project = '', harness = '', includeSubagents = false } = {}) => {
     const params = new URLSearchParams();

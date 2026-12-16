@@ -1,5 +1,9 @@
 FROM node:22-alpine
 
+LABEL org.opencontainers.image.title="Handoff v2" \
+      org.opencontainers.image.description="PostgreSQL-backed AI agent workbench, issue tracker, and live streaming chat hub" \
+      org.opencontainers.image.source="https://github.com/Breakpoint23/handoff"
+
 WORKDIR /app
 
 # Install production dependencies first for better layer caching

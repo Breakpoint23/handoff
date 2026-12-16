@@ -1,6 +1,7 @@
 /**
  * Real-time NDJSON stream parser for `agy --output-format stream-json`,
- * `opencode run --format json`, and `gemini --output-format stream-json`.
+ * `opencode run --format json`, `gemini --output-format stream-json`,
+ * `claude -p --output-format stream-json`, `codex exec --json`, and custom CLIs.
  * Supports native envelopes as well as generic delta/tool_use/tool_result streaming schemas.
  */
 
@@ -16,6 +17,7 @@ export function normalizeUsage(raw) {
         raw.thinkingTokens ??
         raw.thought_tokens ??
         raw.thoughtTokens ??
+        raw.reasoning_tokens ??
         raw.reasoning ??
         0
     ) || 0;
@@ -23,6 +25,10 @@ export function normalizeUsage(raw) {
     Number(
       raw.cache_read_tokens ??
         raw.cacheReadTokens ??
+        raw.cache_read_input_tokens ??
+        raw.cacheReadInputTokens ??
+        raw.cached_input_tokens ??
+        raw.cachedInputTokens ??
         raw.cached_read_tokens ??
         raw.cachedReadTokens ??
         raw.cached ??
@@ -59,20 +65,38 @@ export function formatDuration(ms) {
 
 function summarizeToolInput(toolName, input) {
   if (!input || typeof input !== 'object') return '';
+  const lowerTool = String(toolName || '').toLowerCase();
   if (toolName === 'run_command' && input.CommandLine) {
     return input.toolSummary
       ? `${input.toolSummary}: \`${String(input.CommandLine).slice(0, 140)}\``
       : `\`${String(input.CommandLine).slice(0, 160)}\``;
   }
   if (
-    (toolName === 'read_file' ||
-      toolName === 'view_file' ||
-      toolName === 'write_file' ||
-      toolName === 'edit_file' ||
-      toolName === 'replace_file_content') &&
-    (input.Path || input.TargetFile || input.AbsolutePath)
+    (lowerTool === 'bash' ||
+      lowerTool === 'shell' ||
+      lowerTool === 'command_execution' ||
+      lowerTool === 'exec') &&
+    input.command
   ) {
-    return `\`${input.Path || input.TargetFile || input.AbsolutePath}\``;
+    return `\`${String(input.command).slice(0, 160)}\``;
+  }
+  if (
+    (lowerTool === 'read_file' ||
+      lowerTool === 'view_file' ||
+      lowerTool === 'write_file' ||
+      lowerTool === 'edit_file' ||
+      lowerTool === 'replace_file_content' ||
+      lowerTool === 'read' ||
+      lowerTool === 'write' ||
+      lowerTool === 'edit' ||
+      lowerTool === 'multiedit' ||
+      lowerTool === 'file_change') &&
+    (input.Path || input.TargetFile || input.AbsolutePath || input.file_path || input.path)
+  ) {
+    return `\`${input.Path || input.TargetFile || input.AbsolutePath || input.file_path || input.path}\``;
+  }
+  if ((lowerTool === 'grep' || lowerTool === 'glob') && input.pattern) {
+    return input.path ? `\`${input.pattern}\` in \`${input.path}\`` : `\`${input.pattern}\``;
   }
   if (toolName === 'search_web' && input.query) {
     return `"${String(input.query).slice(0, 120)}"`;
@@ -122,6 +146,7 @@ export class AgyStreamParser {
   constructor() {
     this.buffer = '';
     this.conversationId = '';
+    this.resolvedModel = '';
     this.permissionMode = '';
     this.accumulatedText = '';
     this.finalResponse = '';
@@ -182,17 +207,34 @@ export class AgyStreamParser {
     }
   }
 
+  _captureModel(candidate, out) {
+    if (!candidate || typeof candidate !== 'string') return;
+    const clean = candidate.trim();
+    if (!clean) return;
+    const lower = clean.toLowerCase();
+    if (lower === 'auto' || lower === 'default' || lower === 'inherit') return;
+    if (clean !== this.resolvedModel) {
+      this.resolvedModel = clean;
+      out.push({
+        type: 'model_resolved',
+        model: this.resolvedModel,
+      });
+    }
+  }
+
   handleObject(obj) {
     const out = [];
     const evType = String(obj.event || obj.type || '').toLowerCase();
 
-    // 1. Capture external session / conversation ID across agy, opencode (`sessionID`), and gemini (`session_id`)
+    // 1. Capture external session / conversation ID across agy, opencode (`sessionID`), gemini/claude (`session_id`), and codex (`thread_id`)
     const convId =
       obj.conversation_id ||
       obj.conversationId ||
       obj.session_id ||
       obj.sessionId ||
       obj.sessionID ||
+      obj.thread_id ||
+      obj.threadId ||
       obj.part?.sessionID ||
       obj.part?.sessionId ||
       obj.conversation?.id ||
@@ -201,6 +243,255 @@ export class AgyStreamParser {
       obj.init?.conversation_id ||
       '';
     this._captureConversationId(convId, out);
+
+    // 1.5 Capture resolved model ID across agy, claude, codex, gemini, and opencode envelopes
+    // Skip explicit subagent lifecycle events and Claude Code sidechain/child-turn envelopes
+    const isChildTurnEnvelope = Boolean(
+      evType === 'subagent' ||
+        evType === 'subagent_start' ||
+        evType === 'subagent_end' ||
+        obj.parent_tool_use_id ||
+        obj.parentToolUseId ||
+        obj.subagent_id ||
+        obj.isSidechain ||
+        obj.is_sidechain
+    );
+    if (!isChildTurnEnvelope) {
+      let partModel = '';
+      if (obj.part && typeof obj.part === 'object') {
+        const rawPartModel = String(
+          obj.part.modelID || obj.part.modelId || obj.part.model || ''
+        ).trim();
+        const partProvider = String(obj.part.providerID || obj.part.providerId || '').trim();
+        if (rawPartModel) {
+          partModel =
+            partProvider && !rawPartModel.includes('/')
+              ? `${partProvider}/${rawPartModel}`
+              : rawPartModel;
+        }
+      }
+      const statsModelsObj = obj.stats?.models || obj.result?.stats?.models;
+      const statsFirstModel =
+        !this.resolvedModel && statsModelsObj && typeof statsModelsObj === 'object' && !Array.isArray(statsModelsObj)
+          ? Object.keys(statsModelsObj).find((k) => k && k.trim()) || ''
+          : '';
+      const modelCandidate =
+        (typeof obj.model === 'string' ? obj.model : '') ||
+        (typeof obj.model_id === 'string' ? obj.model_id : '') ||
+        (typeof obj.modelId === 'string' ? obj.modelId : '') ||
+        (typeof obj.init?.model === 'string' ? obj.init.model : '') ||
+        (typeof obj.init?.model_id === 'string' ? obj.init.model_id : '') ||
+        (typeof obj.init?.modelId === 'string' ? obj.init.modelId : '') ||
+        (typeof obj.thread?.model === 'string' ? obj.thread.model : '') ||
+        (typeof obj.turn?.model === 'string' ? obj.turn.model : '') ||
+        (typeof obj.item?.model === 'string' ? obj.item.model : '') ||
+        (typeof obj.message?.model === 'string' ? obj.message.model : '') ||
+        (typeof obj.result?.model === 'string' ? obj.result.model : '') ||
+        (typeof obj.result?.model_id === 'string' ? obj.result.model_id : '') ||
+        (typeof obj.result?.modelId === 'string' ? obj.result.modelId : '') ||
+        partModel ||
+        statsFirstModel;
+      this._captureModel(modelCandidate, out);
+    }
+
+    // 1a. Handle Codex CLI JSONL envelopes (`thread.started`, `turn.started`, `item.started`, `item.completed`, `turn.completed`, `turn.failed`)
+    if (evType === 'thread.started' || evType === 'turn.started') {
+      return out;
+    }
+    if (evType === 'turn.completed') {
+      const turnUsage = normalizeUsage(obj.usage);
+      if (turnUsage) {
+        if (!this.usage) {
+          this.usage = turnUsage;
+        } else {
+          this.usage = {
+            input_tokens: this.usage.input_tokens + turnUsage.input_tokens,
+            output_tokens: this.usage.output_tokens + turnUsage.output_tokens,
+            thinking_tokens: this.usage.thinking_tokens + turnUsage.thinking_tokens,
+            cache_read_tokens: this.usage.cache_read_tokens + turnUsage.cache_read_tokens,
+            total_tokens: this.usage.total_tokens + turnUsage.total_tokens,
+          };
+        }
+      }
+      this.numTurns += 1;
+      return out;
+    }
+    if (evType === 'turn.failed') {
+      const errMsg =
+        typeof obj.error === 'string'
+          ? obj.error
+          : obj.error?.message || obj.message || 'Codex turn failed';
+      this.lastError = String(errMsg);
+      if (!this.finalResponse && !this.accumulatedText) {
+        this.finalResponse = `Error: ${errMsg}`;
+      }
+      return out;
+    }
+    if (
+      (evType === 'item.started' || evType === 'item.updated' || evType === 'item.completed') &&
+      obj.item &&
+      typeof obj.item === 'object'
+    ) {
+      const it = obj.item;
+      const itemType = String(it.type || '').toLowerCase();
+      const itemId = String(it.id || `codex-item-${Date.now()}`);
+
+      if (itemType === 'agent_message' || itemType === 'assistant_message') {
+        const txt = typeof it.text === 'string' ? it.text : extractTextFromContent(it.content);
+        if (txt && evType === 'item.completed') {
+          this.accumulatedText += (this.accumulatedText ? '\n' : '') + txt;
+          out.push({ type: 'delta', text: txt });
+        }
+        return out;
+      }
+
+      if (itemType === 'reasoning') {
+        const thought = typeof it.text === 'string' ? it.text.trim() : '';
+        if (thought && evType === 'item.completed') {
+          out.push({
+            type: 'message',
+            senderType: 'agent',
+            senderName: 'thought',
+            kind: 'thought',
+            content: thought,
+            metadata: { thought_id: itemId },
+          });
+        }
+        return out;
+      }
+
+      if (itemType === 'command_execution') {
+        if (evType === 'item.started' && !this.emittedActiveSteps.has(itemId)) {
+          this.emittedActiveSteps.add(itemId);
+          out.push(
+            ...this._handleToolCall({
+              id: itemId,
+              name: 'command_execution',
+              input: { command: it.command || '' },
+            })
+          );
+        } else if (evType === 'item.completed') {
+          if (!this.emittedActiveSteps.has(itemId)) {
+            this.emittedActiveSteps.add(itemId);
+            out.push(
+              ...this._handleToolCall({
+                id: itemId,
+                name: 'command_execution',
+                input: { command: it.command || '' },
+              })
+            );
+          }
+          const isError =
+            it.status === 'failed' || (typeof it.exit_code === 'number' && it.exit_code !== 0);
+          const outputText =
+            typeof it.aggregated_output === 'string'
+              ? it.aggregated_output
+              : typeof it.output === 'string'
+                ? it.output
+                : '';
+          if (outputText || isError) {
+            out.push(
+              ...this._handleToolResult({
+                tool_use_id: itemId,
+                content: outputText || `Exit code ${it.exit_code ?? 1}`,
+                is_error: isError,
+              })
+            );
+          }
+        }
+        return out;
+      }
+
+      if (itemType === 'file_change' && evType === 'item.completed') {
+        const changes = Array.isArray(it.changes) ? it.changes : [];
+        const paths = changes.map((c) => c.path).filter(Boolean);
+        out.push(
+          ...this._handleToolCall({
+            id: itemId,
+            name: 'file_change',
+            input: { path: paths.join(', ') || '(files)', changes },
+          })
+        );
+        if (changes.length > 0) {
+          const summary = changes.map((c) => `${c.kind || 'edit'}: ${c.path}`).join('\n');
+          out.push(
+            ...this._handleToolResult({
+              tool_use_id: itemId,
+              content: summary,
+              is_error: it.status === 'failed',
+            })
+          );
+        }
+        return out;
+      }
+
+      if (itemType === 'mcp_tool_call') {
+        const mcpTool = it.server && it.tool ? `${it.server}.${it.tool}` : it.tool || 'mcp_tool';
+        if (evType === 'item.started' && !this.emittedActiveSteps.has(itemId)) {
+          this.emittedActiveSteps.add(itemId);
+          out.push(
+            ...this._handleToolCall({
+              id: itemId,
+              name: mcpTool,
+              input: it.arguments || {},
+            })
+          );
+        } else if (evType === 'item.completed') {
+          if (!this.emittedActiveSteps.has(itemId)) {
+            this.emittedActiveSteps.add(itemId);
+            out.push(
+              ...this._handleToolCall({
+                id: itemId,
+                name: mcpTool,
+                input: it.arguments || {},
+              })
+            );
+          }
+          const errText =
+            typeof it.error === 'string' ? it.error : it.error?.message || '';
+          const resText =
+            errText ||
+            (typeof it.result === 'string'
+              ? it.result
+              : it.result
+                ? JSON.stringify(it.result)
+                : '');
+          if (resText || errText) {
+            out.push(
+              ...this._handleToolResult({
+                tool_use_id: itemId,
+                content: resText,
+                is_error: Boolean(errText) || it.status === 'failed',
+              })
+            );
+          }
+        }
+        return out;
+      }
+
+      return out;
+    }
+
+    // 1aa. Handle Claude Code `system` init envelope
+    if (evType === 'system') {
+      if (obj.permissionMode) {
+        this.permissionMode = String(obj.permissionMode);
+      }
+      return out;
+    }
+
+    // 1ab. Handle Claude Code `user` envelope carrying tool_result blocks
+    if (evType === 'user') {
+      const msgObj = obj.message && typeof obj.message === 'object' ? obj.message : obj;
+      if (Array.isArray(msgObj.content)) {
+        for (const block of msgObj.content) {
+          if (block && block.type === 'tool_result') {
+            out.push(...this._handleToolResult(block));
+          }
+        }
+      }
+      return out;
+    }
 
     // 1b. Handle OpenCode NDJSON envelopes (`type: "text" | "tool_use" | "step_finish" | "error"` with `part`)
     if (obj.part && typeof obj.part === 'object') {
@@ -356,6 +647,8 @@ export class AgyStreamParser {
     if (Number(resultPayload.num_turns || 0) > 0) this.numTurns = Number(resultPayload.num_turns);
     if (Number(resultPayload.duration_seconds || 0) > 0) {
       this.durationSeconds = Number(resultPayload.duration_seconds);
+    } else if (Number(resultPayload.duration_ms || 0) > 0) {
+      this.durationSeconds = Number(resultPayload.duration_ms) / 1000;
     } else if (Number(resultPayload.stats?.duration_ms || 0) > 0) {
       this.durationSeconds = Number(resultPayload.stats.duration_ms) / 1000;
     }
@@ -374,6 +667,16 @@ export class AgyStreamParser {
           : typeof resultPayload.result === 'string'
             ? resultPayload.result
             : '';
+      if (resultPayload.is_error) {
+        const errFromResult =
+          (Array.isArray(resultPayload.errors) && resultPayload.errors.length
+            ? resultPayload.errors.join('; ')
+            : '') ||
+          resp ||
+          resultPayload.subtype ||
+          'Agent returned an error result';
+        this.lastError = String(errFromResult);
+      }
       if (resp.trim()) {
         this.finalResponse = resp.trim();
       }
@@ -417,6 +720,8 @@ export class AgyStreamParser {
     // 8. Assistant/message block event
     if (evType === 'assistant' || evType === 'message') {
       const msgObj = obj.message && typeof obj.message === 'object' ? obj.message : obj;
+      const msgUsage = normalizeUsage(msgObj.usage);
+      if (msgUsage && !this.usage) this.usage = msgUsage;
       const role = String(msgObj.role || obj.role || '').toLowerCase();
       if (role === 'user') {
         if (Array.isArray(msgObj.content)) {
@@ -574,6 +879,7 @@ export class AgyStreamParser {
     return {
       externalSessionId: this.conversationId,
       conversationId: this.conversationId,
+      model: this.resolvedModel,
       permissionMode: this.permissionMode,
       response: (this.finalResponse || this.accumulatedText || '').trim(),
       usage: this.usage,

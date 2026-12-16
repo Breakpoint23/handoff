@@ -30,6 +30,13 @@ import {
   checkTerminalReadiness,
 } from './core/security.js';
 import { createAuthSecurityHandlers } from './routes/auth-security.js';
+import { createPairingHandlers } from './routes/pairing.js';
+import { createRepoDiscoveryHandlers } from './routes/repos.js';
+import { computeDiscoveredReposCatalog } from './core/repo-discovery.js';
+import {
+  normalizeModelSettings,
+  extractRunnerModelDefaults,
+} from './core/model-policy.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -169,6 +176,7 @@ export function createAppServer({
   terminalTickets = null,
   loginLimiter: customLoginLimiter = null,
   stepUpLimiter: customStepUpLimiter = null,
+  pairingLimiter: customPairingLimiter = null,
   nodeEnv = undefined,
   nowFn = () => Date.now(),
   onTerminalUpgrade = null,
@@ -177,6 +185,9 @@ export function createAppServer({
 } = {}) {
   const loginLimiter = customLoginLimiter || createLoginRateLimiter({ nowFn });
   const stepUpLimiter = customStepUpLimiter || createStepUpRateLimiter({ nowFn });
+  const pairingLimiter =
+    customPairingLimiter ||
+    createLoginRateLimiter({ maxAttempts: 10, windowMs: 15 * 60 * 1000, nowFn });
   const tickets = terminalTickets || createTerminalTicketStore({ nowFn });
   const ephemeralSecret = generateSessionSecret();
   const hub = sseHub || new SseHub();
@@ -195,6 +206,20 @@ export function createAppServer({
     readJsonBody,
     nodeEnv,
     nowFn,
+  });
+  const pairingHandlers = createPairingHandlers({
+    store,
+    hub,
+    pairingLimiter,
+    sendJson,
+    readJsonBody,
+    nowFn,
+  });
+  const repoHandlers = createRepoDiscoveryHandlers({
+    store,
+    hub,
+    sendJson,
+    readJsonBody,
   });
 
   // In-memory wakeups for long-polling ACP permission decisions
@@ -318,6 +343,7 @@ export function createAppServer({
         authEnabled,
         authenticated: true,
         isRunner: true,
+        isRunnerToken: true,
         username: 'runner',
         secret: cfg.auth?.sessionSecret || ephemeralSecret,
         passwordHash,
@@ -329,6 +355,7 @@ export function createAppServer({
         authEnabled: false,
         authenticated: true,
         isRunner: !cfg.runnerToken, // Open in local dev when no runner token configured
+        isRunnerToken: false,
         username: cfg.auth?.username || 'admin',
         secret: cfg.auth?.sessionSecret || ephemeralSecret,
         passwordHash: '',
@@ -343,6 +370,7 @@ export function createAppServer({
       authEnabled: true,
       authenticated: Boolean(session),
       isRunner: false,
+      isRunnerToken: false,
       username: session?.u || cfg.auth?.username || 'admin',
       sessionNonce: session?.n || '',
       secret,
@@ -393,6 +421,9 @@ export function createAppServer({
         if (await authSecurity.handlePublicAuthRoutes(req, res, { method, pathname, cfg, authState })) {
           return;
         }
+        if (await pairingHandlers.handlePublicPairingRoutes(req, res, { method, pathname, cfg, authState })) {
+          return;
+        }
 
         // Runner endpoints strictly check runner token when configured
         if (pathname.startsWith('/api/runner/')) {
@@ -416,11 +447,27 @@ export function createAppServer({
         ) {
           return;
         }
+        if (
+          await pairingHandlers.handleProtectedPairingRoutes(req, res, { method, pathname, cfg, authState })
+        ) {
+          return;
+        }
+        if (await repoHandlers.handleRepoRoutes(req, res, { method, pathname, cfg, authState })) {
+          return;
+        }
 
         // ---- Global SSE Stream ----
         if (method === 'GET' && pathname === '/api/events') {
           hub.subscribeGlobal(req, res);
           return;
+        }
+
+        // Lightweight runner token verification endpoint (used by `handoff doctor`)
+        if (method === 'GET' && pathname === '/api/runner/ping') {
+          return sendJson(res, 200, {
+            ok: true,
+            runnerTokenConfigured: Boolean(cfg.runnerToken),
+          });
         }
 
         const resolveQuotaContext = async (preloadedDashboard = null, preloadedSettings = null) => {
@@ -452,20 +499,31 @@ export function createAppServer({
 
         // ---- Bootstrap ----
         if (method === 'GET' && pathname === '/api/bootstrap') {
-          const [projects, items, agents, agentPolicy, harnessSettings, proposals, dashboard] =
-            await Promise.all([
-              store.getProjects(),
-              store.listItems(),
-              typeof store.listAgentChannels === 'function' ? store.listAgentChannels() : [],
-              typeof store.getAgentPolicy === 'function'
-                ? store.getAgentPolicy()
-                : { defaultDispatchPolicy: 'approval', byProject: {} },
-              typeof store.getHarnessSettings === 'function'
-                ? store.getHarnessSettings()
-                : { defaultHarness: cfg.runner?.harness || DEFAULT_HARNESS_ID, defaultModel: '' },
-              store.listProposals({ status: 'pending' }),
-              store.getRunnerDashboard(),
-            ]);
+          const [
+            projects,
+            items,
+            agents,
+            agentPolicy,
+            harnessSettings,
+            modelSettings,
+            proposals,
+            dashboard,
+          ] = await Promise.all([
+            store.getProjects(),
+            store.listItems(),
+            typeof store.listAgentChannels === 'function' ? store.listAgentChannels() : [],
+            typeof store.getAgentPolicy === 'function'
+              ? store.getAgentPolicy()
+              : { defaultDispatchPolicy: 'approval', byProject: {} },
+            typeof store.getHarnessSettings === 'function'
+              ? store.getHarnessSettings()
+              : { defaultHarness: cfg.runner?.harness || DEFAULT_HARNESS_ID, defaultModel: '' },
+            typeof store.getModelSettings === 'function'
+              ? store.getModelSettings()
+              : normalizeModelSettings({}),
+            store.listProposals({ status: 'pending' }),
+            store.getRunnerDashboard(),
+          ]);
           const { harnesses, quota } = await resolveQuotaContext(dashboard, harnessSettings);
           const terminalSessions =
             typeof store.listTerminalSessions === 'function'
@@ -488,6 +546,10 @@ export function createAppServer({
             terminalRelay: terminalRelay.getStats(),
             terminalSessions,
           };
+          const discoveredRepos = computeDiscoveredReposCatalog({
+            runners: enrichedDashboard.runners,
+            projects,
+          });
           return sendJson(res, 200, {
             mode: 'db',
             config: sanitizeConfigForClient(cfg),
@@ -496,10 +558,12 @@ export function createAppServer({
             agents,
             agentPolicy,
             harnessSettings,
+            modelSettings,
             harnesses,
             quota,
             proposalsCount: proposals.length,
             runners: enrichedDashboard,
+            discoveredRepos,
           });
         }
 
@@ -536,16 +600,49 @@ export function createAppServer({
 
         // ---- Harnesses & Model Catalog ----
         if (method === 'GET' && pathname === '/api/harnesses') {
-          const [dashboard, harnessSettings] = await Promise.all([
+          const [dashboard, harnessSettings, modelSettings] = await Promise.all([
             store.getRunnerDashboard(),
             typeof store.getHarnessSettings === 'function'
               ? store.getHarnessSettings()
               : { defaultHarness: cfg.runner?.harness || DEFAULT_HARNESS_ID, defaultModel: '' },
+            typeof store.getModelSettings === 'function'
+              ? store.getModelSettings()
+              : normalizeModelSettings({}),
           ]);
           const catalog = buildHarnessCatalog(dashboard?.runners || [], {
             defaultHarness: harnessSettings.defaultHarness || cfg.runner?.harness || DEFAULT_HARNESS_ID,
           });
-          return sendJson(res, 200, { ...catalog, harnessSettings });
+          return sendJson(res, 200, { ...catalog, harnessSettings, modelSettings });
+        }
+
+        // ---- Model Policy Settings ----
+        if (pathname === '/api/settings/models') {
+          if (method === 'GET') {
+            const [modelSettings, harnessSettings, dashboard] = await Promise.all([
+              typeof store.getModelSettings === 'function'
+                ? store.getModelSettings()
+                : normalizeModelSettings({}),
+              typeof store.getHarnessSettings === 'function'
+                ? store.getHarnessSettings()
+                : { defaultHarness: cfg.runner?.harness || DEFAULT_HARNESS_ID, defaultModel: '' },
+              store.getRunnerDashboard(),
+            ]);
+            const defaultHarness =
+              harnessSettings.defaultHarness || cfg.runner?.harness || DEFAULT_HARNESS_ID;
+            const harnesses = buildHarnessCatalog(dashboard?.runners || [], { defaultHarness });
+            return sendJson(res, 200, {
+              modelSettings,
+              defaultHarness,
+              runnerDefaults: extractRunnerModelDefaults(harnesses),
+              harnesses,
+            });
+          }
+          if (method === 'PUT' || method === 'PATCH') {
+            const body = await readJsonBody(req);
+            const modelSettings = await store.updateModelSettings(body);
+            hub.emitGlobal('settings_updated', { modelSettings });
+            return sendJson(res, 200, { modelSettings });
+          }
         }
 
         // ---- Harness Settings ----
@@ -562,6 +659,7 @@ export function createAppServer({
             const harnessSettings = await store.updateHarnessSettings({
               defaultHarness: body.defaultHarness ?? body.default_harness,
               defaultModel: body.defaultModel ?? body.default_model,
+              orchestration: body.orchestration,
               project: body.project,
               harness: body.harness,
               model: body.model,
@@ -804,10 +902,23 @@ export function createAppServer({
                 chatId: body.chatId ?? body.chat_id,
                 harness: body.harness || '',
                 model: body.model || '',
+                reasoningEffort: body.reasoningEffort ?? body.reasoning_effort ?? body.effort ?? '',
+                persistPreferences: Boolean(
+                  body.persistPreferences ?? body.persist_preferences ?? body.stickyPreferences
+                ),
+                targetRunnerId: body.targetRunnerId ?? body.target_runner_id,
                 mode: body.mode || cfg.runner?.mode || 'auto',
                 sandbox: body.sandbox,
                 deliveryPolicy: body.deliveryPolicy ?? body.delivery_policy,
-                metadata: body.metadata && typeof body.metadata === 'object' ? body.metadata : undefined,
+                metadata:
+                  body.metadata || body.orchestration
+                    ? {
+                        ...(body.metadata && typeof body.metadata === 'object' ? body.metadata : {}),
+                        ...(body.orchestration && typeof body.orchestration === 'object'
+                          ? { orchestration: body.orchestration }
+                          : {}),
+                      }
+                    : undefined,
                 author: authState.username || 'user',
               });
               hub.emitItem(result.item.id, 'message', { message: result.message });
@@ -841,6 +952,21 @@ export function createAppServer({
           }
         }
 
+        const chatPrefsMatch = pathname.match(/^\/api\/items\/([^/]+)\/chat-preferences$/);
+        if (chatPrefsMatch && (method === 'PUT' || method === 'PATCH')) {
+          const itemId = chatPrefsMatch[1];
+          const body = await readJsonBody(req);
+          const item = await store.updateItemChatPreferences(itemId, {
+            harness: body.harness ?? body.chat_pref_harness ?? body.chatPrefHarness,
+            model: body.model ?? body.chat_model ?? body.chatModel,
+            effort: body.effort ?? body.chat_effort ?? body.chatEffort,
+            reasoningEffort: body.reasoningEffort ?? body.reasoning_effort,
+            reset: Boolean(body.reset),
+          });
+          hub.emitGlobal('item_updated', { item });
+          return sendJson(res, 200, { item });
+        }
+
         const resetChatMatch = pathname.match(/^\/api\/items\/([^/]+)\/reset-chat$/);
         if (resetChatMatch && method === 'POST') {
           const itemId = resetChatMatch[1];
@@ -865,10 +991,21 @@ export function createAppServer({
             chatId: body.chatId ?? body.chat_id,
             harness: body.harness || '',
             model: body.model || '',
+            reasoningEffort: body.reasoningEffort ?? body.reasoning_effort ?? body.effort ?? '',
+            persistPreferences: Boolean(body.persistPreferences ?? body.persist_preferences),
+            targetRunnerId: body.targetRunnerId ?? body.target_runner_id,
             mode: body.mode || cfg.runner?.mode || 'auto',
             sandbox: body.sandbox,
             deliveryPolicy: body.deliveryPolicy ?? body.delivery_policy,
-            metadata: body.metadata && typeof body.metadata === 'object' ? body.metadata : undefined,
+            metadata:
+              body.metadata || body.orchestration
+                ? {
+                    ...(body.metadata && typeof body.metadata === 'object' ? body.metadata : {}),
+                    ...(body.orchestration && typeof body.orchestration === 'object'
+                      ? { orchestration: body.orchestration }
+                      : {}),
+                  }
+                : undefined,
             author: body.author || authState.username || 'user',
           });
           hub.emitItem(result.item.id, 'message', { message: result.message });
@@ -1010,6 +1147,8 @@ export function createAppServer({
             message: body.message,
             harness: body.harness,
             model: body.model,
+            effort: body.effort ?? body.reasoningEffort ?? body.reasoning_effort,
+            target_runner_id: body.targetRunnerId ?? body.target_runner_id,
             batch_items: body.batchItems ?? body.batch_items,
             verification: body.verification ?? body.verdict,
             delivery_policy: body.deliveryPolicy ?? body.delivery_policy,
@@ -1084,8 +1223,16 @@ export function createAppServer({
             continueAgent,
             followUpAction:
               body.followUpAction ?? body.follow_up_action ?? (body.startWork ? 'work' : ''),
-            harness: body.harness || '',
-            model: body.model || '',
+            harness: body.harness !== undefined ? String(body.harness || '') : undefined,
+            model: body.model !== undefined ? String(body.model || '') : undefined,
+            effort:
+              body.effort !== undefined
+                ? String(body.effort || '')
+                : body.reasoningEffort !== undefined
+                  ? String(body.reasoningEffort || '')
+                  : body.reasoning_effort !== undefined
+                    ? String(body.reasoning_effort || '')
+                    : undefined,
           });
           notifyPermissionWaiters(result.proposal.id, result.proposal.session_id);
           let followUp = result.followUp || null;
@@ -1102,6 +1249,7 @@ export function createAppServer({
               message: body.note || 'Plan approved! Proceed with implementation.',
               harness: body.harness || '',
               model: body.model || '',
+              reasoningEffort: body.reasoningEffort ?? body.reasoning_effort ?? body.effort ?? '',
               author: authState.username || 'user',
             });
             hub.emitItem(result.item.id, 'message', { message: followUp.message });
@@ -1159,6 +1307,7 @@ export function createAppServer({
             followUpAction: body.followUpAction ?? body.follow_up_action ?? '',
             harness: body.harness || '',
             model: body.model || '',
+            effort: body.effort ?? body.reasoningEffort ?? body.reasoning_effort ?? '',
           });
           notifyPermissionWaiters(result.proposal.id, result.proposal.session_id);
           for (const sp of result.supersededProposals || []) {
@@ -1247,11 +1396,12 @@ export function createAppServer({
 
         // ---- Runners Dashboard & Runner Protocol ----
         if (method === 'GET' && pathname === '/api/runners/dashboard') {
-          const [dashboard, terminalSessions] = await Promise.all([
+          const [dashboard, terminalSessions, projects] = await Promise.all([
             store.getRunnerDashboard(),
             typeof store.listTerminalSessions === 'function'
               ? store.listTerminalSessions({ limit: 20 })
               : Promise.resolve([]),
+            store.getProjects(),
           ]);
           const enriched = {
             ...dashboard,
@@ -1270,7 +1420,11 @@ export function createAppServer({
             terminalRelay: terminalRelay.getStats(),
             terminalSessions,
           };
-          return sendJson(res, 200, { runners: enriched });
+          const discoveredRepos = computeDiscoveredReposCatalog({
+            runners: enriched.runners,
+            projects,
+          });
+          return sendJson(res, 200, { runners: enriched, discoveredRepos });
         }
 
         const runnerRestartMatch = pathname.match(/^\/api\/runners\/([^/]+)\/restart$/);
@@ -1486,6 +1640,7 @@ export function createAppServer({
             pid: body.pid,
             externalSessionId: body.externalSessionId ?? body.external_session_id,
             agyConversationId: body.agyConversationId,
+            model: body.model || '',
             cwd: body.cwd,
             metadata: body.metadata,
           });
@@ -1554,6 +1709,32 @@ export function createAppServer({
               continue;
             }
 
+            if (ev.type === 'model_resolved' && ev.model) {
+              const resolvedModel = String(ev.model).trim();
+              const resolvedEffort = String(ev.effort || ev.reasoningEffort || '').trim();
+              if (resolvedModel || resolvedEffort) {
+                const updated = await store.updateSessionRuntime(sessionId, {
+                  model: resolvedModel,
+                  ...(resolvedEffort ? { reasoningEffort: resolvedEffort } : {}),
+                });
+                hub.emitItem(session.item_id, 'session_update', { session: updated });
+                hub.emitGlobal('runner_updated', { sessionId });
+              }
+              continue;
+            }
+
+            if (ev.type === 'effort_resolved' && (ev.effort || ev.reasoningEffort)) {
+              const resolvedEffort = String(ev.effort || ev.reasoningEffort || '').trim();
+              if (resolvedEffort) {
+                const updated = await store.updateSessionRuntime(sessionId, {
+                  reasoningEffort: resolvedEffort,
+                });
+                hub.emitItem(session.item_id, 'session_update', { session: updated });
+                hub.emitGlobal('runner_updated', { sessionId });
+              }
+              continue;
+            }
+
             if (ev.type === 'subagent') {
               const sub = await store.upsertSubagentSession({
                 parentSessionId: sessionId,
@@ -1584,6 +1765,7 @@ export function createAppServer({
                   metadata: {
                     parent_session_id: sessionId,
                     subagent_key: ev.subagentKey,
+                    harness: sub.harness || ev.harness || session.harness || DEFAULT_HARNESS_ID,
                     model: ev.model || '',
                     status: sub.status,
                   },
@@ -1599,7 +1781,7 @@ export function createAppServer({
                 itemId: session.item_id,
                 sessionId: ev.subagentSessionId || sessionId,
                 senderType: ev.senderType || 'agent',
-                senderName: ev.senderName || 'agy',
+                senderName: ev.senderName || session.harness || DEFAULT_HARNESS_ID,
                 kind: ev.kind || 'text',
                 content: ev.content || '',
                 metadata: ev.metadata || {},
@@ -1643,7 +1825,11 @@ export function createAppServer({
             sessionId: session.id,
             title: `Permission: ${title}`,
             summary,
-            author: body.author || (session.action === 'orchestrate' ? 'agent:agy-orchestrator' : 'agent:agy'),
+            author:
+              body.author ||
+              (session.action === 'orchestrate'
+                ? `agent:${session.harness || DEFAULT_HARNESS_ID}-orchestrator`
+                : `agent:${session.harness || DEFAULT_HARNESS_ID}`),
             payload: {
               kind: 'acp_permission',
               toolCallId: String(body.toolCallId || ''),
@@ -1738,6 +1924,8 @@ export function createAppServer({
             exitCode: body.exitCode ?? 0,
             externalSessionId: body.externalSessionId ?? body.external_session_id ?? '',
             agyConversationId: body.agyConversationId || '',
+            model: body.model || '',
+            reasoningEffort: body.reasoningEffort ?? body.reasoning_effort ?? body.effort ?? '',
             usage: body.usage || null,
             numTurns: body.numTurns || 0,
             durationMs: body.durationMs || 0,
@@ -1783,6 +1971,7 @@ export function createAppServer({
                 action: session.action,
                 harness: harnessLabel,
                 model: session.model || undefined,
+                effort: session.reasoning_effort || undefined,
                 usage: session.usage,
                 duration_ms: session.duration_ms,
                 num_turns: session.num_turns,
@@ -1811,6 +2000,7 @@ export function createAppServer({
                 action: session.action,
                 harness: harnessLabel,
                 model: session.model || undefined,
+                effort: session.reasoning_effort || undefined,
                 quota_alert: quotaAlert,
                 failover_options: failoverOptions,
               },

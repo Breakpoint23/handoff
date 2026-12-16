@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn as nodeSpawn } from 'node:child_process';
-import { TOOL_ROOT, expandHome, loadConfig, getDefaultProjectsDir } from './config.js';
+import { TOOL_ROOT, expandHome, loadConfig, getDefaultProjectsDir, getWorkspaceRoots } from './config.js';
+import { scanWorkspaceRootsForGitRepos } from './repo-discovery.js';
 import {
   slugify,
   ITEM_AGENT_TYPE,
@@ -12,6 +13,10 @@ import {
   normalizeBatchItems,
 } from './markdown.js';
 import { buildOrchestratorPrompt } from './orchestrator.js';
+import {
+  resolveOrchestrationPipeline,
+  runCrossHarnessOrchestration,
+} from './cross-harness-orchestrator.js';
 import {
   buildProjectAgentPrompt,
   collectLocalGitSnapshot,
@@ -36,6 +41,11 @@ import {
 import { createRunnerTerminalClient } from './runner-terminal-client.js';
 import { detectRunnerSupervisor, runSafeRunnerSelfUpdate } from './runner-control.js';
 import { evaluatePermissionRequest } from './permission-policy.js';
+import {
+  resolveEffectiveModel,
+  resolveEffectiveEffort,
+  resolveOrchestratorSubagentModels,
+} from './model-policy.js';
 
 export { buildAgyAcpArgs, spawnAcpAgent, buildAgyStreamArgs, spawnStreamingAgent };
 
@@ -69,13 +79,14 @@ export function resolveProjectPath(projectSlug, projectMeta, config = {}, search
     }
   }
 
-  const parentDir = searchRoot || getDefaultProjectsDir(config);
-  if (fs.existsSync(parentDir)) {
-    const repoHint = extractRepoDirName(projectMeta?.repo || '');
-    const targetSlugs = new Set([slugify(projectSlug)]);
-    if (repoHint) targetSlugs.add(slugify(repoHint));
-    if (projectMeta?.name) targetSlugs.add(slugify(projectMeta.name));
+  const scanRoots = getWorkspaceRoots(config, { searchRoot });
+  const repoHint = extractRepoDirName(projectMeta?.repo || '');
+  const targetSlugs = new Set([slugify(projectSlug)]);
+  if (repoHint) targetSlugs.add(slugify(repoHint));
+  if (projectMeta?.name) targetSlugs.add(slugify(projectMeta.name));
 
+  for (const parentDir of scanRoots) {
+    if (!fs.existsSync(parentDir)) continue;
     try {
       const entries = fs.readdirSync(parentDir, { withFileTypes: true });
       for (const entry of entries) {
@@ -355,8 +366,11 @@ export async function startRunnerLoop({
   agentCommand = 'agy',
   harnessRegistry = null,
   detectHarnessesFn = null,
+  harnessProbeIntervalMs,
   probeQuotasFn = null,
   quotaProbeIntervalMs,
+  discoverReposFn = null,
+  repoScanIntervalMs,
   logsDir = getDefaultRunnerLogsDir(),
   searchRoot = null,
   spawnFn,
@@ -389,6 +403,24 @@ export async function startRunnerLoop({
   const quotaIntervalMs = Math.max(
     1000,
     Number(quotaProbeIntervalMs || config.runner?.quotaProbeIntervalMs || DEFAULT_QUOTA_PROBE_INTERVAL_MS)
+  );
+  const harnessRefreshMs = Math.max(
+    1000,
+    Number(
+      harnessProbeIntervalMs ||
+        config.runner?.harnessProbeIntervalMs ||
+        process.env.HANDOFF_HARNESS_PROBE_MS ||
+        5 * 60 * 1000
+    )
+  );
+  const scanReposIntervalMs = Math.max(
+    5000,
+    Number(
+      repoScanIntervalMs ||
+        config.runner?.repoScanIntervalMs ||
+        process.env.HANDOFF_REPO_SCAN_MS ||
+        60000
+    )
   );
   const configuredDefaultHarness = normalizeHarnessId(
     harness || config.runner?.harness,
@@ -453,12 +485,86 @@ export async function startRunnerLoop({
   let ghStatusCache = { installed: false, authenticated: false, version: '' };
   let harnessDetectionCache = {
     defaultHarness: configuredDefaultHarness,
+    defaultModel: '',
     harnesses: registry.getStaticCatalog(),
     installedIds: [],
+    probedAt: null,
   };
   const runtimeQuotaSignals = new Map(); // harnessId -> latest quotaAlert
   let quotaProbeCache = null;
+  let discoveredReposCache = { roots: [], repos: [], scannedAt: null };
   let provisioningBusy = false;
+
+  async function refreshHarnessDetection() {
+    try {
+      const detected = detectHarnessesFn
+        ? await detectHarnessesFn({
+            registry,
+            overrides: harnessOverrides,
+            defaultHarness: configuredDefaultHarness,
+          })
+        : await registry.detectAll({
+            overrides: harnessOverrides,
+            defaultHarness: configuredDefaultHarness,
+          });
+      const harnessesList = Array.isArray(detected?.harnesses)
+        ? detected.harnesses
+        : registry.getStaticCatalog();
+      const resolvedDefault = detected?.defaultHarness || configuredDefaultHarness;
+      const defaultEntry =
+        harnessesList.find((h) => h.id === resolvedDefault) || harnessesList[0] || null;
+      const resolvedDefaultModel =
+        detected?.defaultModel ||
+        defaultEntry?.defaultModel ||
+        defaultEntry?.models?.find((m) => m.isDefault)?.id ||
+        defaultEntry?.models?.[0]?.id ||
+        '';
+      harnessDetectionCache = {
+        defaultHarness: resolvedDefault,
+        defaultModel: resolvedDefaultModel,
+        harnesses: harnessesList,
+        installedIds: Array.isArray(detected?.installedIds)
+          ? detected.installedIds
+          : harnessesList.filter((h) => h.installed).map((h) => h.id),
+        probedAt: detected?.probedAt || new Date().toISOString(),
+      };
+    } catch {
+      const fallbackList = harnessDetectionCache.harnesses?.length
+        ? harnessDetectionCache.harnesses
+        : registry.getStaticCatalog();
+      harnessDetectionCache = {
+        defaultHarness: harnessDetectionCache.defaultHarness || configuredDefaultHarness,
+        defaultModel: harnessDetectionCache.defaultModel || '',
+        harnesses: fallbackList,
+        installedIds: harnessDetectionCache.installedIds || [],
+        probedAt: harnessDetectionCache.probedAt || new Date().toISOString(),
+      };
+    }
+    return harnessDetectionCache;
+  }
+
+  async function refreshDiscoveredRepos(cwdByProject = latestCwdByProject, liveCfg = null) {
+    const effectiveCfg = liveCfg || getLiveConfig();
+    const roots = getWorkspaceRoots(effectiveCfg, { searchRoot });
+    try {
+      const scanRes = discoverReposFn
+        ? await discoverReposFn({ roots, mappedPaths: cwdByProject, config: effectiveCfg })
+        : await scanWorkspaceRootsForGitRepos({ roots, mappedPaths: cwdByProject });
+      discoveredReposCache = {
+        roots: Array.isArray(scanRes?.roots) ? scanRes.roots : roots,
+        repos: Array.isArray(scanRes?.repos) ? scanRes.repos : [],
+        scannedAt: scanRes?.scannedAt || new Date().toISOString(),
+      };
+    } catch (err) {
+      logger.error(`[runner] Local git repo scan failed: ${err.message}`);
+      discoveredReposCache = {
+        roots,
+        repos: discoveredReposCache.repos || [],
+        scannedAt: discoveredReposCache.scannedAt,
+      };
+    }
+    return discoveredReposCache;
+  }
 
   async function refreshQuotaProbes() {
     try {
@@ -499,6 +605,10 @@ export async function startRunnerLoop({
       return {
         ...config,
         projectsDir: searchRoot || getDefaultProjectsDir(fresh),
+        workspaceRoots:
+          Array.isArray(fresh.workspaceRoots) && fresh.workspaceRoots.length > 0
+            ? fresh.workspaceRoots
+            : config.workspaceRoots || [],
         projectPaths: {
           ...(fresh.projectPaths || {}),
           ...provisionedPaths,
@@ -576,8 +686,16 @@ export async function startRunnerLoop({
           projects: Object.keys(cwdByProject),
           projectPaths: cwdByProject,
           projectsDir: effectiveCfg.projectsDir,
+          workspaceRoots:
+            discoveredReposCache.roots?.length > 0
+              ? discoveredReposCache.roots
+              : getWorkspaceRoots(effectiveCfg, { searchRoot }),
+          discoveredRepos: discoveredReposCache.repos || [],
+          discoveredAt: discoveredReposCache.scannedAt || null,
           agent: agentCommand,
           defaultHarness: harnessDetectionCache.defaultHarness || configuredDefaultHarness,
+          defaultModel: harnessDetectionCache.defaultModel || '',
+          modelsProbedAt: harnessDetectionCache.probedAt || null,
           harnesses: harnessDetectionCache.harnesses || [],
           installedHarnesses: harnessDetectionCache.installedIds || [],
           quota: quotaProbeCache || null,
@@ -867,9 +985,10 @@ export async function startRunnerLoop({
             `[runner] Provisioned "${provision.project_slug}" -> ${result?.path || '(done)'}${result?.repoUrl ? ` (${result.repoUrl})` : ''}`
           );
 
-          // Immediately advertise the newly mapped project in heartbeat
+          // Immediately advertise the newly mapped project & refreshed discovery in heartbeat
           try {
             const { cwdByProject, liveCfg: refreshedCfg } = await discoverMappedProjects();
+            await refreshDiscoveredRepos(cwdByProject, refreshedCfg);
             await sendHeartbeat(cwdByProject, refreshedCfg);
           } catch {
             // Best-effort immediate heartbeat
@@ -903,6 +1022,9 @@ export async function startRunnerLoop({
       recentMessages,
       projectContext = null,
       dispatchPolicy = 'approval',
+      harnessSettings = null,
+      modelSettings = null,
+      resolvedModels = null,
     } = claimed;
     const isAgent = item?.type === ITEM_AGENT_TYPE;
     const isWorkspaceAgent = isAgent && item.project === 'general';
@@ -942,6 +1064,66 @@ export async function startRunnerLoop({
       (item.chat_id && itemChatHarness === sessionHarness ? item.chat_id : '') ||
       '';
 
+    const workspaceDefaultHarness = normalizeHarnessId(
+      harnessSettings?.defaultHarness || configuredDefaultHarness,
+      DEFAULT_HARNESS_ID
+    );
+    const runnerModelFallback =
+      harnessOverride.model ||
+      (sessionHarness === configuredDefaultHarness ? effectiveModel : '');
+    const effectiveSessionModelInfo = resolveEffectiveModel({
+      explicitModel: session.model || resolvedModels?.model || '',
+      stickyModel: item?.chat_model || '',
+      stickyHarness: item?.chat_pref_harness || '',
+      harness: sessionHarness,
+      defaultHarness: workspaceDefaultHarness,
+      action: session.action,
+      isAgent,
+      project,
+      projectSlug: item?.project || session.project || '',
+      modelSettings,
+      harnessSettings,
+      runnerDefaultModel: runnerModelFallback,
+    });
+    const sessionModel = effectiveSessionModelInfo.model;
+
+    const effectiveSessionEffortInfo = resolveEffectiveEffort({
+      explicitEffort: session.reasoning_effort || resolvedModels?.effort || '',
+      stickyEffort: item?.chat_effort || '',
+      stickyHarness: item?.chat_pref_harness || '',
+      harness: sessionHarness,
+      defaultHarness: workspaceDefaultHarness,
+      action: session.action,
+      isAgent,
+      project,
+      projectSlug: item?.project || session.project || '',
+      modelSettings,
+      harnessSettings,
+    });
+    const sessionEffort = effectiveSessionEffortInfo.effort;
+
+    const resolvedSubagentModels = resolveOrchestratorSubagentModels({
+      harness: sessionHarness,
+      defaultHarness: workspaceDefaultHarness,
+      modelSettings,
+      runnerConfig: liveCfg.runner || config.runner,
+      detectedHarnessInfo,
+      adapter,
+      harnessOverride,
+    });
+    const effectiveResearchModel =
+      resolvedSubagentModels.sources.researchModel === 'model_settings'
+        ? resolvedSubagentModels.researchModel
+        : resolvedModels?.researchModelSource === 'model_settings' && resolvedModels?.researchModel
+          ? resolvedModels.researchModel
+          : resolvedSubagentModels.researchModel || config.runner?.researchModel || 'flash';
+    const effectiveReviewModel =
+      resolvedSubagentModels.sources.reviewModel === 'model_settings'
+        ? resolvedSubagentModels.reviewModel
+        : resolvedModels?.reviewModelSource === 'model_settings' && resolvedModels?.reviewModel
+          ? resolvedModels.reviewModel
+          : resolvedSubagentModels.reviewModel || config.runner?.reviewModel || 'flash';
+
     const prompt = buildRunnerPrompt({
       item,
       project,
@@ -952,17 +1134,12 @@ export async function startRunnerLoop({
       workspaceSnapshots,
       dispatchPolicy,
       cliPath,
-      researchModel: config.runner?.researchModel || 'flash',
-      reviewModel: config.runner?.reviewModel || 'flash',
+      researchModel: effectiveResearchModel,
+      reviewModel: effectiveReviewModel,
       resumeChatId,
     });
 
     const sessionMode = isAgentReadOnly ? 'plan' : session.mode || effectiveMode;
-    // Only fall back to runner-level effectiveModel when running on the runner's default harness
-    const sessionModel =
-      session.model ||
-      harnessOverride.model ||
-      (sessionHarness === configuredDefaultHarness ? effectiveModel : '');
     const sessionAddDir = isPlan && !isAgent ? '' : TOOL_ROOT;
     const sessionAddDirs = isWorkspaceAgent
       ? Object.entries(cwdByProject)
@@ -984,7 +1161,7 @@ export async function startRunnerLoop({
 
     const logFile = path.join(logsDir, `${session.id}.log`);
     logger.log(
-      `[runner] Executing ${item.id} (${item.project} · ${session.action} · ${sessionHarness}/${sessionTransport}${sessionModel ? ` · ${sessionModel}` : ''}${sessionSandbox ? ', sandbox' : ''}) in ${cwd}`
+      `[runner] Executing ${item.id} (${item.project} · ${session.action} · ${sessionHarness}/${sessionTransport}${sessionModel ? ` · ${sessionModel}` : ''}${sessionEffort ? ` · effort=${sessionEffort}` : ''}${sessionSandbox ? ', sandbox' : ''}) in ${cwd}`
     );
 
     if (dryRun) {
@@ -1072,11 +1249,21 @@ export async function startRunnerLoop({
     };
 
     const handleSpawn = (child, controller = null) => {
+      const prev = activeChildren.get(session.id);
+      const alreadyCancelled = Boolean(prev?.cancelled);
       activeChildren.set(session.id, {
         child,
-        cancelled: false,
+        cancelled: alreadyCancelled,
         cancel: controller?.cancel || null,
       });
+      if (alreadyCancelled) {
+        try {
+          if (typeof controller?.cancel === 'function') controller.cancel();
+          else child?.kill?.('SIGTERM');
+        } catch {
+          // Ignore
+        }
+      }
       client
         .request(`/api/runner/sessions/${session.id}/runtime`, {
           method: 'POST',
@@ -1085,7 +1272,19 @@ export async function startRunnerLoop({
         .catch(() => {});
     };
 
+    let resolvedSessionModel = String(sessionModel || '').trim();
+    let resolvedSessionEffort = String(sessionEffort || '').trim();
     const handleEvents = (events) => {
+      for (const ev of events || []) {
+        if (ev && ev.type === 'model_resolved' && ev.model && String(ev.model).trim()) {
+          resolvedSessionModel = String(ev.model).trim();
+          if (ev.effort && String(ev.effort).trim()) {
+            resolvedSessionEffort = String(ev.effort).trim();
+          }
+        } else if (ev && ev.type === 'effort_resolved' && ev.effort && String(ev.effort).trim()) {
+          resolvedSessionEffort = String(ev.effort).trim();
+        }
+      }
       pendingEvents.push(...events);
       if (events.some((e) => e.type !== 'delta' && e.type !== 'thought_delta')) {
         flushEvents();
@@ -1191,31 +1390,81 @@ export async function startRunnerLoop({
       return { outcome: 'cancelled' };
     };
 
+    const useCrossHarnessOrchestrator =
+      session.action === 'orchestrate' && !isAgent;
+    const orchestrationPipeline = useCrossHarnessOrchestrator
+      ? resolveOrchestrationPipeline({
+          session,
+          item,
+          project,
+          recentMessages,
+          config: liveCfg,
+          harnessSettings,
+          modelSettings,
+          registry,
+          harnessDetectionCache,
+          harnessOverrides,
+          configuredDefaultHarness,
+          effectiveTransport,
+          effectiveModel,
+          agentCommand,
+          allowUninstalled: Boolean(spawnFn || acpSpawnFn !== spawnAcpAgent),
+        })
+      : null;
+
     let runRes;
     let wasCancelled = false;
     try {
       try {
-        runRes = await adapter.runTurn({
-          command: sessionCommand,
-          transport: sessionTransport,
-          cwd,
-          logFile,
-          env: runEnv,
-          prompt,
-          mode: sessionMode,
-          model: sessionModel,
-          resumeSessionId: resumeChatId,
-          resumeChatId,
-          addDir: sessionAddDir,
-          addDirs: sessionAddDirs,
-          sandbox: sessionSandbox,
-          timeoutSeconds: effectiveTimeout,
-          onSpawn: handleSpawn,
-          onEvents: handleEvents,
-          onPermissionRequest: handlePermissionRequest,
-          acpSpawnFn,
-          streamSpawnFn: effectiveSpawnFn,
-        });
+        if (orchestrationPipeline && orchestrationPipeline.engine === 'runner') {
+          runRes = await runCrossHarnessOrchestration({
+            pipeline: orchestrationPipeline,
+            session,
+            item,
+            project,
+            recentMessages,
+            cwd,
+            logsDir,
+            env: runEnv,
+            cliPath,
+            mode: sessionMode,
+            timeoutSeconds: effectiveTimeout,
+            resumeChatId,
+            addDir: sessionAddDir,
+            addDirs: sessionAddDirs,
+            onSpawn: handleSpawn,
+            onEvents: handleEvents,
+            onPermissionRequest: handlePermissionRequest,
+            isCancelled: () => Boolean(activeChildren.get(session.id)?.cancelled),
+            acpSpawnFn,
+            streamSpawnFn: effectiveSpawnFn,
+            logger,
+          });
+        } else {
+          runRes = await adapter.runTurn({
+            command: sessionCommand,
+            transport: sessionTransport,
+            cwd,
+            logFile,
+            env: runEnv,
+            prompt,
+            mode: sessionMode,
+            model: sessionModel,
+            reasoningEffort: sessionEffort,
+            effort: sessionEffort,
+            resumeSessionId: resumeChatId,
+            resumeChatId,
+            addDir: sessionAddDir,
+            addDirs: sessionAddDirs,
+            sandbox: sessionSandbox,
+            timeoutSeconds: effectiveTimeout,
+            onSpawn: handleSpawn,
+            onEvents: handleEvents,
+            onPermissionRequest: handlePermissionRequest,
+            acpSpawnFn,
+            streamSpawnFn: effectiveSpawnFn,
+          });
+        }
       } catch (err) {
         logger.error(`[runner] Adapter runTurn threw for ${item.id} (${session.id.slice(0, 8)}): ${err.message}`);
         runRes = {
@@ -1244,20 +1493,23 @@ export async function startRunnerLoop({
     const shouldInspectQuota =
       !wasCancelled &&
       (!runRes.ok || runRes.stopReason === 'error' || Boolean(runRes.error) || !hasRealResponse);
-    const quotaAlert = shouldInspectQuota
-      ? classifyQuotaError({
-          error: runRes.error,
-          stderr: runRes.stderr,
-          response: !runRes.ok || !hasRealResponse ? runRes.response : '',
-          code: runRes.code,
-          stopReason: runRes.stopReason,
-          harness: sessionHarness,
-          model: sessionModel,
-        })
-      : null;
+    const quotaAlert =
+      runRes.quotaAlert ||
+      (shouldInspectQuota
+        ? classifyQuotaError({
+            error: runRes.error,
+            stderr: runRes.stderr,
+            response: !runRes.ok || !hasRealResponse ? runRes.response : '',
+            code: runRes.code,
+            stopReason: runRes.stopReason,
+            harness: runRes.quotaHarness || sessionHarness,
+            model: sessionModel,
+          })
+        : null);
+    const quotaAlertHarness = runRes.quotaHarness || sessionHarness;
 
     if (quotaAlert) {
-      runtimeQuotaSignals.set(sessionHarness, quotaAlert);
+      runtimeQuotaSignals.set(quotaAlertHarness, quotaAlert);
       await refreshQuotaProbes();
       try {
         await sendHeartbeat(cwdByProject, liveCfg);
@@ -1362,6 +1614,8 @@ export async function startRunnerLoop({
             status: finalStatus,
             exitCode: runRes.code,
             harness: sessionHarness,
+            model: String(runRes.model || resolvedSessionModel || '').trim(),
+            reasoningEffort: String(runRes.reasoningEffort || resolvedSessionEffort || '').trim(),
             externalSessionId: resolvedExternalSessionId,
             agyConversationId: resolvedAgyConversationId,
             usage: runRes.usage || null,
@@ -1369,7 +1623,10 @@ export async function startRunnerLoop({
             durationMs: runRes.durationMs || 0,
             deniedActions: deniedList,
             quotaAlert: quotaAlert || null,
-            metadata: quotaAlert ? { quota_alert: quotaAlert } : {},
+            metadata: {
+              ...(quotaAlert ? { quota_alert: quotaAlert } : {}),
+              ...(runRes.orchestrationMeta ? { orchestration: runRes.orchestrationMeta } : {}),
+            },
             finalMessage: responseText,
             messageKind,
             author: agentSenderName,
@@ -1480,26 +1737,14 @@ export async function startRunnerLoop({
     ghStatusCache = { installed: false, authenticated: false, version: '' };
   }
 
-  try {
-    harnessDetectionCache = detectHarnessesFn
-      ? await detectHarnessesFn({ registry, overrides: harnessOverrides, defaultHarness: configuredDefaultHarness })
-      : await registry.detectAll({
-          overrides: harnessOverrides,
-          defaultHarness: configuredDefaultHarness,
-        });
-  } catch {
-    harnessDetectionCache = {
-      defaultHarness: configuredDefaultHarness,
-      harnesses: registry.getStaticCatalog(),
-      installedIds: [],
-    };
-  }
+  await refreshHarnessDetection();
 
   await refreshQuotaProbes();
 
   // Initial heartbeat + poll
   try {
     const { cwdByProject, liveCfg } = await discoverMappedProjects();
+    await refreshDiscoveredRepos(cwdByProject, liveCfg);
     const harnessSummary = (harnessDetectionCache.harnesses || [])
       .map(
         (h) =>
@@ -1563,6 +1808,30 @@ export async function startRunnerLoop({
       // Handled in quota probe/heartbeat
     }
   }, quotaIntervalMs);
+  const repoScanTimer = setInterval(async () => {
+    if (restartInProgress || runnerStatus === 'restarting') return;
+    try {
+      const { cwdByProject, liveCfg } = await discoverMappedProjects();
+      if (restartInProgress || runnerStatus === 'restarting') return;
+      await refreshDiscoveredRepos(cwdByProject, liveCfg);
+      if (restartInProgress || runnerStatus === 'restarting') return;
+      await sendHeartbeat(cwdByProject, liveCfg);
+    } catch {
+      // Handled in repo scan/heartbeat
+    }
+  }, scanReposIntervalMs);
+  const harnessProbeTimer = setInterval(async () => {
+    if (restartInProgress || runnerStatus === 'restarting') return;
+    try {
+      await refreshHarnessDetection();
+      if (restartInProgress || runnerStatus === 'restarting') return;
+      const { cwdByProject, liveCfg } = await discoverMappedProjects();
+      if (restartInProgress || runnerStatus === 'restarting') return;
+      await sendHeartbeat(cwdByProject, liveCfg);
+    } catch {
+      // Handled in harness probe/heartbeat
+    }
+  }, harnessRefreshMs);
 
   return await new Promise((resolve) => {
     let settled = false;
@@ -1572,6 +1841,8 @@ export async function startRunnerLoop({
       clearInterval(pollTimer);
       clearInterval(hbTimer);
       clearInterval(quotaTimer);
+      clearInterval(repoScanTimer);
+      clearInterval(harnessProbeTimer);
       process.removeListener('SIGINT', shutdown);
       process.removeListener('SIGTERM', shutdown);
       resolve(result);
@@ -1583,6 +1854,8 @@ export async function startRunnerLoop({
       clearInterval(pollTimer);
       clearInterval(hbTimer);
       clearInterval(quotaTimer);
+      clearInterval(repoScanTimer);
+      clearInterval(harnessProbeTimer);
       terminalClient.stop('runner_shutdown');
       logger.log('\n[runner] Stopping…');
       if (inFlightPromises.size > 0) {

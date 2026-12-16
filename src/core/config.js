@@ -28,6 +28,70 @@ export function getDefaultProjectsDir(config = null) {
   return path.dirname(TOOL_ROOT);
 }
 
+export function parseWorkspaceRootsInput(raw) {
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(',')
+      : [];
+  const seen = new Set();
+  const out = [];
+  for (const entry of list) {
+    const trimmed = String(entry || '').trim();
+    if (!trimmed) continue;
+    const resolved = path.resolve(expandHome(trimmed));
+    if (!seen.has(resolved)) {
+      seen.add(resolved);
+      out.push(resolved);
+    }
+  }
+  return out;
+}
+
+export function getWorkspaceRoots(
+  config = null,
+  { searchRoot = null, includeCommonDefaults = false, homeDir = os.homedir() } = {}
+) {
+  if (searchRoot && String(searchRoot).trim()) {
+    return [path.resolve(expandHome(String(searchRoot).trim()))];
+  }
+  const seen = new Set();
+  const out = [];
+  const pushRoot = (dir) => {
+    if (!dir || !String(dir).trim()) return;
+    const resolved = path.resolve(expandHome(String(dir).trim()));
+    if (!seen.has(resolved)) {
+      seen.add(resolved);
+      out.push(resolved);
+    }
+  };
+
+  for (const r of parseWorkspaceRootsInput(config?.workspaceRoots)) {
+    pushRoot(r);
+  }
+  if (process.env.HANDOFF_WORKSPACE_ROOTS) {
+    for (const r of parseWorkspaceRootsInput(process.env.HANDOFF_WORKSPACE_ROOTS)) {
+      pushRoot(r);
+    }
+  }
+  pushRoot(getDefaultProjectsDir(config));
+
+  if (includeCommonDefaults && homeDir) {
+    for (const rel of ['github', 'code', 'projects', 'src']) {
+      const candidate = path.resolve(homeDir, rel);
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+          pushRoot(candidate);
+        }
+      } catch {
+        // Ignore inaccessible directories
+      }
+    }
+  }
+
+  return out;
+}
+
 export function getDefaultConfig() {
   return {
     port: Number(process.env.HANDOFF_PORT || process.env.PORT || 3456),
@@ -38,6 +102,7 @@ export function getDefaultConfig() {
     runnerId: process.env.HANDOFF_RUNNER_ID || os.hostname(),
     runnerName: process.env.HANDOFF_RUNNER_NAME || os.hostname(),
     projectsDir: process.env.HANDOFF_PROJECTS_DIR || path.dirname(TOOL_ROOT),
+    workspaceRoots: parseWorkspaceRootsInput(process.env.HANDOFF_WORKSPACE_ROOTS || ''),
     auth: {
       username: process.env.HANDOFF_AUTH_USER || 'admin',
       password: process.env.HANDOFF_AUTH_PASSWORD || '',
@@ -73,6 +138,30 @@ export function getDefaultConfig() {
       reviewModel: process.env.HANDOFF_REVIEW_MODEL || 'flash',
       timeoutSeconds: Number(process.env.HANDOFF_TIMEOUT_SECONDS || 0),
       harnesses: {},
+      orchestration: {
+        engine: process.env.HANDOFF_ORCHESTRATE_ENGINE || 'runner',
+        maxReviewCycles:
+          process.env.HANDOFF_ORCHESTRATE_MAX_REVIEW_CYCLES !== undefined
+            ? Number(process.env.HANDOFF_ORCHESTRATE_MAX_REVIEW_CYCLES)
+            : 1,
+        stages: {
+          explore: {
+            enabled: true,
+            harness: process.env.HANDOFF_EXPLORE_HARNESS || '',
+            model: process.env.HANDOFF_EXPLORE_MODEL || '',
+          },
+          implement: {
+            enabled: true,
+            harness: process.env.HANDOFF_IMPLEMENT_HARNESS || '',
+            model: process.env.HANDOFF_IMPLEMENT_MODEL || '',
+          },
+          review: {
+            enabled: true,
+            harness: process.env.HANDOFF_REVIEW_HARNESS || '',
+            model: process.env.HANDOFF_REVIEW_MODEL_STAGE || '',
+          },
+        },
+      },
     },
   };
 }
@@ -188,10 +277,52 @@ export function loadConfig() {
   if (process.env.HANDOFF_RUNNER_TRANSPORT) {
     merged.runner.transport = process.env.HANDOFF_RUNNER_TRANSPORT;
   }
+  if (
+    process.env.HANDOFF_ORCHESTRATE_ENGINE ||
+    process.env.HANDOFF_ORCHESTRATE_MAX_REVIEW_CYCLES !== undefined ||
+    process.env.HANDOFF_EXPLORE_HARNESS ||
+    process.env.HANDOFF_EXPLORE_MODEL ||
+    process.env.HANDOFF_IMPLEMENT_HARNESS ||
+    process.env.HANDOFF_IMPLEMENT_MODEL ||
+    process.env.HANDOFF_REVIEW_HARNESS ||
+    process.env.HANDOFF_REVIEW_MODEL_STAGE
+  ) {
+    const existingOrch = merged.runner.orchestration || {};
+    const existingStages = existingOrch.stages || {};
+    merged.runner.orchestration = {
+      ...existingOrch,
+      ...(process.env.HANDOFF_ORCHESTRATE_ENGINE ? { engine: process.env.HANDOFF_ORCHESTRATE_ENGINE } : {}),
+      ...(process.env.HANDOFF_ORCHESTRATE_MAX_REVIEW_CYCLES !== undefined
+        ? { maxReviewCycles: Number(process.env.HANDOFF_ORCHESTRATE_MAX_REVIEW_CYCLES) }
+        : {}),
+      stages: {
+        explore: {
+          ...(existingStages.explore || {}),
+          ...(process.env.HANDOFF_EXPLORE_HARNESS ? { harness: process.env.HANDOFF_EXPLORE_HARNESS } : {}),
+          ...(process.env.HANDOFF_EXPLORE_MODEL ? { model: process.env.HANDOFF_EXPLORE_MODEL } : {}),
+        },
+        implement: {
+          ...(existingStages.implement || {}),
+          ...(process.env.HANDOFF_IMPLEMENT_HARNESS ? { harness: process.env.HANDOFF_IMPLEMENT_HARNESS } : {}),
+          ...(process.env.HANDOFF_IMPLEMENT_MODEL ? { model: process.env.HANDOFF_IMPLEMENT_MODEL } : {}),
+        },
+        review: {
+          ...(existingStages.review || {}),
+          ...(process.env.HANDOFF_REVIEW_HARNESS ? { harness: process.env.HANDOFF_REVIEW_HARNESS } : {}),
+          ...(process.env.HANDOFF_REVIEW_MODEL_STAGE ? { model: process.env.HANDOFF_REVIEW_MODEL_STAGE } : {}),
+        },
+      },
+    };
+  }
   if (process.env.HANDOFF_PROJECTS_DIR) {
     merged.projectsDir = process.env.HANDOFF_PROJECTS_DIR;
   }
   merged.projectsDir = getDefaultProjectsDir(merged);
+  if (process.env.HANDOFF_WORKSPACE_ROOTS !== undefined) {
+    merged.workspaceRoots = parseWorkspaceRootsInput(process.env.HANDOFF_WORKSPACE_ROOTS);
+  } else {
+    merged.workspaceRoots = parseWorkspaceRootsInput(fileCfg.workspaceRoots ?? defaults.workspaceRoots);
+  }
 
   merged.serverUrl = String(merged.serverUrl || 'http://127.0.0.1:3456').replace(/\/+$/, '');
   return merged;
@@ -224,6 +355,11 @@ export function saveConfig(partial) {
   } else {
     next.projectsDir = path.dirname(TOOL_ROOT);
   }
+  if (partial.workspaceRoots !== undefined) {
+    next.workspaceRoots = parseWorkspaceRootsInput(partial.workspaceRoots);
+  } else {
+    next.workspaceRoots = parseWorkspaceRootsInput(current.workspaceRoots);
+  }
   if (next.projectPaths && typeof next.projectPaths === 'object') {
     const normalizedPaths = {};
     for (const [slug, dirPath] of Object.entries(next.projectPaths)) {
@@ -254,6 +390,7 @@ export function sanitizeConfigForClient(cfg) {
       researchModel: cfg.runner?.researchModel || 'flash',
       reviewModel: cfg.runner?.reviewModel || 'flash',
       timeoutSeconds: cfg.runner?.timeoutSeconds || 0,
+      orchestration: cfg.runner?.orchestration || null,
     },
   };
 }

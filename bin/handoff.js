@@ -2,7 +2,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { loadConfig, saveConfig, expandHome, getDefaultProjectsDir } from '../src/core/config.js';
+import {
+  loadConfig,
+  saveConfig,
+  expandHome,
+  getDefaultProjectsDir,
+  getWorkspaceRoots,
+  parseWorkspaceRootsInput,
+} from '../src/core/config.js';
+import { scanWorkspaceRootsForGitRepos } from '../src/core/repo-discovery.js';
 import { hashPassword, generateSessionSecret } from '../src/core/auth.js';
 import { slugify } from '../src/core/markdown.js';
 import { createPool } from '../src/db/pool.js';
@@ -15,7 +23,13 @@ import {
   startRunnerLoop,
   resolveProjectPath,
 } from '../src/core/runner.js';
+import {
+  createDefaultHarnessRegistry,
+  syncHarnessSkills,
+} from '../src/core/harnesses/index.js';
 import { formatCompactNumber, formatDuration } from '../src/core/stream-parser.js';
+import { runSetupWizard, runPairCommand } from '../src/core/setup-wizard.js';
+import { runDoctor, formatDoctorReport } from '../src/core/doctor.js';
 
 function parseArgs(argv) {
   const positionals = [];
@@ -51,18 +65,23 @@ Usage:
   handoff list [--project <slug>] [--type bug|feature] [--status <status>] [--priority <p>] [--q <search>] [--json]
   handoff show <ID> [--json]
   handoff proposals [--status pending|all] [--json]
-  handoff message <ID> "<text>" [--action message|plan|work|orchestrate|merge] [--delivery-policy pr_approval|branch_only] [--harness agy|opencode|gemini] [--model <m>]
-  handoff dispatch <ID> [--action plan|work|orchestrate|merge|message] [--delivery-policy pr_approval|branch_only] [--message "<msg>"] [--harness agy|opencode|gemini] [--model <m>] [--branch "<branch>"] [--code-pr "<url>"]
+  handoff message <ID> "<text>" [--action message|plan|work|orchestrate|merge] [--delivery-policy pr_approval|branch_only] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model <m>] [--runner <runner-id>]
+  handoff dispatch <ID> [--action plan|work|orchestrate|merge|message] [--delivery-policy pr_approval|branch_only] [--message "<msg>"] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model <m>] [--runner <runner-id>] [--branch "<branch>"] [--code-pr "<url>"]
   handoff status [--json]
 
 Propose changes for user review (saved in PostgreSQL & posted inline in chat):
   handoff propose-create --project <slug> --type <bug|feature> --title "<title>" [--priority medium] [--status todo] [--labels a,b] [--body "<md>"] [--from-item <ID>] [--author agent]
   handoff propose-update <ID> [--mode update|plan|approval|merge] [--status <status>] [--priority <p>] [--title "<title>"] [--labels a,b] [--branch "<branch>"] [--code-pr "<url>"] [--chat-id "<id>"] [--append-note "<note>"] [--author agent]
   handoff propose-merge <ITEM-ID> --branch <branch> --target <target> [--pr <url>] [--batch-items <ID1,ID2>] [--verification "<verdict>"] --summary "<text>" [--author agent]
-  handoff propose-dispatch <TARGET-ID> [--action plan|work|orchestrate|merge|message] [--delivery-policy pr_approval|branch_only] [--message "<msg>"] [--harness agy|opencode|gemini] [--model "<m>"] [--from-item <AGENT-ID>] [--author agent:project]
+  handoff propose-dispatch <TARGET-ID> [--action plan|work|orchestrate|merge|message] [--delivery-policy pr_approval|branch_only] [--message "<msg>"] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model "<m>"] [--runner <runner-id>] [--from-item <AGENT-ID>] [--author agent:project]
 
 Host Runner & Setup:
-  handoff configure [--url https://handoff.example.com] [--token <runner-token>] [--name <runner-name>] [--projects-dir <dir>]
+  handoff setup [--mode all-in-one|connect-runner] [--tls caddy|tailscale|local] [--domain <host>] [--url <url>] [--pair <token>] [--name <runner-name>] [--install-service] [--start] [--non-interactive] [--json]
+  handoff pair <pairing-token> --url <server-url> [--name <runner-name>] [--projects-dir <dir>] [--install-service] [--no-sync-skills] [--json]
+  handoff doctor [--skip-ssh] [--json]
+  handoff configure [--url https://handoff.example.com] [--token <runner-token>] [--name <runner-name>] [--projects-dir <dir>] [--workspace-roots <dir1,dir2>]
+  handoff discover [--roots <dir1,dir2>] [--json]
+  handoff sync-skills [--all] [--home <dir>] [--agents-md <path1,path2>] [--no-agents-md] [--json]
   handoff init-project [<name>] [--name "<Name>"] [--slug <slug>] [--repo <owner/repo|url>] [--private|--public|--local-only] [--owner <org>] [--path <dir>] [--branch main] [--description "<desc>"] [--color "#6366f1"] [--remote] [--runner <id>] [--existing] [--json]
   handoff provision-project <slug> [--repo <owner/repo|url>] [--private|--public|--local-only] [--path <dir>] [--branch main] [--runner <id>] [--json]
   handoff map-project [<slug> <local-path> [--create] | --unmap <slug>]
@@ -74,7 +93,8 @@ Host Runner & Setup:
 Environment variables:
   HANDOFF_SERVER_URL    Coolify / local Handoff URL (default: http://127.0.0.1:3456)
   HANDOFF_RUNNER_TOKEN  Shared Bearer token authenticating CLI & host runner
-  HANDOFF_PROJECTS_DIR  Default parent directory for new projects (default: sibling to handoff)
+  HANDOFF_PROJECTS_DIR     Default parent directory for new projects (default: sibling to handoff)
+  HANDOFF_WORKSPACE_ROOTS  Comma-separated workspace roots to scan for local .git repos (e.g. ~/github,~/code)
   DATABASE_URL          PostgreSQL connection string (for migrate / import-markdown)`);
 }
 
@@ -92,6 +112,106 @@ async function main() {
   });
 
   switch (command) {
+    case 'setup': {
+      const result = await runSetupWizard({ flags });
+      if (flags.json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      if (result.mode === 'all-in-one') {
+        console.log(`\nHandoff v2 All-in-One Setup Complete (${result.tlsMode} mode)`);
+        console.log(`  Server URL:       ${result.serverUrl}`);
+        console.log(`  Admin Username:   ${result.authUser}${result.authEnabled ? '' : ' (auth disabled)'}`);
+        if (result.generatedAdminPassword) {
+          console.log(`  Admin Password:   ${result.generatedAdminPassword}  (save this — shown once!)`);
+        }
+        console.log(`  Generated Files:  ${result.generatedFiles.join(', ')}`);
+        console.log(`  Detected Harness: ${result.detectedHarnesses.join(', ') || 'none'} (default=${result.defaultHarness})`);
+        if (result.localRunnerConfigured) {
+          console.log(`  Local Runner:     configured (${result.skillsSynced} harness skill(s) synced)`);
+        }
+        if (result.service) {
+          console.log(
+            `  Systemd Service:  ${result.service.unitPath} (${result.service.started ? 'active' : 'written'})`
+          );
+          for (const w of result.service.warnings || []) console.warn(`  Warning: ${w}`);
+        }
+        if (result.dockerWarning) {
+          console.warn(`  Docker Warning:   ${result.dockerWarning}`);
+        }
+        console.log('\nNext steps:');
+        for (const step of result.nextSteps || []) {
+          console.log(`  • ${step}`);
+        }
+      } else {
+        console.log(`\nHandoff v2 Host Runner Connected${result.pairedViaToken ? ' (via one-time pairing token)' : ''}`);
+        console.log(`  Server URL:       ${result.serverUrl}`);
+        console.log(`  Runner Name:      ${result.runnerName}`);
+        console.log(`  Projects Dir:     ${result.projectsDir}`);
+        console.log(`  Detected Harness: ${result.detectedHarnesses.join(', ') || 'none'} (default=${result.defaultHarness})`);
+        console.log(`  Skills Synced:    ${result.skillsSynced}`);
+        if (result.service) {
+          console.log(
+            `  Systemd Service:  ${result.service.unitPath} (${result.service.started ? 'active' : 'written'})`
+          );
+          for (const w of result.service.warnings || []) console.warn(`  Warning: ${w}`);
+        }
+        console.log('\nNext steps:');
+        for (const step of result.nextSteps || []) {
+          console.log(`  • ${step}`);
+        }
+      }
+      return;
+    }
+
+    case 'pair': {
+      const tokenArg = args[0] || (typeof flags.token === 'string' ? flags.token : '');
+      const serverUrlArg =
+        typeof flags.url === 'string' && flags.url.trim() ? flags.url.trim() : args[1] || '';
+      const result = await runPairCommand({
+        token: tokenArg,
+        serverUrl: serverUrlArg,
+        runnerName: typeof flags.name === 'string' ? flags.name : '',
+        runnerId: typeof flags.id === 'string' ? flags.id : '',
+        projectsDir: typeof flags['projects-dir'] === 'string' ? flags['projects-dir'] : '',
+        concurrency: flags.concurrency ? Number(flags.concurrency) : undefined,
+        pollMs: flags['poll-ms'] ? Number(flags['poll-ms']) : undefined,
+        installService: Boolean(flags['install-service']),
+        syncSkills: !flags['no-sync-skills'],
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      console.log(`Paired host runner "${result.runnerName}" with ${result.serverUrl}`);
+      console.log(`  Projects Dir:     ${result.projectsDir}`);
+      console.log(`  Detected Harness: ${result.detectedHarnesses.join(', ') || 'none'} (default=${result.defaultHarness})`);
+      console.log(`  Skills Synced:    ${result.skillsSynced}`);
+      if (result.service) {
+        console.log(
+          `  Systemd Service:  ${result.service.unitPath} (${result.service.started ? 'active' : 'written'})`
+        );
+        for (const w of result.service.warnings || []) console.warn(`  Warning: ${w}`);
+      }
+      return;
+    }
+
+    case 'doctor': {
+      const report = await runDoctor({
+        config: cfg,
+        skipSsh: Boolean(flags['skip-ssh']),
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(formatDoctorReport(report));
+      }
+      if (!report.ok) {
+        process.exitCode = 1;
+      }
+      return;
+    }
+
     case 'configure': {
       const updates = {};
       if (flags.url) updates.serverUrl = String(flags.url).trim().replace(/\/+$/, '');
@@ -99,12 +219,46 @@ async function main() {
       if (flags.name) updates.runnerName = String(flags.name).trim();
       if (flags.id) updates.runnerId = String(flags.id).trim();
       if (flags['projects-dir']) updates.projectsDir = String(flags['projects-dir']).trim();
+      if (flags['workspace-roots'] !== undefined) {
+        updates.workspaceRoots = parseWorkspaceRootsInput(String(flags['workspace-roots'] || ''));
+      }
       const saved = saveConfig(updates);
       console.log(`Configured Handoff CLI/Runner:`);
-      console.log(`  Server URL:   ${saved.serverUrl}`);
-      console.log(`  Runner Name:  ${saved.runnerName}`);
-      console.log(`  Projects Dir: ${saved.projectsDir}`);
-      console.log(`  Runner Token: ${saved.runnerToken ? '(set)' : '(empty)'}`);
+      console.log(`  Server URL:      ${saved.serverUrl}`);
+      console.log(`  Runner Name:     ${saved.runnerName}`);
+      console.log(`  Projects Dir:    ${saved.projectsDir}`);
+      if (saved.workspaceRoots?.length) {
+        console.log(`  Workspace Roots: ${saved.workspaceRoots.join(', ')}`);
+      }
+      console.log(`  Runner Token:    ${saved.runnerToken ? '(set)' : '(empty)'}`);
+      return;
+    }
+
+    case 'discover': {
+      const roots =
+        typeof flags.roots === 'string' && flags.roots.trim()
+          ? parseWorkspaceRootsInput(flags.roots)
+          : getWorkspaceRoots(cfg, { includeCommonDefaults: !cfg.workspaceRoots?.length });
+      const scan = await scanWorkspaceRootsForGitRepos({
+        roots,
+        mappedPaths: cfg.projectPaths || {},
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(scan, null, 2));
+        return;
+      }
+      console.log(`Scanned roots: ${scan.roots.join(', ') || '(none)'}`);
+      if (scan.repos.length === 0) {
+        console.log('No local .git repositories found.');
+        return;
+      }
+      for (const r of scan.repos) {
+        const mappedTag = r.mappedProjectSlug ? `mapped:${r.mappedProjectSlug}` : 'unmapped';
+        const dirtyTag = r.dirty ? `dirty(${r.dirtyCount})` : 'clean';
+        console.log(
+          `${r.name.padEnd(24)} [${mappedTag.padEnd(18)}] [${r.defaultBranch}] [${dirtyTag}] ${r.path}${r.remoteUrl ? ` -> ${r.remoteUrl}` : ''}`
+        );
+      }
       return;
     }
 
@@ -264,6 +418,8 @@ async function main() {
           chatId: flags['chat-id'],
           harness: flags.harness || '',
           model: flags.model || '',
+          effort: typeof flags.effort === 'string' ? flags.effort.trim() : '',
+          targetRunnerId: typeof flags.runner === 'string' ? flags.runner.trim() : undefined,
           deliveryPolicy: flags['delivery-policy'] || undefined,
           author: flags.author || undefined,
           fromItemId: fromItemId && fromItemId.toLowerCase() !== id.toLowerCase() ? fromItemId : undefined,
@@ -324,6 +480,8 @@ async function main() {
           message,
           harness: flags.harness || '',
           model: flags.model || '',
+          effort: typeof flags.effort === 'string' ? flags.effort.trim() : '',
+          targetRunnerId: typeof flags.runner === 'string' ? flags.runner.trim() : undefined,
           deliveryPolicy: flags['delivery-policy'] || undefined,
           batchItems: flags['batch-items'] || undefined,
           summary: flags.summary || '',
@@ -684,6 +842,45 @@ async function main() {
       const nextPaths = { ...(cfg.projectPaths || {}), [slug]: resolvedPath };
       saveConfig({ projectPaths: nextPaths });
       console.log(`Mapped project "${slug}" -> ${resolvedPath}`);
+      return;
+    }
+
+    case 'sync-skills': {
+      const registry = createDefaultHarnessRegistry({
+        overrides: cfg.runner?.harnesses || {},
+      });
+      const extraAgentsMd =
+        typeof flags['agents-md'] === 'string'
+          ? flags['agents-md']
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+      const result = await syncHarnessSkills({
+        registry,
+        overrides: cfg.runner?.harnesses || {},
+        homeDir: typeof flags.home === 'string' && flags.home.trim() ? flags.home.trim() : undefined,
+        includeAll: Boolean(flags.all),
+        syncAgentsMd: !flags['no-agents-md'],
+        agentsMdPaths: extraAgentsMd,
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        if (result.installed.length === 0) {
+          console.log('No harnesses detected. Pass --all to install skills for every registered harness.');
+        } else {
+          for (const item of result.installed) {
+            console.log(`Synced skill for ${item.harness} -> ${item.path} (${item.reason})`);
+          }
+        }
+        for (const doc of result.agentsMd) {
+          console.log(`Synced AGENTS.md (${doc.action}) -> ${doc.path}`);
+        }
+        for (const err of result.errors) {
+          console.error(`Warning (${err.harness}): ${err.error}`);
+        }
+      }
       return;
     }
 

@@ -114,6 +114,7 @@
           <button class="btn btn-ghost btn-sm" id="btnRefresh" title="Refresh data">↻ Refresh</button>
           <button class="btn btn-ghost btn-sm" id="btnOpenTerminal" title="Toggle VPS Web Terminal (Ctrl+`)">&gt;_ Term</button>
           <button class="btn btn-ghost btn-sm" id="btnAgentPrompt" title="AI Agent / Runner setup">✦ Agent</button>
+          <button class="btn btn-ghost btn-sm" id="btnModelSettings" title="Model Policy &amp; Defaults">◈ Models</button>
           <button class="btn btn-ghost btn-sm" id="btnSecuritySettings" title="Security &amp; 2FA Settings">⚙</button>
           <button class="btn btn-ghost btn-sm hidden" id="btnLogout" title="Sign out">⏻</button>
         </div>
@@ -295,7 +296,25 @@
               <span class="chat-harness-label">Model</span>
               <select id="chatModelSelect" class="chat-harness-select" aria-label="Select model"></select>
             </label>
+            <label class="chat-harness-field">
+              <span class="chat-harness-label">Effort</span>
+              <select id="chatEffortSelect" class="chat-harness-select" aria-label="Select reasoning effort"></select>
+            </label>
+            <label class="chat-harness-field hidden" id="chatTargetRunnerField">
+              <span class="chat-harness-label">Runner</span>
+              <select id="chatTargetRunnerSelect" class="chat-harness-select" aria-label="Select host runner"></select>
+            </label>
+            <div class="chat-harness-hint hidden" id="chatStickyHint"></div>
+            <div class="chat-harness-hint hidden" id="chatRunnerRoutingHint"></div>
             <div class="chat-harness-hint hidden" id="chatHarnessSwitchHint"></div>
+            <div class="chat-harness-popover-foot">
+              <button type="button" class="btn btn-ghost btn-xs chat-harness-reset-btn hidden" id="btnResetChatPrefs" title="Clear sticky per-chat model & effort and return to Policy Auto">
+                ↺ Reset to Auto
+              </button>
+              <button type="button" class="btn btn-ghost btn-xs chat-harness-policy-btn" id="btnOpenModelPolicy">
+                ◈ Model Policy &amp; Defaults…
+              </button>
+            </div>
           </div>
 
           <div class="chat-composer-box">
@@ -410,6 +429,14 @@
               <button type="submit" class="btn btn-primary btn-sm">Save Details</button>
             </div>
           </div>
+
+          <section class="drawer-session-history-section" id="drawerSessionHistorySection">
+            <div class="field-header">
+              <span>Session History &amp; Token Usage</span>
+              <span class="muted small" id="drawerSessionHistorySummary"></span>
+            </div>
+            <div class="session-history-list" id="drawerSessionHistoryList"></div>
+          </section>
         </form>
 
         <!-- Agent Mode Overview & Controls -->
@@ -554,10 +581,14 @@
         <!-- Existing Project VPS Mapping Status & On-Demand Provision -->
         <div class="project-provision-box hidden" id="projectVpsStatusBox">
           <div class="provision-status-row">
-            <span class="small"><strong>VPS Host Mapping</strong></span>
+            <span class="small"><strong>Host Runner Ownership &amp; Routing</strong></span>
             <span id="projectVpsStatusBadge"></span>
           </div>
           <div class="muted small" id="projectVpsStatusDetail"></div>
+          <label class="field hidden" id="projectPreferredRunnerField">
+            <span>Dispatch Runner Routing</span>
+            <select id="projectPreferredRunner"></select>
+          </label>
           <div class="provision-existing-actions hidden" id="projectExistingProvisionActions">
             <select id="projectExistingGithubVisibility" class="select-sm">
               <option value="private">Create private GitHub repo (gh)</option>
@@ -593,9 +624,64 @@
         </p>
         <pre class="code-block" id="agentPromptText">Loading...</pre>
         <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" id="btnOpenPairFromAgentModal">+ Pair Host Runner</button>
           <div class="spacer"></div>
           <button type="button" class="btn btn-ghost" data-close-modal="agentModal">Close</button>
           <button type="button" class="btn btn-primary" id="btnCopyPrompt">Copy Instructions</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Pair Host Runner Modal (FEAT-020) -->
+  <div class="modal-backdrop hidden" id="pairRunnerModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>Pair Host Runner</h2>
+        <button class="icon-btn" data-close-modal="pairRunnerModal">✕</button>
+      </div>
+      <div class="modal-body pair-modal-body">
+        <p class="muted small">
+          Mint a short-lived, single-use pairing token to connect a VPS or laptop runner in one command — no manual editing of <code>.handoff-config.json</code> or systemd unit files.
+        </p>
+
+        <div class="sec-error small hidden" id="pairRunnerError"></div>
+
+        <form id="formCreatePairingToken" class="sec-card pair-form">
+          <div class="pair-form-grid">
+            <label class="field">
+              <span>Runner Label (optional)</span>
+              <input type="text" id="pairRunnerLabel" placeholder="e.g. hetzner-vps or macbook-pro" maxlength="80" />
+            </label>
+            <label class="field">
+              <span>Token Expiry</span>
+              <select id="pairRunnerTtl">
+                <option value="5">5 minutes</option>
+                <option value="15" selected>15 minutes (Default)</option>
+                <option value="30">30 minutes</option>
+                <option value="60">60 minutes</option>
+              </select>
+            </label>
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="pairRunnerInstallService" checked />
+            <span>Auto-install &amp; start <code>handoff-runner.service</code> (systemd) + sync harness skills</span>
+          </label>
+          <div class="sec-form-actions">
+            <button type="submit" class="btn btn-primary btn-sm" id="btnGeneratePairingToken">Generate 1-Line Pairing Command</button>
+          </div>
+        </form>
+
+        <div id="pairResultSlot" class="hidden"></div>
+
+        <div class="sec-card">
+          <div class="sec-card-title">Recent Pairing Tokens</div>
+          <div id="pairTokensListSlot" class="muted small">Loading…</div>
+        </div>
+
+        <div class="modal-footer">
+          <div class="spacer"></div>
+          <button type="button" class="btn btn-ghost" data-close-modal="pairRunnerModal">Close</button>
         </div>
       </div>
     </div>
@@ -737,6 +823,31 @@
     </div>
   </div>
 
+  <!-- Model Policy & Defaults Settings Modal (FEAT-008) -->
+  <div class="modal-backdrop hidden" id="modelSettingsModal">
+    <div class="modal model-settings-modal" role="dialog" aria-modal="true" aria-labelledby="modelSettingsTitle">
+      <div class="modal-header">
+        <div class="model-settings-title-wrap">
+          <h2 id="modelSettingsTitle">Model Policy &amp; Defaults</h2>
+          <span class="sec-pill sec-pill-muted">Zero-Restart · Postgres</span>
+        </div>
+        <button type="button" class="icon-btn" data-close-modal="modelSettingsModal" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body sec-modal-body">
+        <div id="modelRunnerDefaultsBanner"></div>
+        <div class="model-harness-tabs" id="modelSettingsHarnessTabs" role="tablist" aria-label="Select harness to configure"></div>
+        <div id="modelSettingsFormBody" class="model-settings-form-body"></div>
+        <div class="model-settings-status small muted" id="modelSettingsStatus" role="status" aria-live="polite"></div>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-ghost btn-sm" id="btnResetModelHarness">Reset Harness</button>
+          <div class="spacer"></div>
+          <button type="button" class="btn btn-ghost" data-close-modal="modelSettingsModal">Close</button>
+          <button type="button" class="btn btn-primary" id="btnSaveModelSettings">Save Model Policy</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Mobile Project & Workspace Sheet -->
   <div class="modal-backdrop sheet-backdrop hidden" id="projectSheetModal">
     <div class="bottom-sheet" role="dialog" aria-modal="true" aria-labelledby="projectSheetTitle">
@@ -757,6 +868,7 @@
           <button type="button" class="btn btn-ghost btn-sm" id="btnSheetListView">☰ List View</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btnSheetRefresh">↻ Refresh</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btnSheetAgentPrompt">✦ Agent</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="btnSheetModelSettings">◈ Models</button>
           <button type="button" class="btn btn-ghost btn-sm" id="btnSheetSecuritySettings">⚙ Security</button>
           <button type="button" class="btn btn-danger-ghost btn-sm hidden" id="btnSheetLogout">⏻ Sign Out</button>
         </div>

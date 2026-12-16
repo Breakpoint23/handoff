@@ -12,6 +12,8 @@ import {
   normalizeTurnResult,
   copySkillFile,
 } from './base.js';
+import { applyDefaultModelFlag, probeOpenCodeDefaultModel } from './model-discovery.js';
+import { cleanReasoningEffort } from '../model-policy.js';
 
 export const OPENCODE_DEFAULT_MODELS = [
   {
@@ -111,26 +113,31 @@ export class OpenCodeAdapter extends HarnessAdapter {
     return id ? `opencode -s ${id}` : '';
   }
 
-  async listModels({ command, execFn = defaultExecCommand, env = {} } = {}) {
+  async listModels({ command, execFn = defaultExecCommand, env = {}, fsImpl = fs } = {}) {
     const cmd = this.getCommand(command);
+    const configuredDefault = probeOpenCodeDefaultModel({ env, fsImpl });
     try {
       const res = await execFn(cmd, ['models'], { timeoutMs: 8000, env });
       if (res.ok && res.stdout) {
         const discovered = parseOpenCodeModelsOutput(res.stdout);
         if (discovered.length > 0) {
-          return discovered.slice(0, 80);
+          const merged = applyDefaultModelFlag(discovered.slice(0, 80), configuredDefault);
+          return merged.models;
         }
       }
     } catch {
       // Fallback to curated defaults
     }
-    return this.defaultModels.map((m) => ({ ...m }));
+    const merged = applyDefaultModelFlag(this.defaultModels, configuredDefault);
+    return merged.models;
   }
 
   async detect({ command, execFn = defaultExecCommand, env = {}, fsImpl = fs } = {}) {
     const cmd = this.getCommand(command);
     const probe = await probeBinary({ command: cmd, versionArgs: ['--version'], execFn, env });
+    const configuredDefault = probeOpenCodeDefaultModel({ env, fsImpl });
     if (!probe.installed) {
+      const fallback = applyDefaultModelFlag(this.defaultModels, configuredDefault);
       return {
         id: this.id,
         name: this.name,
@@ -141,8 +148,10 @@ export class OpenCodeAdapter extends HarnessAdapter {
         transports: [...this.transports],
         defaultTransport: this.defaultTransport,
         interactivePermissions: true,
-        fastModel: this.getFastModel(),
-        models: this.defaultModels.map((m) => ({ ...m })),
+        defaultModel: fallback.defaultModel || this.getDefaultModel(fallback.models),
+        fastModel: this.getFastModel(fallback.models),
+        modelDiscoverySource: configuredDefault ? 'config' : 'static',
+        models: fallback.models,
         error: probe.stderr || '',
       };
     }
@@ -152,7 +161,10 @@ export class OpenCodeAdapter extends HarnessAdapter {
       stdout: '',
     }));
     const discovered = modelsRes.ok ? parseOpenCodeModelsOutput(modelsRes.stdout) : [];
-    const models = discovered.length > 0 ? discovered.slice(0, 80) : this.defaultModels.map((m) => ({ ...m }));
+    const baseModels =
+      discovered.length > 0 ? discovered.slice(0, 80) : this.defaultModels.map((m) => ({ ...m }));
+    const merged = applyDefaultModelFlag(baseModels, configuredDefault);
+    const models = merged.models;
 
     const mergedEnv = { ...process.env, ...env };
     const home = mergedEnv.HOME || os.homedir();
@@ -178,7 +190,9 @@ export class OpenCodeAdapter extends HarnessAdapter {
       transports: [...this.transports],
       defaultTransport: this.defaultTransport,
       interactivePermissions: true,
+      defaultModel: merged.defaultModel || this.getDefaultModel(models),
       fastModel: this.getFastModel(models),
+      modelDiscoverySource: discovered.length > 0 ? 'cli' : configuredDefault ? 'config' : 'static',
       models,
       error: '',
     };
@@ -193,6 +207,8 @@ export class OpenCodeAdapter extends HarnessAdapter {
     prompt,
     mode = 'auto',
     model = '',
+    reasoningEffort = '',
+    effort = '',
     resumeSessionId = '',
     resumeChatId = '',
     sandbox = false,
@@ -205,6 +221,7 @@ export class OpenCodeAdapter extends HarnessAdapter {
   }) {
     const cmd = this.getCommand(command);
     const resumeId = String(resumeSessionId || resumeChatId || '').trim();
+    const cleanEffort = cleanReasoningEffort(reasoningEffort || effort);
     const useAcp = String(transport || this.defaultTransport).toLowerCase() !== 'stream-json';
 
     const rawRes = useAcp
@@ -218,6 +235,8 @@ export class OpenCodeAdapter extends HarnessAdapter {
           prompt,
           mode: sandbox ? 'plan' : mode,
           model,
+          reasoningEffort: cleanEffort,
+          effort: cleanEffort,
           resumeChatId: resumeId,
           resumeSessionId: resumeId,
           sandbox,
@@ -243,18 +262,24 @@ export class OpenCodeAdapter extends HarnessAdapter {
           onEvents,
         });
 
-    return normalizeTurnResult(rawRes, this.id);
+    const normalized = normalizeTurnResult(rawRes, this.id);
+    if (!normalized.reasoningEffort && cleanEffort) {
+      normalized.reasoningEffort = cleanEffort;
+    }
+    return normalized;
   }
 
   async installSkill({
     sourcePath = path.join(TOOL_ROOT, 'skills', 'handoff', 'SKILL.md'),
-    targetDir = path.join(os.homedir(), '.config', 'opencode', 'skills', 'handoff'),
+    homeDir = os.homedir(),
+    targetDir = '',
     content = '',
     fsImpl = fs,
   } = {}) {
+    const resolvedDir = targetDir || path.join(homeDir, '.config', 'opencode', 'skills', 'handoff');
     return copySkillFile({
       sourcePath,
-      targetPath: path.join(targetDir, 'SKILL.md'),
+      targetPath: path.join(resolvedDir, 'SKILL.md'),
       content,
       fsImpl,
       harnessId: this.id,

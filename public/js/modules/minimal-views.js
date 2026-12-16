@@ -425,6 +425,7 @@ export function createRunnersPanelState() {
   return {
     expandedRunnerIds: new Set(),
     accordionOverrides: {
+      discover: null,
       mappings: null,
       recent: null,
       audit: null,
@@ -454,10 +455,13 @@ export function hasAttentionProjectMapping(projects = [], getVpsStatus) {
 
 export function resolveRunnersAccordionOpen(
   section,
-  { overrides = {}, hasAttentionMapping = false } = {}
+  { overrides = {}, hasAttentionMapping = false, hasUnmappedRepos = false } = {}
 ) {
   if (typeof overrides?.[section] === 'boolean') {
     return overrides[section];
+  }
+  if (section === 'discover') {
+    return Boolean(hasUnmappedRepos);
   }
   if (section === 'mappings') {
     return Boolean(hasAttentionMapping);
@@ -465,11 +469,16 @@ export function resolveRunnersAccordionOpen(
   return false;
 }
 
-export function toggleRunnersAccordion(panelState, section, { hasAttentionMapping = false } = {}) {
+export function toggleRunnersAccordion(
+  panelState,
+  section,
+  { hasAttentionMapping = false, hasUnmappedRepos = false } = {}
+) {
   if (!panelState?.accordionOverrides || !section) return false;
   const current = resolveRunnersAccordionOpen(section, {
     overrides: panelState.accordionOverrides,
     hasAttentionMapping,
+    hasUnmappedRepos,
   });
   const next = !current;
   panelState.accordionOverrides[section] = next;
@@ -499,7 +508,7 @@ function renderHarnessQuotaChipHtml(h, quotaHarnesses) {
     }
   }
   const modelsCount = (h.models || []).length;
-  const title = `${h.name || h.id} ${h.version || ''} · ${modelsCount} models${qSnap?.summary ? ` · ${qSnap.summary}` : ''}`;
+  const title = `${h.name || h.id} ${h.version || ''} · ${modelsCount} models${h.defaultModel ? ` · default: ${h.defaultModel}` : ''}${qSnap?.summary ? ` · ${qSnap.summary}` : ''}`;
   return `<span class="label-chip" title="${escapeHtml(title)}">${escapeHtml(h.id)}${h.authenticated ? ' ✓' : ''}${modelsCount ? ` (${modelsCount})` : ''}${escapeHtml(qTag)}</span>`;
 }
 
@@ -575,8 +584,25 @@ export function renderRunnerSummaryRowHtml(
         ? `<span class="label-chip" title="Refused to run terminal as root">terminal blocked (root)</span>`
         : '';
 
+  const mappedProjectPaths = r.capabilities?.projectPaths || {};
   const mappedProjectsHtml = (r.capabilities?.projects || [])
-    .map((slug) => `<span class="label-chip">${escapeHtml(slug)}</span>`)
+    .filter((slug) => slug !== 'general')
+    .map((slug) => {
+      const p = mappedProjectPaths[slug] || '';
+      return `<span class="label-chip" title="${escapeHtml(p || slug)}">${escapeHtml(slug)}${p ? ` · ${escapeHtml(p)}` : ''}</span>`;
+    })
+    .join('');
+
+  const workspaceRoots = Array.isArray(r.capabilities?.workspaceRoots)
+    ? r.capabilities.workspaceRoots
+    : r.capabilities?.projectsDir
+      ? [r.capabilities.projectsDir]
+      : [];
+  const discoveredCount = Array.isArray(r.capabilities?.discoveredRepos)
+    ? r.capabilities.discoveredRepos.length
+    : 0;
+  const workspaceRootsHtml = workspaceRoots
+    .map((rt) => `<span class="label-chip" title="Scanned workspace root">📁 ${escapeHtml(rt)}</span>`)
     .join('');
 
   const summaryActions = `
@@ -656,12 +682,12 @@ export function renderRunnerSummaryRowHtml(
               : ''
           }
           ${
-            r.capabilities?.projectsDir || mappedProjectsHtml
+            workspaceRootsHtml || mappedProjectsHtml
               ? `
             <div class="runner-detail-group">
-              <span class="runner-detail-label">Projects &amp; Workspace</span>
+              <span class="runner-detail-label">Workspace Roots &amp; Owned Repos${discoveredCount ? ` (${discoveredCount} git repo${discoveredCount === 1 ? '' : 's'} scanned)` : ''}</span>
               <div class="runner-detail-chips">
-                ${r.capabilities?.projectsDir ? `<span class="label-chip" title="Default projects root">${escapeHtml(r.capabilities.projectsDir)}</span>` : ''}
+                ${workspaceRootsHtml}
                 ${mappedProjectsHtml}
               </div>
             </div>

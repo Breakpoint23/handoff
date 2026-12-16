@@ -10,10 +10,14 @@ import { escapeHtml, renderMarkdown, bindMarkdownEvents } from './markdown-previ
 import {
   getHarnessInfo,
   getFastModelForHarness,
+  getDefaultModelForHarness,
+  formatAutoEffortLabel,
   buildResumeCommand,
   resolveInitialChatSelection,
   populateHarnessSelect,
   populateModelSelect,
+  populateEffortSelect,
+  renderDispatchModelOptionsHtml,
 } from './modules/harness-picker.js';
 import {
   formatQuotaStatusMeta,
@@ -26,13 +30,23 @@ import {
 } from './modules/quota-dashboard.js';
 import { createSecuritySettingsController } from './modules/security-settings.js';
 import {
+  createModelSettingsController,
+  resolveUiEffectiveModel,
+  resolveUiEffectiveEffort,
+} from './modules/model-settings.js';
+import { createRunnerPairingController } from './modules/runner-pairing.js';
+import {
   writeInspectorOpenPreference,
   resolveInitialInspectorOpen,
   normalizeChatAction,
   getComposerModeMeta,
   getChatInputPlaceholder,
   renderModePopoverOptionsHtml,
+  formatShortModelName,
   formatHarnessModelPill,
+  formatUsageBreakdownTitle,
+  summarizeChatSessionsTelemetry,
+  renderSessionHistoryHtml,
   renderDrawerHeaderSummaryHtml,
   shouldHandleInspectorShortcut,
 } from './modules/chat-workbench.js';
@@ -76,6 +90,38 @@ import {
   renderActivityGroupHtml,
   bindChatActivityEvents,
 } from './modules/chat-activity.js';
+import {
+  getProjectRunnerOwnership,
+  renderRunnerSessionBadgeHtml,
+  renderDiscoveredReposListHtml,
+  renderMultiRunnerOwnershipListHtml,
+  buildChatRunnerRoutingInfo,
+} from './modules/multi-runner-ui.js';
+import {
+  getOnboardingState,
+  renderOnboardingViewHtml,
+} from './modules/onboarding.js';
+
+const ONBOARDING_DISMISSED_KEY = 'handoff.onboarding.dismissed';
+
+function readOnboardingDismissedPreference() {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(ONBOARDING_DISMISSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeOnboardingDismissedPreference(dismissed) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (dismissed) localStorage.setItem(ONBOARDING_DISMISSED_KEY, '1');
+      else localStorage.removeItem(ONBOARDING_DISMISSED_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 const STATUS_COLUMNS = [
   { key: 'backlog', label: 'Backlog' },
@@ -163,10 +209,22 @@ const state = {
   agents: [],
   agentPolicy: { defaultDispatchPolicy: 'approval', byProject: {} },
   harnessSettings: { defaultHarness: 'agy', defaultModel: '' },
+  modelSettings: {
+    defaultModel: '',
+    byAction: { message: '', plan: '', work: '', orchestrate: '', merge: '', agent_chat: '' },
+    byProject: {},
+    researchModel: '',
+    reviewModel: '',
+    byHarness: {},
+  },
   harnesses: null,
   proposals: [],
   proposalsCount: 0,
   runners: null,
+  discoveredRepos: { unmapped: [], repos: [], runnersScanned: 0, workspaceRootsByRunner: {} },
+  selectedImportKeys: new Set(),
+  importingRepos: false,
+  onboardingDismissed: readOnboardingDismissedPreference(),
   quota: null,
   usageSummary: null,
   usageLoading: false,
@@ -189,6 +247,8 @@ const state = {
   chatAction: 'message',
   chatHarness: 'agy',
   chatModel: '',
+  chatEffort: '',
+  chatTargetRunnerId: '',
   chatSelectionInitializedFor: null,
   agentFastModel: false,
   previewMode: false,
@@ -201,6 +261,8 @@ const state = {
 let globalStream = null;
 let itemStream = null;
 let terminalController = null;
+let runnerPairingController = null;
+let modelSettingsController = null;
 let liveSyncTimer = null;
 let refreshRunnersInFlight = null;
 let refreshRunnersQueued = false;
@@ -311,20 +373,27 @@ function getProjectVpsStatus(project) {
   }
 
   const runners = state.runners?.runners || [];
-  for (const r of runners) {
-    const mappedProjects = r.capabilities?.projects || [];
-    const mappedPaths = r.capabilities?.projectPaths || {};
-    if (mappedProjects.includes(project.slug) || mappedPaths[project.slug]) {
-      return {
-        state: 'mapped',
-        label: r.is_online ? 'Mapped on VPS' : 'Mapped (offline)',
-        path: mappedPaths[project.slug] || latest?.result_path || '',
-        runnerName: r.name || r.id,
-        online: Boolean(r.is_online),
-        error: '',
-        provision: latest,
-      };
-    }
+  const ownership = getProjectRunnerOwnership(project, runners);
+  if (ownership.owners.length > 0) {
+    const primary = ownership.owners[0];
+    const multiCount = ownership.owners.length;
+    const label =
+      multiCount > 1
+        ? `Mapped (${multiCount} runners)`
+        : primary.isOnline
+          ? `Mapped · ${primary.runnerName}`
+          : `Mapped · ${primary.runnerName} (offline)`;
+    return {
+      state: 'mapped',
+      label,
+      path: primary.path || latest?.result_path || '',
+      runnerName: primary.runnerName,
+      owners: ownership.owners,
+      ownership,
+      online: ownership.hasOnlineOwner,
+      error: '',
+      provision: latest,
+    };
   }
 
   if (latest && latest.status === 'failed') {
@@ -476,7 +545,28 @@ function renderDrawerHeaderSummary(item = state.activeItem) {
     activeRunsCount,
     openItemsCount,
     projectName,
+    sessions: state.activeChat?.sessions || [],
     escapeHtml,
+  });
+}
+
+function renderDrawerSessionHistory() {
+  const listEl = $('drawerSessionHistoryList');
+  const summaryEl = $('drawerSessionHistorySummary');
+  if (!listEl) return;
+  const sessions = state.activeChat?.sessions || [];
+  const telemetry = summarizeChatSessionsTelemetry(sessions, state.activeItem);
+  if (summaryEl) {
+    const parts = [];
+    if (telemetry.runsCount > 0) parts.push(`${telemetry.runsCount} run${telemetry.runsCount === 1 ? '' : 's'}`);
+    if (telemetry.usage.total_tokens > 0) parts.push(`${formatCompact(telemetry.usage.total_tokens)} tok`);
+    summaryEl.textContent = parts.join(' · ');
+    summaryEl.title = formatUsageBreakdownTitle(telemetry.usage);
+  }
+  listEl.innerHTML = renderSessionHistoryHtml(sessions, {
+    escapeHtml,
+    formatRelative,
+    formatDuration,
   });
 }
 
@@ -543,6 +633,9 @@ function setChatAction(action) {
       isAgent,
       isWorkspaceAgent: Boolean(isAgent && state.activeItem?.project === 'general'),
     });
+  }
+  if (state.activeItemId) {
+    syncChatHarnessPicker({ resetSelection: false });
   }
   setChatModePopoverOpen(false);
 }
@@ -805,7 +898,12 @@ function renderProposalActionButtons(
   prop,
   { sizeClass = 'btn-xs', openItemId = '', showNoteInput = false } = {}
 ) {
-  return renderProposalActionButtonsHtml(prop, { sizeClass, openItemId, showNoteInput });
+  return renderProposalActionButtonsHtml(prop, {
+    sizeClass,
+    openItemId,
+    showNoteInput,
+    harnessesCatalog: state.harnesses,
+  });
 }
 
 function renderInboxCard(item, projMap, proposalsByItem) {
@@ -1243,6 +1341,119 @@ function renderProposalsView() {
   bindProposalActionButtons($('mainContent'));
 }
 
+function pruneSelectedImportKeys() {
+  const validKeys = new Set((state.discoveredRepos?.unmapped || []).map((r) => r.key));
+  for (const k of Array.from(state.selectedImportKeys)) {
+    if (!validKeys.has(k)) state.selectedImportKeys.delete(k);
+  }
+}
+
+function bindDiscoveredReposActions(container, { onAfterChange = null } = {}) {
+  if (!container) return;
+  const unmapped = state.discoveredRepos?.unmapped || [];
+  const rerender = () => {
+    if (typeof onAfterChange === 'function') onAfterChange();
+    else renderMain();
+  };
+
+  container.querySelectorAll('[data-discover-select]').forEach((cb) => {
+    cb.addEventListener('change', () => {
+      const key = cb.dataset.discoverSelect;
+      if (!key) return;
+      if (cb.checked) state.selectedImportKeys.add(key);
+      else state.selectedImportKeys.delete(key);
+      rerender();
+    });
+  });
+
+  container.querySelector('[data-discover-select-all]')?.addEventListener('click', () => {
+    for (const r of unmapped) state.selectedImportKeys.add(r.key);
+    rerender();
+  });
+
+  container.querySelector('[data-discover-clear]')?.addEventListener('click', () => {
+    state.selectedImportKeys.clear();
+    rerender();
+  });
+
+  container.querySelector('[data-discover-import]')?.addEventListener('click', async () => {
+    const selected = unmapped.filter((r) => state.selectedImportKeys.has(r.key));
+    if (selected.length === 0 || state.importingRepos) return;
+    state.importingRepos = true;
+    rerender();
+    try {
+      const res = await api.importDiscoveredRepos(
+        selected.map((r) => ({
+          runnerId: r.runnerId,
+          path: r.path,
+          name: r.name,
+          slug: r.slug,
+          remoteUrl: r.remoteUrl,
+          defaultBranch: r.defaultBranch,
+          existingProjectSlug: r.existingProjectSlug || '',
+        }))
+      );
+      for (const r of selected) state.selectedImportKeys.delete(r.key);
+      const count = Number(res?.count || res?.imported?.length || 0);
+      const errCount = Array.isArray(res?.errors) ? res.errors.length : 0;
+      if (count > 0) {
+        showToast(
+          `Imported ${count} local repo${count === 1 ? '' : 's'} — runner mapping queued${errCount ? ` (${errCount} failed)` : ''}`,
+          errCount ? 'info' : 'success'
+        );
+      } else if (errCount > 0) {
+        showToast(res.errors[0]?.error || 'Import failed', 'error');
+      } else {
+        showToast('Selected repositories were already mapped', 'info');
+      }
+      await refreshData();
+    } catch (err) {
+      showToast(err.message || 'Failed to import repositories', 'error');
+    } finally {
+      state.importingRepos = false;
+      rerender();
+    }
+  });
+}
+
+function renderOnboardingView(onboardingState) {
+  const unmapped = state.discoveredRepos?.unmapped || [];
+  $('mainContent').innerHTML = renderOnboardingViewHtml({
+    state: onboardingState,
+    discoveredUnmapped: unmapped,
+    selectedImportKeys: state.selectedImportKeys,
+    importing: state.importingRepos,
+    workspaceRootsByRunner: state.discoveredRepos?.workspaceRootsByRunner || {},
+  });
+
+  $('btnDismissOnboarding')?.addEventListener('click', () => {
+    state.onboardingDismissed = true;
+    writeOnboardingDismissedPreference(true);
+    renderMain();
+  });
+
+  $('mainContent').querySelectorAll('[data-onboarding-action]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const action = btn.dataset.onboardingAction;
+      if (action === 'pair-runner') {
+        runnerPairingController?.open();
+      } else if (action === 'view-runners') {
+        state.view = 'runners';
+        renderMain();
+        refreshRunners({ includeQuota: true }).catch(() => {});
+      } else if (action === 'new-project') {
+        openProjectModal(null);
+      } else if (action === 'new-item') {
+        $('btnNewItem')?.click();
+      } else if (action === 'workspace-agent') {
+        openProjectAgent('general');
+      }
+    });
+  });
+
+  bindDiscoveredReposActions($('mainContent'), { onAfterChange: () => renderMain() });
+}
+
 function renderRunnersView() {
   const dash = state.runners;
   if (!dash) {
@@ -1254,6 +1465,8 @@ function renderRunnersView() {
   const queuedSessions = dash.queued || [];
   const recentSessions = dash.recent || [];
   const terminalSessions = dash.terminalSessions || [];
+  const unmappedRepos = state.discoveredRepos?.unmapped || [];
+  const hasUnmappedRepos = unmappedRepos.length > 0;
 
   const runnersHtml = (dash.runners || [])
     .map((r) =>
@@ -1266,7 +1479,9 @@ function renderRunnersView() {
     .join('');
 
   const nonGeneralProjects = state.projects.filter((p) => p.slug !== 'general');
-  const hasAttentionMapping = hasAttentionProjectMapping(nonGeneralProjects, getProjectVpsStatus);
+  const hasAttentionMapping =
+    hasAttentionProjectMapping(nonGeneralProjects, getProjectVpsStatus) ||
+    (dash.runners || []).length > 1;
   const failedMappingsCount = nonGeneralProjects.filter((p) => getProjectVpsStatus(p).state === 'failed').length;
   const provisioningMappingsCount = nonGeneralProjects.filter(
     (p) => getProjectVpsStatus(p).state === 'provisioning'
@@ -1277,32 +1492,11 @@ function renderRunnersView() {
       ? `<span class="vps-status-chip provisioning">${provisioningMappingsCount} provisioning…</span>`
       : '';
 
-  const projectMappingsHtml = nonGeneralProjects
-    .map((p) => {
-      const vps = getProjectVpsStatus(p);
-      const canProvision = vps.state === 'unmapped' || vps.state === 'failed';
-      return `
-        <div class="watcher-run-row">
-          <div>
-            <span class="project-dot" style="background:${sanitizeHexColor(p.color)};display:inline-block;"></span>
-            <strong>${escapeHtml(p.name)}</strong>
-            <span class="muted small">(${escapeHtml(p.slug)})</span>
-            <span class="vps-status-chip ${escapeHtml(vps.state)}">${escapeHtml(vps.label)}</span>
-            ${vps.path ? `<span class="muted small"><code>${escapeHtml(vps.path)}</code></span>` : ''}
-            ${vps.error ? `<span class="small" style="color:var(--danger);">${escapeHtml(vps.error)}</span>` : ''}
-          </div>
-          <div>
-            ${
-              canProvision
-                ? `<button type="button" class="btn btn-primary btn-xs" data-provision-project="${escapeHtml(p.slug)}">⚡ ${vps.state === 'failed' ? 'Retry VPS' : 'Provision on VPS'}</button>`
-                : ''
-            }
-            <button type="button" class="btn btn-ghost btn-xs" data-edit-project-row="${escapeHtml(p.slug)}">Settings</button>
-          </div>
-        </div>
-      `;
-    })
-    .join('');
+  const projectMappingsHtml = renderMultiRunnerOwnershipListHtml({
+    projects: state.projects,
+    runners: dash.runners || [],
+    getVpsStatus: getProjectVpsStatus,
+  });
 
   const sessionRow = (s, allowCancel = false) => {
     const dotClass =
@@ -1313,6 +1507,12 @@ function renderRunnersView() {
           : s.status === 'queued'
             ? 'is-queued'
             : '';
+    const runnerBadgeHtml = renderRunnerSessionBadgeHtml(s, dash.runners || []);
+    const effortChipHtml = s.reasoning_effort
+      ? `<span class="effort-pill" title="Reasoning effort: ${escapeHtml(s.reasoning_effort)}">${escapeHtml(s.reasoning_effort)}</span>`
+      : '';
+    const usageTitle = formatUsageBreakdownTitle(s.usage);
+    const thinkNote = s.usage?.thinking_tokens ? ` (${formatCompact(s.usage.thinking_tokens)} think)` : '';
     return `
       <div class="watcher-run-row">
         <div>
@@ -1320,11 +1520,13 @@ function renderRunnersView() {
           <span class="item-id-chip" style="cursor:pointer;" data-open-item="${escapeHtml(s.item_id)}">${escapeHtml(s.item_id)}</span>
           <span class="type-pill">${escapeHtml(s.action)}</span>
           <span class="label-chip">${escapeHtml(s.project)}</span>
+          ${runnerBadgeHtml}
           ${s.harness ? `<span class="label-chip">${escapeHtml(s.harness)}${s.model ? ` · ${escapeHtml(s.model)}` : ''}</span>` : ''}
+          ${effortChipHtml}
           <span class="label-chip">${escapeHtml(s.status)}</span>
         </div>
         <div>
-          <span class="muted small">${formatSessionDuration(s)} · ${formatCompact(s.usage?.total_tokens || 0)} tok</span>
+          <span class="muted small" title="${escapeHtml(usageTitle)}">${formatSessionDuration(s)} · ${formatCompact(s.usage?.total_tokens || 0)} tok${escapeHtml(thinkNote)}</span>
           <button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(s.item_id)}">Chat</button>
           ${allowCancel ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(s.id)}">${s.cancel_requested ? 'Force Stop' : 'Stop'}</button>` : ''}
         </div>
@@ -1337,6 +1539,10 @@ function renderRunnersView() {
     ...queuedSessions.map((s) => sessionRow(s, true)),
   ].join('');
 
+  const discoverOpen = resolveRunnersAccordionOpen('discover', {
+    overrides: state.runnersPanel.accordionOverrides,
+    hasUnmappedRepos,
+  });
   const mappingsOpen = resolveRunnersAccordionOpen('mappings', {
     overrides: state.runnersPanel.accordionOverrides,
     hasAttentionMapping,
@@ -1348,15 +1554,29 @@ function renderRunnersView() {
     overrides: state.runnersPanel.accordionOverrides,
   });
 
+  const discoverAccordionHtml = renderRunnersAccordionHtml({
+    id: 'discover',
+    title: 'Discovered Local Git Repos (1-Click Import)',
+    count: unmappedRepos.length,
+    alertBadge: hasUnmappedRepos
+      ? `<span class="vps-status-chip mapped">${unmappedRepos.length} ready to import</span>`
+      : '',
+    isOpen: discoverOpen,
+    bodyHtml: renderDiscoveredReposListHtml({
+      unmapped: unmappedRepos,
+      selectedKeys: state.selectedImportKeys,
+      importing: state.importingRepos,
+      workspaceRootsByRunner: state.discoveredRepos?.workspaceRootsByRunner || {},
+    }),
+  });
+
   const mappingsAccordionHtml = renderRunnersAccordionHtml({
     id: 'mappings',
-    title: 'Project VPS Mappings',
+    title: 'Project Repo Ownership & Routing',
     count: nonGeneralProjects.length,
     alertBadge: mappingsAlertBadge,
     isOpen: mappingsOpen,
-    bodyHtml:
-      projectMappingsHtml ||
-      '<div class="muted small">No projects created yet. Click <strong>+</strong> in Projects to create and auto-provision one on your VPS.</div>',
+    bodyHtml: projectMappingsHtml,
   });
 
   const recentAccordionHtml = renderRunnersAccordionHtml({
@@ -1386,11 +1606,17 @@ function renderRunnersView() {
     </div>
 
     <section class="watcher-section">
-      <h3>Connected Runners</h3>
+      <div class="watcher-section-head">
+        <h3>Connected Runners</h3>
+        <button type="button" class="btn btn-primary btn-xs" id="btnPairRunnerInline">+ Pair Runner</button>
+      </div>
       <div class="runners-list">
-        ${runnersHtml || '<div class="muted small">No host runners connected yet. Run <code>handoff runner</code> on your VPS or laptop.</div>'}
+        ${runnersHtml || '<div class="muted small">No host runners connected yet. Click <strong>+ Pair Runner</strong> to generate a 1-line install command, or run <code>handoff setup</code> on your VPS.</div>'}
       </div>
     </section>
+
+    ${discoverAccordionHtml}
+    ${mappingsAccordionHtml}
 
     <section class="watcher-section">
       <div class="watcher-section-head">
@@ -1400,10 +1626,36 @@ function renderRunnersView() {
       ${activeAndQueuedRowsHtml || '<div class="muted small">No active or queued agent sessions.</div>'}
     </section>
 
-    ${mappingsAccordionHtml}
     ${recentAccordionHtml}
     ${auditAccordionHtml}
   `;
+
+  $('btnPairRunnerInline')?.addEventListener('click', () => {
+    runnerPairingController?.open();
+  });
+
+  bindDiscoveredReposActions($('mainContent'), { onAfterChange: () => renderRunnersView() });
+
+  $('mainContent').querySelectorAll('[data-project-preferred-runner]').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      const slug = sel.dataset.projectPreferredRunner;
+      const nextRunnerId = sel.value || '';
+      sel.disabled = true;
+      try {
+        await api.updateProject(slug, { preferred_runner_id: nextRunnerId });
+        showToast(
+          nextRunnerId
+            ? `Pinned "${slug}" dispatches to runner ${nextRunnerId}`
+            : `Set "${slug}" to automatic runner routing`,
+          'success'
+        );
+        await refreshData();
+      } catch (err) {
+        showToast(err.message || 'Failed to update runner routing', 'error');
+        sel.disabled = false;
+      }
+    });
+  });
 
   $('mainContent').querySelectorAll('[data-toggle-runner-details]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -1421,7 +1673,10 @@ function renderRunnersView() {
   $('mainContent').querySelectorAll('[data-toggle-runners-accordion]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const sectionId = btn.dataset.toggleRunnersAccordion;
-      const isOpen = toggleRunnersAccordion(state.runnersPanel, sectionId, { hasAttentionMapping });
+      const isOpen = toggleRunnersAccordion(state.runnersPanel, sectionId, {
+        hasAttentionMapping,
+        hasUnmappedRepos,
+      });
       const section = btn.closest('.runners-accordion');
       const body = section?.querySelector('.runners-accordion-body');
       const chevron = btn.querySelector('.runners-accordion-chevron');
@@ -1588,6 +1843,21 @@ function renderUsageView() {
 function renderMain() {
   renderSidebar();
   renderTopbar();
+  const isDefaultWorkspaceView =
+    state.view === 'board' || state.view === 'inbox' || state.view === 'list';
+  if (isDefaultWorkspaceView && state.runners !== null) {
+    const onboardingState = getOnboardingState({
+      runners: state.runners?.runners || [],
+      projects: state.projects || [],
+      items: state.items || [],
+      discoveredUnmapped: state.discoveredRepos?.unmapped || [],
+      dismissed: state.onboardingDismissed,
+    });
+    if (onboardingState.shouldShow) {
+      renderOnboardingView(onboardingState);
+      return;
+    }
+  }
   if (state.view === 'inbox') renderInboxView();
   else if (state.view === 'board') renderBoardView();
   else if (state.view === 'list') renderListView();
@@ -1679,6 +1949,22 @@ function bindProposalActionButtons(container) {
       }
     });
   });
+  container.querySelectorAll('[data-dispatch-harness]').forEach((harnessEl) => {
+    harnessEl.addEventListener('change', () => {
+      const propId = harnessEl.dataset.dispatchHarness;
+      const modelEl = container.querySelector(`[data-dispatch-model="${CSS.escape(propId)}"]`);
+      if (!modelEl) return;
+      const nextHarness = harnessEl.value || '';
+      const reqHarness = harnessEl.dataset.requestedHarness || '';
+      const reqModel = harnessEl.dataset.requestedModel || '';
+      const nextModel = nextHarness === reqHarness ? reqModel : '';
+      modelEl.innerHTML = renderDispatchModelOptionsHtml(state.harnesses, nextHarness, {
+        selected: nextModel,
+        escapeHtml,
+      });
+      modelEl.value = nextModel;
+    });
+  });
   container.querySelectorAll('[data-approve]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       setGroupDisabled(btn, true);
@@ -1710,6 +1996,7 @@ function bindProposalActionButtons(container) {
         if (state.activeItemId) {
           opts.harness = state.chatHarness || '';
           opts.model = state.chatModel || '';
+          opts.effort = state.chatEffort || '';
         }
         const res = await api.approveProposal(propId, opts);
         const targetId = res?.targetItem?.id || res?.item?.id || 'item';
@@ -1738,6 +2025,7 @@ function bindProposalActionButtons(container) {
         if (state.activeItemId) {
           opts.harness = state.chatHarness || '';
           opts.model = state.chatModel || '';
+          opts.effort = state.chatEffort || '';
         }
         const res = await api.rejectProposal(propId, opts);
         const targetId = res?.followUp?.item?.id || res?.proposal?.item_id || 'item';
@@ -1765,6 +2053,7 @@ function bindProposalActionButtons(container) {
         if (state.activeItemId) {
           opts.harness = state.chatHarness || '';
           opts.model = state.chatModel || '';
+          opts.effort = state.chatEffort || '';
         }
         await api.approveProposal(propId, opts);
         showToast('Approved — agent continuing!', 'success');
@@ -1796,13 +2085,26 @@ function bindProposalActionButtons(container) {
     btn.addEventListener('click', async () => {
       const propId = btn.dataset.approveDispatch;
       const selectEl = container.querySelector(`[data-dispatch-override="${CSS.escape(propId)}"]`);
+      const harnessEl = container.querySelector(`[data-dispatch-harness="${CSS.escape(propId)}"]`);
+      const modelEl = container.querySelector(`[data-dispatch-model="${CSS.escape(propId)}"]`);
+      const effortEl = container.querySelector(`[data-dispatch-effort="${CSS.escape(propId)}"]`);
       const overrideAction = selectEl ? selectEl.value : '';
+      const approveOpts = { overrideAction };
+      if (harnessEl) approveOpts.harness = harnessEl.value || '';
+      if (modelEl) approveOpts.model = modelEl.value || '';
+      if (effortEl) approveOpts.effort = effortEl.value || '';
       setGroupDisabled(btn, true);
       try {
-        const res = await api.approveProposal(propId, { overrideAction });
+        const res = await api.approveProposal(propId, approveOpts);
         const targetId = res?.targetItem?.id || 'item';
         const act = res?.dispatchedSession?.action || overrideAction || 'plan';
-        showToast(`Dispatched ${targetId} (${actionLabel(act)})`, 'success');
+        const dispHarness = res?.dispatchedSession?.harness || '';
+        const dispModel = res?.dispatchedSession?.model || '';
+        const dispEffort = res?.dispatchedSession?.reasoning_effort || '';
+        const metaTag = [actionLabel(act), dispHarness, dispModel, dispEffort ? `effort:${dispEffort}` : '']
+          .filter(Boolean)
+          .join(' · ');
+        showToast(`Dispatched ${targetId} (${metaTag})`, 'success');
         await refreshData();
         if (state.activeItemId) await loadItemChat(state.activeItemId);
       } catch (err) {
@@ -1819,6 +2121,7 @@ function bindProposalActionButtons(container) {
         if (state.activeItemId) {
           opts.harness = state.chatHarness || '';
           opts.model = state.chatModel || '';
+          opts.effort = state.chatEffort || '';
         }
         await api.approveProposal(btn.dataset.approveWork, opts);
         showToast('Plan approved — Start Work dispatched!', 'success');
@@ -2089,12 +2392,19 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
   const stopBtn = $('btnStopSession');
   if (activeCoord) {
     const activeHarnessTag = activeCoord.harness ? ` · ${activeCoord.harness}` : '';
+    const activeModelTag = activeCoord.model ? ` · ${formatShortModelName(activeCoord.model)}` : '';
+    const activeEffortTag = activeCoord.reasoning_effort ? ` · ${activeCoord.reasoning_effort}` : '';
+    const activeRuntimeTag = `${activeHarnessTag}${activeModelTag}${activeEffortTag}`;
     pill.textContent =
       activeCoord.status === 'running'
-        ? `● Running · ${actionLabel(activeCoord.action, { isAgent })}${activeHarnessTag}`
+        ? `● Running · ${actionLabel(activeCoord.action, { isAgent })}${activeRuntimeTag}`
         : activeCoord.status === 'queued'
-          ? `⏳ Queued · ${actionLabel(activeCoord.action, { isAgent })}${activeHarnessTag}`
-          : `✋ Waiting approval${activeHarnessTag}`;
+          ? `⏳ Queued · ${actionLabel(activeCoord.action, { isAgent })}${activeRuntimeTag}`
+          : `✋ Waiting approval${activeRuntimeTag}`;
+    const pillTitleParts = [`Harness: ${activeCoord.harness || 'agy'}`];
+    if (activeCoord.model) pillTitleParts.push(`Resolved model: ${activeCoord.model}`);
+    if (activeCoord.reasoning_effort) pillTitleParts.push(`Effort: ${activeCoord.reasoning_effort}`);
+    pill.title = pillTitleParts.join(' · ');
     pill.className = `session-live-pill ${activeCoord.status === 'queued' ? 'queued' : activeCoord.status === 'waiting_approval' ? 'waiting' : ''}`;
     pill.classList.remove('hidden');
     stopBtn.classList.toggle(
@@ -2234,6 +2544,7 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
         if (m.metadata?.action) tagParts.push(actionLabel(m.metadata.action, { isAgent }));
         if (m.metadata?.harness) tagParts.push(m.metadata.harness);
         if (m.metadata?.model) tagParts.push(m.metadata.model);
+        if (m.metadata?.effort) tagParts.push(`effort:${m.metadata.effort}`);
         const actionTag = tagParts.length
           ? `<span class="chat-action-tag">${escapeHtml(tagParts.join(' · '))}</span>`
           : '';
@@ -2256,11 +2567,15 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
 
         const usage = m.metadata?.usage;
         const statsParts = [];
-        if (usage?.total_tokens) statsParts.push(`${formatCompact(usage.total_tokens)} tokens`);
+        if (usage?.total_tokens) {
+          const thinkPart = usage.thinking_tokens ? ` (${formatCompact(usage.thinking_tokens)} think)` : '';
+          statsParts.push(`${formatCompact(usage.total_tokens)} tokens${thinkPart}`);
+        }
         if (m.metadata?.duration_ms) statsParts.push(formatDuration(m.metadata.duration_ms));
         if (m.metadata?.num_turns) statsParts.push(`${m.metadata.num_turns} turns`);
+        const usageBreakdown = formatUsageBreakdownTitle(usage);
         const statsHtml = statsParts.length
-          ? `<div class="chat-stats-foot">${statsParts.join(' · ')}</div>`
+          ? `<div class="chat-stats-foot"${usageBreakdown ? ` title="${escapeHtml(usageBreakdown)}"` : ''}>${escapeHtml(statsParts.join(' · '))}</div>`
           : '';
 
         return `
@@ -2315,6 +2630,14 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
   }
 
   renderComposerQuotaBanner();
+  if (state.activeItem) {
+    renderDrawerHeaderSummary(state.activeItem);
+    if (isAgent) {
+      renderAgentOverviewPane(state.activeItem);
+    } else {
+      renderDrawerSessionHistory();
+    }
+  }
 
   // Live streaming bubble
   const streamBox = $('chatStreamingBubble');
@@ -2454,6 +2777,18 @@ function renderAgentOverviewPane(item) {
       </div>
     </div>
 
+    <div class="agent-ov-section">
+      <div class="agent-ov-label">Session History &amp; Token Usage</div>
+      <div class="session-history-list">
+        ${renderSessionHistoryHtml(state.activeChat?.sessions || [], {
+          escapeHtml,
+          formatRelative,
+          formatDuration,
+          limit: 6,
+        })}
+      </div>
+    </div>
+
     <div class="agent-ov-section agent-ov-footer-tools">
       <div class="agent-ov-label">Conversation Context</div>
       <div class="agent-ov-context-row">
@@ -2529,22 +2864,115 @@ function renderAgentOverviewPane(item) {
   }
 }
 
+function getChatAutoModelInfo() {
+  const item = state.activeItem;
+  const proj = item ? state.projects.find((p) => p.slug === item.project) || null : null;
+  const isAgent = isAgentChannel(item);
+  return resolveUiEffectiveModel({
+    harness: state.chatHarness || 'agy',
+    defaultHarness: state.harnessSettings?.defaultHarness || 'agy',
+    action: state.chatAction || 'message',
+    isAgent,
+    project: proj,
+    modelSettings: state.modelSettings,
+    harnessSettings: state.harnessSettings,
+    harnessesCatalog: state.harnesses,
+  });
+}
+
+function getChatAutoEffortInfo() {
+  const item = state.activeItem;
+  const proj = item ? state.projects.find((p) => p.slug === item.project) || null : null;
+  const isAgent = isAgentChannel(item);
+  return resolveUiEffectiveEffort({
+    harness: state.chatHarness || 'agy',
+    defaultHarness: state.harnessSettings?.defaultHarness || 'agy',
+    action: state.chatAction || 'message',
+    isAgent,
+    project: proj,
+    modelSettings: state.modelSettings,
+    harnessSettings: state.harnessSettings,
+    harnessesCatalog: state.harnesses,
+  });
+}
+
+function isActiveChatSticky() {
+  const item = state.activeItem;
+  if (!item) return false;
+  return Boolean(
+    item.chat_pref_harness || item.chat_model || item.chat_effort || state.chatModel || state.chatEffort
+  );
+}
+
+async function persistActiveChatPreferences({ reset = false } = {}) {
+  const itemId = state.activeItemId;
+  if (!itemId) return;
+  try {
+    const payload = reset
+      ? { reset: true }
+      : {
+          harness: state.chatHarness || 'agy',
+          model: state.chatModel || '',
+          effort: state.chatEffort || '',
+        };
+    const res = await api.updateItemChatPreferences(itemId, payload);
+    if (res?.item && state.activeItemId === itemId) {
+      state.activeItem = res.item;
+      const listIdx = state.items.findIndex((i) => i.id === res.item.id);
+      if (listIdx >= 0) state.items[listIdx] = res.item;
+      const agentIdx = state.agents.findIndex((a) => a.id === res.item.id);
+      if (agentIdx >= 0) state.agents[agentIdx] = res.item;
+      renderDrawerHeaderSummary(res.item);
+    }
+  } catch {
+    // Non-fatal: selection will still be sent & persisted with the next message
+  }
+}
+
 function syncChatHarnessPill() {
   const labelEl = $('chatHarnessPillLabel');
   const pillBtn = $('btnChatHarnessPill');
   const dotEl = $('chatHarnessSwitchDot');
   const fastBtn = $('btnAgentFastModel');
+  const resetPrefsBtn = $('btnResetChatPrefs');
+  const stickyHintEl = $('chatStickyHint');
   const item = state.activeItem;
   const switchingFrom = item?.chat_id ? item.chat_harness || 'agy' : '';
+  const autoInfo = getChatAutoModelInfo();
+  const autoEffortInfo = getChatAutoEffortInfo();
+  const isSticky = isActiveChatSticky();
   const pillInfo = formatHarnessModelPill({
     harness: state.chatHarness || 'agy',
     model: state.chatModel || '',
+    defaultModel: autoInfo.model || getDefaultModelForHarness(state.harnesses, state.chatHarness),
+    effort: state.chatEffort || '',
+    defaultEffort: autoEffortInfo.effort || '',
     isFast: state.agentFastModel,
+    isSticky,
     switchingFrom,
   });
   if (labelEl) labelEl.textContent = pillInfo.label;
-  if (pillBtn) pillBtn.title = pillInfo.title;
+  if (pillBtn) {
+    pillBtn.title = pillInfo.title;
+    pillBtn.classList.toggle('is-sticky', pillInfo.isSticky);
+  }
   if (dotEl) dotEl.classList.toggle('hidden', !pillInfo.isSwitching);
+  if (resetPrefsBtn) {
+    resetPrefsBtn.classList.toggle('hidden', !isSticky);
+  }
+  if (stickyHintEl) {
+    if (isSticky) {
+      const parts = [];
+      if (state.activeItem?.chat_pref_harness) parts.push(`harness=${state.activeItem.chat_pref_harness}`);
+      if (state.chatModel) parts.push(`model=${formatShortModelName(state.chatModel)}`);
+      if (state.chatEffort) parts.push(`effort=${state.chatEffort}`);
+      stickyHintEl.textContent = `📌 Sticky for this chat${parts.length ? ` (${parts.join(', ')})` : ''} — saved across turns`;
+      stickyHintEl.classList.remove('hidden');
+    } else {
+      stickyHintEl.textContent = '';
+      stickyHintEl.classList.add('hidden');
+    }
+  }
   if (fastBtn) {
     const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness) || 'flash';
     fastBtn.classList.toggle('active', state.agentFastModel);
@@ -2661,12 +3089,16 @@ async function handleQuotaFailover({ harness, model = '', retry = false } = {}) 
           sandbox: retryAction !== 'work',
           harness,
           model: state.chatModel,
+          effort: state.chatEffort || '',
+          persistPreferences: true,
         }
       : {
           action: retryAction,
           content: retryContent,
           harness,
           model: state.chatModel,
+          effort: state.chatEffort || '',
+          persistPreferences: true,
           codeBranch: $('drawerCodeBranch')?.value?.trim() || undefined,
           codePr: $('drawerCodePr')?.value?.trim() || undefined,
         };
@@ -2678,9 +3110,66 @@ async function handleQuotaFailover({ harness, model = '', retry = false } = {}) 
   }
 }
 
+function syncChatRunnerRouting({ resetSelection = false } = {}) {
+  const fieldEl = $('chatTargetRunnerField');
+  const selEl = $('chatTargetRunnerSelect');
+  const hintEl = $('chatRunnerRoutingHint');
+  if (!fieldEl || !selEl) return;
+
+  const item = state.activeItem;
+  const proj = item ? state.projects.find((p) => p.slug === item.project) || null : null;
+  const runners = state.runners?.runners || [];
+
+  if (resetSelection) {
+    state.chatTargetRunnerId = '';
+  }
+
+  const info = buildChatRunnerRoutingInfo({
+    project: proj,
+    runners,
+    selectedTargetRunnerId: state.chatTargetRunnerId,
+  });
+
+  if (info.showSelector && runners.length > 0) {
+    const defaultLabel = info.ownership.preferredRunnerId
+      ? `Project default (${info.ownership.effectiveRunnerName})`
+      : info.ownership.owners.length === 1
+        ? `Auto (${info.ownership.owners[0].runnerName})`
+        : 'Auto (any mapped runner)';
+    const opts = [
+      `<option value="" ${state.chatTargetRunnerId === '' ? 'selected' : ''}>${escapeHtml(defaultLabel)}</option>`,
+      ...(info.ownership.preferredRunnerId
+        ? [`<option value="auto" ${state.chatTargetRunnerId === 'auto' ? 'selected' : ''}>Auto (any online runner)</option>`]
+        : []),
+      ...runners.map((r) => {
+        const owns = info.ownership.owners.some((o) => o.runnerId === r.id);
+        const meta = [r.is_online ? 'online' : 'offline', owns ? 'owns repo' : ''].filter(Boolean).join(', ');
+        return `<option value="${escapeHtml(r.id)}" ${state.chatTargetRunnerId === r.id ? 'selected' : ''}>${escapeHtml(r.name || r.id)} (${escapeHtml(meta)})</option>`;
+      }),
+    ];
+    selEl.innerHTML = opts.join('');
+    selEl.value = state.chatTargetRunnerId || '';
+    fieldEl.classList.remove('hidden');
+  } else {
+    selEl.innerHTML = '';
+    fieldEl.classList.add('hidden');
+  }
+
+  if (hintEl) {
+    if (info.hintText) {
+      hintEl.textContent = `⚡ ${info.hintText}`;
+      hintEl.classList.remove('hidden');
+    } else {
+      hintEl.textContent = '';
+      hintEl.classList.add('hidden');
+    }
+  }
+}
+
 function syncChatHarnessPicker({ resetSelection = false } = {}) {
   const harnessSel = $('chatHarnessSelect');
   const modelSel = $('chatModelSelect');
+  const effortSel = $('chatEffortSelect');
   if (!harnessSel || !modelSel) return;
 
   if (resetSelection && state.activeItem) {
@@ -2690,10 +3179,12 @@ function syncChatHarnessPicker({ resetSelection = false } = {}) {
       sessions: state.activeChat.sessions || [],
       project: proj,
       harnessSettings: state.harnessSettings,
+      modelSettings: state.modelSettings,
       harnessesCatalog: state.harnesses,
     });
     state.chatHarness = initial.harness;
     state.chatModel = initial.model;
+    state.chatEffort = initial.effort || '';
     const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness);
     state.agentFastModel = Boolean(fastModel && state.chatModel === fastModel);
     $('btnAgentFastModel')?.classList.toggle('active', state.agentFastModel);
@@ -2701,13 +3192,26 @@ function syncChatHarnessPicker({ resetSelection = false } = {}) {
 
   populateHarnessSelect(harnessSel, state.harnesses, { selected: state.chatHarness });
   state.chatHarness = harnessSel.value || state.chatHarness || 'agy';
+  const autoInfo = getChatAutoModelInfo();
+  const autoLabel = autoInfo.model
+    ? `Auto (${formatShortModelName(autoInfo.model)})`
+    : 'Auto';
   populateModelSelect(modelSel, state.harnesses, state.chatHarness, {
     selected: state.chatModel,
-    defaultLabel: 'Harness default',
+    defaultLabel: autoLabel,
   });
   state.chatModel = modelSel.value || '';
+  if (effortSel) {
+    const autoEffortInfo = getChatAutoEffortInfo();
+    populateEffortSelect(effortSel, {
+      selected: state.chatEffort,
+      defaultLabel: formatAutoEffortLabel(autoEffortInfo.effort, 'Auto'),
+    });
+    state.chatEffort = effortSel.value || '';
+  }
   const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness);
   state.agentFastModel = Boolean(fastModel && state.chatModel === fastModel);
+  syncChatRunnerRouting({ resetSelection });
   syncChatHarnessSwitchHint();
   renderComposerQuotaBanner();
 }
@@ -3030,6 +3534,8 @@ function closeItemDrawer() {
   state.chatSelectionInitializedFor = null;
   state.chatHarness = state.harnessSettings?.defaultHarness || 'agy';
   state.chatModel = '';
+  state.chatEffort = '';
+  state.chatTargetRunnerId = '';
   state.streamingText = '';
   state.streamingAfterTool = false;
   state.liveThought = null;
@@ -3097,6 +3603,10 @@ async function refreshRunners({ includeQuota = true } = {}) {
     if (seq !== refreshRunnersSeq) return;
     if (quotaRes) lastQuotaFetchAt = Date.now();
     state.runners = res.runners;
+    if (res.discoveredRepos) {
+      state.discoveredRepos = res.discoveredRepos;
+      pruneSelectedImportKeys();
+    }
     for (const r of state.runners?.runners || []) {
       const prevStatus = prevById.get(r.id);
       const nextStatus = r.restartState?.status || '';
@@ -3143,6 +3653,11 @@ async function refreshRunners({ includeQuota = true } = {}) {
       renderRunnersView();
     } else if (state.view === 'usage' && includeQuota) {
       refreshQuotaAndUsage().catch(() => {});
+    } else if ($('firstRunOnboarding')) {
+      renderMain();
+    }
+    if (state.activeItemId) {
+      syncChatRunnerRouting({ resetSelection: false });
     }
   };
 
@@ -3166,9 +3681,17 @@ async function refreshData() {
   state.agents = boot.agents || [];
   state.agentPolicy = boot.agentPolicy || { defaultDispatchPolicy: 'approval', byProject: {} };
   state.harnessSettings = boot.harnessSettings || { defaultHarness: 'agy', defaultModel: '' };
+  if (boot.modelSettings) state.modelSettings = boot.modelSettings;
   state.harnesses = boot.harnesses || state.harnesses;
   state.quota = boot.quota || state.quota;
   state.runners = boot.runners || null;
+  state.discoveredRepos = boot.discoveredRepos || {
+    unmapped: [],
+    repos: [],
+    runnersScanned: 0,
+    workspaceRootsByRunner: {},
+  };
+  pruneSelectedImportKeys();
   state.proposals = propRes.proposals || [];
   state.proposalsCount = state.proposals.length;
   renderMain();
@@ -3179,6 +3702,7 @@ async function refreshData() {
   if (state.activeItemId) {
     syncChatHarnessPicker({ resetSelection: false });
   }
+  modelSettingsController?.syncFromState();
   if (state.activeItem) {
     if (isAgentChannel(state.activeItem)) {
       const fresh = state.agents.find((a) => a.id === state.activeItem.id) || state.activeItem;
@@ -3344,7 +3868,15 @@ function openProjectModal(slug = null) {
       }
       if (detail) {
         if (vps.state === 'mapped') {
-          detail.innerHTML = `Runner <strong>${escapeHtml(vps.runnerName)}</strong>${vps.path ? ` · <code>${escapeHtml(vps.path)}</code>` : ''}`;
+          const owners = Array.isArray(vps.owners) && vps.owners.length > 0
+            ? vps.owners
+            : [{ runnerName: vps.runnerName, path: vps.path, isOnline: vps.online !== false }];
+          detail.innerHTML = owners
+            .map(
+              (o) =>
+                `<div><strong>${escapeHtml(o.runnerName)}</strong> (${o.isOnline ? 'online' : 'offline'})${o.path ? ` · <code>${escapeHtml(o.path)}</code>` : ''}</div>`
+            )
+            .join('');
         } else if (vps.state === 'provisioning') {
           detail.textContent = 'Host runner is setting up the directory & mapping in real time…';
         } else if (vps.state === 'failed') {
@@ -3354,6 +3886,34 @@ function openProjectModal(slug = null) {
           detail.innerHTML = rootDir
             ? `Not mapped yet. Provisioning will create/clone into <code>${escapeHtml(rootDir.replace(/\/+$/, '') + '/' + proj.slug)}</code>.`
             : 'Not mapped on any online runner yet.';
+        }
+      }
+      const prefField = $('projectPreferredRunnerField');
+      const prefSel = $('projectPreferredRunner');
+      if (prefField && prefSel) {
+        const prefVal = String(proj.preferred_runner_id || '').trim();
+        if (runners.length > 0 || prefVal) {
+          const ownership = getProjectRunnerOwnership(proj, runners);
+          const hasPrefInRunners = Boolean(prefVal && runners.some((r) => r.id === prefVal));
+          const fallbackOpt =
+            prefVal && !hasPrefInRunners
+              ? `<option value="${escapeHtml(prefVal)}" selected>Pin: ${escapeHtml(prefVal)} (offline / not connected)</option>`
+              : '';
+          prefSel.innerHTML =
+            `<option value="" ${!prefVal ? 'selected' : ''}>Auto (route to runner owning repo)</option>` +
+            fallbackOpt +
+            runners
+              .map((r) => {
+                const owns = ownership.owners.some((o) => o.runnerId === r.id);
+                const info = [r.is_online ? 'online' : 'offline', owns ? 'owns repo' : 'no repo'].join(', ');
+                return `<option value="${escapeHtml(r.id)}" ${prefVal === r.id ? 'selected' : ''}>Pin: ${escapeHtml(r.name || r.id)} (${info})</option>`;
+              })
+              .join('');
+          prefSel.value = prefVal;
+          prefField.classList.remove('hidden');
+        } else {
+          prefSel.innerHTML = '';
+          prefField.classList.add('hidden');
         }
       }
       const canProvision = vps.state === 'unmapped' || vps.state === 'failed';
@@ -3487,6 +4047,35 @@ function bindEvents() {
   });
   securitySettings.bindEvents();
 
+  modelSettingsController = createModelSettingsController({
+    api,
+    getState: () => state,
+    onSettingsUpdated: ({ modelSettings, harnesses }) => {
+      if (modelSettings) state.modelSettings = modelSettings;
+      if (harnesses) state.harnesses = harnesses;
+      if (state.activeItemId) {
+        syncChatHarnessPicker({ resetSelection: false });
+      }
+    },
+    openModal,
+    closeModal,
+    showToast,
+  });
+  modelSettingsController.bind();
+
+  runnerPairingController = createRunnerPairingController({
+    api,
+    showToast,
+    openModal,
+    formatRelative,
+  });
+  runnerPairingController.bindEvents();
+
+  $('btnOpenPairFromAgentModal')?.addEventListener('click', () => {
+    closeModal('agentModal');
+    runnerPairingController?.open();
+  });
+
   terminalController = createTerminalController({
     api,
     getState: () => state,
@@ -3510,6 +4099,19 @@ function bindEvents() {
   $('btnSheetAgentPrompt').addEventListener('click', () => {
     closeModal('projectSheetModal');
     $('btnAgentPrompt').click();
+  });
+  $('btnSheetModelSettings')?.addEventListener('click', () => {
+    closeModal('projectSheetModal');
+    modelSettingsController?.open();
+  });
+  $('btnModelSettings')?.addEventListener('click', () => {
+    $('sidebar')?.classList.remove('open');
+    $('sidebarBackdrop')?.classList.add('hidden');
+    modelSettingsController?.open();
+  });
+  $('btnOpenModelPolicy')?.addEventListener('click', () => {
+    setChatHarnessPopoverOpen(false);
+    modelSettingsController?.open({ harness: state.chatHarness || '' });
   });
   $('btnSheetSecuritySettings')?.addEventListener('click', () => {
     closeModal('projectSheetModal');
@@ -3647,6 +4249,11 @@ function bindEvents() {
       color: $('projectColor').value,
       default_harness: $('projectDefaultHarness')?.value ?? '',
       default_model: $('projectDefaultModel')?.value ?? '',
+      ...(editSlug &&
+      $('projectPreferredRunner') &&
+      !$('projectPreferredRunnerField')?.classList.contains('hidden')
+        ? { preferred_runner_id: $('projectPreferredRunner').value || '' }
+        : {}),
     };
     if (!editSlug && $('projectProvisionEnabled')?.checked) {
       payload.provision = {
@@ -3794,22 +4401,35 @@ function bindEvents() {
     });
   });
 
+  $('chatTargetRunnerSelect')?.addEventListener('change', (e) => {
+    state.chatTargetRunnerId = e.target.value || '';
+    syncChatRunnerRouting({ resetSelection: false });
+  });
+
   $('chatHarnessSelect')?.addEventListener('change', (e) => {
     state.chatHarness = e.target.value || 'agy';
-    const proj = state.activeItem
-      ? state.projects.find((p) => p.slug === state.activeItem.project)
-      : null;
-    const defaultModelForHarness =
-      proj?.default_harness === state.chatHarness ? proj.default_model || '' : '';
-    state.chatModel = defaultModelForHarness;
+    state.chatModel = '';
     const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness);
     state.agentFastModel = Boolean(fastModel && state.chatModel === fastModel);
+    const autoInfo = getChatAutoModelInfo();
+    const autoLabel = autoInfo.model
+      ? `Auto (${formatShortModelName(autoInfo.model)})`
+      : 'Auto';
     populateModelSelect($('chatModelSelect'), state.harnesses, state.chatHarness, {
       selected: state.chatModel,
-      defaultLabel: 'Harness default',
+      defaultLabel: autoLabel,
     });
+    const effortSel = $('chatEffortSelect');
+    if (effortSel) {
+      const autoEffortInfo = getChatAutoEffortInfo();
+      populateEffortSelect(effortSel, {
+        selected: state.chatEffort,
+        defaultLabel: formatAutoEffortLabel(autoEffortInfo.effort, 'Auto'),
+      });
+    }
     syncChatHarnessSwitchHint();
     renderComposerQuotaBanner();
+    persistActiveChatPreferences();
   });
 
   $('chatModelSelect')?.addEventListener('change', (e) => {
@@ -3817,17 +4437,38 @@ function bindEvents() {
     const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness);
     state.agentFastModel = Boolean(fastModel && state.chatModel === fastModel);
     syncChatHarnessPill();
+    persistActiveChatPreferences();
+  });
+
+  $('chatEffortSelect')?.addEventListener('change', (e) => {
+    state.chatEffort = e.target.value || '';
+    syncChatHarnessPill();
+    persistActiveChatPreferences();
+  });
+
+  $('btnResetChatPrefs')?.addEventListener('click', async () => {
+    state.chatModel = '';
+    state.chatEffort = '';
+    state.agentFastModel = false;
+    await persistActiveChatPreferences({ reset: true });
+    syncChatHarnessPicker({ resetSelection: true });
+    showToast('Reset chat model & effort to Policy Auto', 'info');
   });
 
   $('btnAgentFastModel')?.addEventListener('click', () => {
     const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness) || 'flash';
     state.agentFastModel = !state.agentFastModel;
     state.chatModel = state.agentFastModel ? fastModel : '';
+    const autoInfo = getChatAutoModelInfo();
+    const autoLabel = autoInfo.model
+      ? `Auto (${formatShortModelName(autoInfo.model)})`
+      : 'Auto';
     populateModelSelect($('chatModelSelect'), state.harnesses, state.chatHarness, {
       selected: state.chatModel,
-      defaultLabel: 'Harness default',
+      defaultLabel: autoLabel,
     });
     syncChatHarnessPill();
+    persistActiveChatPreferences();
     showToast(
       state.agentFastModel
         ? `Fast model (${fastModel}) enabled for ${state.chatHarness}`
@@ -3894,9 +4535,14 @@ function bindEvents() {
       const selectedHarness = $('chatHarnessSelect')?.value || state.chatHarness || 'agy';
       const selectedModel =
         $('chatModelSelect')?.value ?? (state.agentFastModel ? getFastModelForHarness(state.harnesses, selectedHarness) : state.chatModel || '');
+      const selectedEffort = $('chatEffortSelect')?.value ?? state.chatEffort ?? '';
+      const selectedTargetRunner = $('chatTargetRunnerSelect')?.value || state.chatTargetRunnerId || '';
       const drawerChatVal = $('drawerChatId')?.value?.trim() || '';
       const chatIdOverride =
         drawerChatVal !== (state.activeItem?.chat_id || '') ? drawerChatVal : undefined;
+      const shouldPersistPrefs = Boolean(
+        selectedModel || selectedEffort || state.activeItem?.chat_model || state.activeItem?.chat_effort
+      );
       const payload = isAgent
         ? {
             action: state.chatAction === 'work' ? 'work' : 'message',
@@ -3904,12 +4550,18 @@ function bindEvents() {
             sandbox: state.chatAction !== 'work',
             harness: selectedHarness,
             model: selectedModel,
+            effort: selectedEffort,
+            ...(shouldPersistPrefs ? { persistPreferences: true } : {}),
+            ...(selectedTargetRunner ? { targetRunnerId: selectedTargetRunner } : {}),
           }
         : {
             action: state.chatAction,
             content: text,
             harness: selectedHarness,
             model: selectedModel,
+            effort: selectedEffort,
+            ...(shouldPersistPrefs ? { persistPreferences: true } : {}),
+            ...(selectedTargetRunner ? { targetRunnerId: selectedTargetRunner } : {}),
             codeBranch: $('drawerCodeBranch').value.trim() || undefined,
             codePr: $('drawerCodePr').value.trim() || undefined,
             chatId: chatIdOverride,
@@ -4048,7 +4700,7 @@ function bindEvents() {
         return;
       }
       closeItemDrawer();
-      ['itemModal', 'projectModal', 'agentModal', 'settingsModal', 'projectSheetModal'].forEach(
+      ['itemModal', 'projectModal', 'agentModal', 'pairRunnerModal', 'settingsModal', 'modelSettingsModal', 'projectSheetModal'].forEach(
         closeModal
       );
       return;

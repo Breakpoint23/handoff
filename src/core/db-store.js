@@ -14,6 +14,7 @@ import {
   diffItems,
 } from './markdown.js';
 import { DEFAULT_HARNESS_ID, normalizeHarnessId } from './harnesses/base.js';
+import { normalizeOrchestrationConfig } from './orchestrator.js';
 import { aggregateUsageSessions } from './quota.js';
 import {
   RUNNER_CONTROL_SETTING_KEY,
@@ -23,6 +24,15 @@ import {
   reconcileRunnerHeartbeatControl,
   getRunnerRestartView,
 } from './runner-control.js';
+import {
+  cleanModelId,
+  cleanReasoningEffort,
+  normalizeModelSettings,
+  applyModelSettingsUpdate,
+  resolveEffectiveModel,
+  resolveEffectiveEffort,
+  resolveOrchestratorSubagentModels,
+} from './model-policy.js';
 
 const VALID_PROPOSAL_MODES = ['create', 'update', 'plan', 'approval', 'merge', 'dispatch'];
 export const CLOSED_ITEM_STATUSES = ['done', 'wont_fix'];
@@ -93,6 +103,7 @@ function mapProjectRow(row) {
     color: row.color || '#6366f1',
     default_harness: row.default_harness || '',
     default_model: row.default_model || '',
+    preferred_runner_id: row.preferred_runner_id || '',
     created_at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
     updated_at: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
     latest_provision: row.latest_provision_id
@@ -130,6 +141,9 @@ function mapItemRow(row) {
     code_pr: row.code_pr || '',
     chat_id: row.chat_id || '',
     chat_harness: row.chat_harness || (row.chat_id ? DEFAULT_HARNESS_ID : ''),
+    chat_pref_harness: row.chat_pref_harness || '',
+    chat_model: row.chat_model || '',
+    chat_effort: row.chat_effort || '',
     created_at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
     updated_at: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
     active_session: row.active_session_id
@@ -139,6 +153,9 @@ function mapItemRow(row) {
           status: row.active_session_status,
           harness: row.active_session_harness || DEFAULT_HARNESS_ID,
           model: row.active_session_model || '',
+          reasoning_effort: row.active_session_reasoning_effort || '',
+          runner_id: row.active_session_runner_id || null,
+          target_runner_id: row.active_session_target_runner_id || '',
           started_at:
             row.active_session_started_at instanceof Date
               ? row.active_session_started_at.toISOString()
@@ -171,11 +188,13 @@ function mapSessionRow(row) {
     project: row.project_slug,
     parent_session_id: row.parent_session_id || null,
     runner_id: row.runner_id || null,
+    target_runner_id: row.target_runner_id || '',
     harness: normalizeHarnessId(row.harness, DEFAULT_HARNESS_ID),
     external_session_id: row.external_session_id || row.agy_conversation_id || '',
     agy_conversation_id: row.agy_conversation_id || '',
     role: row.role || 'coordinator',
     model: row.model || '',
+    reasoning_effort: row.reasoning_effort || '',
     action: row.action || 'message',
     user_message: row.user_message || '',
     mode: row.mode || 'auto',
@@ -422,18 +441,21 @@ export class DbStore {
     defaultHarness,
     default_model,
     defaultModel,
+    preferred_runner_id,
+    preferredRunnerId,
   }) {
     if (!name || !String(name).trim()) throw new Error('Project name is required.');
     const finalSlug = slugify(slug || name);
     const cleanHarness = normalizeHarnessId(default_harness ?? defaultHarness ?? '');
     const cleanModel = String(default_model ?? defaultModel ?? '').trim();
+    const cleanPreferredRunner = String(preferred_runner_id ?? preferredRunnerId ?? '').trim();
     return withTransaction(this.pool, async (client) => {
       const existingRes = await client.query('SELECT * FROM projects WHERE slug = $1', [finalSlug]);
       if (existingRes.rows[0]) throw new Error(`Project "${finalSlug}" already exists.`);
 
       const res = await client.query(
-        `INSERT INTO projects (slug, name, description, repo, default_branch, color, default_harness, default_model)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        `INSERT INTO projects (slug, name, description, repo, default_branch, color, default_harness, default_model, preferred_runner_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          RETURNING *`,
         [
           finalSlug,
@@ -444,6 +466,7 @@ export class DbStore {
           color || '#6366f1',
           cleanHarness,
           cleanModel,
+          cleanPreferredRunner,
         ]
       );
       const project = mapProjectRow(res.rows[0]);
@@ -474,6 +497,16 @@ export class DbStore {
       rawHarness !== undefined ? normalizeHarnessId(rawHarness) : existing.default_harness || '';
     const nextModel =
       rawModel !== undefined ? String(rawModel || '').trim() : existing.default_model || '';
+    const rawPreferredRunner =
+      updates.preferred_runner_id !== undefined
+        ? updates.preferred_runner_id
+        : updates.preferredRunnerId !== undefined
+          ? updates.preferredRunnerId
+          : undefined;
+    const nextPreferredRunner =
+      rawPreferredRunner !== undefined
+        ? String(rawPreferredRunner || '').trim()
+        : existing.preferred_runner_id || '';
 
     const res = await this.pool.query(
       `UPDATE projects
@@ -484,6 +517,7 @@ export class DbStore {
            color = $6,
            default_harness = $7,
            default_model = $8,
+           preferred_runner_id = $9,
            updated_at = NOW()
        WHERE slug = $1
        RETURNING *`,
@@ -498,6 +532,7 @@ export class DbStore {
         updates.color !== undefined ? String(updates.color) : existing.color,
         nextHarness,
         nextModel,
+        nextPreferredRunner,
       ]
     );
     if (slug !== 'general' && nextName !== existing.name) {
@@ -542,13 +577,17 @@ export class DbStore {
       : 'none';
     const effectiveBranch = String(defaultBranch || project.default_branch || 'main').trim() || 'main';
 
-    // Avoid duplicate concurrent queued/running provisions for the same project
+    const cleanTargetRunner = String(targetRunnerId || '').trim();
+
+    // Avoid duplicate concurrent queued/running provisions for the same project + target runner
     const activeRes = await this.pool.query(
       `SELECT * FROM project_provisions
-       WHERE project_slug = $1 AND status IN ('queued', 'running')
+       WHERE project_slug = $1
+         AND target_runner_id = $2
+         AND status IN ('queued', 'running')
        ORDER BY created_at DESC
        LIMIT 1`,
-      [slug]
+      [slug, cleanTargetRunner]
     );
     if (activeRes.rows[0]) {
       return {
@@ -796,6 +835,9 @@ export class DbStore {
         s.status AS active_session_status,
         s.harness AS active_session_harness,
         s.model AS active_session_model,
+        s.reasoning_effort AS active_session_reasoning_effort,
+        s.runner_id AS active_session_runner_id,
+        s.target_runner_id AS active_session_target_runner_id,
         s.started_at AS active_session_started_at,
         COALESCE(pc.cnt, 0) AS pending_proposals_count,
         COALESCE(mc.cnt, 0) AS messages_count,
@@ -807,7 +849,7 @@ export class DbStore {
       FROM items i
       JOIN projects p ON p.slug = i.project_slug
       LEFT JOIN LATERAL (
-        SELECT id, action, status, harness, model, started_at
+        SELECT id, action, status, harness, model, reasoning_effort, runner_id, target_runner_id, started_at
         FROM agent_sessions
         WHERE item_id = i.id
           AND parent_session_id IS NULL
@@ -873,6 +915,9 @@ export class DbStore {
         s.status AS active_session_status,
         s.harness AS active_session_harness,
         s.model AS active_session_model,
+        s.reasoning_effort AS active_session_reasoning_effort,
+        s.runner_id AS active_session_runner_id,
+        s.target_runner_id AS active_session_target_runner_id,
         s.started_at AS active_session_started_at,
         COALESCE(pc.cnt, 0) AS pending_proposals_count,
         COALESCE(mc.cnt, 0) AS messages_count,
@@ -883,7 +928,7 @@ export class DbStore {
         lm.created_at AS last_message_created_at
       FROM items i
       LEFT JOIN LATERAL (
-        SELECT id, action, status, harness, model, started_at
+        SELECT id, action, status, harness, model, reasoning_effort, runner_id, target_runner_id, started_at
         FROM agent_sessions
         WHERE item_id = i.id
           AND parent_session_id IS NULL
@@ -921,6 +966,9 @@ export class DbStore {
         s.status AS active_session_status,
         s.harness AS active_session_harness,
         s.model AS active_session_model,
+        s.reasoning_effort AS active_session_reasoning_effort,
+        s.runner_id AS active_session_runner_id,
+        s.target_runner_id AS active_session_target_runner_id,
         s.started_at AS active_session_started_at,
         COALESCE(pc.cnt, 0) AS pending_proposals_count,
         COALESCE(mc.cnt, 0) AS messages_count,
@@ -931,7 +979,7 @@ export class DbStore {
         lm.created_at AS last_message_created_at
       FROM items i
       LEFT JOIN LATERAL (
-        SELECT id, action, status, harness, model, started_at
+        SELECT id, action, status, harness, model, reasoning_effort, runner_id, target_runner_id, started_at
         FROM agent_sessions
         WHERE item_id = i.id
           AND parent_session_id IS NULL
@@ -996,12 +1044,30 @@ export class DbStore {
       const projectSlug = await this.ensureProjectExists(input.project || 'general', db);
       const id = input.id ? String(input.id).trim().toUpperCase() : await this.generateNextId(type, db);
       const labels = normalizeLabels(input.labels);
+      const chatId = String(input.chat_id || input.chatId || '').trim();
+      const chatHarness = chatId
+        ? normalizeHarnessId(input.chat_harness ?? input.chatHarness ?? '', DEFAULT_HARNESS_ID)
+        : '';
+      const chatModel = cleanModelId(input.chat_model ?? input.chatModel ?? '', {
+        treatInheritAsEmpty: true,
+      });
+      const chatEffort = cleanReasoningEffort(input.chat_effort ?? input.chatEffort ?? '', {
+        strict: Boolean(String(input.chat_effort ?? input.chatEffort ?? '').trim()),
+      });
+      let chatPrefHarness = normalizeHarnessId(
+        input.chat_pref_harness ?? input.chatPrefHarness ?? ''
+      );
+      if ((chatModel || chatEffort) && !chatPrefHarness) {
+        const globalHarness = await this.getHarnessSettings(db);
+        chatPrefHarness = chatHarness || globalHarness.defaultHarness || DEFAULT_HARNESS_ID;
+      }
 
       const res = await db.query(
         `INSERT INTO items (
           id, project_slug, type, title, status, priority, labels, author, body,
-          code_branch, code_pr, chat_id, created_at, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12, COALESCE($13::timestamptz, NOW()), COALESCE($14::timestamptz, NOW()))
+          code_branch, code_pr, chat_id, created_at, updated_at,
+          chat_harness, chat_pref_harness, chat_model, chat_effort
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11,$12, COALESCE($13::timestamptz, NOW()), COALESCE($14::timestamptz, NOW()), $15, $16, $17, $18)
         RETURNING *`,
         [
           id,
@@ -1015,9 +1081,13 @@ export class DbStore {
           String(input.body || '').trim(),
           String(input.code_branch || input.codeBranch || '').trim(),
           String(input.code_pr || input.codePr || '').trim(),
-          String(input.chat_id || input.chatId || '').trim(),
+          chatId,
           input.created_at || null,
           input.updated_at || null,
+          chatHarness,
+          chatPrefHarness,
+          chatModel,
+          chatEffort,
         ]
       );
       return mapItemRow(res.rows[0]);
@@ -1055,6 +1125,48 @@ export class DbStore {
           ? normalizeHarnessId(explicitChatHarness)
           : existing.chat_harness || '';
 
+      const rawPrefHarness =
+        updates.chat_pref_harness !== undefined
+          ? updates.chat_pref_harness
+          : updates.chatPrefHarness !== undefined
+            ? updates.chatPrefHarness
+            : undefined;
+      const rawChatModel =
+        updates.chat_model !== undefined
+          ? updates.chat_model
+          : updates.chatModel !== undefined
+            ? updates.chatModel
+            : undefined;
+      const rawChatEffort =
+        updates.chat_effort !== undefined
+          ? updates.chat_effort
+          : updates.chatEffort !== undefined
+            ? updates.chatEffort
+            : undefined;
+      let nextPrefHarness =
+        rawPrefHarness !== undefined
+          ? normalizeHarnessId(rawPrefHarness)
+          : existing.chat_pref_harness || '';
+      const nextChatModel =
+        rawChatModel !== undefined
+          ? cleanModelId(rawChatModel, { treatInheritAsEmpty: true })
+          : existing.chat_model || '';
+      const nextChatEffort =
+        rawChatEffort !== undefined
+          ? cleanReasoningEffort(rawChatEffort, { strict: true })
+          : existing.chat_effort || '';
+      if ((nextChatModel || nextChatEffort) && !nextPrefHarness) {
+        const projRes = await db.query('SELECT default_harness FROM projects WHERE slug = $1', [
+          merged.project,
+        ]);
+        const globalHarness = await this.getHarnessSettings(db);
+        nextPrefHarness =
+          nextChatHarness ||
+          normalizeHarnessId(projRes.rows[0]?.default_harness || '') ||
+          globalHarness.defaultHarness ||
+          DEFAULT_HARNESS_ID;
+      }
+
       const res = await db.query(
         `UPDATE items
          SET project_slug = $2,
@@ -1068,6 +1180,9 @@ export class DbStore {
              code_pr = $10,
              chat_id = $11,
              chat_harness = $12,
+             chat_pref_harness = $13,
+             chat_model = $14,
+             chat_effort = $15,
              updated_at = NOW()
          WHERE id = $1
          RETURNING *`,
@@ -1084,6 +1199,9 @@ export class DbStore {
           merged.code_pr,
           merged.chat_id,
           nextChatHarness,
+          nextPrefHarness,
+          nextChatModel,
+          nextChatEffort,
         ]
       );
       if (CLOSED_ITEM_STATUSES.includes(merged.status)) {
@@ -1115,6 +1233,71 @@ export class DbStore {
     );
     if (res.rowCount === 0) throw new Error(`Item "${id}" not found.`);
     return { deleted: res.rows[0].id };
+  }
+
+  async updateItemChatPreferences(
+    id,
+    { harness, model, effort, reasoningEffort, reset = false } = {},
+    client = null
+  ) {
+    const run = async (db) => {
+      const existingRes = await db.query('SELECT * FROM items WHERE LOWER(id) = LOWER($1)', [id]);
+      const existingRow = existingRes.rows[0];
+      if (!existingRow) throw new Error(`Item "${id}" not found.`);
+      const existing = mapItemRow(existingRow);
+
+      let nextPrefHarness = existing.chat_pref_harness || '';
+      let nextChatModel = existing.chat_model || '';
+      let nextChatEffort = existing.chat_effort || '';
+
+      if (reset) {
+        nextPrefHarness = '';
+        nextChatModel = '';
+        nextChatEffort = '';
+      } else {
+        const harnessProvided = harness !== undefined;
+        const modelProvided = model !== undefined;
+        const effortRaw = reasoningEffort !== undefined ? reasoningEffort : effort;
+        const effortProvided = effortRaw !== undefined;
+
+        if (harnessProvided) {
+          const cleanH = normalizeHarnessId(harness);
+          if (cleanH && nextPrefHarness && cleanH !== nextPrefHarness && !modelProvided) {
+            nextChatModel = '';
+          }
+          nextPrefHarness = cleanH;
+        }
+        if (modelProvided) {
+          nextChatModel = cleanModelId(model, { treatInheritAsEmpty: true });
+        }
+        if (effortProvided) {
+          nextChatEffort = cleanReasoningEffort(effortRaw, { strict: true });
+        }
+        if ((nextChatModel || nextChatEffort) && !nextPrefHarness) {
+          const projRes = await db.query('SELECT default_harness FROM projects WHERE slug = $1', [
+            existing.project,
+          ]);
+          const globalHarness = await this.getHarnessSettings(db);
+          nextPrefHarness =
+            normalizeHarnessId(existing.chat_harness || '') ||
+            normalizeHarnessId(projRes.rows[0]?.default_harness || '') ||
+            globalHarness.defaultHarness ||
+            DEFAULT_HARNESS_ID;
+        }
+      }
+
+      await db.query(
+        `UPDATE items
+         SET chat_pref_harness = $2,
+             chat_model = $3,
+             chat_effort = $4,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [existing.id, nextPrefHarness, nextChatModel, nextChatEffort]
+      );
+      return this.getItem(existing.id, db);
+    };
+    return client ? run(client) : withTransaction(this.pool, run);
   }
 
   async resetItemChat(itemId, { author = 'user' } = {}) {
@@ -1250,6 +1433,11 @@ export class DbStore {
       chatId,
       harness = '',
       model = '',
+      reasoningEffort = '',
+      effort = '',
+      persistPreferences = false,
+      targetRunnerId,
+      target_runner_id,
       mode = 'auto',
       sandbox,
       author = 'user',
@@ -1271,28 +1459,80 @@ export class DbStore {
     const item = mapItemRow(existingRes.rows[0]);
 
     const projRes = await client.query(
-      'SELECT default_harness, default_model FROM projects WHERE slug = $1',
+      'SELECT default_harness, default_model, preferred_runner_id FROM projects WHERE slug = $1',
       [item.project]
     );
     const projectDefaults = projRes.rows[0] || {};
     const globalHarness = await this.getHarnessSettings(client);
+    const modelSettings = await this.getModelSettings(client);
+
+    const rawTargetRunner =
+      targetRunnerId !== undefined
+        ? targetRunnerId
+        : target_runner_id !== undefined
+          ? target_runner_id
+          : undefined;
+    const trimmedTargetRunner = String(rawTargetRunner ?? '').trim();
+    const effectiveTargetRunnerId =
+      trimmedTargetRunner.toLowerCase() === 'auto'
+        ? ''
+        : trimmedTargetRunner || String(projectDefaults.preferred_runner_id || '').trim();
 
     const explicitHarness = normalizeHarnessId(harness);
+    const stickyHarness = normalizeHarnessId(item.chat_pref_harness || '');
     const projectHarness = normalizeHarnessId(projectDefaults.default_harness);
     const effectiveHarness =
-      explicitHarness || projectHarness || globalHarness.defaultHarness || DEFAULT_HARNESS_ID;
+      explicitHarness ||
+      stickyHarness ||
+      projectHarness ||
+      globalHarness.defaultHarness ||
+      DEFAULT_HARNESS_ID;
 
-    const explicitModel = String(model || '').trim();
-    const projectModel = String(projectDefaults.default_model || '').trim();
-    let effectiveModel = explicitModel;
-    if (!effectiveModel && projectModel && (!explicitHarness || projectHarness === effectiveHarness)) {
-      effectiveModel = projectModel;
-    }
-    if (!effectiveModel && globalHarness.defaultModel && globalHarness.defaultHarness === effectiveHarness) {
-      effectiveModel = globalHarness.defaultModel;
+    const isAgent = item.type === ITEM_AGENT_TYPE;
+    const explicitModel = cleanModelId(model, { treatInheritAsEmpty: true });
+    const rawExplicitEffort = reasoningEffort !== undefined && reasoningEffort !== '' ? reasoningEffort : effort;
+    const explicitEffort = cleanReasoningEffort(rawExplicitEffort, { strict: Boolean(rawExplicitEffort) });
+
+    let nextPrefHarness = item.chat_pref_harness || '';
+    let nextChatModel = item.chat_model || '';
+    let nextChatEffort = item.chat_effort || '';
+    if (persistPreferences) {
+      nextPrefHarness = effectiveHarness;
+      nextChatModel = explicitModel;
+      nextChatEffort = explicitEffort;
     }
 
-    // Apply optional branch/PR/chatId metadata updates on dispatch
+    const resolvedModelInfo = resolveEffectiveModel({
+      explicitModel,
+      stickyModel: persistPreferences ? nextChatModel : item.chat_model || '',
+      stickyHarness: persistPreferences ? nextPrefHarness : item.chat_pref_harness || '',
+      harness: effectiveHarness,
+      defaultHarness: globalHarness.defaultHarness,
+      action,
+      isAgent,
+      project: projectDefaults,
+      projectSlug: item.project,
+      modelSettings,
+      harnessSettings: globalHarness,
+    });
+    const effectiveModel = resolvedModelInfo.model;
+
+    const resolvedEffortInfo = resolveEffectiveEffort({
+      explicitEffort,
+      stickyEffort: persistPreferences ? nextChatEffort : item.chat_effort || '',
+      stickyHarness: persistPreferences ? nextPrefHarness : item.chat_pref_harness || '',
+      harness: effectiveHarness,
+      defaultHarness: globalHarness.defaultHarness,
+      action,
+      isAgent,
+      project: projectDefaults,
+      projectSlug: item.project,
+      modelSettings,
+      harnessSettings: globalHarness,
+    });
+    const effectiveEffort = resolvedEffortInfo.effort;
+
+    // Apply optional branch/PR/chatId/sticky preference metadata updates on dispatch
     const nextBranch = codeBranch !== undefined ? String(codeBranch || '').trim() : item.code_branch;
     const nextPr = codePr !== undefined ? String(codePr || '').trim() : item.code_pr;
     const rawChatIdParam = chatId !== undefined ? String(chatId || '').trim() : null;
@@ -1310,11 +1550,32 @@ export class DbStore {
       nextBranch !== item.code_branch ||
       nextPr !== item.code_pr ||
       nextChat !== item.chat_id ||
-      nextChatHarness !== item.chat_harness
+      nextChatHarness !== item.chat_harness ||
+      nextPrefHarness !== (item.chat_pref_harness || '') ||
+      nextChatModel !== (item.chat_model || '') ||
+      nextChatEffort !== (item.chat_effort || '')
     ) {
       await client.query(
-        `UPDATE items SET code_branch = $2, code_pr = $3, chat_id = $4, chat_harness = $5, updated_at = NOW() WHERE id = $1`,
-        [item.id, nextBranch, nextPr, nextChat, nextChatHarness]
+        `UPDATE items
+         SET code_branch = $2,
+             code_pr = $3,
+             chat_id = $4,
+             chat_harness = $5,
+             chat_pref_harness = $6,
+             chat_model = $7,
+             chat_effort = $8,
+             updated_at = NOW()
+         WHERE id = $1`,
+        [
+          item.id,
+          nextBranch,
+          nextPr,
+          nextChat,
+          nextChatHarness,
+          nextPrefHarness,
+          nextChatModel,
+          nextChatEffort,
+        ]
       );
     }
 
@@ -1334,13 +1595,24 @@ export class DbStore {
     const resumeAgyId = effectiveHarness === DEFAULT_HARNESS_ID ? resumeExternalId : '';
 
     const sessionId = crypto.randomUUID();
-    const isAgent = item.type === ITEM_AGENT_TYPE;
     const isSandbox =
       sandbox !== undefined ? Boolean(sandbox) : isAgent && (action === 'message' || action === 'plan');
     const userText = String(message || '').trim();
 
     const sessionMeta =
       metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? { ...metadata } : {};
+    sessionMeta.model_source = resolvedModelInfo.source;
+    if (explicitModel) {
+      sessionMeta.explicit_model = explicitModel;
+    } else {
+      delete sessionMeta.explicit_model;
+    }
+    sessionMeta.effort_source = resolvedEffortInfo.source;
+    if (explicitEffort) {
+      sessionMeta.explicit_effort = explicitEffort;
+    } else {
+      delete sessionMeta.explicit_effort;
+    }
     const explicitDeliveryPolicy = normalizeDeliveryPolicy(
       deliveryPolicy ?? sessionMeta.delivery_policy ?? sessionMeta.deliveryPolicy,
       ''
@@ -1356,8 +1628,8 @@ export class DbStore {
     const sessRes = await client.query(
       `INSERT INTO agent_sessions (
         id, item_id, project_slug, harness, external_session_id, agy_conversation_id, role, model, action,
-        user_message, mode, sandbox, status, metadata
-      ) VALUES ($1,$2,$3,$4,$5,$6,'coordinator',$7,$8,$9,$10,$11,'queued',$12::jsonb)
+        user_message, mode, sandbox, status, metadata, target_runner_id, reasoning_effort
+      ) VALUES ($1,$2,$3,$4,$5,$6,'coordinator',$7,$8,$9,$10,$11,'queued',$12::jsonb,$13,$14)
       RETURNING *`,
       [
         sessionId,
@@ -1372,6 +1644,8 @@ export class DbStore {
         String(mode || 'auto').trim(),
         isSandbox,
         JSON.stringify(sessionMeta),
+        effectiveTargetRunnerId,
+        effectiveEffort,
       ]
     );
     const session = mapSessionRow(sessRes.rows[0]);
@@ -1411,6 +1685,8 @@ export class DbStore {
           action,
           harness: effectiveHarness,
           model: effectiveModel || undefined,
+          effort: effectiveEffort || undefined,
+          target_runner_id: effectiveTargetRunnerId || undefined,
           sandbox: isSandbox || undefined,
           code_branch: nextBranch || undefined,
           code_pr: nextPr || undefined,
@@ -1724,6 +2000,10 @@ export class DbStore {
         }
       }
 
+      const cleanRunnerId = String(runnerId || '').trim();
+      params.push(cleanRunnerId);
+      const runnerFilter = `AND (s.target_runner_id = '' OR s.target_runner_id = $${params.length})`;
+
       const pickRes = await client.query(
         `SELECT s.*
          FROM agent_sessions s
@@ -1733,6 +2013,7 @@ export class DbStore {
            AND s.cancel_requested = FALSE
            ${projectFilter}
            ${harnessFilter}
+           ${runnerFilter}
            AND NOT EXISTS (
              SELECT 1 FROM agent_sessions active_same
              WHERE active_same.item_id = s.item_id
@@ -1796,6 +2077,7 @@ export class DbStore {
       );
 
       const item = mapItemRow(itemRes.rows[0]);
+      const project = mapProjectRow(projRes.rows[0]);
       let projectContext = null;
       let dispatchPolicy = 'approval';
       if (item && item.type === ITEM_AGENT_TYPE) {
@@ -1803,13 +2085,106 @@ export class DbStore {
         dispatchPolicy = await this.getEffectiveDispatchPolicy(item.project, client);
       }
 
+      const harnessSettings = await this.getHarnessSettings(client);
+      const modelSettings = await this.getModelSettings(client);
+
+      const sessionHarness = normalizeHarnessId(
+        session.harness || harnessSettings.defaultHarness,
+        DEFAULT_HARNESS_ID
+      );
+      const hasRecordedSource = Boolean(session.metadata?.model_source);
+      const explicitModel =
+        session.metadata?.explicit_model ||
+        (session.metadata?.model_source === 'dispatch' ? session.model : '') ||
+        (!hasRecordedSource && session.model ? session.model : '');
+      const resolvedModelInfo = resolveEffectiveModel({
+        explicitModel,
+        stickyModel: item?.chat_model || '',
+        stickyHarness: item?.chat_pref_harness || '',
+        harness: sessionHarness,
+        defaultHarness: harnessSettings.defaultHarness,
+        action: session.action,
+        isAgent: item?.type === ITEM_AGENT_TYPE,
+        project,
+        projectSlug: session.project_slug || item?.project || '',
+        modelSettings,
+        harnessSettings,
+      });
+
+      const hasRecordedEffortSource = Boolean(session.metadata?.effort_source);
+      const explicitEffort =
+        session.metadata?.explicit_effort ||
+        (session.metadata?.effort_source === 'dispatch' ? session.reasoning_effort : '') ||
+        (!hasRecordedEffortSource && session.reasoning_effort ? session.reasoning_effort : '');
+      const resolvedEffortInfo = resolveEffectiveEffort({
+        explicitEffort,
+        stickyEffort: item?.chat_effort || '',
+        stickyHarness: item?.chat_pref_harness || '',
+        harness: sessionHarness,
+        defaultHarness: harnessSettings.defaultHarness,
+        action: session.action,
+        isAgent: item?.type === ITEM_AGENT_TYPE,
+        project,
+        projectSlug: session.project_slug || item?.project || '',
+        modelSettings,
+        harnessSettings,
+      });
+
+      let claimedSession = session;
+      const modelOrSourceChanged =
+        resolvedModelInfo.model !== (session.model || '') ||
+        resolvedModelInfo.source !== (session.metadata?.model_source || '');
+      const effortOrSourceChanged =
+        resolvedEffortInfo.effort !== (session.reasoning_effort || '') ||
+        resolvedEffortInfo.source !== (session.metadata?.effort_source || '');
+      if (modelOrSourceChanged || effortOrSourceChanged) {
+        const nextMeta = {
+          ...(session.metadata && typeof session.metadata === 'object' ? session.metadata : {}),
+          model_source: resolvedModelInfo.source,
+          effort_source: resolvedEffortInfo.source,
+        };
+        const modelUpdRes = await client.query(
+          `UPDATE agent_sessions
+           SET model = $2,
+               metadata = $3::jsonb,
+               reasoning_effort = $4,
+               updated_at = NOW()
+           WHERE id = $1
+           RETURNING *`,
+          [session.id, resolvedModelInfo.model, JSON.stringify(nextMeta), resolvedEffortInfo.effort]
+        );
+        if (modelUpdRes.rows[0]) {
+          claimedSession = mapSessionRow(modelUpdRes.rows[0]);
+        }
+      }
+
+      const orchestratorModels = resolveOrchestratorSubagentModels({
+        harness: sessionHarness,
+        defaultHarness: harnessSettings.defaultHarness,
+        modelSettings,
+      });
+
       return {
-        session,
+        session: claimedSession,
         item,
-        project: mapProjectRow(projRes.rows[0]),
+        project,
         recentMessages: recentMsgs.rows.reverse().map(mapMessageRow),
         projectContext,
         dispatchPolicy,
+        harnessSettings,
+        modelSettings,
+        resolvedModels: {
+          model: resolvedModelInfo.model,
+          source: resolvedModelInfo.source,
+          effort: resolvedEffortInfo.effort,
+          effortSource: resolvedEffortInfo.source,
+          actionKey: resolvedModelInfo.actionKey,
+          harness: sessionHarness,
+          researchModel: orchestratorModels.researchModel,
+          reviewModel: orchestratorModels.reviewModel,
+          researchModelSource: orchestratorModels.sources.researchModel,
+          reviewModelSource: orchestratorModels.sources.reviewModel,
+        },
       };
     });
   }
@@ -1919,7 +2294,7 @@ export class DbStore {
 
   async updateSessionRuntime(
     sessionId,
-    { pid, agyConversationId, externalSessionId, cwd, metadata } = {}
+    { pid, agyConversationId, externalSessionId, model = '', reasoningEffort = '', effort = '', cwd, metadata } = {}
   ) {
     const existing = await this.getSession(sessionId);
     if (!existing) throw new Error(`Session "${sessionId}" not found.`);
@@ -1927,26 +2302,54 @@ export class DbStore {
     const effectiveHarness = normalizeHarnessId(existing.harness, DEFAULT_HARNESS_ID);
     const extId = String(externalSessionId || agyConversationId || '').trim();
     const agyId = effectiveHarness === DEFAULT_HARNESS_ID ? extId : String(agyConversationId || '').trim();
+    const resolvedModel = String(model || '').trim();
+    const resolvedEffort = cleanReasoningEffort(reasoningEffort || effort);
 
-    const res = await this.pool.query(
-      `UPDATE agent_sessions
-       SET pid = COALESCE($2, pid),
-           external_session_id = CASE WHEN $3 <> '' THEN $3 ELSE external_session_id END,
-           agy_conversation_id = CASE WHEN $4 <> '' THEN $4 ELSE agy_conversation_id END,
-           cwd = CASE WHEN $5 <> '' THEN $5 ELSE cwd END,
-           metadata = $6::jsonb,
-           updated_at = NOW()
-       WHERE id = $1
-       RETURNING *`,
-      [
-        sessionId,
-        pid !== undefined ? pid : null,
-        extId,
-        agyId,
-        String(cwd || ''),
-        JSON.stringify(nextMeta),
-      ]
-    );
+    const res = resolvedEffort
+      ? await this.pool.query(
+          `UPDATE agent_sessions
+           SET pid = COALESCE($2, pid),
+               external_session_id = CASE WHEN $3 <> '' THEN $3 ELSE external_session_id END,
+               agy_conversation_id = CASE WHEN $4 <> '' THEN $4 ELSE agy_conversation_id END,
+               cwd = CASE WHEN $5 <> '' THEN $5 ELSE cwd END,
+               metadata = $6::jsonb,
+               model = CASE WHEN $7 <> '' THEN $7 ELSE model END,
+               reasoning_effort = CASE WHEN $8 <> '' THEN $8 ELSE reasoning_effort END,
+               updated_at = NOW()
+           WHERE id = $1
+           RETURNING *`,
+          [
+            sessionId,
+            pid !== undefined ? pid : null,
+            extId,
+            agyId,
+            String(cwd || ''),
+            JSON.stringify(nextMeta),
+            resolvedModel,
+            resolvedEffort,
+          ]
+        )
+      : await this.pool.query(
+          `UPDATE agent_sessions
+           SET pid = COALESCE($2, pid),
+               external_session_id = CASE WHEN $3 <> '' THEN $3 ELSE external_session_id END,
+               agy_conversation_id = CASE WHEN $4 <> '' THEN $4 ELSE agy_conversation_id END,
+               cwd = CASE WHEN $5 <> '' THEN $5 ELSE cwd END,
+               metadata = $6::jsonb,
+               model = CASE WHEN $7 <> '' THEN $7 ELSE model END,
+               updated_at = NOW()
+           WHERE id = $1
+           RETURNING *`,
+          [
+            sessionId,
+            pid !== undefined ? pid : null,
+            extId,
+            agyId,
+            String(cwd || ''),
+            JSON.stringify(nextMeta),
+            resolvedModel,
+          ]
+        );
 
     if (extId) {
       await this.pool.query(
@@ -1965,6 +2368,9 @@ export class DbStore {
       exitCode = 0,
       agyConversationId = '',
       externalSessionId = '',
+      model = '',
+      reasoningEffort = '',
+      effort = '',
       usage = null,
       numTurns = 0,
       durationMs = 0,
@@ -1993,6 +2399,8 @@ export class DbStore {
       const effectiveHarness = normalizeHarnessId(prev.harness, DEFAULT_HARNESS_ID);
       const extId = String(externalSessionId || agyConversationId || '').trim();
       const agyId = effectiveHarness === DEFAULT_HARNESS_ID ? extId : String(agyConversationId || '').trim();
+      const resolvedModel = String(model || '').trim();
+      const resolvedEffort = cleanReasoningEffort(reasoningEffort || effort);
       const nextMeta = { ...(prev.metadata || {}), ...(metadata || {}) };
       const updRes = await client.query(
         `UPDATE agent_sessions
@@ -2008,6 +2416,8 @@ export class DbStore {
              num_turns = $11,
              duration_ms = $12,
              metadata = $13::jsonb,
+             model = CASE WHEN $14 <> '' THEN $14 ELSE model END,
+             reasoning_effort = CASE WHEN $15 <> '' THEN $15 ELSE reasoning_effort END,
              finished_at = NOW(),
              updated_at = NOW()
          WHERE id = $1
@@ -2026,6 +2436,8 @@ export class DbStore {
           Number(numTurns || prev.num_turns || 0),
           Number(durationMs || prev.duration_ms || 0),
           JSON.stringify(nextMeta),
+          resolvedModel,
+          resolvedEffort,
         ]
       );
 
@@ -2183,6 +2595,12 @@ export class DbStore {
           message: String(normalizedPayload.message || '').trim(),
           harness: normalizeHarnessId(normalizedPayload.harness || ''),
           model: String(normalizedPayload.model || '').trim(),
+          effort: cleanReasoningEffort(
+            normalizedPayload.effort ?? normalizedPayload.reasoning_effort ?? normalizedPayload.reasoningEffort ?? ''
+          ),
+          target_runner_id: String(
+            normalizedPayload.target_runner_id ?? normalizedPayload.targetRunnerId ?? ''
+          ).trim(),
           ...(reqDeliveryPolicy ? { delivery_policy: reqDeliveryPolicy } : {}),
           ...(reqBatchItems.length > 0 ? { batch_items: reqBatchItems } : {}),
         };
@@ -2540,8 +2958,10 @@ export class DbStore {
       overrideMessage,
       continueAgent,
       followUpAction = '',
-      harness = '',
-      model = '',
+      harness,
+      model,
+      effort,
+      reasoningEffort,
     } = {}
   ) {
     return withTransaction(this.pool, async (client) => {
@@ -2588,13 +3008,33 @@ export class DbStore {
           overrideMessage !== undefined && String(overrideMessage).trim()
             ? String(overrideMessage).trim()
             : String(payload.message || note || '').trim();
+        const reqHarness = String(payload.harness || '').trim();
+        const reqModel = String(payload.model || '').trim();
+        const reqEffort = cleanReasoningEffort(
+          payload.effort ?? payload.reasoning_effort ?? payload.reasoningEffort ?? ''
+        );
+        const effectiveHarness = harness !== undefined ? String(harness || '').trim() : reqHarness;
+        const harnessChanged = effectiveHarness !== reqHarness;
+        const effectiveModel =
+          model !== undefined
+            ? String(model || '').trim()
+            : harnessChanged
+              ? ''
+              : reqModel;
+        const rawOverrideEffort = reasoningEffort !== undefined ? reasoningEffort : effort;
+        const effectiveEffort =
+          rawOverrideEffort !== undefined
+            ? cleanReasoningEffort(rawOverrideEffort, { strict: Boolean(String(rawOverrideEffort).trim()) })
+            : reqEffort;
 
         const dispatched = await this._enqueueSessionWithClient(client, {
           itemId: targetId,
           action: effectiveAction,
           message: effectiveMessage,
-          harness: payload.harness || '',
-          model: payload.model || '',
+          harness: effectiveHarness,
+          model: effectiveModel,
+          reasoningEffort: effectiveEffort,
+          targetRunnerId: payload.target_runner_id ?? payload.targetRunnerId ?? undefined,
           author,
           deliveryPolicy: payload.delivery_policy || payload.deliveryPolicy || '',
           metadata:
@@ -2613,7 +3053,17 @@ export class DbStore {
           target_item_id: targetItem.id,
           action: effectiveAction,
           requested_action: reqAction,
-          overridden: effectiveAction !== reqAction,
+          harness: dispatchedSession.harness || effectiveHarness,
+          requested_harness: reqHarness,
+          model: dispatchedSession.model || effectiveModel,
+          requested_model: reqModel,
+          effort: dispatchedSession.reasoning_effort || effectiveEffort,
+          requested_effort: reqEffort,
+          overridden:
+            effectiveAction !== reqAction ||
+            harnessChanged ||
+            effectiveModel !== reqModel ||
+            effectiveEffort !== reqEffort,
           dispatched_session_id: dispatchedSession.id,
           decidedBy: String(author || 'user'),
           decidedAt: new Date().toISOString(),
@@ -2684,6 +3134,11 @@ export class DbStore {
           codePr: codePr || undefined,
           harness: harness || payload.harness || mergeTargetRow.chat_harness || '',
           model: model || payload.model || '',
+          reasoningEffort:
+            (reasoningEffort !== undefined ? reasoningEffort : effort) ||
+            payload.effort ||
+            payload.reasoning_effort ||
+            '',
           author,
           deliveryPolicy: DEFAULT_DELIVERY_POLICY,
           metadata: {
@@ -2776,6 +3231,7 @@ export class DbStore {
             message: continueMessage,
             harness: harness || resultItem.chat_harness || '',
             model: model || '',
+            reasoningEffort: (reasoningEffort !== undefined ? reasoningEffort : effort) || '',
             author,
             excludeProposalIds: [proposalId],
           });
@@ -2924,6 +3380,8 @@ export class DbStore {
       followUpAction = '',
       harness = '',
       model = '',
+      effort = '',
+      reasoningEffort = '',
     } = {}
   ) {
     return withTransaction(this.pool, async (client) => {
@@ -2994,6 +3452,8 @@ export class DbStore {
               codePr: codePr || undefined,
               harness: harness || payload.harness || targetItem.chat_harness || '',
               model: model || payload.model || '',
+              reasoningEffort:
+                (reasoningEffort || effort) || payload.effort || payload.reasoning_effort || '',
               author,
               deliveryPolicy: DEFAULT_DELIVERY_POLICY,
               metadata: {
@@ -3496,10 +3956,11 @@ export class DbStore {
     return {
       defaultHarness: normalizeHarnessId(raw.defaultHarness, DEFAULT_HARNESS_ID),
       defaultModel: String(raw.defaultModel || '').trim(),
+      orchestration: normalizeOrchestrationConfig(raw.orchestration),
     };
   }
 
-  async updateHarnessSettings({ defaultHarness, defaultModel, project, harness, model } = {}) {
+  async updateHarnessSettings({ defaultHarness, defaultModel, orchestration, project, harness, model } = {}) {
     const current = await this.getHarnessSettings();
     const next = {
       defaultHarness:
@@ -3508,6 +3969,19 @@ export class DbStore {
           : current.defaultHarness,
       defaultModel:
         defaultModel !== undefined ? String(defaultModel || '').trim() : current.defaultModel,
+      orchestration:
+        orchestration !== undefined
+          ? normalizeOrchestrationConfig({
+              ...current.orchestration,
+              ...(orchestration && typeof orchestration === 'object' ? orchestration : {}),
+              stages: {
+                ...(current.orchestration?.stages || {}),
+                ...(orchestration?.stages && typeof orchestration.stages === 'object'
+                  ? orchestration.stages
+                  : {}),
+              },
+            })
+          : current.orchestration,
     };
     await this.setSetting('harness_settings', next);
     if (project) {
@@ -3517,6 +3991,23 @@ export class DbStore {
         ...(model !== undefined ? { default_model: String(model || '').trim() } : {}),
       });
     }
+    return next;
+  }
+
+  async getModelSettings(client = this.pool) {
+    const raw = (await this.getSetting('model_settings', null, client)) || {};
+    return normalizeModelSettings(raw);
+  }
+
+  async updateModelSettings(patch = {}) {
+    const [current, harnessSettings] = await Promise.all([
+      this.getModelSettings(),
+      this.getHarnessSettings(),
+    ]);
+    const next = applyModelSettingsUpdate(current, patch, {
+      defaultHarness: harnessSettings.defaultHarness,
+    });
+    await this.setSetting('model_settings', next);
     return next;
   }
 
@@ -3699,5 +4190,107 @@ export class DbStore {
       [cleanRunner, cleanStatus, safeLimit]
     );
     return res.rows.map((r) => this._mapTerminalSessionRow(r));
+  }
+
+  // ---- One-Time Runner Pairing Tokens (FEAT-020) ----
+
+  _mapRunnerPairingTokenRow(r) {
+    if (!r) return null;
+    return {
+      id: r.id,
+      token_prefix: r.token_prefix || '',
+      label: r.label || '',
+      created_by: r.created_by || 'admin',
+      created_at: r.created_at instanceof Date ? r.created_at.toISOString() : r.created_at,
+      expires_at: r.expires_at instanceof Date ? r.expires_at.toISOString() : r.expires_at,
+      used_at: r.used_at instanceof Date ? r.used_at.toISOString() : r.used_at || null,
+      revoked_at: r.revoked_at instanceof Date ? r.revoked_at.toISOString() : r.revoked_at || null,
+      redeemed_by_runner_id: r.redeemed_by_runner_id || '',
+      redeemed_by_name: r.redeemed_by_name || '',
+      redeemed_ip: r.redeemed_ip || '',
+    };
+  }
+
+  async createRunnerPairingToken({
+    id,
+    tokenHash,
+    tokenPrefix = '',
+    label = '',
+    createdBy = 'admin',
+    createdAt = null,
+    expiresAt,
+  } = {}) {
+    const cleanId = String(id || '').trim() || crypto.randomUUID();
+    const cleanHash = String(tokenHash || '').trim();
+    if (!cleanHash) throw new Error('tokenHash is required.');
+    if (!expiresAt) throw new Error('expiresAt is required.');
+    const res = await this.pool.query(
+      `INSERT INTO runner_pairing_tokens
+        (id, token_hash, token_prefix, label, created_by, created_at, expires_at)
+       VALUES ($1, $2, $3, $4, $5, COALESCE($6::timestamptz, NOW()), $7::timestamptz)
+       RETURNING *`,
+      [
+        cleanId,
+        cleanHash,
+        String(tokenPrefix || '').slice(0, 24),
+        String(label || '').trim().slice(0, 120),
+        String(createdBy || 'admin').trim().slice(0, 80),
+        createdAt || null,
+        expiresAt,
+      ]
+    );
+    return this._mapRunnerPairingTokenRow(res.rows[0]);
+  }
+
+  async listRunnerPairingTokens({ limit = 30 } = {}) {
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(Number(limit) || 30)));
+    const res = await this.pool.query(
+      `SELECT *
+       FROM runner_pairing_tokens
+       ORDER BY created_at DESC
+       LIMIT $1`,
+      [safeLimit]
+    );
+    return res.rows.map((r) => this._mapRunnerPairingTokenRow(r));
+  }
+
+  async consumeRunnerPairingToken(tokenHash, { runnerId = '', runnerName = '', ip = '', now = null } = {}) {
+    const cleanHash = String(tokenHash || '').trim();
+    if (!cleanHash) return null;
+    const res = await this.pool.query(
+      `UPDATE runner_pairing_tokens
+       SET used_at = COALESCE($5::timestamptz, NOW()),
+           redeemed_by_runner_id = $2,
+           redeemed_by_name = $3,
+           redeemed_ip = $4
+       WHERE token_hash = $1
+         AND used_at IS NULL
+         AND revoked_at IS NULL
+         AND expires_at > COALESCE($5::timestamptz, NOW())
+       RETURNING *`,
+      [
+        cleanHash,
+        String(runnerId || '').trim().slice(0, 120),
+        String(runnerName || '').trim().slice(0, 120),
+        String(ip || '').trim().slice(0, 120),
+        now || null,
+      ]
+    );
+    return this._mapRunnerPairingTokenRow(res.rows[0]);
+  }
+
+  async revokeRunnerPairingToken(id, { now = null } = {}) {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return null;
+    const res = await this.pool.query(
+      `UPDATE runner_pairing_tokens
+       SET revoked_at = COALESCE($2::timestamptz, NOW())
+       WHERE id = $1
+         AND used_at IS NULL
+         AND revoked_at IS NULL
+       RETURNING *`,
+      [cleanId, now || null]
+    );
+    return this._mapRunnerPairingTokenRow(res.rows[0]);
   }
 }

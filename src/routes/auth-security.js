@@ -500,7 +500,7 @@ export function createAuthSecurityHandlers({
     }
 
     // All state-changing 2FA & terminal-ticket endpoints are browser-session-only
-    if (authState.isRunner) {
+    if (authState.isRunnerToken ?? (authState.isRunner && authState.authEnabled)) {
       sendJson(res, 403, {
         error: 'Runner bearer tokens cannot access interactive 2FA or terminal step-up endpoints.',
         code: 'USER_SESSION_REQUIRED',
