@@ -295,6 +295,11 @@
               <span class="chat-harness-label">Model</span>
               <select id="chatModelSelect" class="chat-harness-select" aria-label="Select model"></select>
             </label>
+            <label class="chat-harness-field hidden" id="chatTargetRunnerField">
+              <span class="chat-harness-label">Runner</span>
+              <select id="chatTargetRunnerSelect" class="chat-harness-select" aria-label="Select host runner"></select>
+            </label>
+            <div class="chat-harness-hint hidden" id="chatRunnerRoutingHint"></div>
             <div class="chat-harness-hint hidden" id="chatHarnessSwitchHint"></div>
           </div>
 
@@ -554,10 +559,14 @@
         <!-- Existing Project VPS Mapping Status & On-Demand Provision -->
         <div class="project-provision-box hidden" id="projectVpsStatusBox">
           <div class="provision-status-row">
-            <span class="small"><strong>VPS Host Mapping</strong></span>
+            <span class="small"><strong>Host Runner Ownership &amp; Routing</strong></span>
             <span id="projectVpsStatusBadge"></span>
           </div>
           <div class="muted small" id="projectVpsStatusDetail"></div>
+          <label class="field hidden" id="projectPreferredRunnerField">
+            <span>Dispatch Runner Routing</span>
+            <select id="projectPreferredRunner"></select>
+          </label>
           <div class="provision-existing-actions hidden" id="projectExistingProvisionActions">
             <select id="projectExistingGithubVisibility" class="select-sm">
               <option value="private">Create private GitHub repo (gh)</option>

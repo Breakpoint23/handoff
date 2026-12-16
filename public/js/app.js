@@ -77,6 +77,38 @@ import {
   renderActivityGroupHtml,
   bindChatActivityEvents,
 } from './modules/chat-activity.js';
+import {
+  getProjectRunnerOwnership,
+  renderRunnerSessionBadgeHtml,
+  renderDiscoveredReposListHtml,
+  renderMultiRunnerOwnershipListHtml,
+  buildChatRunnerRoutingInfo,
+} from './modules/multi-runner-ui.js';
+import {
+  getOnboardingState,
+  renderOnboardingViewHtml,
+} from './modules/onboarding.js';
+
+const ONBOARDING_DISMISSED_KEY = 'handoff.onboarding.dismissed';
+
+function readOnboardingDismissedPreference() {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(ONBOARDING_DISMISSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeOnboardingDismissedPreference(dismissed) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      if (dismissed) localStorage.setItem(ONBOARDING_DISMISSED_KEY, '1');
+      else localStorage.removeItem(ONBOARDING_DISMISSED_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 const STATUS_COLUMNS = [
   { key: 'backlog', label: 'Backlog' },
@@ -168,6 +200,10 @@ const state = {
   proposals: [],
   proposalsCount: 0,
   runners: null,
+  discoveredRepos: { unmapped: [], repos: [], runnersScanned: 0, workspaceRootsByRunner: {} },
+  selectedImportKeys: new Set(),
+  importingRepos: false,
+  onboardingDismissed: readOnboardingDismissedPreference(),
   quota: null,
   usageSummary: null,
   usageLoading: false,
@@ -190,6 +226,7 @@ const state = {
   chatAction: 'message',
   chatHarness: 'agy',
   chatModel: '',
+  chatTargetRunnerId: '',
   chatSelectionInitializedFor: null,
   agentFastModel: false,
   previewMode: false,
@@ -313,20 +350,27 @@ function getProjectVpsStatus(project) {
   }
 
   const runners = state.runners?.runners || [];
-  for (const r of runners) {
-    const mappedProjects = r.capabilities?.projects || [];
-    const mappedPaths = r.capabilities?.projectPaths || {};
-    if (mappedProjects.includes(project.slug) || mappedPaths[project.slug]) {
-      return {
-        state: 'mapped',
-        label: r.is_online ? 'Mapped on VPS' : 'Mapped (offline)',
-        path: mappedPaths[project.slug] || latest?.result_path || '',
-        runnerName: r.name || r.id,
-        online: Boolean(r.is_online),
-        error: '',
-        provision: latest,
-      };
-    }
+  const ownership = getProjectRunnerOwnership(project, runners);
+  if (ownership.owners.length > 0) {
+    const primary = ownership.owners[0];
+    const multiCount = ownership.owners.length;
+    const label =
+      multiCount > 1
+        ? `Mapped (${multiCount} runners)`
+        : primary.isOnline
+          ? `Mapped · ${primary.runnerName}`
+          : `Mapped · ${primary.runnerName} (offline)`;
+    return {
+      state: 'mapped',
+      label,
+      path: primary.path || latest?.result_path || '',
+      runnerName: primary.runnerName,
+      owners: ownership.owners,
+      ownership,
+      online: ownership.hasOnlineOwner,
+      error: '',
+      provision: latest,
+    };
   }
 
   if (latest && latest.status === 'failed') {
@@ -1245,6 +1289,119 @@ function renderProposalsView() {
   bindProposalActionButtons($('mainContent'));
 }
 
+function pruneSelectedImportKeys() {
+  const validKeys = new Set((state.discoveredRepos?.unmapped || []).map((r) => r.key));
+  for (const k of Array.from(state.selectedImportKeys)) {
+    if (!validKeys.has(k)) state.selectedImportKeys.delete(k);
+  }
+}
+
+function bindDiscoveredReposActions(container, { onAfterChange = null } = {}) {
+  if (!container) return;
+  const unmapped = state.discoveredRepos?.unmapped || [];
+  const rerender = () => {
+    if (typeof onAfterChange === 'function') onAfterChange();
+    else renderMain();
+  };
+
+  container.querySelectorAll('[data-discover-select]').forEach((cb) => {
+    cb.addEventListener('change', () => {
+      const key = cb.dataset.discoverSelect;
+      if (!key) return;
+      if (cb.checked) state.selectedImportKeys.add(key);
+      else state.selectedImportKeys.delete(key);
+      rerender();
+    });
+  });
+
+  container.querySelector('[data-discover-select-all]')?.addEventListener('click', () => {
+    for (const r of unmapped) state.selectedImportKeys.add(r.key);
+    rerender();
+  });
+
+  container.querySelector('[data-discover-clear]')?.addEventListener('click', () => {
+    state.selectedImportKeys.clear();
+    rerender();
+  });
+
+  container.querySelector('[data-discover-import]')?.addEventListener('click', async () => {
+    const selected = unmapped.filter((r) => state.selectedImportKeys.has(r.key));
+    if (selected.length === 0 || state.importingRepos) return;
+    state.importingRepos = true;
+    rerender();
+    try {
+      const res = await api.importDiscoveredRepos(
+        selected.map((r) => ({
+          runnerId: r.runnerId,
+          path: r.path,
+          name: r.name,
+          slug: r.slug,
+          remoteUrl: r.remoteUrl,
+          defaultBranch: r.defaultBranch,
+          existingProjectSlug: r.existingProjectSlug || '',
+        }))
+      );
+      for (const r of selected) state.selectedImportKeys.delete(r.key);
+      const count = Number(res?.count || res?.imported?.length || 0);
+      const errCount = Array.isArray(res?.errors) ? res.errors.length : 0;
+      if (count > 0) {
+        showToast(
+          `Imported ${count} local repo${count === 1 ? '' : 's'} — runner mapping queued${errCount ? ` (${errCount} failed)` : ''}`,
+          errCount ? 'info' : 'success'
+        );
+      } else if (errCount > 0) {
+        showToast(res.errors[0]?.error || 'Import failed', 'error');
+      } else {
+        showToast('Selected repositories were already mapped', 'info');
+      }
+      await refreshData();
+    } catch (err) {
+      showToast(err.message || 'Failed to import repositories', 'error');
+    } finally {
+      state.importingRepos = false;
+      rerender();
+    }
+  });
+}
+
+function renderOnboardingView(onboardingState) {
+  const unmapped = state.discoveredRepos?.unmapped || [];
+  $('mainContent').innerHTML = renderOnboardingViewHtml({
+    state: onboardingState,
+    discoveredUnmapped: unmapped,
+    selectedImportKeys: state.selectedImportKeys,
+    importing: state.importingRepos,
+    workspaceRootsByRunner: state.discoveredRepos?.workspaceRootsByRunner || {},
+  });
+
+  $('btnDismissOnboarding')?.addEventListener('click', () => {
+    state.onboardingDismissed = true;
+    writeOnboardingDismissedPreference(true);
+    renderMain();
+  });
+
+  $('mainContent').querySelectorAll('[data-onboarding-action]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const action = btn.dataset.onboardingAction;
+      if (action === 'pair-runner') {
+        runnerPairingController?.open();
+      } else if (action === 'view-runners') {
+        state.view = 'runners';
+        renderMain();
+        refreshRunners({ includeQuota: true }).catch(() => {});
+      } else if (action === 'new-project') {
+        openProjectModal(null);
+      } else if (action === 'new-item') {
+        $('btnNewItem')?.click();
+      } else if (action === 'workspace-agent') {
+        openProjectAgent('general');
+      }
+    });
+  });
+
+  bindDiscoveredReposActions($('mainContent'), { onAfterChange: () => renderMain() });
+}
+
 function renderRunnersView() {
   const dash = state.runners;
   if (!dash) {
@@ -1256,6 +1413,8 @@ function renderRunnersView() {
   const queuedSessions = dash.queued || [];
   const recentSessions = dash.recent || [];
   const terminalSessions = dash.terminalSessions || [];
+  const unmappedRepos = state.discoveredRepos?.unmapped || [];
+  const hasUnmappedRepos = unmappedRepos.length > 0;
 
   const runnersHtml = (dash.runners || [])
     .map((r) =>
@@ -1268,7 +1427,9 @@ function renderRunnersView() {
     .join('');
 
   const nonGeneralProjects = state.projects.filter((p) => p.slug !== 'general');
-  const hasAttentionMapping = hasAttentionProjectMapping(nonGeneralProjects, getProjectVpsStatus);
+  const hasAttentionMapping =
+    hasAttentionProjectMapping(nonGeneralProjects, getProjectVpsStatus) ||
+    (dash.runners || []).length > 1;
   const failedMappingsCount = nonGeneralProjects.filter((p) => getProjectVpsStatus(p).state === 'failed').length;
   const provisioningMappingsCount = nonGeneralProjects.filter(
     (p) => getProjectVpsStatus(p).state === 'provisioning'
@@ -1279,32 +1440,11 @@ function renderRunnersView() {
       ? `<span class="vps-status-chip provisioning">${provisioningMappingsCount} provisioning…</span>`
       : '';
 
-  const projectMappingsHtml = nonGeneralProjects
-    .map((p) => {
-      const vps = getProjectVpsStatus(p);
-      const canProvision = vps.state === 'unmapped' || vps.state === 'failed';
-      return `
-        <div class="watcher-run-row">
-          <div>
-            <span class="project-dot" style="background:${sanitizeHexColor(p.color)};display:inline-block;"></span>
-            <strong>${escapeHtml(p.name)}</strong>
-            <span class="muted small">(${escapeHtml(p.slug)})</span>
-            <span class="vps-status-chip ${escapeHtml(vps.state)}">${escapeHtml(vps.label)}</span>
-            ${vps.path ? `<span class="muted small"><code>${escapeHtml(vps.path)}</code></span>` : ''}
-            ${vps.error ? `<span class="small" style="color:var(--danger);">${escapeHtml(vps.error)}</span>` : ''}
-          </div>
-          <div>
-            ${
-              canProvision
-                ? `<button type="button" class="btn btn-primary btn-xs" data-provision-project="${escapeHtml(p.slug)}">⚡ ${vps.state === 'failed' ? 'Retry VPS' : 'Provision on VPS'}</button>`
-                : ''
-            }
-            <button type="button" class="btn btn-ghost btn-xs" data-edit-project-row="${escapeHtml(p.slug)}">Settings</button>
-          </div>
-        </div>
-      `;
-    })
-    .join('');
+  const projectMappingsHtml = renderMultiRunnerOwnershipListHtml({
+    projects: state.projects,
+    runners: dash.runners || [],
+    getVpsStatus: getProjectVpsStatus,
+  });
 
   const sessionRow = (s, allowCancel = false) => {
     const dotClass =
@@ -1315,6 +1455,7 @@ function renderRunnersView() {
           : s.status === 'queued'
             ? 'is-queued'
             : '';
+    const runnerBadgeHtml = renderRunnerSessionBadgeHtml(s, dash.runners || []);
     return `
       <div class="watcher-run-row">
         <div>
@@ -1322,6 +1463,7 @@ function renderRunnersView() {
           <span class="item-id-chip" style="cursor:pointer;" data-open-item="${escapeHtml(s.item_id)}">${escapeHtml(s.item_id)}</span>
           <span class="type-pill">${escapeHtml(s.action)}</span>
           <span class="label-chip">${escapeHtml(s.project)}</span>
+          ${runnerBadgeHtml}
           ${s.harness ? `<span class="label-chip">${escapeHtml(s.harness)}${s.model ? ` · ${escapeHtml(s.model)}` : ''}</span>` : ''}
           <span class="label-chip">${escapeHtml(s.status)}</span>
         </div>
@@ -1339,6 +1481,10 @@ function renderRunnersView() {
     ...queuedSessions.map((s) => sessionRow(s, true)),
   ].join('');
 
+  const discoverOpen = resolveRunnersAccordionOpen('discover', {
+    overrides: state.runnersPanel.accordionOverrides,
+    hasUnmappedRepos,
+  });
   const mappingsOpen = resolveRunnersAccordionOpen('mappings', {
     overrides: state.runnersPanel.accordionOverrides,
     hasAttentionMapping,
@@ -1350,15 +1496,29 @@ function renderRunnersView() {
     overrides: state.runnersPanel.accordionOverrides,
   });
 
+  const discoverAccordionHtml = renderRunnersAccordionHtml({
+    id: 'discover',
+    title: 'Discovered Local Git Repos (1-Click Import)',
+    count: unmappedRepos.length,
+    alertBadge: hasUnmappedRepos
+      ? `<span class="vps-status-chip mapped">${unmappedRepos.length} ready to import</span>`
+      : '',
+    isOpen: discoverOpen,
+    bodyHtml: renderDiscoveredReposListHtml({
+      unmapped: unmappedRepos,
+      selectedKeys: state.selectedImportKeys,
+      importing: state.importingRepos,
+      workspaceRootsByRunner: state.discoveredRepos?.workspaceRootsByRunner || {},
+    }),
+  });
+
   const mappingsAccordionHtml = renderRunnersAccordionHtml({
     id: 'mappings',
-    title: 'Project VPS Mappings',
+    title: 'Project Repo Ownership & Routing',
     count: nonGeneralProjects.length,
     alertBadge: mappingsAlertBadge,
     isOpen: mappingsOpen,
-    bodyHtml:
-      projectMappingsHtml ||
-      '<div class="muted small">No projects created yet. Click <strong>+</strong> in Projects to create and auto-provision one on your VPS.</div>',
+    bodyHtml: projectMappingsHtml,
   });
 
   const recentAccordionHtml = renderRunnersAccordionHtml({
@@ -1397,6 +1557,9 @@ function renderRunnersView() {
       </div>
     </section>
 
+    ${discoverAccordionHtml}
+    ${mappingsAccordionHtml}
+
     <section class="watcher-section">
       <div class="watcher-section-head">
         <h3>Active &amp; Queued Sessions</h3>
@@ -1405,13 +1568,35 @@ function renderRunnersView() {
       ${activeAndQueuedRowsHtml || '<div class="muted small">No active or queued agent sessions.</div>'}
     </section>
 
-    ${mappingsAccordionHtml}
     ${recentAccordionHtml}
     ${auditAccordionHtml}
   `;
 
   $('btnPairRunnerInline')?.addEventListener('click', () => {
     runnerPairingController?.open();
+  });
+
+  bindDiscoveredReposActions($('mainContent'), { onAfterChange: () => renderRunnersView() });
+
+  $('mainContent').querySelectorAll('[data-project-preferred-runner]').forEach((sel) => {
+    sel.addEventListener('change', async () => {
+      const slug = sel.dataset.projectPreferredRunner;
+      const nextRunnerId = sel.value || '';
+      sel.disabled = true;
+      try {
+        await api.updateProject(slug, { preferred_runner_id: nextRunnerId });
+        showToast(
+          nextRunnerId
+            ? `Pinned "${slug}" dispatches to runner ${nextRunnerId}`
+            : `Set "${slug}" to automatic runner routing`,
+          'success'
+        );
+        await refreshData();
+      } catch (err) {
+        showToast(err.message || 'Failed to update runner routing', 'error');
+        sel.disabled = false;
+      }
+    });
   });
 
   $('mainContent').querySelectorAll('[data-toggle-runner-details]').forEach((btn) => {
@@ -1430,7 +1615,10 @@ function renderRunnersView() {
   $('mainContent').querySelectorAll('[data-toggle-runners-accordion]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const sectionId = btn.dataset.toggleRunnersAccordion;
-      const isOpen = toggleRunnersAccordion(state.runnersPanel, sectionId, { hasAttentionMapping });
+      const isOpen = toggleRunnersAccordion(state.runnersPanel, sectionId, {
+        hasAttentionMapping,
+        hasUnmappedRepos,
+      });
       const section = btn.closest('.runners-accordion');
       const body = section?.querySelector('.runners-accordion-body');
       const chevron = btn.querySelector('.runners-accordion-chevron');
@@ -1597,6 +1785,21 @@ function renderUsageView() {
 function renderMain() {
   renderSidebar();
   renderTopbar();
+  const isDefaultWorkspaceView =
+    state.view === 'board' || state.view === 'inbox' || state.view === 'list';
+  if (isDefaultWorkspaceView && state.runners !== null) {
+    const onboardingState = getOnboardingState({
+      runners: state.runners?.runners || [],
+      projects: state.projects || [],
+      items: state.items || [],
+      discoveredUnmapped: state.discoveredRepos?.unmapped || [],
+      dismissed: state.onboardingDismissed,
+    });
+    if (onboardingState.shouldShow) {
+      renderOnboardingView(onboardingState);
+      return;
+    }
+  }
   if (state.view === 'inbox') renderInboxView();
   else if (state.view === 'board') renderBoardView();
   else if (state.view === 'list') renderListView();
@@ -2687,6 +2890,62 @@ async function handleQuotaFailover({ harness, model = '', retry = false } = {}) 
   }
 }
 
+function syncChatRunnerRouting({ resetSelection = false } = {}) {
+  const fieldEl = $('chatTargetRunnerField');
+  const selEl = $('chatTargetRunnerSelect');
+  const hintEl = $('chatRunnerRoutingHint');
+  if (!fieldEl || !selEl) return;
+
+  const item = state.activeItem;
+  const proj = item ? state.projects.find((p) => p.slug === item.project) || null : null;
+  const runners = state.runners?.runners || [];
+
+  if (resetSelection) {
+    state.chatTargetRunnerId = '';
+  }
+
+  const info = buildChatRunnerRoutingInfo({
+    project: proj,
+    runners,
+    selectedTargetRunnerId: state.chatTargetRunnerId,
+  });
+
+  if (info.showSelector && runners.length > 0) {
+    const defaultLabel = info.ownership.preferredRunnerId
+      ? `Project default (${info.ownership.effectiveRunnerName})`
+      : info.ownership.owners.length === 1
+        ? `Auto (${info.ownership.owners[0].runnerName})`
+        : 'Auto (any mapped runner)';
+    const opts = [
+      `<option value="" ${state.chatTargetRunnerId === '' ? 'selected' : ''}>${escapeHtml(defaultLabel)}</option>`,
+      ...(info.ownership.preferredRunnerId
+        ? [`<option value="auto" ${state.chatTargetRunnerId === 'auto' ? 'selected' : ''}>Auto (any online runner)</option>`]
+        : []),
+      ...runners.map((r) => {
+        const owns = info.ownership.owners.some((o) => o.runnerId === r.id);
+        const meta = [r.is_online ? 'online' : 'offline', owns ? 'owns repo' : ''].filter(Boolean).join(', ');
+        return `<option value="${escapeHtml(r.id)}" ${state.chatTargetRunnerId === r.id ? 'selected' : ''}>${escapeHtml(r.name || r.id)} (${escapeHtml(meta)})</option>`;
+      }),
+    ];
+    selEl.innerHTML = opts.join('');
+    selEl.value = state.chatTargetRunnerId || '';
+    fieldEl.classList.remove('hidden');
+  } else {
+    selEl.innerHTML = '';
+    fieldEl.classList.add('hidden');
+  }
+
+  if (hintEl) {
+    if (info.hintText) {
+      hintEl.textContent = `⚡ ${info.hintText}`;
+      hintEl.classList.remove('hidden');
+    } else {
+      hintEl.textContent = '';
+      hintEl.classList.add('hidden');
+    }
+  }
+}
+
 function syncChatHarnessPicker({ resetSelection = false } = {}) {
   const harnessSel = $('chatHarnessSelect');
   const modelSel = $('chatModelSelect');
@@ -2717,6 +2976,7 @@ function syncChatHarnessPicker({ resetSelection = false } = {}) {
   state.chatModel = modelSel.value || '';
   const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness);
   state.agentFastModel = Boolean(fastModel && state.chatModel === fastModel);
+  syncChatRunnerRouting({ resetSelection });
   syncChatHarnessSwitchHint();
   renderComposerQuotaBanner();
 }
@@ -3039,6 +3299,7 @@ function closeItemDrawer() {
   state.chatSelectionInitializedFor = null;
   state.chatHarness = state.harnessSettings?.defaultHarness || 'agy';
   state.chatModel = '';
+  state.chatTargetRunnerId = '';
   state.streamingText = '';
   state.streamingAfterTool = false;
   state.liveThought = null;
@@ -3106,6 +3367,10 @@ async function refreshRunners({ includeQuota = true } = {}) {
     if (seq !== refreshRunnersSeq) return;
     if (quotaRes) lastQuotaFetchAt = Date.now();
     state.runners = res.runners;
+    if (res.discoveredRepos) {
+      state.discoveredRepos = res.discoveredRepos;
+      pruneSelectedImportKeys();
+    }
     for (const r of state.runners?.runners || []) {
       const prevStatus = prevById.get(r.id);
       const nextStatus = r.restartState?.status || '';
@@ -3152,6 +3417,11 @@ async function refreshRunners({ includeQuota = true } = {}) {
       renderRunnersView();
     } else if (state.view === 'usage' && includeQuota) {
       refreshQuotaAndUsage().catch(() => {});
+    } else if ($('firstRunOnboarding')) {
+      renderMain();
+    }
+    if (state.activeItemId) {
+      syncChatRunnerRouting({ resetSelection: false });
     }
   };
 
@@ -3178,6 +3448,13 @@ async function refreshData() {
   state.harnesses = boot.harnesses || state.harnesses;
   state.quota = boot.quota || state.quota;
   state.runners = boot.runners || null;
+  state.discoveredRepos = boot.discoveredRepos || {
+    unmapped: [],
+    repos: [],
+    runnersScanned: 0,
+    workspaceRootsByRunner: {},
+  };
+  pruneSelectedImportKeys();
   state.proposals = propRes.proposals || [];
   state.proposalsCount = state.proposals.length;
   renderMain();
@@ -3353,7 +3630,15 @@ function openProjectModal(slug = null) {
       }
       if (detail) {
         if (vps.state === 'mapped') {
-          detail.innerHTML = `Runner <strong>${escapeHtml(vps.runnerName)}</strong>${vps.path ? ` · <code>${escapeHtml(vps.path)}</code>` : ''}`;
+          const owners = Array.isArray(vps.owners) && vps.owners.length > 0
+            ? vps.owners
+            : [{ runnerName: vps.runnerName, path: vps.path, isOnline: vps.online !== false }];
+          detail.innerHTML = owners
+            .map(
+              (o) =>
+                `<div><strong>${escapeHtml(o.runnerName)}</strong> (${o.isOnline ? 'online' : 'offline'})${o.path ? ` · <code>${escapeHtml(o.path)}</code>` : ''}</div>`
+            )
+            .join('');
         } else if (vps.state === 'provisioning') {
           detail.textContent = 'Host runner is setting up the directory & mapping in real time…';
         } else if (vps.state === 'failed') {
@@ -3363,6 +3648,34 @@ function openProjectModal(slug = null) {
           detail.innerHTML = rootDir
             ? `Not mapped yet. Provisioning will create/clone into <code>${escapeHtml(rootDir.replace(/\/+$/, '') + '/' + proj.slug)}</code>.`
             : 'Not mapped on any online runner yet.';
+        }
+      }
+      const prefField = $('projectPreferredRunnerField');
+      const prefSel = $('projectPreferredRunner');
+      if (prefField && prefSel) {
+        const prefVal = String(proj.preferred_runner_id || '').trim();
+        if (runners.length > 0 || prefVal) {
+          const ownership = getProjectRunnerOwnership(proj, runners);
+          const hasPrefInRunners = Boolean(prefVal && runners.some((r) => r.id === prefVal));
+          const fallbackOpt =
+            prefVal && !hasPrefInRunners
+              ? `<option value="${escapeHtml(prefVal)}" selected>Pin: ${escapeHtml(prefVal)} (offline / not connected)</option>`
+              : '';
+          prefSel.innerHTML =
+            `<option value="" ${!prefVal ? 'selected' : ''}>Auto (route to runner owning repo)</option>` +
+            fallbackOpt +
+            runners
+              .map((r) => {
+                const owns = ownership.owners.some((o) => o.runnerId === r.id);
+                const info = [r.is_online ? 'online' : 'offline', owns ? 'owns repo' : 'no repo'].join(', ');
+                return `<option value="${escapeHtml(r.id)}" ${prefVal === r.id ? 'selected' : ''}>Pin: ${escapeHtml(r.name || r.id)} (${info})</option>`;
+              })
+              .join('');
+          prefSel.value = prefVal;
+          prefField.classList.remove('hidden');
+        } else {
+          prefSel.innerHTML = '';
+          prefField.classList.add('hidden');
         }
       }
       const canProvision = vps.state === 'unmapped' || vps.state === 'failed';
@@ -3669,6 +3982,11 @@ function bindEvents() {
       color: $('projectColor').value,
       default_harness: $('projectDefaultHarness')?.value ?? '',
       default_model: $('projectDefaultModel')?.value ?? '',
+      ...(editSlug &&
+      $('projectPreferredRunner') &&
+      !$('projectPreferredRunnerField')?.classList.contains('hidden')
+        ? { preferred_runner_id: $('projectPreferredRunner').value || '' }
+        : {}),
     };
     if (!editSlug && $('projectProvisionEnabled')?.checked) {
       payload.provision = {
@@ -3816,6 +4134,11 @@ function bindEvents() {
     });
   });
 
+  $('chatTargetRunnerSelect')?.addEventListener('change', (e) => {
+    state.chatTargetRunnerId = e.target.value || '';
+    syncChatRunnerRouting({ resetSelection: false });
+  });
+
   $('chatHarnessSelect')?.addEventListener('change', (e) => {
     state.chatHarness = e.target.value || 'agy';
     const proj = state.activeItem
@@ -3916,6 +4239,7 @@ function bindEvents() {
       const selectedHarness = $('chatHarnessSelect')?.value || state.chatHarness || 'agy';
       const selectedModel =
         $('chatModelSelect')?.value ?? (state.agentFastModel ? getFastModelForHarness(state.harnesses, selectedHarness) : state.chatModel || '');
+      const selectedTargetRunner = $('chatTargetRunnerSelect')?.value || state.chatTargetRunnerId || '';
       const drawerChatVal = $('drawerChatId')?.value?.trim() || '';
       const chatIdOverride =
         drawerChatVal !== (state.activeItem?.chat_id || '') ? drawerChatVal : undefined;
@@ -3926,12 +4250,14 @@ function bindEvents() {
             sandbox: state.chatAction !== 'work',
             harness: selectedHarness,
             model: selectedModel,
+            ...(selectedTargetRunner ? { targetRunnerId: selectedTargetRunner } : {}),
           }
         : {
             action: state.chatAction,
             content: text,
             harness: selectedHarness,
             model: selectedModel,
+            ...(selectedTargetRunner ? { targetRunnerId: selectedTargetRunner } : {}),
             codeBranch: $('drawerCodeBranch').value.trim() || undefined,
             codePr: $('drawerCodePr').value.trim() || undefined,
             chatId: chatIdOverride,

@@ -135,6 +135,9 @@ export const api = {
 
   // Runners, Quota & Telemetry
   getRunnerDashboard: () => request('./api/runners/dashboard'),
+  listDiscoveredRepos: () => request('./api/repos/discovered'),
+  importDiscoveredRepos: (repos) =>
+    request('./api/repos/import', { method: 'POST', body: { repos } }),
   restartRunner: (id, data = {}) =>
     request(`./api/runners/${encodeURIComponent(id)}/restart`, { method: 'POST', body: data }),
   listPairingTokens: () => request('./api/pairing-tokens'),

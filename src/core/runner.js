@@ -3,7 +3,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn as nodeSpawn } from 'node:child_process';
-import { TOOL_ROOT, expandHome, loadConfig, getDefaultProjectsDir } from './config.js';
+import { TOOL_ROOT, expandHome, loadConfig, getDefaultProjectsDir, getWorkspaceRoots } from './config.js';
+import { scanWorkspaceRootsForGitRepos } from './repo-discovery.js';
 import {
   slugify,
   ITEM_AGENT_TYPE,
@@ -73,13 +74,14 @@ export function resolveProjectPath(projectSlug, projectMeta, config = {}, search
     }
   }
 
-  const parentDir = searchRoot || getDefaultProjectsDir(config);
-  if (fs.existsSync(parentDir)) {
-    const repoHint = extractRepoDirName(projectMeta?.repo || '');
-    const targetSlugs = new Set([slugify(projectSlug)]);
-    if (repoHint) targetSlugs.add(slugify(repoHint));
-    if (projectMeta?.name) targetSlugs.add(slugify(projectMeta.name));
+  const scanRoots = getWorkspaceRoots(config, { searchRoot });
+  const repoHint = extractRepoDirName(projectMeta?.repo || '');
+  const targetSlugs = new Set([slugify(projectSlug)]);
+  if (repoHint) targetSlugs.add(slugify(repoHint));
+  if (projectMeta?.name) targetSlugs.add(slugify(projectMeta.name));
 
+  for (const parentDir of scanRoots) {
+    if (!fs.existsSync(parentDir)) continue;
     try {
       const entries = fs.readdirSync(parentDir, { withFileTypes: true });
       for (const entry of entries) {
@@ -361,6 +363,8 @@ export async function startRunnerLoop({
   detectHarnessesFn = null,
   probeQuotasFn = null,
   quotaProbeIntervalMs,
+  discoverReposFn = null,
+  repoScanIntervalMs,
   logsDir = getDefaultRunnerLogsDir(),
   searchRoot = null,
   spawnFn,
@@ -393,6 +397,15 @@ export async function startRunnerLoop({
   const quotaIntervalMs = Math.max(
     1000,
     Number(quotaProbeIntervalMs || config.runner?.quotaProbeIntervalMs || DEFAULT_QUOTA_PROBE_INTERVAL_MS)
+  );
+  const scanReposIntervalMs = Math.max(
+    5000,
+    Number(
+      repoScanIntervalMs ||
+        config.runner?.repoScanIntervalMs ||
+        process.env.HANDOFF_REPO_SCAN_MS ||
+        60000
+    )
   );
   const configuredDefaultHarness = normalizeHarnessId(
     harness || config.runner?.harness,
@@ -462,7 +475,31 @@ export async function startRunnerLoop({
   };
   const runtimeQuotaSignals = new Map(); // harnessId -> latest quotaAlert
   let quotaProbeCache = null;
+  let discoveredReposCache = { roots: [], repos: [], scannedAt: null };
   let provisioningBusy = false;
+
+  async function refreshDiscoveredRepos(cwdByProject = latestCwdByProject, liveCfg = null) {
+    const effectiveCfg = liveCfg || getLiveConfig();
+    const roots = getWorkspaceRoots(effectiveCfg, { searchRoot });
+    try {
+      const scanRes = discoverReposFn
+        ? await discoverReposFn({ roots, mappedPaths: cwdByProject, config: effectiveCfg })
+        : await scanWorkspaceRootsForGitRepos({ roots, mappedPaths: cwdByProject });
+      discoveredReposCache = {
+        roots: Array.isArray(scanRes?.roots) ? scanRes.roots : roots,
+        repos: Array.isArray(scanRes?.repos) ? scanRes.repos : [],
+        scannedAt: scanRes?.scannedAt || new Date().toISOString(),
+      };
+    } catch (err) {
+      logger.error(`[runner] Local git repo scan failed: ${err.message}`);
+      discoveredReposCache = {
+        roots,
+        repos: discoveredReposCache.repos || [],
+        scannedAt: discoveredReposCache.scannedAt,
+      };
+    }
+    return discoveredReposCache;
+  }
 
   async function refreshQuotaProbes() {
     try {
@@ -503,6 +540,10 @@ export async function startRunnerLoop({
       return {
         ...config,
         projectsDir: searchRoot || getDefaultProjectsDir(fresh),
+        workspaceRoots:
+          Array.isArray(fresh.workspaceRoots) && fresh.workspaceRoots.length > 0
+            ? fresh.workspaceRoots
+            : config.workspaceRoots || [],
         projectPaths: {
           ...(fresh.projectPaths || {}),
           ...provisionedPaths,
@@ -580,6 +621,12 @@ export async function startRunnerLoop({
           projects: Object.keys(cwdByProject),
           projectPaths: cwdByProject,
           projectsDir: effectiveCfg.projectsDir,
+          workspaceRoots:
+            discoveredReposCache.roots?.length > 0
+              ? discoveredReposCache.roots
+              : getWorkspaceRoots(effectiveCfg, { searchRoot }),
+          discoveredRepos: discoveredReposCache.repos || [],
+          discoveredAt: discoveredReposCache.scannedAt || null,
           agent: agentCommand,
           defaultHarness: harnessDetectionCache.defaultHarness || configuredDefaultHarness,
           harnesses: harnessDetectionCache.harnesses || [],
@@ -871,9 +918,10 @@ export async function startRunnerLoop({
             `[runner] Provisioned "${provision.project_slug}" -> ${result?.path || '(done)'}${result?.repoUrl ? ` (${result.repoUrl})` : ''}`
           );
 
-          // Immediately advertise the newly mapped project in heartbeat
+          // Immediately advertise the newly mapped project & refreshed discovery in heartbeat
           try {
             const { cwdByProject, liveCfg: refreshedCfg } = await discoverMappedProjects();
+            await refreshDiscoveredRepos(cwdByProject, refreshedCfg);
             await sendHeartbeat(cwdByProject, refreshedCfg);
           } catch {
             // Best-effort immediate heartbeat
@@ -1567,6 +1615,7 @@ export async function startRunnerLoop({
   // Initial heartbeat + poll
   try {
     const { cwdByProject, liveCfg } = await discoverMappedProjects();
+    await refreshDiscoveredRepos(cwdByProject, liveCfg);
     const harnessSummary = (harnessDetectionCache.harnesses || [])
       .map(
         (h) =>
@@ -1630,6 +1679,18 @@ export async function startRunnerLoop({
       // Handled in quota probe/heartbeat
     }
   }, quotaIntervalMs);
+  const repoScanTimer = setInterval(async () => {
+    if (restartInProgress || runnerStatus === 'restarting') return;
+    try {
+      const { cwdByProject, liveCfg } = await discoverMappedProjects();
+      if (restartInProgress || runnerStatus === 'restarting') return;
+      await refreshDiscoveredRepos(cwdByProject, liveCfg);
+      if (restartInProgress || runnerStatus === 'restarting') return;
+      await sendHeartbeat(cwdByProject, liveCfg);
+    } catch {
+      // Handled in repo scan/heartbeat
+    }
+  }, scanReposIntervalMs);
 
   return await new Promise((resolve) => {
     let settled = false;
@@ -1639,6 +1700,7 @@ export async function startRunnerLoop({
       clearInterval(pollTimer);
       clearInterval(hbTimer);
       clearInterval(quotaTimer);
+      clearInterval(repoScanTimer);
       process.removeListener('SIGINT', shutdown);
       process.removeListener('SIGTERM', shutdown);
       resolve(result);
@@ -1650,6 +1712,7 @@ export async function startRunnerLoop({
       clearInterval(pollTimer);
       clearInterval(hbTimer);
       clearInterval(quotaTimer);
+      clearInterval(repoScanTimer);
       terminalClient.stop('runner_shutdown');
       logger.log('\n[runner] Stopping…');
       if (inFlightPromises.size > 0) {

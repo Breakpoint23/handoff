@@ -52,6 +52,7 @@ export class MemoryDbStore {
           color: '#6366f1',
           default_harness: '',
           default_model: '',
+          preferred_runner_id: '',
           created_at: now,
           updated_at: now,
         },
@@ -111,6 +112,7 @@ export class MemoryDbStore {
       .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))[0];
     return {
       ...p,
+      preferred_runner_id: p.preferred_runner_id || '',
       latest_provision: latest
         ? {
             id: latest.id,
@@ -153,6 +155,8 @@ export class MemoryDbStore {
             status: active.status,
             harness: active.harness || DEFAULT_HARNESS_ID,
             model: active.model || '',
+            runner_id: active.runner_id || null,
+            target_runner_id: active.target_runner_id || '',
             started_at: active.started_at,
           }
         : null,
@@ -191,6 +195,8 @@ export class MemoryDbStore {
     defaultHarness,
     default_model,
     defaultModel,
+    preferred_runner_id,
+    preferredRunnerId,
   }) {
     const finalSlug = slugify(slug || name);
     if (this.projects.has(finalSlug)) throw new Error(`Project "${finalSlug}" already exists.`);
@@ -204,6 +210,7 @@ export class MemoryDbStore {
       color,
       default_harness: normalizeHarnessId(default_harness ?? defaultHarness ?? ''),
       default_model: String(default_model ?? defaultModel ?? '').trim(),
+      preferred_runner_id: String(preferred_runner_id ?? preferredRunnerId ?? '').trim(),
       created_at: now,
       updated_at: now,
     };
@@ -227,6 +234,12 @@ export class MemoryDbStore {
         : updates.defaultModel !== undefined
           ? updates.defaultModel
           : undefined;
+    const rawPreferredRunner =
+      updates.preferred_runner_id !== undefined
+        ? updates.preferred_runner_id
+        : updates.preferredRunnerId !== undefined
+          ? updates.preferredRunnerId
+          : undefined;
     const next = {
       ...prev,
       ...updates,
@@ -234,6 +247,10 @@ export class MemoryDbStore {
       default_harness:
         rawHarness !== undefined ? normalizeHarnessId(rawHarness) : prev.default_harness || '',
       default_model: rawModel !== undefined ? String(rawModel || '').trim() : prev.default_model || '',
+      preferred_runner_id:
+        rawPreferredRunner !== undefined
+          ? String(rawPreferredRunner || '').trim()
+          : prev.preferred_runner_id || '',
       updated_at: new Date().toISOString(),
     };
     this.projects.set(slug, next);
@@ -271,8 +288,12 @@ export class MemoryDbStore {
     const slug = slugify(projectSlug);
     const project = this.projects.get(slug);
     if (!project) throw new Error(`Project "${slug}" not found.`);
+    const cleanTargetRunner = String(targetRunnerId || '').trim();
     const existingActive = Array.from(this.provisions.values()).find(
-      (pr) => pr.project_slug === slug && (pr.status === 'queued' || pr.status === 'running')
+      (pr) =>
+        pr.project_slug === slug &&
+        String(pr.target_runner_id || '') === cleanTargetRunner &&
+        (pr.status === 'queued' || pr.status === 'running')
     );
     if (existingActive) {
       return { provision: existingActive, project: this._hydrateProject(project), reused: true };
@@ -284,7 +305,7 @@ export class MemoryDbStore {
       project: slug,
       project_slug: slug,
       runner_id: null,
-      target_runner_id: targetRunnerId || '',
+      target_runner_id: cleanTargetRunner,
       action: action || (effectiveRepo ? 'clone' : 'create'),
       status: 'queued',
       github_visibility: githubVisibility || 'none',
@@ -546,6 +567,8 @@ export class MemoryDbStore {
     mode = 'auto',
     harness = '',
     model = '',
+    targetRunnerId,
+    target_runner_id,
     sandbox,
     author = 'user',
     deliveryPolicy,
@@ -557,6 +580,18 @@ export class MemoryDbStore {
     const rawItem = this.items.get(item.id);
     const proj = this.projects.get(item.project) || {};
     const globalHarness = await this.getHarnessSettings();
+
+    const rawTargetRunner =
+      targetRunnerId !== undefined
+        ? targetRunnerId
+        : target_runner_id !== undefined
+          ? target_runner_id
+          : undefined;
+    const trimmedTargetRunner = String(rawTargetRunner ?? '').trim();
+    const effectiveTargetRunnerId =
+      trimmedTargetRunner.toLowerCase() === 'auto'
+        ? ''
+        : trimmedTargetRunner || String(proj.preferred_runner_id || '').trim();
 
     const explicitHarness = normalizeHarnessId(harness);
     const projectHarness = normalizeHarnessId(proj.default_harness);
@@ -617,6 +652,7 @@ export class MemoryDbStore {
       project: item.project,
       parent_session_id: null,
       runner_id: null,
+      target_runner_id: effectiveTargetRunnerId,
       harness: effectiveHarness,
       external_session_id: resumeExternalId,
       agy_conversation_id: resumeAgyId,
@@ -664,6 +700,7 @@ export class MemoryDbStore {
         harness: effectiveHarness,
         sandbox: isSandbox || undefined,
         model: effectiveModel || undefined,
+        target_runner_id: effectiveTargetRunnerId || undefined,
         delivery_policy: effectiveDeliveryPolicy || undefined,
       },
       skipSupersede: true,
@@ -799,8 +836,10 @@ export class MemoryDbStore {
       ? harnesses.map((h) => normalizeHarnessId(h)).filter(Boolean)
       : null;
 
+    const cleanRunnerId = String(runnerId || '').trim();
     const candidate = all.find((s) => {
       if (s.status !== 'queued' || s.parent_session_id || s.cancel_requested) return false;
+      if (s.target_runner_id && s.target_runner_id !== cleanRunnerId) return false;
       if (projects && projects.length && !projects.includes(s.project)) return false;
       if (cleanHarnesses && cleanHarnesses.length && !cleanHarnesses.includes(s.harness || DEFAULT_HARNESS_ID)) {
         return false;
@@ -1007,6 +1046,9 @@ export class MemoryDbStore {
         target_status: targetItem.status,
         action: normalizedPayload.action || 'plan',
         message: normalizedPayload.message || '',
+        target_runner_id: String(
+          normalizedPayload.target_runner_id ?? normalizedPayload.targetRunnerId ?? ''
+        ).trim(),
         ...(reqDeliveryPolicy ? { delivery_policy: reqDeliveryPolicy } : {}),
         ...(reqBatchItems.length > 0 ? { batch_items: reqBatchItems } : {}),
       };
@@ -1330,6 +1372,7 @@ export class MemoryDbStore {
         message: effectiveMsg,
         harness: prop.payload.harness || '',
         model: prop.payload.model || '',
+        targetRunnerId: prop.payload.target_runner_id ?? prop.payload.targetRunnerId ?? undefined,
         author,
         deliveryPolicy: prop.payload.delivery_policy || prop.payload.deliveryPolicy || '',
         metadata:

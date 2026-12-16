@@ -1,7 +1,10 @@
-# Coolify-ready Docker Compose stack for Handoff v2 (PostgreSQL + Web UI/API + SSE Hub)
+# Coolify & Self-Hosted Docker Compose stack for Handoff v2 (PostgreSQL + Web UI/API + SSE Hub)
+#
+# Quick start with prebuilt GHCR image (no source build required):
+#   docker compose pull && docker compose up -d
 #
 # Deploying on Coolify:
-#   1. Create a new "Docker Compose" resource pointing at this repo, branch `v2`.
+#   1. Create a new "Docker Compose" resource pointing at this repo, branch `v2` (or pull `ghcr.io/breakpoint23/handoff:latest`).
 #   2. Set your domain on the `handoff` service in Coolify (container port: 3456).
 #   3. Set environment variables in Coolify (see .env.example):
 #      - POSTGRES_PASSWORD (strong random secret)
@@ -9,7 +12,7 @@
 #      - HANDOFF_SESSION_SECRET (64-hex random string)
 #      - HANDOFF_RUNNER_TOKEN (shared secret for your host VPS `handoff-runner` daemon)
 #
-# Local development with Docker:
+# Local development with source build:
 #   docker compose -f docker-compose.yml -f docker-compose.local.yml up --build
 
 services:
@@ -29,6 +32,7 @@ services:
       retries: 10
 
   handoff:
+    image: ${HANDOFF_IMAGE:-ghcr.io/breakpoint23/handoff:latest}
     build:
       context: .
       dockerfile: Dockerfile

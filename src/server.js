@@ -31,6 +31,8 @@ import {
 } from './core/security.js';
 import { createAuthSecurityHandlers } from './routes/auth-security.js';
 import { createPairingHandlers } from './routes/pairing.js';
+import { createRepoDiscoveryHandlers } from './routes/repos.js';
+import { computeDiscoveredReposCatalog } from './core/repo-discovery.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -208,6 +210,12 @@ export function createAppServer({
     sendJson,
     readJsonBody,
     nowFn,
+  });
+  const repoHandlers = createRepoDiscoveryHandlers({
+    store,
+    hub,
+    sendJson,
+    readJsonBody,
   });
 
   // In-memory wakeups for long-polling ACP permission decisions
@@ -437,6 +445,9 @@ export function createAppServer({
         ) {
           return;
         }
+        if (await repoHandlers.handleRepoRoutes(req, res, { method, pathname, cfg, authState })) {
+          return;
+        }
 
         // ---- Global SSE Stream ----
         if (method === 'GET' && pathname === '/api/events') {
@@ -517,6 +528,10 @@ export function createAppServer({
             terminalRelay: terminalRelay.getStats(),
             terminalSessions,
           };
+          const discoveredRepos = computeDiscoveredReposCatalog({
+            runners: enrichedDashboard.runners,
+            projects,
+          });
           return sendJson(res, 200, {
             mode: 'db',
             config: sanitizeConfigForClient(cfg),
@@ -529,6 +544,7 @@ export function createAppServer({
             quota,
             proposalsCount: proposals.length,
             runners: enrichedDashboard,
+            discoveredRepos,
           });
         }
 
@@ -834,6 +850,7 @@ export function createAppServer({
                 chatId: body.chatId ?? body.chat_id,
                 harness: body.harness || '',
                 model: body.model || '',
+                targetRunnerId: body.targetRunnerId ?? body.target_runner_id,
                 mode: body.mode || cfg.runner?.mode || 'auto',
                 sandbox: body.sandbox,
                 deliveryPolicy: body.deliveryPolicy ?? body.delivery_policy,
@@ -903,6 +920,7 @@ export function createAppServer({
             chatId: body.chatId ?? body.chat_id,
             harness: body.harness || '',
             model: body.model || '',
+            targetRunnerId: body.targetRunnerId ?? body.target_runner_id,
             mode: body.mode || cfg.runner?.mode || 'auto',
             sandbox: body.sandbox,
             deliveryPolicy: body.deliveryPolicy ?? body.delivery_policy,
@@ -1056,6 +1074,7 @@ export function createAppServer({
             message: body.message,
             harness: body.harness,
             model: body.model,
+            target_runner_id: body.targetRunnerId ?? body.target_runner_id,
             batch_items: body.batchItems ?? body.batch_items,
             verification: body.verification ?? body.verdict,
             delivery_policy: body.deliveryPolicy ?? body.delivery_policy,
@@ -1293,11 +1312,12 @@ export function createAppServer({
 
         // ---- Runners Dashboard & Runner Protocol ----
         if (method === 'GET' && pathname === '/api/runners/dashboard') {
-          const [dashboard, terminalSessions] = await Promise.all([
+          const [dashboard, terminalSessions, projects] = await Promise.all([
             store.getRunnerDashboard(),
             typeof store.listTerminalSessions === 'function'
               ? store.listTerminalSessions({ limit: 20 })
               : Promise.resolve([]),
+            store.getProjects(),
           ]);
           const enriched = {
             ...dashboard,
@@ -1316,7 +1336,11 @@ export function createAppServer({
             terminalRelay: terminalRelay.getStats(),
             terminalSessions,
           };
-          return sendJson(res, 200, { runners: enriched });
+          const discoveredRepos = computeDiscoveredReposCatalog({
+            runners: enriched.runners,
+            projects,
+          });
+          return sendJson(res, 200, { runners: enriched, discoveredRepos });
         }
 
         const runnerRestartMatch = pathname.match(/^\/api\/runners\/([^/]+)\/restart$/);

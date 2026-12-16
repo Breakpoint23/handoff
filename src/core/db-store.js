@@ -94,6 +94,7 @@ function mapProjectRow(row) {
     color: row.color || '#6366f1',
     default_harness: row.default_harness || '',
     default_model: row.default_model || '',
+    preferred_runner_id: row.preferred_runner_id || '',
     created_at: row.created_at instanceof Date ? row.created_at.toISOString() : row.created_at,
     updated_at: row.updated_at instanceof Date ? row.updated_at.toISOString() : row.updated_at,
     latest_provision: row.latest_provision_id
@@ -140,6 +141,8 @@ function mapItemRow(row) {
           status: row.active_session_status,
           harness: row.active_session_harness || DEFAULT_HARNESS_ID,
           model: row.active_session_model || '',
+          runner_id: row.active_session_runner_id || null,
+          target_runner_id: row.active_session_target_runner_id || '',
           started_at:
             row.active_session_started_at instanceof Date
               ? row.active_session_started_at.toISOString()
@@ -172,6 +175,7 @@ function mapSessionRow(row) {
     project: row.project_slug,
     parent_session_id: row.parent_session_id || null,
     runner_id: row.runner_id || null,
+    target_runner_id: row.target_runner_id || '',
     harness: normalizeHarnessId(row.harness, DEFAULT_HARNESS_ID),
     external_session_id: row.external_session_id || row.agy_conversation_id || '',
     agy_conversation_id: row.agy_conversation_id || '',
@@ -423,18 +427,21 @@ export class DbStore {
     defaultHarness,
     default_model,
     defaultModel,
+    preferred_runner_id,
+    preferredRunnerId,
   }) {
     if (!name || !String(name).trim()) throw new Error('Project name is required.');
     const finalSlug = slugify(slug || name);
     const cleanHarness = normalizeHarnessId(default_harness ?? defaultHarness ?? '');
     const cleanModel = String(default_model ?? defaultModel ?? '').trim();
+    const cleanPreferredRunner = String(preferred_runner_id ?? preferredRunnerId ?? '').trim();
     return withTransaction(this.pool, async (client) => {
       const existingRes = await client.query('SELECT * FROM projects WHERE slug = $1', [finalSlug]);
       if (existingRes.rows[0]) throw new Error(`Project "${finalSlug}" already exists.`);
 
       const res = await client.query(
-        `INSERT INTO projects (slug, name, description, repo, default_branch, color, default_harness, default_model)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        `INSERT INTO projects (slug, name, description, repo, default_branch, color, default_harness, default_model, preferred_runner_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
          RETURNING *`,
         [
           finalSlug,
@@ -445,6 +452,7 @@ export class DbStore {
           color || '#6366f1',
           cleanHarness,
           cleanModel,
+          cleanPreferredRunner,
         ]
       );
       const project = mapProjectRow(res.rows[0]);
@@ -475,6 +483,16 @@ export class DbStore {
       rawHarness !== undefined ? normalizeHarnessId(rawHarness) : existing.default_harness || '';
     const nextModel =
       rawModel !== undefined ? String(rawModel || '').trim() : existing.default_model || '';
+    const rawPreferredRunner =
+      updates.preferred_runner_id !== undefined
+        ? updates.preferred_runner_id
+        : updates.preferredRunnerId !== undefined
+          ? updates.preferredRunnerId
+          : undefined;
+    const nextPreferredRunner =
+      rawPreferredRunner !== undefined
+        ? String(rawPreferredRunner || '').trim()
+        : existing.preferred_runner_id || '';
 
     const res = await this.pool.query(
       `UPDATE projects
@@ -485,6 +503,7 @@ export class DbStore {
            color = $6,
            default_harness = $7,
            default_model = $8,
+           preferred_runner_id = $9,
            updated_at = NOW()
        WHERE slug = $1
        RETURNING *`,
@@ -499,6 +518,7 @@ export class DbStore {
         updates.color !== undefined ? String(updates.color) : existing.color,
         nextHarness,
         nextModel,
+        nextPreferredRunner,
       ]
     );
     if (slug !== 'general' && nextName !== existing.name) {
@@ -543,13 +563,17 @@ export class DbStore {
       : 'none';
     const effectiveBranch = String(defaultBranch || project.default_branch || 'main').trim() || 'main';
 
-    // Avoid duplicate concurrent queued/running provisions for the same project
+    const cleanTargetRunner = String(targetRunnerId || '').trim();
+
+    // Avoid duplicate concurrent queued/running provisions for the same project + target runner
     const activeRes = await this.pool.query(
       `SELECT * FROM project_provisions
-       WHERE project_slug = $1 AND status IN ('queued', 'running')
+       WHERE project_slug = $1
+         AND target_runner_id = $2
+         AND status IN ('queued', 'running')
        ORDER BY created_at DESC
        LIMIT 1`,
-      [slug]
+      [slug, cleanTargetRunner]
     );
     if (activeRes.rows[0]) {
       return {
@@ -797,6 +821,8 @@ export class DbStore {
         s.status AS active_session_status,
         s.harness AS active_session_harness,
         s.model AS active_session_model,
+        s.runner_id AS active_session_runner_id,
+        s.target_runner_id AS active_session_target_runner_id,
         s.started_at AS active_session_started_at,
         COALESCE(pc.cnt, 0) AS pending_proposals_count,
         COALESCE(mc.cnt, 0) AS messages_count,
@@ -808,7 +834,7 @@ export class DbStore {
       FROM items i
       JOIN projects p ON p.slug = i.project_slug
       LEFT JOIN LATERAL (
-        SELECT id, action, status, harness, model, started_at
+        SELECT id, action, status, harness, model, runner_id, target_runner_id, started_at
         FROM agent_sessions
         WHERE item_id = i.id
           AND parent_session_id IS NULL
@@ -874,6 +900,8 @@ export class DbStore {
         s.status AS active_session_status,
         s.harness AS active_session_harness,
         s.model AS active_session_model,
+        s.runner_id AS active_session_runner_id,
+        s.target_runner_id AS active_session_target_runner_id,
         s.started_at AS active_session_started_at,
         COALESCE(pc.cnt, 0) AS pending_proposals_count,
         COALESCE(mc.cnt, 0) AS messages_count,
@@ -884,7 +912,7 @@ export class DbStore {
         lm.created_at AS last_message_created_at
       FROM items i
       LEFT JOIN LATERAL (
-        SELECT id, action, status, harness, model, started_at
+        SELECT id, action, status, harness, model, runner_id, target_runner_id, started_at
         FROM agent_sessions
         WHERE item_id = i.id
           AND parent_session_id IS NULL
@@ -922,6 +950,8 @@ export class DbStore {
         s.status AS active_session_status,
         s.harness AS active_session_harness,
         s.model AS active_session_model,
+        s.runner_id AS active_session_runner_id,
+        s.target_runner_id AS active_session_target_runner_id,
         s.started_at AS active_session_started_at,
         COALESCE(pc.cnt, 0) AS pending_proposals_count,
         COALESCE(mc.cnt, 0) AS messages_count,
@@ -932,7 +962,7 @@ export class DbStore {
         lm.created_at AS last_message_created_at
       FROM items i
       LEFT JOIN LATERAL (
-        SELECT id, action, status, harness, model, started_at
+        SELECT id, action, status, harness, model, runner_id, target_runner_id, started_at
         FROM agent_sessions
         WHERE item_id = i.id
           AND parent_session_id IS NULL
@@ -1251,6 +1281,8 @@ export class DbStore {
       chatId,
       harness = '',
       model = '',
+      targetRunnerId,
+      target_runner_id,
       mode = 'auto',
       sandbox,
       author = 'user',
@@ -1272,11 +1304,23 @@ export class DbStore {
     const item = mapItemRow(existingRes.rows[0]);
 
     const projRes = await client.query(
-      'SELECT default_harness, default_model FROM projects WHERE slug = $1',
+      'SELECT default_harness, default_model, preferred_runner_id FROM projects WHERE slug = $1',
       [item.project]
     );
     const projectDefaults = projRes.rows[0] || {};
     const globalHarness = await this.getHarnessSettings(client);
+
+    const rawTargetRunner =
+      targetRunnerId !== undefined
+        ? targetRunnerId
+        : target_runner_id !== undefined
+          ? target_runner_id
+          : undefined;
+    const trimmedTargetRunner = String(rawTargetRunner ?? '').trim();
+    const effectiveTargetRunnerId =
+      trimmedTargetRunner.toLowerCase() === 'auto'
+        ? ''
+        : trimmedTargetRunner || String(projectDefaults.preferred_runner_id || '').trim();
 
     const explicitHarness = normalizeHarnessId(harness);
     const projectHarness = normalizeHarnessId(projectDefaults.default_harness);
@@ -1357,8 +1401,8 @@ export class DbStore {
     const sessRes = await client.query(
       `INSERT INTO agent_sessions (
         id, item_id, project_slug, harness, external_session_id, agy_conversation_id, role, model, action,
-        user_message, mode, sandbox, status, metadata
-      ) VALUES ($1,$2,$3,$4,$5,$6,'coordinator',$7,$8,$9,$10,$11,'queued',$12::jsonb)
+        user_message, mode, sandbox, status, metadata, target_runner_id
+      ) VALUES ($1,$2,$3,$4,$5,$6,'coordinator',$7,$8,$9,$10,$11,'queued',$12::jsonb,$13)
       RETURNING *`,
       [
         sessionId,
@@ -1373,6 +1417,7 @@ export class DbStore {
         String(mode || 'auto').trim(),
         isSandbox,
         JSON.stringify(sessionMeta),
+        effectiveTargetRunnerId,
       ]
     );
     const session = mapSessionRow(sessRes.rows[0]);
@@ -1412,6 +1457,7 @@ export class DbStore {
           action,
           harness: effectiveHarness,
           model: effectiveModel || undefined,
+          target_runner_id: effectiveTargetRunnerId || undefined,
           sandbox: isSandbox || undefined,
           code_branch: nextBranch || undefined,
           code_pr: nextPr || undefined,
@@ -1725,6 +1771,10 @@ export class DbStore {
         }
       }
 
+      const cleanRunnerId = String(runnerId || '').trim();
+      params.push(cleanRunnerId);
+      const runnerFilter = `AND (s.target_runner_id = '' OR s.target_runner_id = $${params.length})`;
+
       const pickRes = await client.query(
         `SELECT s.*
          FROM agent_sessions s
@@ -1734,6 +1784,7 @@ export class DbStore {
            AND s.cancel_requested = FALSE
            ${projectFilter}
            ${harnessFilter}
+           ${runnerFilter}
            AND NOT EXISTS (
              SELECT 1 FROM agent_sessions active_same
              WHERE active_same.item_id = s.item_id
@@ -2187,6 +2238,9 @@ export class DbStore {
           message: String(normalizedPayload.message || '').trim(),
           harness: normalizeHarnessId(normalizedPayload.harness || ''),
           model: String(normalizedPayload.model || '').trim(),
+          target_runner_id: String(
+            normalizedPayload.target_runner_id ?? normalizedPayload.targetRunnerId ?? ''
+          ).trim(),
           ...(reqDeliveryPolicy ? { delivery_policy: reqDeliveryPolicy } : {}),
           ...(reqBatchItems.length > 0 ? { batch_items: reqBatchItems } : {}),
         };
@@ -2599,6 +2653,7 @@ export class DbStore {
           message: effectiveMessage,
           harness: payload.harness || '',
           model: payload.model || '',
+          targetRunnerId: payload.target_runner_id ?? payload.targetRunnerId ?? undefined,
           author,
           deliveryPolicy: payload.delivery_policy || payload.deliveryPolicy || '',
           metadata:
