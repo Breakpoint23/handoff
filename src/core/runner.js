@@ -176,16 +176,16 @@ export function buildRunnerPrompt({
 
   let actionInstructions = '';
   if (action === 'plan') {
-    actionInstructions = `Action requested: PLAN FIRST (READ-ONLY — DO NOT EDIT FILES)
-The user wants a clear plan and options for approval before you modify any code:
-1. Explore the relevant files, components, and architecture using read-only commands and file reads.
-2. Do NOT call write_file or edit_file, and do NOT modify or commit anything in this repository.
+    actionInstructions = `Action requested: PLAN FIRST (READ-ONLY — OUTPUT A DETAILED PLAN, DO NOT EDIT FILES)
+The user wants a clear, detailed implementation plan and options for approval before any code is modified:
+1. Explore the relevant files, components, git history, and architecture freely using inspection commands and file reads.
+2. Do NOT call write_file or edit_file, and do NOT modify files, create branches, or commit anything in this repository.
 3. Do NOT run the handoff CLI yourself — the Handoff runner will stream your plan directly into the item chat with an Approve & Start Work button.
-4. Output a clear, well-structured Markdown response with:
+4. Output a clear, well-structured Markdown plan with:
    - What you found in the codebase (citing exact file paths)
    - 2-3 concrete options with pros/cons and your recommendation
-   - A concise step-by-step implementation plan
-   - Any open questions needing the user's approval before starting work.`;
+   - A concise, file-exact step-by-step implementation plan
+   - Any open questions needing the user's approval before starting work (include them directly inside your plan instead of submitting a separate approval card).`;
   } else if (action === 'merge') {
     const mergeBranchLabel = sourceBranch || 'check git branch / chat history';
     const itemsToClose = batchItems.length > 0 ? batchItems : [item.id];
@@ -253,9 +253,7 @@ ${userMsg}
 Item Description:
 ${item.body || '(no description)'}${historyBlock}
 
-${actionInstructions}
-
-${blockerRule}`;
+${actionInstructions}${action === 'plan' ? '' : `\n\n${blockerRule}`}`;
 }
 
 export class HandoffApiClient {
@@ -910,7 +908,9 @@ export async function startRunnerLoop({
     const isWorkspaceAgent = isAgent && item.project === 'general';
     const isPlan = session.action === 'plan';
     const isAgentReadOnly = isAgent && (Boolean(session.sandbox) || isPlan);
-    const isReadOnlySession = isPlan || isAgentReadOnly || Boolean(session.sandbox);
+    // Ticket Plan mode is prompt-driven (same execution permissions as Work/Orchestrate, differing in prompt & Plan card output);
+    // hard read-only sandboxing applies to Project/Workspace Agent Advisor mode or explicitly sandboxed runs.
+    const isReadOnlySession = isAgentReadOnly || Boolean(session.sandbox);
     const cliPath = path.join(TOOL_ROOT, 'bin/handoff.js');
     const liveCfg = getLiveConfig();
     const cwd =
@@ -957,7 +957,7 @@ export async function startRunnerLoop({
       resumeChatId,
     });
 
-    const sessionMode = isPlan || isAgentReadOnly ? 'plan' : session.mode || effectiveMode;
+    const sessionMode = isAgentReadOnly ? 'plan' : session.mode || effectiveMode;
     // Only fall back to runner-level effectiveModel when running on the runner's default harness
     const sessionModel =
       session.model ||
@@ -969,7 +969,7 @@ export async function startRunnerLoop({
           .filter(([slug, dir]) => slug !== 'general' && dir && dir !== cwd)
           .map(([, dir]) => dir)
       : [];
-    const sessionSandbox = isPlan || Boolean(session.sandbox);
+    const sessionSandbox = isAgentReadOnly || Boolean(session.sandbox);
     const sessionTransport =
       harnessOverride.transport ||
       (sessionHarness === DEFAULT_HARNESS_ID ? effectiveTransport : '') ||

@@ -2167,7 +2167,7 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
       timeline.innerHTML = `
         <div class="chat-empty">
           <strong>Start a live agent session</strong>
-          <p>Pick <b>Plan</b> (zero-nag read-only), <b>Work</b>, <b>Orchestrate</b>, or send a <b>Chat</b> message below.</p>
+          <p>Pick <b>Plan</b> (detailed plan first), <b>Work</b>, <b>Orchestrate</b>, or send a <b>Chat</b> message below.</p>
         </div>
       `;
     }
