@@ -3718,4 +3718,106 @@ export class DbStore {
     );
     return res.rows.map((r) => this._mapTerminalSessionRow(r));
   }
+
+  // ---- One-Time Runner Pairing Tokens (FEAT-020) ----
+
+  _mapRunnerPairingTokenRow(r) {
+    if (!r) return null;
+    return {
+      id: r.id,
+      token_prefix: r.token_prefix || '',
+      label: r.label || '',
+      created_by: r.created_by || 'admin',
+      created_at: r.created_at instanceof Date ? r.created_at.toISOString() : r.created_at,
+      expires_at: r.expires_at instanceof Date ? r.expires_at.toISOString() : r.expires_at,
+      used_at: r.used_at instanceof Date ? r.used_at.toISOString() : r.used_at || null,
+      revoked_at: r.revoked_at instanceof Date ? r.revoked_at.toISOString() : r.revoked_at || null,
+      redeemed_by_runner_id: r.redeemed_by_runner_id || '',
+      redeemed_by_name: r.redeemed_by_name || '',
+      redeemed_ip: r.redeemed_ip || '',
+    };
+  }
+
+  async createRunnerPairingToken({
+    id,
+    tokenHash,
+    tokenPrefix = '',
+    label = '',
+    createdBy = 'admin',
+    createdAt = null,
+    expiresAt,
+  } = {}) {
+    const cleanId = String(id || '').trim() || crypto.randomUUID();
+    const cleanHash = String(tokenHash || '').trim();
+    if (!cleanHash) throw new Error('tokenHash is required.');
+    if (!expiresAt) throw new Error('expiresAt is required.');
+    const res = await this.pool.query(
+      `INSERT INTO runner_pairing_tokens
+        (id, token_hash, token_prefix, label, created_by, created_at, expires_at)
+       VALUES ($1, $2, $3, $4, $5, COALESCE($6::timestamptz, NOW()), $7::timestamptz)
+       RETURNING *`,
+      [
+        cleanId,
+        cleanHash,
+        String(tokenPrefix || '').slice(0, 24),
+        String(label || '').trim().slice(0, 120),
+        String(createdBy || 'admin').trim().slice(0, 80),
+        createdAt || null,
+        expiresAt,
+      ]
+    );
+    return this._mapRunnerPairingTokenRow(res.rows[0]);
+  }
+
+  async listRunnerPairingTokens({ limit = 30 } = {}) {
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(Number(limit) || 30)));
+    const res = await this.pool.query(
+      `SELECT *
+       FROM runner_pairing_tokens
+       ORDER BY created_at DESC
+       LIMIT $1`,
+      [safeLimit]
+    );
+    return res.rows.map((r) => this._mapRunnerPairingTokenRow(r));
+  }
+
+  async consumeRunnerPairingToken(tokenHash, { runnerId = '', runnerName = '', ip = '', now = null } = {}) {
+    const cleanHash = String(tokenHash || '').trim();
+    if (!cleanHash) return null;
+    const res = await this.pool.query(
+      `UPDATE runner_pairing_tokens
+       SET used_at = COALESCE($5::timestamptz, NOW()),
+           redeemed_by_runner_id = $2,
+           redeemed_by_name = $3,
+           redeemed_ip = $4
+       WHERE token_hash = $1
+         AND used_at IS NULL
+         AND revoked_at IS NULL
+         AND expires_at > COALESCE($5::timestamptz, NOW())
+       RETURNING *`,
+      [
+        cleanHash,
+        String(runnerId || '').trim().slice(0, 120),
+        String(runnerName || '').trim().slice(0, 120),
+        String(ip || '').trim().slice(0, 120),
+        now || null,
+      ]
+    );
+    return this._mapRunnerPairingTokenRow(res.rows[0]);
+  }
+
+  async revokeRunnerPairingToken(id, { now = null } = {}) {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return null;
+    const res = await this.pool.query(
+      `UPDATE runner_pairing_tokens
+       SET revoked_at = COALESCE($2::timestamptz, NOW())
+       WHERE id = $1
+         AND used_at IS NULL
+         AND revoked_at IS NULL
+       RETURNING *`,
+      [cleanId, now || null]
+    );
+    return this._mapRunnerPairingTokenRow(res.rows[0]);
+  }
 }

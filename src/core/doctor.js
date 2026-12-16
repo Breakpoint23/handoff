@@ -1,0 +1,627 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { expandHome, getConfigPath, loadConfig } from './config.js';
+import { createPool } from '../db/pool.js';
+import { resolveProjectPath } from './runner.js';
+import { createDefaultHarnessRegistry, defaultExecCommand } from './harnesses/index.js';
+import { normalizeServerUrl } from './pairing.js';
+
+/**
+ * `handoff doctor` Diagnostics Engine (FEAT-020).
+ *
+ * Verifies:
+ * 1. Node.js runtime version (>= 22)
+ * 2. Local config file & secret hygiene
+ * 3. Server reachability & DB health (/api/health)
+ * 4. Direct PostgreSQL reachability (when DATABASE_URL is configured locally)
+ * 5. Runner Bearer token auth (/api/projects)
+ * 6. Git CLI & author identity
+ * 7. SSH key / GitHub SSH auth
+ * 8. GitHub CLI (`gh`) installation & auth
+ * 9. All detected AI harnesses (AGY, OpenCode, Gemini CLI, Claude Code, Codex CLI, custom)
+ * 10. Mapped repository health (existence, valid git repo, branch, remote, cleanliness)
+ */
+
+const HARNESS_AUTH_HINTS = {
+  agy: 'Run `agy auth login` or verify `~/.gemini/antigravity-cli/` credentials.',
+  opencode: 'Run `opencode auth login` or export a provider API key (e.g. `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`).',
+  gemini: 'Run `gemini` to sign in interactively or export `GEMINI_API_KEY`.',
+  claude: 'Run `claude` to sign in or export `ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`.',
+  codex: 'Run `codex login` or export `OPENAI_API_KEY` / `CODEX_API_KEY`.',
+};
+
+function parseMajorVersion(ver) {
+  const m = String(ver || '').replace(/^v/i, '').match(/^(\d+)/);
+  return m ? Number(m[1]) : 0;
+}
+
+async function fetchWithTimeout(fetchFn, url, options = {}, timeoutMs = 5000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  if (timer.unref) timer.unref();
+  try {
+    return await fetchFn(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function defaultDbCheck(databaseUrl) {
+  const pool = createPool(databaseUrl);
+  try {
+    await pool.query('SELECT 1');
+    return { ok: true };
+  } finally {
+    await pool.end().catch(() => {});
+  }
+}
+
+export async function runDoctor({
+  config = null,
+  configPath = null,
+  nodeVersion = process.versions.node,
+  fetchFn = globalThis.fetch,
+  execFn = defaultExecCommand,
+  fsImpl = fs,
+  env = process.env,
+  homeDir = os.homedir(),
+  dbCheckFn = defaultDbCheck,
+  registry = null,
+  skipSsh = false,
+  timeoutMs = 5000,
+} = {}) {
+  const cfg = config || loadConfig();
+  const cfgPath = configPath || getConfigPath();
+  const checks = [];
+
+  // 1. Node.js version
+  const nodeMajor = parseMajorVersion(nodeVersion);
+  checks.push({
+    id: 'node',
+    label: 'Node.js Runtime',
+    status: nodeMajor >= 22 ? 'pass' : 'fail',
+    detail: `v${String(nodeVersion || 'unknown').replace(/^v/i, '')}`,
+    hint: nodeMajor >= 22 ? '' : 'Handoff v2 requires Node.js 22 or newer.',
+  });
+
+  // 2. Local config & permissions
+  const serverUrl = normalizeServerUrl(cfg.serverUrl || '');
+  const hasConfigFile = fsImpl.existsSync(cfgPath);
+  let configStatus = 'pass';
+  let configDetail = hasConfigFile ? `${cfgPath}` : `No local config file (using env/defaults)`;
+  let configHint = '';
+
+  if (hasConfigFile) {
+    try {
+      const stat = fsImpl.statSync(cfgPath);
+      if (process.platform !== 'win32' && typeof stat.mode === 'number' && (stat.mode & 0o077) !== 0) {
+        configStatus = 'warn';
+        configDetail = `${cfgPath} (permissions too open)`;
+        configHint = `Run \`chmod 600 ${cfgPath}\` so runner tokens are not readable by other local users.`;
+      }
+    } catch {
+      // Ignore stat error on custom mock fs
+    }
+  }
+  if (!serverUrl) {
+    configStatus = 'fail';
+    configDetail = 'HANDOFF_SERVER_URL is not configured';
+    configHint = 'Run `handoff setup` or `handoff pair <token> --url <server-url>`.';
+  }
+  checks.push({
+    id: 'config',
+    label: 'Configuration',
+    status: configStatus,
+    detail: `${configDetail}${cfg.runnerToken ? ' · runner token set' : ' · runner token empty'}`,
+    hint: configHint,
+  });
+
+  // 3. Server reachability & server-side DB health
+  let serverReachable = false;
+  let serverHealthData = null;
+  if (!serverUrl) {
+    checks.push({
+      id: 'server',
+      label: 'Server & DB Health',
+      status: 'fail',
+      detail: 'Skipped (serverUrl missing)',
+      hint: 'Set HANDOFF_SERVER_URL or run `handoff setup`.',
+    });
+  } else {
+    try {
+      const res = await fetchWithTimeout(fetchFn, `${serverUrl}/api/health`, { method: 'GET' }, timeoutMs);
+      const data = await res.json().catch(() => ({}));
+      serverHealthData = data;
+      if (res.ok && data.ok) {
+        serverReachable = true;
+        checks.push({
+          id: 'server',
+          label: 'Server & DB Health',
+          status: 'pass',
+          detail: `${serverUrl} reachable (v${data.version || '2.0.0'}, auth=${data.authEnabled ? 'on' : 'off'}, db=ok)`,
+          hint: '',
+        });
+      } else {
+        checks.push({
+          id: 'server',
+          label: 'Server & DB Health',
+          status: 'fail',
+          detail: `${serverUrl} returned HTTP ${res.status}${data.ok === false ? ' (database unhealthy)' : ''}`,
+          hint: 'Verify the Handoff server and PostgreSQL container are running (`docker compose ps`).',
+        });
+      }
+    } catch (err) {
+      checks.push({
+        id: 'server',
+        label: 'Server & DB Health',
+        status: 'fail',
+        detail: `Cannot reach ${serverUrl}: ${err?.message || String(err)}`,
+        hint: 'Check HANDOFF_SERVER_URL, firewall/Tailscale/Caddy routing, and server logs.',
+      });
+    }
+  }
+
+  // 4. Direct PostgreSQL reachability (when DATABASE_URL is configured locally)
+  if (cfg.databaseUrl) {
+    try {
+      const dbRes = await dbCheckFn(cfg.databaseUrl);
+      const ok = dbRes === true || dbRes?.ok === true;
+      checks.push({
+        id: 'database',
+        label: 'Local Database (DATABASE_URL)',
+        status: ok ? 'pass' : 'fail',
+        detail: ok ? 'PostgreSQL SELECT 1 succeeded' : dbRes?.error || 'PostgreSQL probe failed',
+        hint: ok ? '' : 'Verify DATABASE_URL credentials and PostgreSQL container health.',
+      });
+    } catch (err) {
+      checks.push({
+        id: 'database',
+        label: 'Local Database (DATABASE_URL)',
+        status: 'fail',
+        detail: `PostgreSQL connection failed: ${err?.message || String(err)}`,
+        hint: 'Ensure PostgreSQL is running and DATABASE_URL is valid.',
+      });
+    }
+  } else {
+    checks.push({
+      id: 'database',
+      label: 'Local Database (DATABASE_URL)',
+      status: 'pass',
+      detail: 'Not set locally (runner-only host; DB checked via server /api/health)',
+      hint: '',
+    });
+  }
+
+  // 5. Runner token authentication + fetch remote projects
+  let remoteProjects = [];
+  if (!serverReachable) {
+    checks.push({
+      id: 'runner_auth',
+      label: 'Runner Token Auth',
+      status: 'fail',
+      detail: 'Skipped (server unreachable)',
+      hint: 'Fix server reachability first, then re-run `handoff doctor`.',
+    });
+  } else {
+    try {
+      const headers = {};
+      if (cfg.runnerToken) headers.Authorization = `Bearer ${cfg.runnerToken}`;
+      // Strictly verify runner Bearer token via /api/runner/ping (gated even when web auth is off)
+      const pingRes = await fetchWithTimeout(
+        fetchFn,
+        `${serverUrl}/api/runner/ping`,
+        { method: 'GET', headers },
+        timeoutMs
+      );
+      const pingData = await pingRes.json().catch(() => ({}));
+      if (pingRes.status === 401 || pingRes.status === 403) {
+        checks.push({
+          id: 'runner_auth',
+          label: 'Runner Token Auth',
+          status: 'fail',
+          detail: `Runner token rejected (HTTP ${pingRes.status}): ${pingData.error || 'Unauthorized'}`,
+          hint: 'Generate a pairing token in Web UI -> Runners -> Pair Runner and run `handoff pair <token> --url <url>`.',
+        });
+      } else {
+        const res = await fetchWithTimeout(
+          fetchFn,
+          `${serverUrl}/api/projects`,
+          { method: 'GET', headers },
+          timeoutMs
+        );
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) {
+          remoteProjects = Array.isArray(data.projects) ? data.projects : [];
+          const tokenRequired =
+            pingRes.ok && typeof pingData.runnerTokenConfigured === 'boolean'
+              ? pingData.runnerTokenConfigured
+              : Boolean(serverHealthData?.authEnabled);
+          checks.push({
+            id: 'runner_auth',
+            label: 'Runner Token Auth',
+            status: cfg.runnerToken || !tokenRequired ? 'pass' : 'warn',
+            detail: cfg.runnerToken
+              ? `Authenticated (${remoteProjects.length} project(s) visible)`
+              : 'Open dev mode (no runner token required)',
+            hint:
+              !cfg.runnerToken && tokenRequired
+                ? 'Configure HANDOFF_RUNNER_TOKEN or pair this runner via `handoff pair`.'
+                : '',
+          });
+        } else if (res.status === 401 || res.status === 403) {
+          checks.push({
+            id: 'runner_auth',
+            label: 'Runner Token Auth',
+            status: 'fail',
+            detail: `Authentication rejected (HTTP ${res.status}): ${data.error || 'Unauthorized'}`,
+            hint: 'Generate a pairing token in Web UI -> Runners -> Pair Runner and run `handoff pair <token> --url <url>`.',
+          });
+        } else {
+          checks.push({
+            id: 'runner_auth',
+            label: 'Runner Token Auth',
+            status: 'fail',
+            detail: `Unexpected HTTP ${res.status} from /api/projects`,
+            hint: 'Check Handoff server logs for errors.',
+          });
+        }
+      }
+    } catch (err) {
+      checks.push({
+        id: 'runner_auth',
+        label: 'Runner Token Auth',
+        status: 'fail',
+        detail: `Auth probe failed: ${err?.message || String(err)}`,
+        hint: 'Verify server connectivity and HANDOFF_RUNNER_TOKEN.',
+      });
+    }
+  }
+
+  // 6. Git CLI & author identity
+  const gitVer = await execFn('git', ['--version'], { timeoutMs, env });
+  if (gitVer.code !== 0) {
+    checks.push({
+      id: 'git',
+      label: 'Git CLI',
+      status: 'fail',
+      detail: 'git not found in PATH',
+      hint: 'Install git (`sudo apt install git`) before running Handoff agents.',
+    });
+  } else {
+    const [nameRes, emailRes] = await Promise.all([
+      execFn('git', ['config', '--get', 'user.name'], { timeoutMs, env }),
+      execFn('git', ['config', '--get', 'user.email'], { timeoutMs, env }),
+    ]);
+    const gitName = nameRes.code === 0 ? nameRes.stdout.trim() : '';
+    const gitEmail = emailRes.code === 0 ? emailRes.stdout.trim() : '';
+    const verText = (gitVer.stdout || '').trim().split('\n')[0] || 'git';
+    const hasIdentity = Boolean(gitName && gitEmail);
+    checks.push({
+      id: 'git',
+      label: 'Git CLI',
+      status: hasIdentity ? 'pass' : 'warn',
+      detail: hasIdentity ? `${verText} (${gitName} <${gitEmail}>)` : `${verText} (user.name/user.email not set)`,
+      hint: hasIdentity
+        ? ''
+        : 'Set git identity: `git config --global user.name "Your Name" && git config --global user.email "you@example.com"`.',
+    });
+  }
+
+  // 7. SSH key / GitHub SSH auth
+  const sshDir = path.join(homeDir, '.ssh');
+  const keyCandidates = ['id_ed25519', 'id_rsa', 'id_ecdsa'].map((f) => path.join(sshDir, f));
+  const hasSshKey = keyCandidates.some((p) => fsImpl.existsSync(p));
+  const hasAgent = Boolean(env.SSH_AUTH_SOCK);
+  if (skipSsh) {
+    checks.push({
+      id: 'ssh',
+      label: 'SSH Git Auth',
+      status: hasSshKey || hasAgent ? 'pass' : 'warn',
+      detail: hasSshKey || hasAgent ? 'SSH key/agent present (remote probe skipped)' : 'No SSH key found (remote probe skipped)',
+      hint: hasSshKey || hasAgent ? '' : 'Generate a key with `ssh-keygen -t ed25519` or authenticate via `gh auth login`.',
+    });
+  } else if (!hasSshKey && !hasAgent) {
+    checks.push({
+      id: 'ssh',
+      label: 'SSH Git Auth',
+      status: 'warn',
+      detail: 'No SSH key found in ~/.ssh and SSH_AUTH_SOCK is unset',
+      hint: 'Optional if using `gh` HTTPS auth; otherwise run `ssh-keygen -t ed25519` and add key to GitHub.',
+    });
+  } else {
+    const sshRes = await execFn(
+      'ssh',
+      ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=accept-new', '-o', 'ConnectTimeout=5', 'git@github.com'],
+      { timeoutMs: Math.max(timeoutMs, 6000), env }
+    );
+    const combined = `${sshRes.stdout || ''}\n${sshRes.stderr || ''}`.trim();
+    const sshAuthed = /successfully authenticated/i.test(combined);
+    checks.push({
+      id: 'ssh',
+      label: 'SSH Git Auth',
+      status: sshAuthed ? 'pass' : 'warn',
+      detail: sshAuthed
+        ? 'Authenticated to github.com via SSH'
+        : `SSH key present, but github.com handshake did not authenticate${combined ? ` (${combined.split('\n')[0].slice(0, 80)})` : ''}`,
+      hint: sshAuthed ? '' : 'Add your public key to GitHub or use `gh auth login` for HTTPS git operations.',
+    });
+  }
+
+  // 8. GitHub CLI (`gh`) auth
+  const ghVer = await execFn('gh', ['--version'], { timeoutMs, env });
+  if (ghVer.code !== 0) {
+    checks.push({
+      id: 'gh',
+      label: 'GitHub CLI (gh)',
+      status: 'warn',
+      detail: 'gh CLI not installed',
+      hint: 'Install GitHub CLI (`https://cli.github.com`) for one-click repo provisioning & PR automation.',
+    });
+  } else {
+    const ghAuth = await execFn('gh', ['auth', 'status'], { timeoutMs, env });
+    const verLine = (ghVer.stdout || '').trim().split('\n')[0] || 'gh';
+    checks.push({
+      id: 'gh',
+      label: 'GitHub CLI (gh)',
+      status: ghAuth.code === 0 ? 'pass' : 'warn',
+      detail: ghAuth.code === 0 ? `${verLine} (authenticated)` : `${verLine} (not logged in)`,
+      hint: ghAuth.code === 0 ? '' : 'Run `gh auth login` to enable automated repo creation & PR workflows.',
+    });
+  }
+
+  // 9. Detected AI Harnesses (all built-ins including Codex & Claude Code + custom harnesses)
+  const harnessRegistry =
+    registry || createDefaultHarnessRegistry({ overrides: cfg.runner?.harnesses || {} });
+  const detectedHarnesses = await harnessRegistry.detectAll({
+    overrides: cfg.runner?.harnesses || {},
+    execFn,
+    env,
+    fsImpl,
+    defaultHarness: cfg.runner?.harness || 'agy',
+  });
+
+  const harnesses = (detectedHarnesses.harnesses || []).map((h) => ({
+    id: h.id,
+    name: h.name || h.id,
+    command: h.command || h.id,
+    installed: Boolean(h.installed),
+    authenticated: Boolean(h.authenticated),
+    version: h.version || '',
+    defaultTransport: h.defaultTransport || '',
+    modelsCount: Array.isArray(h.models) ? h.models.length : 0,
+    status: h.installed ? (h.authenticated ? 'pass' : 'warn') : 'missing',
+    hint:
+      h.installed && !h.authenticated
+        ? HARNESS_AUTH_HINTS[h.id] || `Authenticate ${h.name || h.id} before dispatching runs.`
+        : '',
+  }));
+
+  const installedHarnesses = harnesses.filter((h) => h.installed);
+  const authedHarnesses = installedHarnesses.filter((h) => h.authenticated);
+  let harnessCheckStatus = 'fail';
+  let harnessDetail = 'No AI harnesses detected in PATH';
+  let harnessHint =
+    'Install at least one supported CLI harness (agy, claude, codex, opencode, or gemini) and authenticate it.';
+
+  if (authedHarnesses.length > 0) {
+    harnessCheckStatus = 'pass';
+    harnessDetail = `${authedHarnesses.length} ready (${authedHarnesses.map((h) => h.id).join(', ')}); ${installedHarnesses.length}/${harnesses.length} installed`;
+    harnessHint =
+      installedHarnesses.length > authedHarnesses.length
+        ? `Unauthenticated installed harness(es): ${installedHarnesses
+            .filter((h) => !h.authenticated)
+            .map((h) => h.id)
+            .join(', ')}`
+        : '';
+  } else if (installedHarnesses.length > 0) {
+    harnessCheckStatus = 'warn';
+    harnessDetail = `${installedHarnesses.length} installed (${installedHarnesses.map((h) => h.id).join(', ')}), none authenticated`;
+    harnessHint = installedHarnesses.map((h) => `${h.id}: ${h.hint}`).filter(Boolean).join(' | ');
+  }
+
+  checks.push({
+    id: 'harnesses',
+    label: 'AI Harnesses',
+    status: harnessCheckStatus,
+    detail: harnessDetail,
+    hint: harnessHint,
+  });
+
+  // 10. Mapped Repository Health
+  const repoEntriesMap = new Map();
+  for (const [slug, mappedPath] of Object.entries(cfg.projectPaths || {})) {
+    if (!slug || slug === 'general') continue;
+    const expanded = mappedPath ? path.resolve(expandHome(String(mappedPath).trim())) : '';
+    repoEntriesMap.set(slug, { slug, path: expanded, source: 'config', project: null });
+  }
+  for (const proj of remoteProjects) {
+    if (!proj?.slug || proj.slug === 'general') continue;
+    if (repoEntriesMap.has(proj.slug)) {
+      repoEntriesMap.get(proj.slug).project = proj;
+      continue;
+    }
+    const resolved = resolveProjectPath(proj.slug, proj, cfg);
+    if (resolved) {
+      repoEntriesMap.set(proj.slug, {
+        slug: proj.slug,
+        path: resolved.path,
+        source: resolved.source,
+        project: proj,
+      });
+    } else {
+      repoEntriesMap.set(proj.slug, {
+        slug: proj.slug,
+        path: '',
+        source: 'unmapped',
+        project: proj,
+      });
+    }
+  }
+
+  const repos = [];
+  for (const entry of repoEntriesMap.values()) {
+    if (!entry.path) {
+      repos.push({
+        slug: entry.slug,
+        path: '',
+        source: 'unmapped',
+        status: 'warn',
+        detail: 'Not mapped to a local directory on this host',
+        hint: `Run \`handoff map-project ${entry.slug} /path/to/repo\` or provision from the Web UI.`,
+      });
+      continue;
+    }
+
+    const exists = fsImpl.existsSync(entry.path);
+    if (!exists) {
+      repos.push({
+        slug: entry.slug,
+        path: entry.path,
+        source: entry.source,
+        status: 'fail',
+        detail: 'Mapped directory does not exist',
+        hint: `Create/clone ${entry.path} or update with \`handoff map-project ${entry.slug} <path>\`.`,
+      });
+      continue;
+    }
+
+    const isGitRes = await execFn('git', ['-C', entry.path, 'rev-parse', '--is-inside-work-tree'], {
+      timeoutMs,
+      env,
+    });
+    if (isGitRes.code !== 0 || !/^true$/i.test((isGitRes.stdout || '').trim())) {
+      repos.push({
+        slug: entry.slug,
+        path: entry.path,
+        source: entry.source,
+        status: 'warn',
+        detail: 'Directory exists but is not a git repository',
+        hint: `Run \`git init\` inside ${entry.path} or map to a git checkout.`,
+      });
+      continue;
+    }
+
+    const [branchRes, statusRes, remoteRes] = await Promise.all([
+      execFn('git', ['-C', entry.path, 'rev-parse', '--abbrev-ref', 'HEAD'], { timeoutMs, env }),
+      execFn('git', ['-C', entry.path, 'status', '--porcelain'], { timeoutMs, env }),
+      execFn('git', ['-C', entry.path, 'remote', 'get-url', 'origin'], { timeoutMs, env }),
+    ]);
+
+    const branch = branchRes.code === 0 ? branchRes.stdout.trim() : 'unknown';
+    const dirtyCount =
+      statusRes.code === 0 && statusRes.stdout.trim()
+        ? statusRes.stdout.trim().split('\n').filter(Boolean).length
+        : 0;
+    const remoteUrl = remoteRes.code === 0 ? remoteRes.stdout.trim() : '';
+    const repoStatus = !remoteUrl ? 'warn' : 'pass';
+    const detailParts = [`branch=${branch}`, dirtyCount > 0 ? `${dirtyCount} uncommitted change(s)` : 'clean'];
+    if (remoteUrl) detailParts.push(`origin=${remoteUrl}`);
+    else detailParts.push('no origin remote');
+
+    repos.push({
+      slug: entry.slug,
+      path: entry.path,
+      source: entry.source,
+      branch,
+      dirtyCount,
+      remoteUrl,
+      status: repoStatus,
+      detail: detailParts.join(' · '),
+      hint: remoteUrl ? '' : `Add a git remote if agents should push branches (\`git -C ${entry.path} remote add origin <url>\`).`,
+    });
+  }
+
+  const failedRepos = repos.filter((r) => r.status === 'fail');
+  const warnRepos = repos.filter((r) => r.status === 'warn');
+  checks.push({
+    id: 'repos',
+    label: 'Mapped Repositories',
+    status: failedRepos.length > 0 ? 'fail' : warnRepos.length > 0 ? 'warn' : 'pass',
+    detail:
+      repos.length === 0
+        ? 'No mapped repositories yet'
+        : `${repos.filter((r) => r.status === 'pass').length}/${repos.length} healthy${warnRepos.length ? `, ${warnRepos.length} warning(s)` : ''}${failedRepos.length ? `, ${failedRepos.length} error(s)` : ''}`,
+    hint:
+      repos.length === 0
+        ? 'Map an existing repo with `handoff map-project <slug> <path>` or create one with `handoff init-project`.'
+        : '',
+  });
+
+  const summary = {
+    pass: checks.filter((c) => c.status === 'pass').length,
+    warn: checks.filter((c) => c.status === 'warn').length,
+    fail: checks.filter((c) => c.status === 'fail').length,
+    total: checks.length,
+  };
+  const overallStatus = summary.fail > 0 ? 'fail' : summary.warn > 0 ? 'warn' : 'pass';
+
+  return {
+    ok: summary.fail === 0,
+    status: overallStatus,
+    timestamp: new Date().toISOString(),
+    serverUrl,
+    defaultHarness: detectedHarnesses.defaultHarness,
+    summary,
+    checks,
+    harnesses,
+    repos,
+  };
+}
+
+function statusIcon(status) {
+  if (status === 'pass') return '✓';
+  if (status === 'warn') return '!';
+  if (status === 'missing') return '·';
+  return '✗';
+}
+
+export function formatDoctorReport(report) {
+  const lines = [
+    'Handoff v2 Doctor — System & Runner Diagnostics',
+    '===============================================',
+    '',
+  ];
+
+  for (const check of report.checks || []) {
+    lines.push(`  [${statusIcon(check.status)}] ${check.label.padEnd(28)} ${check.detail}`);
+    if (check.hint) {
+      lines.push(`      ↳ ${check.hint}`);
+    }
+  }
+
+  if (Array.isArray(report.harnesses) && report.harnesses.length > 0) {
+    lines.push('', 'Detected AI Harnesses:');
+    for (const h of report.harnesses) {
+      const state = !h.installed
+        ? 'not installed'
+        : h.authenticated
+          ? `ready${h.version ? ` (${h.version})` : ''} · ${h.defaultTransport || 'stream-json'} · ${h.modelsCount} models`
+          : `installed${h.version ? ` (${h.version})` : ''}, not authenticated`;
+      lines.push(`  [${statusIcon(h.status)}] ${h.id.padEnd(12)} ${h.name.padEnd(16)} ${state}`);
+      if (h.hint) {
+        lines.push(`      ↳ ${h.hint}`);
+      }
+    }
+  }
+
+  if (Array.isArray(report.repos) && report.repos.length > 0) {
+    lines.push('', 'Mapped Repositories:');
+    for (const r of report.repos) {
+      const loc = r.path ? `${r.path} (${r.source})` : '(unmapped)';
+      lines.push(`  [${statusIcon(r.status)}] ${r.slug.padEnd(16)} ${loc}`);
+      lines.push(`      ${r.detail}`);
+      if (r.hint) {
+        lines.push(`      ↳ ${r.hint}`);
+      }
+    }
+  }
+
+  const s = report.summary || { pass: 0, warn: 0, fail: 0, total: 0 };
+  lines.push(
+    '',
+    `Summary: ${s.pass} passed, ${s.warn} warning(s), ${s.fail} failed (${report.ok ? 'HEALTHY' : 'ACTION REQUIRED'})`
+  );
+
+  return lines.join('\n');
+}

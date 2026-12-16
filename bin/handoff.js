@@ -20,6 +20,8 @@ import {
   syncHarnessSkills,
 } from '../src/core/harnesses/index.js';
 import { formatCompactNumber, formatDuration } from '../src/core/stream-parser.js';
+import { runSetupWizard, runPairCommand } from '../src/core/setup-wizard.js';
+import { runDoctor, formatDoctorReport } from '../src/core/doctor.js';
 
 function parseArgs(argv) {
   const positionals = [];
@@ -66,6 +68,9 @@ Propose changes for user review (saved in PostgreSQL & posted inline in chat):
   handoff propose-dispatch <TARGET-ID> [--action plan|work|orchestrate|merge|message] [--delivery-policy pr_approval|branch_only] [--message "<msg>"] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model "<m>"] [--from-item <AGENT-ID>] [--author agent:project]
 
 Host Runner & Setup:
+  handoff setup [--mode all-in-one|connect-runner] [--tls caddy|tailscale|local] [--domain <host>] [--url <url>] [--pair <token>] [--name <runner-name>] [--install-service] [--start] [--non-interactive] [--json]
+  handoff pair <pairing-token> --url <server-url> [--name <runner-name>] [--projects-dir <dir>] [--install-service] [--no-sync-skills] [--json]
+  handoff doctor [--skip-ssh] [--json]
   handoff configure [--url https://handoff.example.com] [--token <runner-token>] [--name <runner-name>] [--projects-dir <dir>]
   handoff sync-skills [--all] [--home <dir>] [--agents-md <path1,path2>] [--no-agents-md] [--json]
   handoff init-project [<name>] [--name "<Name>"] [--slug <slug>] [--repo <owner/repo|url>] [--private|--public|--local-only] [--owner <org>] [--path <dir>] [--branch main] [--description "<desc>"] [--color "#6366f1"] [--remote] [--runner <id>] [--existing] [--json]
@@ -97,6 +102,106 @@ async function main() {
   });
 
   switch (command) {
+    case 'setup': {
+      const result = await runSetupWizard({ flags });
+      if (flags.json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      if (result.mode === 'all-in-one') {
+        console.log(`\nHandoff v2 All-in-One Setup Complete (${result.tlsMode} mode)`);
+        console.log(`  Server URL:       ${result.serverUrl}`);
+        console.log(`  Admin Username:   ${result.authUser}${result.authEnabled ? '' : ' (auth disabled)'}`);
+        if (result.generatedAdminPassword) {
+          console.log(`  Admin Password:   ${result.generatedAdminPassword}  (save this — shown once!)`);
+        }
+        console.log(`  Generated Files:  ${result.generatedFiles.join(', ')}`);
+        console.log(`  Detected Harness: ${result.detectedHarnesses.join(', ') || 'none'} (default=${result.defaultHarness})`);
+        if (result.localRunnerConfigured) {
+          console.log(`  Local Runner:     configured (${result.skillsSynced} harness skill(s) synced)`);
+        }
+        if (result.service) {
+          console.log(
+            `  Systemd Service:  ${result.service.unitPath} (${result.service.started ? 'active' : 'written'})`
+          );
+          for (const w of result.service.warnings || []) console.warn(`  Warning: ${w}`);
+        }
+        if (result.dockerWarning) {
+          console.warn(`  Docker Warning:   ${result.dockerWarning}`);
+        }
+        console.log('\nNext steps:');
+        for (const step of result.nextSteps || []) {
+          console.log(`  • ${step}`);
+        }
+      } else {
+        console.log(`\nHandoff v2 Host Runner Connected${result.pairedViaToken ? ' (via one-time pairing token)' : ''}`);
+        console.log(`  Server URL:       ${result.serverUrl}`);
+        console.log(`  Runner Name:      ${result.runnerName}`);
+        console.log(`  Projects Dir:     ${result.projectsDir}`);
+        console.log(`  Detected Harness: ${result.detectedHarnesses.join(', ') || 'none'} (default=${result.defaultHarness})`);
+        console.log(`  Skills Synced:    ${result.skillsSynced}`);
+        if (result.service) {
+          console.log(
+            `  Systemd Service:  ${result.service.unitPath} (${result.service.started ? 'active' : 'written'})`
+          );
+          for (const w of result.service.warnings || []) console.warn(`  Warning: ${w}`);
+        }
+        console.log('\nNext steps:');
+        for (const step of result.nextSteps || []) {
+          console.log(`  • ${step}`);
+        }
+      }
+      return;
+    }
+
+    case 'pair': {
+      const tokenArg = args[0] || (typeof flags.token === 'string' ? flags.token : '');
+      const serverUrlArg =
+        typeof flags.url === 'string' && flags.url.trim() ? flags.url.trim() : args[1] || '';
+      const result = await runPairCommand({
+        token: tokenArg,
+        serverUrl: serverUrlArg,
+        runnerName: typeof flags.name === 'string' ? flags.name : '',
+        runnerId: typeof flags.id === 'string' ? flags.id : '',
+        projectsDir: typeof flags['projects-dir'] === 'string' ? flags['projects-dir'] : '',
+        concurrency: flags.concurrency ? Number(flags.concurrency) : undefined,
+        pollMs: flags['poll-ms'] ? Number(flags['poll-ms']) : undefined,
+        installService: Boolean(flags['install-service']),
+        syncSkills: !flags['no-sync-skills'],
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      console.log(`Paired host runner "${result.runnerName}" with ${result.serverUrl}`);
+      console.log(`  Projects Dir:     ${result.projectsDir}`);
+      console.log(`  Detected Harness: ${result.detectedHarnesses.join(', ') || 'none'} (default=${result.defaultHarness})`);
+      console.log(`  Skills Synced:    ${result.skillsSynced}`);
+      if (result.service) {
+        console.log(
+          `  Systemd Service:  ${result.service.unitPath} (${result.service.started ? 'active' : 'written'})`
+        );
+        for (const w of result.service.warnings || []) console.warn(`  Warning: ${w}`);
+      }
+      return;
+    }
+
+    case 'doctor': {
+      const report = await runDoctor({
+        config: cfg,
+        skipSsh: Boolean(flags['skip-ssh']),
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(report, null, 2));
+      } else {
+        console.log(formatDoctorReport(report));
+      }
+      if (!report.ok) {
+        process.exitCode = 1;
+      }
+      return;
+    }
+
     case 'configure': {
       const updates = {};
       if (flags.url) updates.serverUrl = String(flags.url).trim().replace(/\/+$/, '');

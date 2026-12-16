@@ -30,6 +30,7 @@ import {
   checkTerminalReadiness,
 } from './core/security.js';
 import { createAuthSecurityHandlers } from './routes/auth-security.js';
+import { createPairingHandlers } from './routes/pairing.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -169,6 +170,7 @@ export function createAppServer({
   terminalTickets = null,
   loginLimiter: customLoginLimiter = null,
   stepUpLimiter: customStepUpLimiter = null,
+  pairingLimiter: customPairingLimiter = null,
   nodeEnv = undefined,
   nowFn = () => Date.now(),
   onTerminalUpgrade = null,
@@ -177,6 +179,9 @@ export function createAppServer({
 } = {}) {
   const loginLimiter = customLoginLimiter || createLoginRateLimiter({ nowFn });
   const stepUpLimiter = customStepUpLimiter || createStepUpRateLimiter({ nowFn });
+  const pairingLimiter =
+    customPairingLimiter ||
+    createLoginRateLimiter({ maxAttempts: 10, windowMs: 15 * 60 * 1000, nowFn });
   const tickets = terminalTickets || createTerminalTicketStore({ nowFn });
   const ephemeralSecret = generateSessionSecret();
   const hub = sseHub || new SseHub();
@@ -194,6 +199,14 @@ export function createAppServer({
     sendJson,
     readJsonBody,
     nodeEnv,
+    nowFn,
+  });
+  const pairingHandlers = createPairingHandlers({
+    store,
+    hub,
+    pairingLimiter,
+    sendJson,
+    readJsonBody,
     nowFn,
   });
 
@@ -393,6 +406,9 @@ export function createAppServer({
         if (await authSecurity.handlePublicAuthRoutes(req, res, { method, pathname, cfg, authState })) {
           return;
         }
+        if (await pairingHandlers.handlePublicPairingRoutes(req, res, { method, pathname, cfg, authState })) {
+          return;
+        }
 
         // Runner endpoints strictly check runner token when configured
         if (pathname.startsWith('/api/runner/')) {
@@ -416,11 +432,24 @@ export function createAppServer({
         ) {
           return;
         }
+        if (
+          await pairingHandlers.handleProtectedPairingRoutes(req, res, { method, pathname, cfg, authState })
+        ) {
+          return;
+        }
 
         // ---- Global SSE Stream ----
         if (method === 'GET' && pathname === '/api/events') {
           hub.subscribeGlobal(req, res);
           return;
+        }
+
+        // Lightweight runner token verification endpoint (used by `handoff doctor`)
+        if (method === 'GET' && pathname === '/api/runner/ping') {
+          return sendJson(res, 200, {
+            ok: true,
+            runnerTokenConfigured: Boolean(cfg.runnerToken),
+          });
         }
 
         const resolveQuotaContext = async (preloadedDashboard = null, preloadedSettings = null) => {

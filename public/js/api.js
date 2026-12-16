@@ -137,6 +137,11 @@ export const api = {
   getRunnerDashboard: () => request('./api/runners/dashboard'),
   restartRunner: (id, data = {}) =>
     request(`./api/runners/${encodeURIComponent(id)}/restart`, { method: 'POST', body: data }),
+  listPairingTokens: () => request('./api/pairing-tokens'),
+  createPairingToken: (data = {}) =>
+    request('./api/pairing-tokens', { method: 'POST', body: data }),
+  revokePairingToken: (id) =>
+    request(`./api/pairing-tokens/${encodeURIComponent(id)}/revoke`, { method: 'POST' }),
   getQuota: () => request('./api/quota'),
   getUsageSummary: ({ days = 7, range = '', project = '', harness = '', includeSubagents = false } = {}) => {
     const params = new URLSearchParams();

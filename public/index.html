@@ -593,9 +593,64 @@
         </p>
         <pre class="code-block" id="agentPromptText">Loading...</pre>
         <div class="modal-footer">
+          <button type="button" class="btn btn-ghost" id="btnOpenPairFromAgentModal">+ Pair Host Runner</button>
           <div class="spacer"></div>
           <button type="button" class="btn btn-ghost" data-close-modal="agentModal">Close</button>
           <button type="button" class="btn btn-primary" id="btnCopyPrompt">Copy Instructions</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Pair Host Runner Modal (FEAT-020) -->
+  <div class="modal-backdrop hidden" id="pairRunnerModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>Pair Host Runner</h2>
+        <button class="icon-btn" data-close-modal="pairRunnerModal">✕</button>
+      </div>
+      <div class="modal-body pair-modal-body">
+        <p class="muted small">
+          Mint a short-lived, single-use pairing token to connect a VPS or laptop runner in one command — no manual editing of <code>.handoff-config.json</code> or systemd unit files.
+        </p>
+
+        <div class="sec-error small hidden" id="pairRunnerError"></div>
+
+        <form id="formCreatePairingToken" class="sec-card pair-form">
+          <div class="pair-form-grid">
+            <label class="field">
+              <span>Runner Label (optional)</span>
+              <input type="text" id="pairRunnerLabel" placeholder="e.g. hetzner-vps or macbook-pro" maxlength="80" />
+            </label>
+            <label class="field">
+              <span>Token Expiry</span>
+              <select id="pairRunnerTtl">
+                <option value="5">5 minutes</option>
+                <option value="15" selected>15 minutes (Default)</option>
+                <option value="30">30 minutes</option>
+                <option value="60">60 minutes</option>
+              </select>
+            </label>
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="pairRunnerInstallService" checked />
+            <span>Auto-install &amp; start <code>handoff-runner.service</code> (systemd) + sync harness skills</span>
+          </label>
+          <div class="sec-form-actions">
+            <button type="submit" class="btn btn-primary btn-sm" id="btnGeneratePairingToken">Generate 1-Line Pairing Command</button>
+          </div>
+        </form>
+
+        <div id="pairResultSlot" class="hidden"></div>
+
+        <div class="sec-card">
+          <div class="sec-card-title">Recent Pairing Tokens</div>
+          <div id="pairTokensListSlot" class="muted small">Loading…</div>
+        </div>
+
+        <div class="modal-footer">
+          <div class="spacer"></div>
+          <button type="button" class="btn btn-ghost" data-close-modal="pairRunnerModal">Close</button>
         </div>
       </div>
     </div>

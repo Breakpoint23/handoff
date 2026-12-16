@@ -25,6 +25,7 @@ import {
   bindChatQuotaAlertEvents,
 } from './modules/quota-dashboard.js';
 import { createSecuritySettingsController } from './modules/security-settings.js';
+import { createRunnerPairingController } from './modules/runner-pairing.js';
 import {
   writeInspectorOpenPreference,
   resolveInitialInspectorOpen,
@@ -201,6 +202,7 @@ const state = {
 let globalStream = null;
 let itemStream = null;
 let terminalController = null;
+let runnerPairingController = null;
 let liveSyncTimer = null;
 let refreshRunnersInFlight = null;
 let refreshRunnersQueued = false;
@@ -1386,9 +1388,12 @@ function renderRunnersView() {
     </div>
 
     <section class="watcher-section">
-      <h3>Connected Runners</h3>
+      <div class="watcher-section-head">
+        <h3>Connected Runners</h3>
+        <button type="button" class="btn btn-primary btn-xs" id="btnPairRunnerInline">+ Pair Runner</button>
+      </div>
       <div class="runners-list">
-        ${runnersHtml || '<div class="muted small">No host runners connected yet. Run <code>handoff runner</code> on your VPS or laptop.</div>'}
+        ${runnersHtml || '<div class="muted small">No host runners connected yet. Click <strong>+ Pair Runner</strong> to generate a 1-line install command, or run <code>handoff setup</code> on your VPS.</div>'}
       </div>
     </section>
 
@@ -1404,6 +1409,10 @@ function renderRunnersView() {
     ${recentAccordionHtml}
     ${auditAccordionHtml}
   `;
+
+  $('btnPairRunnerInline')?.addEventListener('click', () => {
+    runnerPairingController?.open();
+  });
 
   $('mainContent').querySelectorAll('[data-toggle-runner-details]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -3487,6 +3496,19 @@ function bindEvents() {
   });
   securitySettings.bindEvents();
 
+  runnerPairingController = createRunnerPairingController({
+    api,
+    showToast,
+    openModal,
+    formatRelative,
+  });
+  runnerPairingController.bindEvents();
+
+  $('btnOpenPairFromAgentModal')?.addEventListener('click', () => {
+    closeModal('agentModal');
+    runnerPairingController?.open();
+  });
+
   terminalController = createTerminalController({
     api,
     getState: () => state,
@@ -4048,7 +4070,7 @@ function bindEvents() {
         return;
       }
       closeItemDrawer();
-      ['itemModal', 'projectModal', 'agentModal', 'settingsModal', 'projectSheetModal'].forEach(
+      ['itemModal', 'projectModal', 'agentModal', 'pairRunnerModal', 'settingsModal', 'projectSheetModal'].forEach(
         closeModal
       );
       return;

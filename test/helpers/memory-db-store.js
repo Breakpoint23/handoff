@@ -65,6 +65,7 @@ export class MemoryDbStore {
     this.runners = new Map();
     this.provisions = new Map();
     this.terminalSessions = new Map();
+    this.pairingTokens = new Map();
     this.settings = new Map();
     this.agentPolicy = { defaultDispatchPolicy: 'approval', byProject: {} };
     this._ensureAgentSync('general');
@@ -2110,6 +2111,80 @@ export class MemoryDbStore {
       .sort((a, b) => Date.parse(b.started_at || 0) - Date.parse(a.started_at || 0))
       .slice(0, safeLimit)
       .map((r) => structuredClone(r));
+  }
+
+  // ---- One-Time Runner Pairing Tokens (FEAT-020) ----
+
+  _publicPairingRecord(rec) {
+    if (!rec) return null;
+    const copy = structuredClone(rec);
+    delete copy.token_hash;
+    return copy;
+  }
+
+  async createRunnerPairingToken({
+    id,
+    tokenHash,
+    tokenPrefix = '',
+    label = '',
+    createdBy = 'admin',
+    createdAt = null,
+    expiresAt,
+  } = {}) {
+    const cleanId = String(id || '').trim() || crypto.randomUUID();
+    const cleanHash = String(tokenHash || '').trim();
+    if (!cleanHash) throw new Error('tokenHash is required.');
+    if (!expiresAt) throw new Error('expiresAt is required.');
+    const rec = {
+      id: cleanId,
+      token_hash: cleanHash,
+      token_prefix: String(tokenPrefix || '').slice(0, 24),
+      label: String(label || '').trim().slice(0, 120),
+      created_by: String(createdBy || 'admin').trim().slice(0, 80),
+      created_at: createdAt || new Date().toISOString(),
+      expires_at: String(expiresAt),
+      used_at: null,
+      revoked_at: null,
+      redeemed_by_runner_id: '',
+      redeemed_by_name: '',
+      redeemed_ip: '',
+    };
+    this.pairingTokens.set(cleanId, rec);
+    return this._publicPairingRecord(rec);
+  }
+
+  async listRunnerPairingTokens({ limit = 30 } = {}) {
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(Number(limit) || 30)));
+    return Array.from(this.pairingTokens.values())
+      .sort((a, b) => Date.parse(b.created_at || 0) - Date.parse(a.created_at || 0))
+      .slice(0, safeLimit)
+      .map((r) => this._publicPairingRecord(r));
+  }
+
+  async consumeRunnerPairingToken(tokenHash, { runnerId = '', runnerName = '', ip = '', now = null } = {}) {
+    const cleanHash = String(tokenHash || '').trim();
+    if (!cleanHash) return null;
+    const nowIso = now || new Date().toISOString();
+    const nowMs = Date.parse(nowIso);
+    for (const rec of this.pairingTokens.values()) {
+      if (rec.token_hash !== cleanHash) continue;
+      if (rec.used_at || rec.revoked_at) return null;
+      const expMs = Date.parse(rec.expires_at || 0);
+      if (!Number.isFinite(expMs) || expMs <= nowMs) return null;
+      rec.used_at = nowIso;
+      rec.redeemed_by_runner_id = String(runnerId || '').trim().slice(0, 120);
+      rec.redeemed_by_name = String(runnerName || '').trim().slice(0, 120);
+      rec.redeemed_ip = String(ip || '').trim().slice(0, 120);
+      return this._publicPairingRecord(rec);
+    }
+    return null;
+  }
+
+  async revokeRunnerPairingToken(id, { now = null } = {}) {
+    const rec = this.pairingTokens.get(String(id || '').trim());
+    if (!rec || rec.used_at || rec.revoked_at) return null;
+    rec.revoked_at = now || new Date().toISOString();
+    return this._publicPairingRecord(rec);
   }
 }
 
