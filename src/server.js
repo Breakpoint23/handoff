@@ -33,6 +33,10 @@ import { createAuthSecurityHandlers } from './routes/auth-security.js';
 import { createPairingHandlers } from './routes/pairing.js';
 import { createRepoDiscoveryHandlers } from './routes/repos.js';
 import { computeDiscoveredReposCatalog } from './core/repo-discovery.js';
+import {
+  normalizeModelSettings,
+  extractRunnerModelDefaults,
+} from './core/model-policy.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -492,20 +496,31 @@ export function createAppServer({
 
         // ---- Bootstrap ----
         if (method === 'GET' && pathname === '/api/bootstrap') {
-          const [projects, items, agents, agentPolicy, harnessSettings, proposals, dashboard] =
-            await Promise.all([
-              store.getProjects(),
-              store.listItems(),
-              typeof store.listAgentChannels === 'function' ? store.listAgentChannels() : [],
-              typeof store.getAgentPolicy === 'function'
-                ? store.getAgentPolicy()
-                : { defaultDispatchPolicy: 'approval', byProject: {} },
-              typeof store.getHarnessSettings === 'function'
-                ? store.getHarnessSettings()
-                : { defaultHarness: cfg.runner?.harness || DEFAULT_HARNESS_ID, defaultModel: '' },
-              store.listProposals({ status: 'pending' }),
-              store.getRunnerDashboard(),
-            ]);
+          const [
+            projects,
+            items,
+            agents,
+            agentPolicy,
+            harnessSettings,
+            modelSettings,
+            proposals,
+            dashboard,
+          ] = await Promise.all([
+            store.getProjects(),
+            store.listItems(),
+            typeof store.listAgentChannels === 'function' ? store.listAgentChannels() : [],
+            typeof store.getAgentPolicy === 'function'
+              ? store.getAgentPolicy()
+              : { defaultDispatchPolicy: 'approval', byProject: {} },
+            typeof store.getHarnessSettings === 'function'
+              ? store.getHarnessSettings()
+              : { defaultHarness: cfg.runner?.harness || DEFAULT_HARNESS_ID, defaultModel: '' },
+            typeof store.getModelSettings === 'function'
+              ? store.getModelSettings()
+              : normalizeModelSettings({}),
+            store.listProposals({ status: 'pending' }),
+            store.getRunnerDashboard(),
+          ]);
           const { harnesses, quota } = await resolveQuotaContext(dashboard, harnessSettings);
           const terminalSessions =
             typeof store.listTerminalSessions === 'function'
@@ -540,6 +555,7 @@ export function createAppServer({
             agents,
             agentPolicy,
             harnessSettings,
+            modelSettings,
             harnesses,
             quota,
             proposalsCount: proposals.length,
@@ -581,16 +597,49 @@ export function createAppServer({
 
         // ---- Harnesses & Model Catalog ----
         if (method === 'GET' && pathname === '/api/harnesses') {
-          const [dashboard, harnessSettings] = await Promise.all([
+          const [dashboard, harnessSettings, modelSettings] = await Promise.all([
             store.getRunnerDashboard(),
             typeof store.getHarnessSettings === 'function'
               ? store.getHarnessSettings()
               : { defaultHarness: cfg.runner?.harness || DEFAULT_HARNESS_ID, defaultModel: '' },
+            typeof store.getModelSettings === 'function'
+              ? store.getModelSettings()
+              : normalizeModelSettings({}),
           ]);
           const catalog = buildHarnessCatalog(dashboard?.runners || [], {
             defaultHarness: harnessSettings.defaultHarness || cfg.runner?.harness || DEFAULT_HARNESS_ID,
           });
-          return sendJson(res, 200, { ...catalog, harnessSettings });
+          return sendJson(res, 200, { ...catalog, harnessSettings, modelSettings });
+        }
+
+        // ---- Model Policy Settings ----
+        if (pathname === '/api/settings/models') {
+          if (method === 'GET') {
+            const [modelSettings, harnessSettings, dashboard] = await Promise.all([
+              typeof store.getModelSettings === 'function'
+                ? store.getModelSettings()
+                : normalizeModelSettings({}),
+              typeof store.getHarnessSettings === 'function'
+                ? store.getHarnessSettings()
+                : { defaultHarness: cfg.runner?.harness || DEFAULT_HARNESS_ID, defaultModel: '' },
+              store.getRunnerDashboard(),
+            ]);
+            const defaultHarness =
+              harnessSettings.defaultHarness || cfg.runner?.harness || DEFAULT_HARNESS_ID;
+            const harnesses = buildHarnessCatalog(dashboard?.runners || [], { defaultHarness });
+            return sendJson(res, 200, {
+              modelSettings,
+              defaultHarness,
+              runnerDefaults: extractRunnerModelDefaults(harnesses),
+              harnesses,
+            });
+          }
+          if (method === 'PUT' || method === 'PATCH') {
+            const body = await readJsonBody(req);
+            const modelSettings = await store.updateModelSettings(body);
+            hub.emitGlobal('settings_updated', { modelSettings });
+            return sendJson(res, 200, { modelSettings });
+          }
         }
 
         // ---- Harness Settings ----

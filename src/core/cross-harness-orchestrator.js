@@ -15,6 +15,10 @@ import {
 } from './orchestrator.js';
 import { formatCompactNumber, formatDuration } from './stream-parser.js';
 import { classifyQuotaError } from './quota.js';
+import {
+  resolveEffectiveModel,
+  resolveOrchestratorSubagentModels,
+} from './model-policy.js';
 
 function mergeUsage(acc, next) {
   if (!next || typeof next !== 'object') return acc;
@@ -82,9 +86,11 @@ function mergeStageLayer(base, raw) {
 export function resolveOrchestrationPipeline({
   session,
   item,
+  project = null,
   recentMessages = [],
   config = {},
   harnessSettings = null,
+  modelSettings = null,
   registry,
   harnessDetectionCache = null,
   harnessOverrides = {},
@@ -99,6 +105,10 @@ export function resolveOrchestrationPipeline({
   const runnerOrch = config?.runner?.orchestration || null;
 
   const merged = mergeOrchestrationLayers(runnerOrch, workspaceOrch, sessionOrch);
+  const workspaceDefaultHarness = normalizeHarnessId(
+    harnessSettings?.defaultHarness || configuredDefaultHarness,
+    DEFAULT_HARNESS_ID
+  );
   const sessionHarness = normalizeHarnessId(
     session?.harness || configuredDefaultHarness,
     DEFAULT_HARNESS_ID
@@ -139,23 +149,33 @@ export function resolveOrchestrationPipeline({
     if (!fallbackReason && stageSpec?.model) {
       resolvedModel = stageSpec.model;
     } else if (stageName === 'implement') {
-      resolvedModel =
-        explicitSessionModel ||
-        override.model ||
-        (resolvedHarness === configuredDefaultHarness ? effectiveModel : '');
+      const stageRunnerDefault =
+        override.model || (resolvedHarness === configuredDefaultHarness ? effectiveModel : '');
+      const resolvedImpl = resolveEffectiveModel({
+        explicitModel: resolvedHarness === sessionHarness ? explicitSessionModel : '',
+        harness: resolvedHarness,
+        defaultHarness: workspaceDefaultHarness,
+        action: 'orchestrate',
+        isAgent: false,
+        project,
+        projectSlug: item?.project || session?.project || '',
+        modelSettings,
+        harnessSettings,
+        runnerDefaultModel: stageRunnerDefault,
+      });
+      resolvedModel = resolvedImpl.model;
     } else if (preferFastModel) {
-      if (resolvedHarness === DEFAULT_HARNESS_ID) {
-        resolvedModel =
-          stageName === 'explore'
-            ? config?.runner?.researchModel || 'flash'
-            : config?.runner?.reviewModel || 'flash';
-      } else {
-        resolvedModel =
-          detectedInfo?.fastModel ||
-          adapter?.getFastModel?.(detectedInfo?.models) ||
-          override.model ||
-          '';
-      }
+      const subagentModels = resolveOrchestratorSubagentModels({
+        harness: resolvedHarness,
+        defaultHarness: workspaceDefaultHarness,
+        modelSettings,
+        runnerConfig: config?.runner,
+        detectedHarnessInfo: detectedInfo,
+        adapter,
+        harnessOverride: override,
+      });
+      resolvedModel =
+        stageName === 'explore' ? subagentModels.researchModel : subagentModels.reviewModel;
     }
 
     const transport =

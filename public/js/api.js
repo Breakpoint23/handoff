@@ -113,7 +113,7 @@ export const api = {
   cancelSession: (sessionId) =>
     request(`./api/sessions/${encodeURIComponent(sessionId)}/cancel`, { method: 'POST' }),
 
-  // Agent Dispatch Policy & Harness Settings
+  // Agent Dispatch Policy, Harness & Model Policy Settings
   getAgentPolicy: () => request('./api/settings/agent-policy'),
   updateAgentPolicy: (data) =>
     request('./api/settings/agent-policy', { method: 'PUT', body: data }),
@@ -121,6 +121,9 @@ export const api = {
   getHarnessSettings: () => request('./api/settings/harness'),
   updateHarnessSettings: (data) =>
     request('./api/settings/harness', { method: 'PUT', body: data }),
+  getModelSettings: () => request('./api/settings/models'),
+  updateModelSettings: (data) =>
+    request('./api/settings/models', { method: 'PUT', body: data }),
 
   // DB-Native Proposals
   listProposals: (status = 'pending') =>

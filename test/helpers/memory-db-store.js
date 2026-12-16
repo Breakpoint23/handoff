@@ -28,6 +28,12 @@ import {
   reconcileRunnerHeartbeatControl,
   getRunnerRestartView,
 } from '../../src/core/runner-control.js';
+import {
+  normalizeModelSettings,
+  applyModelSettingsUpdate,
+  resolveEffectiveModel,
+  resolveOrchestratorSubagentModels,
+} from '../../src/core/model-policy.js';
 
 /**
  * Shared in-memory Store conforming to DbStore's full v2 contract for fast,
@@ -598,15 +604,21 @@ export class MemoryDbStore {
     const effectiveHarness =
       explicitHarness || projectHarness || globalHarness.defaultHarness || DEFAULT_HARNESS_ID;
 
+    const isAgent = item.type === ITEM_AGENT_TYPE;
+    const modelSettings = await this.getModelSettings();
     const explicitModel = String(model || '').trim();
-    const projectModel = String(proj.default_model || '').trim();
-    let effectiveModel = explicitModel;
-    if (!effectiveModel && projectModel && (!explicitHarness || projectHarness === effectiveHarness)) {
-      effectiveModel = projectModel;
-    }
-    if (!effectiveModel && globalHarness.defaultModel && globalHarness.defaultHarness === effectiveHarness) {
-      effectiveModel = globalHarness.defaultModel;
-    }
+    const resolvedModelInfo = resolveEffectiveModel({
+      explicitModel,
+      harness: effectiveHarness,
+      defaultHarness: globalHarness.defaultHarness,
+      action,
+      isAgent,
+      project: proj,
+      projectSlug: item.project,
+      modelSettings,
+      harnessSettings: globalHarness,
+    });
+    const effectiveModel = resolvedModelInfo.model;
 
     if (codeBranch !== undefined) rawItem.code_branch = String(codeBranch || '').trim();
     if (codePr !== undefined) rawItem.code_pr = String(codePr || '').trim();
@@ -629,11 +641,16 @@ export class MemoryDbStore {
     }
     const resumeAgyId = effectiveHarness === DEFAULT_HARNESS_ID ? resumeExternalId : '';
 
-    const isAgent = item.type === ITEM_AGENT_TYPE;
     const isSandbox =
       sandbox !== undefined ? Boolean(sandbox) : isAgent && (action === 'message' || action === 'plan');
     const sessionMeta =
       metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? { ...metadata } : {};
+    sessionMeta.model_source = resolvedModelInfo.source;
+    if (explicitModel) {
+      sessionMeta.explicit_model = explicitModel;
+    } else {
+      delete sessionMeta.explicit_model;
+    }
     const explicitDeliveryPolicy = normalizeDeliveryPolicy(
       deliveryPolicy ?? sessionMeta.delivery_policy ?? sessionMeta.deliveryPolicy,
       ''
@@ -863,16 +880,62 @@ export class MemoryDbStore {
     candidate.started_at = new Date().toISOString();
 
     const item = await this.getItem(candidate.item_id);
+    const project = await this.getProject(candidate.project);
     const isAgent = item?.type === ITEM_AGENT_TYPE;
     const harnessSettings = await this.getHarnessSettings();
+    const modelSettings = await this.getModelSettings();
+
+    const sessionHarness = normalizeHarnessId(
+      candidate.harness || harnessSettings.defaultHarness,
+      DEFAULT_HARNESS_ID
+    );
+    const hasRecordedSource = Boolean(candidate.metadata?.model_source);
+    const explicitModel =
+      candidate.metadata?.explicit_model ||
+      (candidate.metadata?.model_source === 'dispatch' ? candidate.model : '') ||
+      (!hasRecordedSource && candidate.model ? candidate.model : '');
+    const resolvedModelInfo = resolveEffectiveModel({
+      explicitModel,
+      harness: sessionHarness,
+      defaultHarness: harnessSettings.defaultHarness,
+      action: candidate.action,
+      isAgent,
+      project,
+      projectSlug: candidate.project || item?.project || '',
+      modelSettings,
+      harnessSettings,
+    });
+    candidate.model = resolvedModelInfo.model;
+    candidate.metadata = {
+      ...(candidate.metadata && typeof candidate.metadata === 'object' ? candidate.metadata : {}),
+      model_source: resolvedModelInfo.source,
+    };
+
+    const orchestratorModels = resolveOrchestratorSubagentModels({
+      harness: sessionHarness,
+      defaultHarness: harnessSettings.defaultHarness,
+      modelSettings,
+    });
+
     return {
       session: candidate,
       item,
-      project: await this.getProject(candidate.project),
+      project,
       recentMessages: await this.listMessages(candidate.item_id),
       projectContext: isAgent ? await this.getAgentContextSnapshot(item.project, candidate.id) : null,
       dispatchPolicy: isAgent ? await this.getEffectiveDispatchPolicy(item.project) : 'approval',
       harnessSettings,
+      modelSettings,
+      resolvedModels: {
+        model: resolvedModelInfo.model,
+        source: resolvedModelInfo.source,
+        actionKey: resolvedModelInfo.actionKey,
+        harness: sessionHarness,
+        researchModel: orchestratorModels.researchModel,
+        reviewModel: orchestratorModels.reviewModel,
+        researchModelSource: orchestratorModels.sources.researchModel,
+        reviewModelSource: orchestratorModels.sources.reviewModel,
+      },
     };
   }
 
@@ -2050,6 +2113,23 @@ export class MemoryDbStore {
         ...(model !== undefined ? { default_model: String(model || '').trim() } : {}),
       });
     }
+    return next;
+  }
+
+  async getModelSettings() {
+    const raw = (await this.getSetting('model_settings', null)) || {};
+    return normalizeModelSettings(raw);
+  }
+
+  async updateModelSettings(patch = {}) {
+    const [current, harnessSettings] = await Promise.all([
+      this.getModelSettings(),
+      this.getHarnessSettings(),
+    ]);
+    const next = applyModelSettingsUpdate(current, patch, {
+      defaultHarness: harnessSettings.defaultHarness,
+    });
+    await this.setSetting('model_settings', next);
     return next;
   }
 

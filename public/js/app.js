@@ -27,6 +27,10 @@ import {
   bindChatQuotaAlertEvents,
 } from './modules/quota-dashboard.js';
 import { createSecuritySettingsController } from './modules/security-settings.js';
+import {
+  createModelSettingsController,
+  resolveUiEffectiveModel,
+} from './modules/model-settings.js';
 import { createRunnerPairingController } from './modules/runner-pairing.js';
 import {
   writeInspectorOpenPreference,
@@ -199,6 +203,14 @@ const state = {
   agents: [],
   agentPolicy: { defaultDispatchPolicy: 'approval', byProject: {} },
   harnessSettings: { defaultHarness: 'agy', defaultModel: '' },
+  modelSettings: {
+    defaultModel: '',
+    byAction: { message: '', plan: '', work: '', orchestrate: '', merge: '', agent_chat: '' },
+    byProject: {},
+    researchModel: '',
+    reviewModel: '',
+    byHarness: {},
+  },
   harnesses: null,
   proposals: [],
   proposalsCount: 0,
@@ -243,6 +255,7 @@ let globalStream = null;
 let itemStream = null;
 let terminalController = null;
 let runnerPairingController = null;
+let modelSettingsController = null;
 let liveSyncTimer = null;
 let refreshRunnersInFlight = null;
 let refreshRunnersQueued = false;
@@ -592,6 +605,9 @@ function setChatAction(action) {
       isAgent,
       isWorkspaceAgent: Boolean(isAgent && state.activeItem?.project === 'general'),
     });
+  }
+  if (state.activeItemId) {
+    syncChatHarnessPicker({ resetSelection: false });
   }
   setChatModePopoverOpen(false);
 }
@@ -2778,6 +2794,22 @@ function renderAgentOverviewPane(item) {
   }
 }
 
+function getChatAutoModelInfo() {
+  const item = state.activeItem;
+  const proj = item ? state.projects.find((p) => p.slug === item.project) || null : null;
+  const isAgent = isAgentChannel(item);
+  return resolveUiEffectiveModel({
+    harness: state.chatHarness || 'agy',
+    defaultHarness: state.harnessSettings?.defaultHarness || 'agy',
+    action: state.chatAction || 'message',
+    isAgent,
+    project: proj,
+    modelSettings: state.modelSettings,
+    harnessSettings: state.harnessSettings,
+    harnessesCatalog: state.harnesses,
+  });
+}
+
 function syncChatHarnessPill() {
   const labelEl = $('chatHarnessPillLabel');
   const pillBtn = $('btnChatHarnessPill');
@@ -2785,10 +2817,11 @@ function syncChatHarnessPill() {
   const fastBtn = $('btnAgentFastModel');
   const item = state.activeItem;
   const switchingFrom = item?.chat_id ? item.chat_harness || 'agy' : '';
+  const autoInfo = getChatAutoModelInfo();
   const pillInfo = formatHarnessModelPill({
     harness: state.chatHarness || 'agy',
     model: state.chatModel || '',
-    defaultModel: getDefaultModelForHarness(state.harnesses, state.chatHarness),
+    defaultModel: autoInfo.model || getDefaultModelForHarness(state.harnesses, state.chatHarness),
     isFast: state.agentFastModel,
     switchingFrom,
   });
@@ -2996,6 +3029,7 @@ function syncChatHarnessPicker({ resetSelection = false } = {}) {
       sessions: state.activeChat.sessions || [],
       project: proj,
       harnessSettings: state.harnessSettings,
+      modelSettings: state.modelSettings,
       harnessesCatalog: state.harnesses,
     });
     state.chatHarness = initial.harness;
@@ -3007,9 +3041,13 @@ function syncChatHarnessPicker({ resetSelection = false } = {}) {
 
   populateHarnessSelect(harnessSel, state.harnesses, { selected: state.chatHarness });
   state.chatHarness = harnessSel.value || state.chatHarness || 'agy';
+  const autoInfo = getChatAutoModelInfo();
+  const autoLabel = autoInfo.model
+    ? `Auto (${formatShortModelName(autoInfo.model)})`
+    : 'Auto';
   populateModelSelect(modelSel, state.harnesses, state.chatHarness, {
     selected: state.chatModel,
-    defaultLabel: 'Auto',
+    defaultLabel: autoLabel,
   });
   state.chatModel = modelSel.value || '';
   const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness);
@@ -3483,6 +3521,7 @@ async function refreshData() {
   state.agents = boot.agents || [];
   state.agentPolicy = boot.agentPolicy || { defaultDispatchPolicy: 'approval', byProject: {} };
   state.harnessSettings = boot.harnessSettings || { defaultHarness: 'agy', defaultModel: '' };
+  if (boot.modelSettings) state.modelSettings = boot.modelSettings;
   state.harnesses = boot.harnesses || state.harnesses;
   state.quota = boot.quota || state.quota;
   state.runners = boot.runners || null;
@@ -3503,6 +3542,7 @@ async function refreshData() {
   if (state.activeItemId) {
     syncChatHarnessPicker({ resetSelection: false });
   }
+  modelSettingsController?.syncFromState();
   if (state.activeItem) {
     if (isAgentChannel(state.activeItem)) {
       const fresh = state.agents.find((a) => a.id === state.activeItem.id) || state.activeItem;
@@ -3847,6 +3887,22 @@ function bindEvents() {
   });
   securitySettings.bindEvents();
 
+  modelSettingsController = createModelSettingsController({
+    api,
+    getState: () => state,
+    onSettingsUpdated: ({ modelSettings, harnesses }) => {
+      if (modelSettings) state.modelSettings = modelSettings;
+      if (harnesses) state.harnesses = harnesses;
+      if (state.activeItemId) {
+        syncChatHarnessPicker({ resetSelection: false });
+      }
+    },
+    openModal,
+    closeModal,
+    showToast,
+  });
+  modelSettingsController.bind();
+
   runnerPairingController = createRunnerPairingController({
     api,
     showToast,
@@ -3883,6 +3939,19 @@ function bindEvents() {
   $('btnSheetAgentPrompt').addEventListener('click', () => {
     closeModal('projectSheetModal');
     $('btnAgentPrompt').click();
+  });
+  $('btnSheetModelSettings')?.addEventListener('click', () => {
+    closeModal('projectSheetModal');
+    modelSettingsController?.open();
+  });
+  $('btnModelSettings')?.addEventListener('click', () => {
+    $('sidebar')?.classList.remove('open');
+    $('sidebarBackdrop')?.classList.add('hidden');
+    modelSettingsController?.open();
+  });
+  $('btnOpenModelPolicy')?.addEventListener('click', () => {
+    setChatHarnessPopoverOpen(false);
+    modelSettingsController?.open({ harness: state.chatHarness || '' });
   });
   $('btnSheetSecuritySettings')?.addEventListener('click', () => {
     closeModal('projectSheetModal');
@@ -4179,17 +4248,16 @@ function bindEvents() {
 
   $('chatHarnessSelect')?.addEventListener('change', (e) => {
     state.chatHarness = e.target.value || 'agy';
-    const proj = state.activeItem
-      ? state.projects.find((p) => p.slug === state.activeItem.project)
-      : null;
-    const defaultModelForHarness =
-      proj?.default_harness === state.chatHarness ? proj.default_model || '' : '';
-    state.chatModel = defaultModelForHarness;
+    state.chatModel = '';
     const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness);
     state.agentFastModel = Boolean(fastModel && state.chatModel === fastModel);
+    const autoInfo = getChatAutoModelInfo();
+    const autoLabel = autoInfo.model
+      ? `Auto (${formatShortModelName(autoInfo.model)})`
+      : 'Auto';
     populateModelSelect($('chatModelSelect'), state.harnesses, state.chatHarness, {
       selected: state.chatModel,
-      defaultLabel: 'Auto',
+      defaultLabel: autoLabel,
     });
     syncChatHarnessSwitchHint();
     renderComposerQuotaBanner();
@@ -4206,9 +4274,13 @@ function bindEvents() {
     const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness) || 'flash';
     state.agentFastModel = !state.agentFastModel;
     state.chatModel = state.agentFastModel ? fastModel : '';
+    const autoInfo = getChatAutoModelInfo();
+    const autoLabel = autoInfo.model
+      ? `Auto (${formatShortModelName(autoInfo.model)})`
+      : 'Auto';
     populateModelSelect($('chatModelSelect'), state.harnesses, state.chatHarness, {
       selected: state.chatModel,
-      defaultLabel: 'Auto',
+      defaultLabel: autoLabel,
     });
     syncChatHarnessPill();
     showToast(
@@ -4434,7 +4506,7 @@ function bindEvents() {
         return;
       }
       closeItemDrawer();
-      ['itemModal', 'projectModal', 'agentModal', 'pairRunnerModal', 'settingsModal', 'projectSheetModal'].forEach(
+      ['itemModal', 'projectModal', 'agentModal', 'pairRunnerModal', 'settingsModal', 'modelSettingsModal', 'projectSheetModal'].forEach(
         closeModal
       );
       return;

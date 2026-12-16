@@ -217,6 +217,7 @@ export function resolveInitialChatSelection({
   sessions = [],
   project = null,
   harnessSettings = null,
+  modelSettings = null,
   harnessesCatalog = null,
 } = {}) {
   const latestCoord = (Array.isArray(sessions) ? sessions : []).find((s) => !s.parent_session_id);
@@ -229,14 +230,21 @@ export function resolveInitialChatSelection({
     'agy';
 
   let model = '';
-  if (latestCoord && latestCoord.harness === harness && latestCoord.model) {
+  const latestWasExplicit =
+    latestCoord &&
+    latestCoord.harness === harness &&
+    latestCoord.model &&
+    (!latestCoord.metadata?.model_source || latestCoord.metadata.model_source === 'dispatch');
+  if (latestWasExplicit) {
     model = latestCoord.model;
   } else if (
+    !modelSettings &&
     project?.default_model &&
     (!project.default_harness || project.default_harness === harness)
   ) {
     model = project.default_model;
   } else if (
+    !modelSettings &&
     harnessSettings?.defaultModel &&
     (!harnessSettings.defaultHarness || harnessSettings.defaultHarness === harness)
   ) {

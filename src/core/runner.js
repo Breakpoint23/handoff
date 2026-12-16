@@ -41,6 +41,10 @@ import {
 import { createRunnerTerminalClient } from './runner-terminal-client.js';
 import { detectRunnerSupervisor, runSafeRunnerSelfUpdate } from './runner-control.js';
 import { evaluatePermissionRequest } from './permission-policy.js';
+import {
+  resolveEffectiveModel,
+  resolveOrchestratorSubagentModels,
+} from './model-policy.js';
 
 export { buildAgyAcpArgs, spawnAcpAgent, buildAgyStreamArgs, spawnStreamingAgent };
 
@@ -1018,6 +1022,8 @@ export async function startRunnerLoop({
       projectContext = null,
       dispatchPolicy = 'approval',
       harnessSettings = null,
+      modelSettings = null,
+      resolvedModels = null,
     } = claimed;
     const isAgent = item?.type === ITEM_AGENT_TYPE;
     const isWorkspaceAgent = isAgent && item.project === 'general';
@@ -1057,6 +1063,49 @@ export async function startRunnerLoop({
       (item.chat_id && itemChatHarness === sessionHarness ? item.chat_id : '') ||
       '';
 
+    const workspaceDefaultHarness = normalizeHarnessId(
+      harnessSettings?.defaultHarness || configuredDefaultHarness,
+      DEFAULT_HARNESS_ID
+    );
+    const runnerModelFallback =
+      harnessOverride.model ||
+      (sessionHarness === configuredDefaultHarness ? effectiveModel : '');
+    const effectiveSessionModelInfo = resolveEffectiveModel({
+      explicitModel: session.model || resolvedModels?.model || '',
+      harness: sessionHarness,
+      defaultHarness: workspaceDefaultHarness,
+      action: session.action,
+      isAgent,
+      project,
+      projectSlug: item?.project || session.project || '',
+      modelSettings,
+      harnessSettings,
+      runnerDefaultModel: runnerModelFallback,
+    });
+    const sessionModel = effectiveSessionModelInfo.model;
+
+    const resolvedSubagentModels = resolveOrchestratorSubagentModels({
+      harness: sessionHarness,
+      defaultHarness: workspaceDefaultHarness,
+      modelSettings,
+      runnerConfig: liveCfg.runner || config.runner,
+      detectedHarnessInfo,
+      adapter,
+      harnessOverride,
+    });
+    const effectiveResearchModel =
+      resolvedSubagentModels.sources.researchModel === 'model_settings'
+        ? resolvedSubagentModels.researchModel
+        : resolvedModels?.researchModelSource === 'model_settings' && resolvedModels?.researchModel
+          ? resolvedModels.researchModel
+          : resolvedSubagentModels.researchModel || config.runner?.researchModel || 'flash';
+    const effectiveReviewModel =
+      resolvedSubagentModels.sources.reviewModel === 'model_settings'
+        ? resolvedSubagentModels.reviewModel
+        : resolvedModels?.reviewModelSource === 'model_settings' && resolvedModels?.reviewModel
+          ? resolvedModels.reviewModel
+          : resolvedSubagentModels.reviewModel || config.runner?.reviewModel || 'flash';
+
     const prompt = buildRunnerPrompt({
       item,
       project,
@@ -1067,17 +1116,12 @@ export async function startRunnerLoop({
       workspaceSnapshots,
       dispatchPolicy,
       cliPath,
-      researchModel: config.runner?.researchModel || 'flash',
-      reviewModel: config.runner?.reviewModel || 'flash',
+      researchModel: effectiveResearchModel,
+      reviewModel: effectiveReviewModel,
       resumeChatId,
     });
 
     const sessionMode = isAgentReadOnly ? 'plan' : session.mode || effectiveMode;
-    // Only fall back to runner-level effectiveModel when running on the runner's default harness
-    const sessionModel =
-      session.model ||
-      harnessOverride.model ||
-      (sessionHarness === configuredDefaultHarness ? effectiveModel : '');
     const sessionAddDir = isPlan && !isAgent ? '' : TOOL_ROOT;
     const sessionAddDirs = isWorkspaceAgent
       ? Object.entries(cwdByProject)
@@ -1328,9 +1372,11 @@ export async function startRunnerLoop({
       ? resolveOrchestrationPipeline({
           session,
           item,
+          project,
           recentMessages,
           config: liveCfg,
           harnessSettings,
+          modelSettings,
           registry,
           harnessDetectionCache,
           harnessOverrides,
