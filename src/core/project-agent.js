@@ -286,12 +286,14 @@ You act as a persistent tech lead and coordinator for this repository and its Ha
     dispatchPolicy === 'direct'
       ? `3. **Dispatching Item Agents (Direct Dispatch Enabled — User Can Override/Stop Anytime):**
    - To immediately start an item agent when appropriate or requested:
-     node ${cliRef} dispatch <ITEM-ID> --action plan|work|orchestrate|merge --message '<clear instructions>'
+     node ${cliRef} dispatch <ITEM-ID> --action plan|work|orchestrate|merge [--delivery-policy pr_approval|branch_only] --message '<clear instructions>'
+   - For multi-ticket batches on a shared/stacked branch, pass \`--delivery-policy branch_only\` on intermediate tickets and keep the default \`pr_approval\` on the final ticket so a single PR and Merge Approval card is raised at batch completion.
    - For risky, expensive, or ambiguous dispatches (like \`merge\` or unrequested \`work\`), prefer proposing a Dispatch Card so the user can review or override the action first:
-     node ${cliRef} propose-dispatch <ITEM-ID> --action plan|work|orchestrate|merge --from-item ${item.id} --message '<why & instructions>' --author agent:project`
+     node ${cliRef} propose-dispatch <ITEM-ID> --action plan|work|orchestrate|merge [--delivery-policy pr_approval|branch_only] --from-item ${item.id} --message '<why & instructions>' --author agent:project`
       : `3. **Dispatching Item Agents (Approval-Gated with User Override — Default):**
    - You have dispatching power via **Dispatch Cards** that appear right in this chat so the user can approve, override the action (e.g., downgrade \`work\` to \`plan\`), or reject before anything runs:
-     node ${cliRef} propose-dispatch <ITEM-ID> --action plan|work|orchestrate|merge --from-item ${item.id} --message '<concise rationale & instructions>' --author agent:project
+     node ${cliRef} propose-dispatch <ITEM-ID> --action plan|work|orchestrate|merge [--delivery-policy pr_approval|branch_only] --from-item ${item.id} --message '<concise rationale & instructions>' --author agent:project
+   - For multi-ticket batches on a shared/stacked branch, pass \`--delivery-policy branch_only\` on intermediate tickets and keep the default \`pr_approval\` on the final ticket so a single PR and Merge Approval card is raised at batch completion.
    - Do NOT call \`handoff dispatch\` directly unless the user enables Direct Dispatch in this agent's settings.`;
 
   const hasResumeContext = resumeChatId !== undefined ? Boolean(resumeChatId) : Boolean(item.chat_id);

@@ -4,7 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn as nodeSpawn } from 'node:child_process';
 import { TOOL_ROOT, expandHome, loadConfig, getDefaultProjectsDir } from './config.js';
-import { slugify, ITEM_AGENT_TYPE } from './markdown.js';
+import {
+  slugify,
+  ITEM_AGENT_TYPE,
+  DEFAULT_DELIVERY_POLICY,
+  normalizeDeliveryPolicy,
+  normalizeBatchItems,
+} from './markdown.js';
 import { buildOrchestratorPrompt } from './orchestrator.js';
 import {
   buildProjectAgentPrompt,
@@ -134,16 +140,31 @@ export function buildRunnerPrompt({
   const authorTag = `agent:${harnessName}`;
   const effectiveChatId =
     resumeChatId !== undefined ? String(resumeChatId || '').trim() : String(item.chat_id || '').trim();
-  const branchInfo = item.code_branch ? `\n- Code branch: ${item.code_branch}` : '';
-  const prInfo = item.code_pr ? `\n- Code PR: ${item.code_pr}` : '';
+  const targetBranch =
+    String(session?.metadata?.target_branch || project?.default_branch || 'main').trim() || 'main';
+  const deliveryPolicy = normalizeDeliveryPolicy(
+    session?.metadata?.delivery_policy,
+    DEFAULT_DELIVERY_POLICY
+  );
+  const batchItems = normalizeBatchItems(session?.metadata?.batch_items);
+  const sourceBranch = String(session?.metadata?.source_branch || item.code_branch || '').trim();
+  const effectivePr = String(session?.metadata?.code_pr || item.code_pr || '').trim();
+  const branchInfo = sourceBranch ? `\n- Code branch: ${sourceBranch}` : '';
+  const prInfo = effectivePr ? `\n- Code PR: ${effectivePr}` : '';
   const chatInfo = effectiveChatId ? `\n- Linked Chat ID: ${effectiveChatId}` : '';
   const repoInfo = project?.repo ? `\n- Project repo: ${project.repo}` : '';
+  const defaultBranchInfo = `\n- Default branch: ${targetBranch}`;
+  const deliveryInfo =
+    ['work', 'orchestrate', 'merge'].includes(action) || session?.metadata?.delivery_policy
+      ? `\n- Delivery policy: ${deliveryPolicy}`
+      : '';
+  const batchInfo = batchItems.length > 0 ? `\n- Batch items: ${batchItems.join(', ')}` : '';
   const userMsg =
     session?.user_message ||
     (action === 'plan'
       ? 'Investigate this item and propose an implementation plan before editing code.'
       : action === 'merge'
-        ? 'Approved by user in Handoff — please verify and merge this branch.'
+        ? `Approved by user in Handoff — please verify tests and merge into ${targetBranch}.`
         : 'Approved to start working on this item.');
 
   const chatIdFlag = effectiveChatId ? `--chat-id ${effectiveChatId}` : '';
@@ -165,24 +186,43 @@ The user wants a clear plan and options for approval before you modify any code:
    - A concise step-by-step implementation plan
    - Any open questions needing the user's approval before starting work.`;
   } else if (action === 'merge') {
+    const mergeBranchLabel = sourceBranch || 'check git branch / chat history';
+    const itemsToClose = batchItems.length > 0 ? batchItems : [item.id];
+    const doneCommands = itemsToClose
+      .map(
+        (id) =>
+          `   node ${cliRef} propose-update ${id} --status done${sourceBranch ? ` --branch ${sourceBranch}` : ''}${effectivePr ? ` --code-pr ${effectivePr}` : ''}${id === item.id && chatIdFlag ? ` ${chatIdFlag}` : ''} --append-note 'Merged ${sourceBranch || '<branch>'} into ${targetBranch} (commit <sha>) and pushed. Verified with <tests>.' --author ${authorTag}`
+      )
+      .join('\n');
     actionInstructions = `Action requested: APPROVE & MERGE CODE
-1. Inspect git status, current branch, and the target branch (${item.code_branch || 'check git branch / chat history'}).
-2. Verify tests pass and there are no unintended uncommitted changes.
-3. Merge the approved branch into the repository's default branch (never force-push main) and push to origin.
-4. Submit completion to Handoff (use single quotes around --append-note, avoid backticks/shell expansions):
-   node ${cliRef} propose-update ${item.id} --status done${chatIdFlag ? ` ${chatIdFlag}` : ''} --append-note 'Merged ${item.code_branch || 'branch'} into default branch (commit <sha>) and pushed. Verified with <tests>.' --author ${authorTag}`;
+1. Inspect git status, fetch origin, and check out the source branch (${mergeBranchLabel})${effectivePr ? ` for PR ${effectivePr}` : ''}.
+2. Ensure the branch is up to date with origin/${targetBranch} and resolve any merge conflicts cleanly if needed.
+3. Verify all tests, syntax checks, and builds pass with no unintended uncommitted changes.
+4. Merge the approved branch/PR into \`${targetBranch}\` (e.g. via \`gh pr merge\` when a PR exists, or \`git merge\` into \`${targetBranch}\` and push to \`origin/${targetBranch}\`; NEVER force-push \`${targetBranch}\` or \`main\`).
+5. Only AFTER the merge and push to \`origin/${targetBranch}\` succeed, mark ${itemsToClose.length > 1 ? `all batch items (${itemsToClose.join(', ')})` : item.id} done in Handoff (use single quotes around --append-note, avoid backticks/shell expansions):
+${doneCommands}`;
   } else if (action === 'message') {
     actionInstructions = `Action requested: CHAT MESSAGE / FOLLOW-UP
 Respond directly to the user's message below. If you make code changes or want to update item status/branch, submit a proposal via:
-   node ${cliRef} propose-update ${item.id}${chatIdFlag ? ` ${chatIdFlag}` : ''}${item.code_branch ? ` --branch ${item.code_branch}` : ''} --append-note '<concise summary>' --author ${authorTag}`;
-  } else {
-    actionInstructions = `Action requested: START WORK (APPROVED TO IMPLEMENT)
-Implement the bug fix or feature described in this Handoff item (following any approved plan in the chat history):
-1. Implement a clean solution on an appropriate feature/fix branch.
+   node ${cliRef} propose-update ${item.id}${chatIdFlag ? ` ${chatIdFlag}` : ''}${sourceBranch ? ` --branch ${sourceBranch}` : ''} --append-note '<concise summary>' --author ${authorTag}`;
+  } else if (deliveryPolicy === 'branch_only') {
+    actionInstructions = `Action requested: START WORK (BRANCH-ONLY BATCH CHECKPOINT)
+Implement the bug fix or feature described in this Handoff item as part of a multi-ticket batch:
+1. Implement a clean solution on an appropriate feature/fix branch off \`${targetBranch}\` (or the shared batch branch specified in the user message). Never commit directly to \`${targetBranch}\` or \`main\`.
 2. Run relevant tests/checks to verify your changes.
-3. Commit your work and push the feature/fix branch (do NOT force-push main).
-4. Submit completion back to Handoff (use single quotes around --append-note, avoid backticks/shell expansions):
-   node ${cliRef} propose-update ${item.id} --status done --branch <your-branch>${chatIdFlag ? ` ${chatIdFlag}` : ''} --append-note 'Implemented in commit <sha> on branch <branch>. Verified with <tests>.' --author ${authorTag}`;
+3. Commit your work and push the branch to \`origin\` (do NOT open a PR yet and do NOT force-push \`${targetBranch}\` or \`main\`).
+4. Keep ${item.id} in \`in_progress\` (do NOT mark \`done\` until the final batch PR is merged) and report the checkpoint back to Handoff (use single quotes around --append-note, avoid backticks/shell expansions):
+   node ${cliRef} propose-update ${item.id} --status in_progress --branch <your-branch>${chatIdFlag ? ` ${chatIdFlag}` : ''} --append-note 'Batch checkpoint in commit <sha> on branch <branch>. Verified with <tests>. Ready for next ticket in batch.' --author ${authorTag}`;
+  } else {
+    const batchFlag = batchItems.length > 0 ? ` --batch-items ${batchItems.join(',')}` : '';
+    actionInstructions = `Action requested: START WORK (APPROVED TO IMPLEMENT — PR & MERGE APPROVAL)
+Implement the bug fix or feature described in this Handoff item (following any approved plan in the chat history):
+1. Implement a clean solution on a feature/fix branch off \`${targetBranch}\` (e.g. \`${sourceBranch || `${item.type === 'bug' ? 'fix' : 'feat'}/${item.id.toLowerCase()}`}\`). Never commit directly to \`${targetBranch}\` or \`main\`.
+2. Run relevant tests/checks to verify your changes.
+3. Commit your work and push the feature/fix branch to \`origin\` (do NOT force-push \`${targetBranch}\` or \`main\`).
+4. When \`gh\` is authenticated, open or update a Pull Request targeting \`${targetBranch}\` via \`gh pr create --base ${targetBranch} --head <your-branch> --title '<title>' --body '<summary & verification>'\` (if a PR already exists for this branch, reuse its URL; if \`gh\` is not authenticated, omit \`--pr\`).
+5. Keep ${item.id} in \`in_progress\` (do NOT mark \`done\` yet — it will be marked \`done\` only after merge approval succeeds) and submit a Merge Approval card to Handoff (use single quotes around text flags, avoid backticks/shell expansions):
+   node ${cliRef} propose-merge ${item.id} --branch <your-branch> --target ${targetBranch} --pr <pr-url>${batchFlag}${chatIdFlag ? ` ${chatIdFlag}` : ''} --verification '<tests & checks passed>' --summary 'Implemented in commit <sha> on branch <branch>. Verified with <tests>.' --author ${authorTag}`;
   }
 
   // Include recent chat context if starting a fresh conversation without --resume (or after switching harnesses)
@@ -202,9 +242,9 @@ Implement the bug fix or feature described in this Handoff item (following any a
 
 Item Summary:
 - ID: ${item.id}
-- Project: ${project?.name || item.project} (${item.project})${repoInfo}
+- Project: ${project?.name || item.project} (${item.project})${repoInfo}${defaultBranchInfo}
 - Type: ${item.type} | Status: ${item.status} | Priority: ${item.priority}
-- Title: ${item.title}${branchInfo}${prInfo}${chatInfo}
+- Title: ${item.title}${branchInfo}${prInfo}${chatInfo}${deliveryInfo}${batchInfo}
 
 User Message:
 ${userMsg}
@@ -1021,6 +1061,11 @@ export async function startRunnerLoop({
       HANDOFF_RUNNER_TOKEN: config.runnerToken || '',
       HANDOFF_SESSION_ID: session.id,
       HANDOFF_ITEM_ID: item.id,
+      HANDOFF_DEFAULT_BRANCH: project?.default_branch || 'main',
+      HANDOFF_DELIVERY_POLICY: normalizeDeliveryPolicy(
+        session?.metadata?.delivery_policy,
+        DEFAULT_DELIVERY_POLICY
+      ),
     };
 
     const handleSpawn = (child, controller = null) => {

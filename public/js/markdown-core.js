@@ -4,6 +4,35 @@ export const ALL_ITEM_TYPES = ['bug', 'feature', 'agent'];
 export const VALID_STATUSES = ['backlog', 'todo', 'in_progress', 'done', 'wont_fix'];
 export const VALID_PRIORITIES = ['low', 'medium', 'high', 'critical'];
 export const VALID_DISPATCH_ACTIONS = ['plan', 'work', 'orchestrate', 'merge', 'message'];
+export const VALID_DELIVERY_POLICIES = ['pr_approval', 'branch_only'];
+export const DEFAULT_DELIVERY_POLICY = 'pr_approval';
+
+export function normalizeDeliveryPolicy(value, fallback = DEFAULT_DELIVERY_POLICY) {
+  const clean = String(value || '')
+    .trim()
+    .toLowerCase();
+  if (VALID_DELIVERY_POLICIES.includes(clean)) return clean;
+  return fallback;
+}
+
+export function normalizeBatchItems(value) {
+  const rawList = Array.isArray(value)
+    ? value
+    : typeof value === 'string'
+      ? value.split(',')
+      : [];
+  const seen = new Set();
+  const out = [];
+  for (const entry of rawList) {
+    const clean = String(entry || '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
 
 export function isAgentItem(item) {
   return Boolean(item && item.type === ITEM_AGENT_TYPE);
