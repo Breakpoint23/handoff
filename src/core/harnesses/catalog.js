@@ -80,6 +80,21 @@ export function buildHarnessCatalog(runners = [], { defaultHarness = DEFAULT_HAR
         availableRunners: [],
       };
 
+      const rawSource = String(raw.modelDiscoverySource || '').trim().toLowerCase();
+      const isLegacyAgyStaticList =
+        id === 'agy' &&
+        (!rawSource || rawSource === 'static') &&
+        Array.isArray(raw.models) &&
+        raw.models.length > 0 &&
+        raw.models.every((m) => {
+          const slug = String(typeof m === 'string' ? m : m?.id || m?.modelId || '').trim().toLowerCase();
+          return slug === 'pro' || slug === 'flash' || slug === 'flash_lite';
+        });
+      const isStaleStaticFallback =
+        existing.models.length > 0 && (rawSource === 'static' || isLegacyAgyStaticList);
+      const isLiveModels = !isStaleStaticFallback;
+      const hadLiveModels = Boolean(existing._appliedRunnerModels);
+
       if (raw.installed) {
         existing.installed = true;
         if (!existing.availableRunners.includes(runner.id)) {
@@ -88,29 +103,32 @@ export function buildHarnessCatalog(runners = [], { defaultHarness = DEFAULT_HAR
       }
       if (raw.authenticated) existing.authenticated = true;
       if (raw.version && !existing.version) existing.version = String(raw.version);
-      if (raw.fastModel) existing.fastModel = String(raw.fastModel);
+      if (raw.fastModel && (isLiveModels || !existing.fastModel)) {
+        existing.fastModel = String(raw.fastModel);
+      }
       if (raw.interactivePermissions) existing.interactivePermissions = true;
-      if (raw.installed && raw.defaultModel) {
+      if (raw.installed && raw.defaultModel && (isLiveModels || !existing.defaultModel)) {
         existing.defaultModel = String(raw.defaultModel).trim();
       }
       if (raw.installed && Array.isArray(raw.supportedEfforts) && raw.supportedEfforts.length > 0) {
         const liveEfforts = normalizeSupportedEfforts(raw.supportedEfforts);
         if (liveEfforts.length > 0) {
           existing.supportedEfforts =
-            existing.availableRunners.length === 1
+            !hadLiveModels
               ? liveEfforts
               : normalizeSupportedEfforts([...(existing.supportedEfforts || []), ...liveEfforts]);
         }
       }
-      if (raw.installed && raw.modelDiscoverySource) {
-        existing.modelDiscoverySource = String(raw.modelDiscoverySource);
+      if (raw.installed && rawSource && (isLiveModels || !existing.modelDiscoverySource)) {
+        existing.modelDiscoverySource = rawSource;
       }
 
-      // Merge runner-reported models when the harness is installed on this runner
-      if (raw.installed && Array.isArray(raw.models) && raw.models.length > 0) {
+      // Merge runner-reported models when the harness is installed on this runner.
+      // Never let an un-restarted runner's stale static fallback overwrite the server's built-in catalog.
+      if (raw.installed && Array.isArray(raw.models) && raw.models.length > 0 && isLiveModels) {
         const normalized = raw.models.map((m) => normalizeModelEntry(m)).filter(Boolean);
-        if (existing.availableRunners.length === 1) {
-          // Replace static fallback list with live models from first installed runner
+        if (!hadLiveModels) {
+          // Replace static fallback list with live models from first live-reporting runner
           existing.models = normalized;
         } else {
           const seen = new Set(existing.models.map((m) => m.id.toLowerCase()));
@@ -121,6 +139,7 @@ export function buildHarnessCatalog(runners = [], { defaultHarness = DEFAULT_HAR
             }
           }
         }
+        existing._appliedRunnerModels = true;
       }
 
       if (existing.defaultModel && Array.isArray(existing.models) && existing.models.length > 0) {
@@ -137,7 +156,7 @@ export function buildHarnessCatalog(runners = [], { defaultHarness = DEFAULT_HAR
     }
   }
 
-  const harnesses = Array.from(byId.values());
+  const harnesses = Array.from(byId.values()).map(({ _appliedRunnerModels, ...clean }) => clean);
   const installedIds = harnesses.filter((h) => h.installed).map((h) => h.id);
 
   return {
