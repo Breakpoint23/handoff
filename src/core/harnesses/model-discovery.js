@@ -177,13 +177,16 @@ export function parseAgyModelsOutput(stdout = '') {
   }
 
   // 2. Plain text / table / bullet list parser
+  // Strip ANSI escape codes and terminal spinner carriage-return prefixes (e.g. "\r⠋ Fetching...\rgemini-4-neon-high")
+  const cleanedRaw = raw.replace(/\x1b\[[0-9;?]*[a-zA-Z]/g, '');
   const seen = new Set();
   const entries = [];
   let detectedDefault = '';
-  const lines = raw.split(/\r?\n/);
+  const lines = cleanedRaw.split('\n');
 
   for (const rawLine of lines) {
-    let line = rawLine.trim();
+    const afterSpinner = rawLine.includes('\r') ? rawLine.split('\r').pop() || '' : rawLine;
+    let line = afterSpinner.trim();
     if (!line || line.startsWith('#')) continue;
     if (/^[-=_─━\s|+]+$/.test(line)) continue;
     if (/^(?:available\s+models|models|id\s+name|model\s+name|model\s+id|usage:|flags:)/i.test(line)) {
@@ -265,8 +268,67 @@ export function parseAgyModelsOutput(stdout = '') {
     }
   }
 
-  if (entries.length === 0) return { models: [], defaultModel: '' };
-  return applyDefaultModelFlag(entries, detectedDefault, { fallbackProvider: 'antigravity' });
+  if (entries.length === 0) return { models: [], defaultModel: '', supportedEfforts: [] };
+
+  // Collapse effort-suffixed sibling variants (e.g. gemini-4-neon-low/medium/high/xhigh -> gemini-4-neon)
+  // only when a base model has >=2 effort variants so standalone slugs remain untouched.
+  const EFFORT_SUFFIX_RE = /-(none|low|medium|high|xhigh|max)$/i;
+  const EFFORT_NAME_SUFFIX_RE = /\s*\((?:none|low|medium|high|xhigh|extra\s*high|extra|max)\)\s*$/i;
+  const variantGroups = new Map();
+  for (const entry of entries) {
+    const m = entry.id.match(EFFORT_SUFFIX_RE);
+    if (!m) continue;
+    const baseId = entry.id.slice(0, entry.id.length - m[0].length);
+    const effort = m[1].toLowerCase();
+    if (!baseId) continue;
+    const key = baseId.toLowerCase();
+    if (!variantGroups.has(key)) variantGroups.set(key, { baseId, items: [], efforts: new Set() });
+    const grp = variantGroups.get(key);
+    grp.items.push(entry);
+    grp.efforts.add(effort);
+  }
+
+  const collapsed = [];
+  const emittedBaseKeys = new Set();
+  const discoveredEfforts = new Set();
+  let collapsedDefault = detectedDefault;
+
+  for (const entry of entries) {
+    const m = entry.id.match(EFFORT_SUFFIX_RE);
+    if (m) {
+      const baseId = entry.id.slice(0, entry.id.length - m[0].length);
+      const key = baseId.toLowerCase();
+      const grp = variantGroups.get(key);
+      if (grp && grp.efforts.size >= 2) {
+        for (const eff of grp.efforts) discoveredEfforts.add(eff);
+        if (emittedBaseKeys.has(key)) continue;
+        emittedBaseKeys.add(key);
+        const anyDefault = grp.items.some((it) => it.isDefault);
+        if (anyDefault) collapsedDefault = grp.baseId;
+        const cleanName = String(grp.items[0].name || '')
+          .replace(EFFORT_NAME_SUFFIX_RE, '')
+          .trim();
+        const baseEntry = normalizeModelEntry(
+          {
+            id: grp.baseId,
+            name: cleanName || grp.baseId,
+            provider: grp.items[0].provider || 'antigravity',
+            isDefault: anyDefault,
+          },
+          'antigravity'
+        );
+        if (baseEntry) collapsed.push(baseEntry);
+        continue;
+      }
+    }
+    collapsed.push(entry);
+  }
+
+  const applied = applyDefaultModelFlag(collapsed, collapsedDefault, { fallbackProvider: 'antigravity' });
+  return {
+    ...applied,
+    supportedEfforts: normalizeSupportedEfforts(Array.from(discoveredEfforts)),
+  };
 }
 
 export function readAgyConfiguredDefaultModel({ env = {}, fsImpl = fs } = {}) {
@@ -307,36 +369,10 @@ export async function probeAgyModels({
   modelCachePath = '',
 } = {}) {
   const configuredDefault = readAgyConfiguredDefaultModel({ env, fsImpl });
-  let discovered = { models: [], defaultModel: '' };
-
-  if (installed && typeof execFn === 'function') {
-    try {
-      const res = await execFn(command, ['models'], { timeoutMs: 8000, env });
-      if (res?.ok && res.stdout) {
-        discovered = parseAgyModelsOutput(res.stdout);
-      }
-    } catch {
-      // Fallback gracefully to cached ACP models or static defaults
-    }
-  }
-
   const cachedEntry = modelCachePath ? readAcpModelCache(modelCachePath, { fsImpl }).harnesses?.agy : null;
   const cachedEfforts = Array.isArray(cachedEntry?.supportedEfforts) ? cachedEntry.supportedEfforts : [];
 
-  const effectiveDefault = configuredDefault || discovered.defaultModel || '';
-  if (discovered.models.length > 0) {
-    const merged = applyDefaultModelFlag(discovered.models, effectiveDefault, {
-      fallbackProvider: 'antigravity',
-      fallbackModels: defaultModels,
-    });
-    return {
-      models: merged.models.slice(0, 80),
-      defaultModel: merged.defaultModel,
-      supportedEfforts: cachedEfforts,
-      source: 'cli',
-    };
-  }
-
+  // Prefer live passively-captured ACP models from .handoff-logs/model-cache.json when available
   if (cachedEntry && Array.isArray(cachedEntry.models) && cachedEntry.models.length > 0) {
     const cacheDefault = configuredDefault || cachedEntry.defaultModel || '';
     const merged = applyDefaultModelFlag(cachedEntry.models, cacheDefault, {
@@ -348,6 +384,38 @@ export async function probeAgyModels({
       defaultModel: merged.defaultModel,
       supportedEfforts: cachedEfforts,
       source: 'acp',
+    };
+  }
+
+  let discovered = { models: [], defaultModel: '', supportedEfforts: [] };
+
+  if (installed && typeof execFn === 'function') {
+    try {
+      const res = await execFn(command, ['models'], { timeoutMs: 8000, env });
+      if (res?.ok && res.stdout) {
+        discovered = parseAgyModelsOutput(res.stdout);
+      }
+    } catch {
+      // Fallback gracefully to static defaults
+    }
+  }
+
+  const effectiveDefault = configuredDefault || discovered.defaultModel || '';
+  const effectiveEfforts =
+    Array.isArray(discovered.supportedEfforts) && discovered.supportedEfforts.length > 0
+      ? discovered.supportedEfforts
+      : cachedEfforts;
+
+  if (discovered.models.length > 0) {
+    const merged = applyDefaultModelFlag(discovered.models, effectiveDefault, {
+      fallbackProvider: 'antigravity',
+      fallbackModels: defaultModels,
+    });
+    return {
+      models: merged.models.slice(0, 80),
+      defaultModel: merged.defaultModel,
+      supportedEfforts: effectiveEfforts,
+      source: 'cli',
     };
   }
 

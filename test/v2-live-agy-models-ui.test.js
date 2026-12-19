@@ -10,6 +10,8 @@ import {
   AgyAdapter,
   createDefaultHarnessRegistry,
   normalizeModelEntry,
+  parseAgyModelsOutput,
+  probeAgyModels,
   getModelCachePath,
   readAcpModelCache,
   mergeAcpDiscoveredIntoCache,
@@ -658,5 +660,106 @@ test('FEAT-035: Minimalist Composer Popover & Model Policy UI enforce Effort pil
       !/\son(?:click|change|input|submit|keydown|error|load)\s*=/i.test(src),
       `${rel} must remain strictly CSP-compliant (zero inline handlers)`
     );
+  }
+});
+
+test('FEAT-035 regression: stale static runner never downgrades server catalog, and real agy models spinner/effort output collapses cleanly', async () => {
+  // 1. Stale un-restarted runner sending legacy static models (pro/flash/flash_lite) must NOT overwrite server's 8 Antigravity models
+  const staleBuilt = buildHarnessCatalog([
+    {
+      id: 'old-runner',
+      is_online: true,
+      capabilities: {
+        harnesses: [
+          {
+            id: 'agy',
+            name: 'Antigravity (agy)',
+            installed: true,
+            authenticated: true,
+            fastModel: 'flash',
+            // legacy runner omits modelDiscoverySource or sends 'static'
+            models: [
+              { id: 'pro', name: 'Pro (High)', tier: 'pro' },
+              { id: 'flash', name: 'Flash (Fast)', tier: 'fast', isFast: true },
+              { id: 'flash_lite', name: 'Flash Lite', tier: 'fast', isFast: true },
+            ],
+          },
+        ],
+      },
+    },
+  ]);
+  const staleAgy = staleBuilt.harnesses.find((h) => h.id === 'agy');
+  assert.equal(staleAgy.installed, true);
+  assert.equal(staleAgy.defaultModel, 'gemini-4-neon');
+  assert.equal(staleAgy.fastModel, 'gemini-helium');
+  assert.deepEqual(
+    staleAgy.models.map((m) => m.id),
+    EXPECTED_AGY_SLUGS
+  );
+
+  // 2. Real `agy models` stdout with \r spinner frames and 22 effort-suffixed variants collapses into 8 base models + supportedEfforts
+  const realAgyStdout = [
+    '\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-4-neon-high            Gemini Neon (High)',
+    'gemini-4-neon-xhigh           Gemini Neon (XHigh)',
+    'gemini-4-neon-medium          Gemini Neon (Medium)',
+    'gemini-4-neon-low             Gemini Neon (Low)',
+    'gemini-4-carbon-medium        Gemini Carbon (Medium)',
+    'gemini-4-carbon-high          Gemini Carbon (High)',
+    'gemini-4-carbon-low           Gemini Carbon (Low)',
+    'gemini-helium-high            Gemini Helium (High)',
+    'gemini-helium-xhigh           Gemini Helium (XHigh)',
+    'gemini-helium-medium          Gemini Helium (Medium)',
+    'gemini-helium-low             Gemini Helium (Low)',
+    'gemini-4-hydrogen-high        Gemini Hydrogen (High)',
+    'gemini-4-hydrogen-xhigh       Gemini Hydrogen (XHigh)',
+    'gemini-4-hydrogen-medium      Gemini Hydrogen (Medium)',
+    'gemini-4-hydrogen-low         Gemini Hydrogen (Low)',
+    'gemini-pro-orchestrator-neon  Orchestrator (Neon)',
+    'gemini-pro-orchestrator       Orchestrator (Carbon)',
+    'claude-opus-5-5-low           Claude Opus 5.5 (Low)',
+    'claude-opus-5-5-medium        Claude Opus 5.5 (Medium)',
+    'claude-opus-5-5-high          Claude Opus 5.5 (High)',
+    'claude-sonnet-5-5-low         Claude Sonnet 5.5 (Low)',
+    'claude-sonnet-5-5-medium      Claude Sonnet 5.5 (Medium)',
+    'claude-sonnet-5-5-high        Claude Sonnet 5.5 (High)',
+  ].join('\n');
+
+  const parsed = parseAgyModelsOutput(realAgyStdout);
+  assert.deepEqual(
+    parsed.models.map((m) => m.id),
+    EXPECTED_AGY_SLUGS
+  );
+  assert.equal(parsed.models[0].name, 'Gemini Neon');
+  assert.equal(parsed.models[1].name, 'Gemini Carbon');
+  assert.equal(parsed.models[6].name, 'Claude Opus 5.5');
+  assert.deepEqual(parsed.supportedEfforts, ['low', 'medium', 'high', 'xhigh']);
+
+  // 3. probeAgyModels prefers cached ACP models over spawning `agy models` CLI
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-feat035-pref-'));
+  try {
+    const cachePath = getModelCachePath(tmpDir);
+    mergeAcpDiscoveredIntoCache(cachePath, 'agy', {
+      defaultModel: 'gemini-4-carbon',
+      supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
+      models: [
+        { id: 'gemini-4-neon', name: 'Gemini Neon' },
+        { id: 'gemini-4-carbon', name: 'Gemini Carbon', isDefault: true },
+      ],
+    });
+    let cliCalled = false;
+    const probed = await probeAgyModels({
+      modelCachePath: cachePath,
+      installed: true,
+      execFn: async () => {
+        cliCalled = true;
+        return { ok: true, stdout: realAgyStdout };
+      },
+    });
+    assert.equal(cliCalled, false, 'Should use live ACP cache directly without invoking CLI');
+    assert.equal(probed.source, 'acp');
+    assert.equal(probed.defaultModel, 'gemini-4-carbon');
+    assert.deepEqual(probed.supportedEfforts, ['low', 'medium', 'high', 'xhigh']);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
