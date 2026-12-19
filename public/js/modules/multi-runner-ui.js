@@ -352,7 +352,7 @@ export function buildChatRunnerRoutingInfo({
 
   return {
     ownership,
-    showSelector: allRunners.length > 1 || Boolean(ownership.preferredRunnerId),
+    showSelector: allRunners.length > 1,
     hintText,
   };
 }

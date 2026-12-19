@@ -8,6 +8,8 @@ import {
   getModelsForHarness,
   getDefaultModelForHarness,
   getFastModelForHarness,
+  getSupportedEffortsForHarness,
+  formatModelOptionLabel,
 } from './harness-picker.js';
 
 /**
@@ -103,6 +105,26 @@ export function getHarnessModelPolicy(modelSettings, harnessId, defaultHarness =
   };
 }
 
+export function countActionPolicyOverrides(policy) {
+  if (!policy || typeof policy !== 'object') return 0;
+  let count = 0;
+  for (const val of Object.values(policy.byAction || {})) {
+    if (val) count += 1;
+  }
+  for (const val of Object.values(policy.effortByAction || {})) {
+    if (val) count += 1;
+  }
+  return count;
+}
+
+export function countProjectPolicyOverrides(policy) {
+  if (!policy || typeof policy !== 'object') return 0;
+  let count = 0;
+  count += Object.values(policy.byProject || {}).filter(Boolean).length;
+  count += Object.values(policy.effortByProject || {}).filter(Boolean).length;
+  return count;
+}
+
 export function countHarnessPolicyOverrides(policy) {
   if (!policy || typeof policy !== 'object') return 0;
   let count = 0;
@@ -110,14 +132,8 @@ export function countHarnessPolicyOverrides(policy) {
   if (policy.researchModel) count += 1;
   if (policy.reviewModel) count += 1;
   if (policy.defaultEffort) count += 1;
-  for (const val of Object.values(policy.byAction || {})) {
-    if (val) count += 1;
-  }
-  for (const val of Object.values(policy.effortByAction || {})) {
-    if (val) count += 1;
-  }
-  count += Object.values(policy.byProject || {}).filter(Boolean).length;
-  count += Object.values(policy.effortByProject || {}).filter(Boolean).length;
+  count += countActionPolicyOverrides(policy);
+  count += countProjectPolicyOverrides(policy);
   return count;
 }
 
@@ -231,15 +247,21 @@ export function resolveUiEffectiveEffort({
 export function renderEffortOptionsHtml({
   selected = '',
   inheritLabel = 'Auto (runner default)',
+  supportedEfforts = null,
 } = {}) {
   const cleanSelected = normalizeUiEffort(selected);
   const opts = [
     `<option value="" ${!cleanSelected ? 'selected' : ''}>${escapeHtml(inheritLabel)}</option>`,
   ];
+  const allowed =
+    Array.isArray(supportedEfforts) && supportedEfforts.length > 0
+      ? new Set(supportedEfforts.map((v) => normalizeUiEffort(v)).filter(Boolean))
+      : null;
   for (const opt of REASONING_EFFORT_OPTIONS) {
+    if (allowed && !allowed.has(opt.id) && cleanSelected !== opt.id) continue;
     const isSel = cleanSelected === opt.id;
     opts.push(
-      `<option value="${escapeHtml(opt.id)}" ${isSel ? 'selected' : ''}>${escapeHtml(`${opt.label} (${opt.id})`)}</option>`
+      `<option value="${escapeHtml(opt.id)}" ${isSel ? 'selected' : ''}>${escapeHtml(opt.label)}</option>`
     );
   }
   return opts.join('');
@@ -279,7 +301,7 @@ export function renderModelOptionsHtml(
     seen.add(id);
     const isSel = cleanSelected === id;
     if (isSel) matched = true;
-    const label = m.name && m.name !== id ? `${m.name} (${id})` : id;
+    const label = formatModelOptionLabel(m);
     opts.push(
       `<option value="${escapeHtml(id)}" ${isSel ? 'selected' : ''}>${escapeHtml(label)}</option>`
     );
@@ -287,7 +309,7 @@ export function renderModelOptionsHtml(
 
   if (cleanSelected && !matched) {
     opts.push(
-      `<option value="${escapeHtml(cleanSelected)}" selected>${escapeHtml(`${cleanSelected} (custom)`)}</option>`
+      `<option value="${escapeHtml(cleanSelected)}" selected>${escapeHtml(formatModelOptionLabel(cleanSelected))}</option>`
     );
   }
   return opts.join('');
@@ -305,56 +327,38 @@ export function renderRunnerDefaultsBannerHtml(
 
   const formatDiscovery = (info) => {
     const src = String(info?.modelDiscoverySource || 'static');
-    if (src === 'cli') return 'live CLI probe';
+    if (src === 'acp') return 'live ACP';
+    if (src === 'cli') return 'live CLI';
+    if (src === 'cache') return 'local cache';
     if (src === 'config') return 'host config';
-    return 'static fallback';
+    return 'defaults';
   };
 
   const selectedDef = getDefaultModelForHarness(harnessesCatalog, selectedInfo?.id || selectedHarnessId);
   const agyDef = agyInfo ? getDefaultModelForHarness(harnessesCatalog, 'agy') : '';
   const selectedConnected = Boolean(selectedInfo?.installed);
-  const badgeClass = selectedConnected ? 'sec-pill sec-pill-ok' : 'sec-pill sec-pill-muted';
-  const badgeText = selectedConnected
-    ? `${selectedInfo.availableRunners?.length || 1} runner${(selectedInfo.availableRunners?.length || 1) === 1 ? '' : 's'} connected`
-    : 'Not detected on runner';
-
-  const agySummaryChip =
-    agyInfo && selectedInfo?.id !== 'agy'
-      ? `<div class="model-banner-metric">
-           <span class="muted small">Connected agy default</span>
-           <strong><code>${escapeHtml(agyDef || 'runner default')}</code></strong>
-           <span class="muted small">${escapeHtml(agyInfo.installed ? formatDiscovery(agyInfo) : 'offline')}</span>
-         </div>`
+  const runnerCount = selectedInfo?.availableRunners?.length || (selectedConnected ? 1 : 0);
+  const connText = selectedConnected
+    ? `${formatDiscovery(selectedInfo)} · ${runnerCount} runner${runnerCount === 1 ? '' : 's'}`
+    : 'not detected';
+  const agySegment =
+    agyInfo && selectedInfo?.id !== 'agy' && agyDef
+      ? ` <span class="muted">· agy: <code>${escapeHtml(agyDef)}</code></span>`
       : '';
+  const precedenceTip =
+    'Precedence: Dispatch → Sticky chat → Project → Action → Global → Runner default (saves to Postgres with zero restart)';
 
   return `
-    <div class="sec-card model-banner">
-      <div class="sec-status-header">
-        <div>
-          <div class="sec-section-title">Connected Runner Defaults</div>
-          <div class="muted small">
-            Changes save to Postgres and take effect on the next claimed session without restarting runners.
-          </div>
-        </div>
-        <span class="${badgeClass}">${escapeHtml(badgeText)}</span>
-      </div>
-      <div class="model-banner-grid">
-        <div class="model-banner-metric">
-          <span class="muted small">${escapeHtml(selectedInfo?.name || selectedHarnessId)} runner default</span>
-          <strong><code>${escapeHtml(selectedDef || 'runner CLI default')}</code></strong>
-          <span class="muted small">${escapeHtml(formatDiscovery(selectedInfo))}</span>
-        </div>
-        ${agySummaryChip}
-        <div class="model-banner-metric">
-          <span class="muted small">Workspace default harness</span>
-          <strong><code>${escapeHtml(defaultHarness || 'agy')}</code></strong>
-          <span class="muted small">${escapeHtml(`${installedCount} harness${installedCount === 1 ? '' : 'es'} detected`)}</span>
-        </div>
-      </div>
-      <div class="model-precedence-bar muted small">
-        <strong>Precedence:</strong>
-        Per-dispatch override → Sticky per-chat preference → Per-project override → Per-action default → Global default → Runner default
-      </div>
+    <div class="model-banner-inline" title="${escapeHtml(precedenceTip)}">
+      <span class="model-banner-dot ${selectedConnected ? 'is-online' : ''}" aria-hidden="true"></span>
+      <span class="model-banner-main">
+        <strong>${escapeHtml(selectedInfo?.name || selectedHarnessId)}</strong>
+        <code>${escapeHtml(selectedDef || 'runner default')}</code>
+        <span class="muted">· ${escapeHtml(connText)}</span>${agySegment}
+      </span>
+      <span class="model-banner-meta muted small">
+        Default: <code>${escapeHtml(defaultHarness || 'agy')}</code> · ${escapeHtml(`${installedCount} ready`)}
+      </span>
     </div>
   `;
 }
@@ -399,42 +403,49 @@ export function renderModelSettingsFormHtml({
   projects = [],
   selectedHarnessId = 'agy',
   defaultHarness = 'agy',
+  expandedAccordions = null,
 } = {}) {
   const cleanDefault = String(defaultHarness || 'agy').trim().toLowerCase();
   const cleanHarness = String(selectedHarnessId || cleanDefault || 'agy').trim().toLowerCase();
   const effectivePolicy = policy || createEmptyHarnessPolicy();
   const harnessInfo = getHarnessInfo(harnessesCatalog, cleanHarness);
   const models = getModelsForHarness(harnessesCatalog, cleanHarness);
+  const supportedEfforts = getSupportedEffortsForHarness(harnessesCatalog, cleanHarness);
   const runnerDefault = getDefaultModelForHarness(harnessesCatalog, cleanHarness);
-  const fastDefault = getFastModelForHarness(harnessesCatalog, cleanHarness) || (cleanHarness === 'agy' ? 'flash' : '');
+  const fastDefault = getFastModelForHarness(harnessesCatalog, cleanHarness) || (cleanHarness === 'agy' ? 'gemini-helium' : '');
 
   const globalInheritLabel = runnerDefault
-    ? `Auto (runner default: ${formatShortId(runnerDefault)})`
+    ? `Auto (${formatShortId(runnerDefault)})`
     : 'Auto (runner default)';
   const effectiveGlobalShort = formatShortId(effectivePolicy.defaultModel || runnerDefault);
   const actionInheritLabel = effectiveGlobalShort
     ? `Inherit (${effectiveGlobalShort})`
-    : 'Inherit (global / runner default)';
+    : 'Inherit (global default)';
 
   const subagentExtraOptions =
     cleanHarness === 'agy'
       ? [
-          { id: 'flash_lite', label: 'Flash Lite (flash_lite)' },
-          { id: 'flash', label: 'Flash (flash)' },
-          { id: 'pro', label: 'Pro (pro)' },
-          { id: 'inherit', label: 'Inherit coordinator model (inherit)' },
+          { id: 'inherit', label: 'Inherit coordinator model' },
+          { id: 'flash', label: 'Flash — Fast workhorse' },
+          { id: 'flash_lite', label: 'Flash Lite — Fast light' },
+          { id: 'pro', label: 'Pro — Flagship balanced' },
         ]
       : [];
   const subagentInheritLabel =
     cleanHarness === 'agy'
       ? 'Auto (runner config / flash)'
       : fastDefault
-        ? `Auto (fast: ${formatShortId(fastDefault)})`
+        ? `Auto (${formatShortId(fastDefault)})`
         : 'Auto (harness fast default)';
 
   const actionEffortInheritLabel = effectivePolicy.defaultEffort
     ? `Effort: Inherit (${REASONING_EFFORT_LABELS[effectivePolicy.defaultEffort] || effectivePolicy.defaultEffort})`
-    : 'Effort: Inherit (default)';
+    : 'Effort: Inherit';
+
+  const actionOverrideCount = countActionPolicyOverrides(effectivePolicy);
+  const projectOverrideCount = countProjectPolicyOverrides(effectivePolicy);
+  const actionsOpen = Boolean(expandedAccordions && expandedAccordions.has('actions'));
+  const projectsOpen = Boolean(expandedAccordions && expandedAccordions.has('projects'));
 
   const actionControlsHtml = MODEL_ACTION_ITEMS.map((item) => {
     const val = effectivePolicy.byAction?.[item.key] || '';
@@ -450,7 +461,7 @@ export function renderModelSettingsFormHtml({
             ${renderModelOptionsHtml(models, { selected: val, inheritLabel: actionInheritLabel })}
           </select>
           <select class="select-sm model-effort-select" data-effort-action="${escapeHtml(item.key)}" aria-label="${escapeHtml(`${item.label} reasoning effort for ${cleanHarness}`)}">
-            ${renderEffortOptionsHtml({ selected: effortVal, inheritLabel: actionEffortInheritLabel })}
+            ${renderEffortOptionsHtml({ selected: effortVal, inheritLabel: actionEffortInheritLabel, supportedEfforts })}
           </select>
         </div>
       </div>
@@ -481,8 +492,8 @@ export function renderModelSettingsFormHtml({
                 ? proj.default_model
                 : '';
             const inheritLabel = projLegacyModel
-              ? `Inherit (project default: ${formatShortId(projLegacyModel)})`
-              : 'Inherit (per-action / global)';
+              ? `Inherit (${formatShortId(projLegacyModel)})`
+              : 'Inherit';
             return `
               <div class="model-project-row">
                 <div class="model-project-info">
@@ -502,7 +513,7 @@ export function renderModelSettingsFormHtml({
                     data-effort-project="${escapeHtml(slug)}"
                     aria-label="${escapeHtml(`Reasoning effort override for project ${proj.name || slug}`)}"
                   >
-                    ${renderEffortOptionsHtml({ selected: effortVal, inheritLabel: 'Effort: Inherit' })}
+                    ${renderEffortOptionsHtml({ selected: effortVal, inheritLabel: 'Effort: Inherit', supportedEfforts })}
                   </select>
                 </div>
               </div>
@@ -512,13 +523,10 @@ export function renderModelSettingsFormHtml({
 
   return `
     <div class="sec-card">
-      <div class="sec-card-title">Global Default Model &amp; Reasoning Effort · ${escapeHtml(harnessInfo?.name || cleanHarness)}</div>
-      <p class="muted small">
-        Used whenever no per-dispatch, sticky per-chat, per-project, or per-action override is set for <code>${escapeHtml(cleanHarness)}</code>.
-      </p>
+      <div class="sec-card-title">Global Default · ${escapeHtml(harnessInfo?.name || cleanHarness)}</div>
       <div class="model-action-grid">
         <label class="field">
-          <span>Global Default Model</span>
+          <span>Model</span>
           <select id="modelPolicyDefaultSelect" class="select-sm" aria-label="Global default model">
             ${renderModelOptionsHtml(models, {
               selected: effectivePolicy.defaultModel,
@@ -527,11 +535,12 @@ export function renderModelSettingsFormHtml({
           </select>
         </label>
         <label class="field">
-          <span>Global Default Reasoning Effort</span>
+          <span>Reasoning Effort</span>
           <select id="modelPolicyDefaultEffortSelect" class="select-sm" aria-label="Global default reasoning effort">
             ${renderEffortOptionsHtml({
               selected: effectivePolicy.defaultEffort,
               inheritLabel: 'Auto (runner default)',
+              supportedEfforts,
             })}
           </select>
         </label>
@@ -539,25 +548,12 @@ export function renderModelSettingsFormHtml({
     </div>
 
     <div class="sec-card">
-      <div class="sec-card-title">Per-Action Defaults</div>
-      <p class="muted small">
-        Assign fast models to lightweight turns (e.g. Plan / Agent Chat) and stronger models to Work or Orchestrate.
-      </p>
-      <div class="model-action-grid">
-        ${actionControlsHtml}
-      </div>
-    </div>
-
-    <div class="sec-card">
-      <div class="sec-card-title">Orchestrator Sub-Agent Models (Zero-Restart)</div>
-      <p class="muted small">
-        Delivered to host runners on every session claim for Stage 1 Exploration and Stage 3 Independent Code Review.
-      </p>
+      <div class="sec-card-title">Orchestrator Sub-Agents</div>
       <div class="model-action-grid">
         <label class="field model-action-field">
           <span class="model-field-head">
-            <span>Research / Explore Model</span>
-            <span class="muted small">Stage 1 read-only explorer</span>
+            <span>Research / Explore</span>
+            <span class="muted small">Stage 1 read-only</span>
           </span>
           <select id="modelPolicyResearchSelect" class="select-sm" aria-label="Orchestrator research sub-agent model">
             ${renderModelOptionsHtml(models, {
@@ -569,8 +565,8 @@ export function renderModelSettingsFormHtml({
         </label>
         <label class="field model-action-field">
           <span class="model-field-head">
-            <span>Review Sub-Agent Model</span>
-            <span class="muted small">Stage 3 independent reviewer</span>
+            <span>Code Review</span>
+            <span class="muted small">Stage 3 reviewer</span>
           </span>
           <select id="modelPolicyReviewSelect" class="select-sm" aria-label="Orchestrator review sub-agent model">
             ${renderModelOptionsHtml(models, {
@@ -583,15 +579,35 @@ export function renderModelSettingsFormHtml({
       </div>
     </div>
 
-    <div class="sec-card">
-      <div class="sec-card-title">Per-Project Model Overrides (Optional)</div>
-      <p class="muted small">
-        Override per-action and global defaults for specific repositories on <code>${escapeHtml(cleanHarness)}</code>.
-      </p>
-      <div class="model-project-list">
-        ${projectRowsHtml}
+    <details class="sec-card model-accordion" data-model-accordion="actions"${actionsOpen ? ' open' : ''}>
+      <summary class="model-accordion-summary">
+        <span class="model-accordion-title">
+          <span class="model-accordion-chevron" aria-hidden="true">▸</span>
+          <span>Per-Action Overrides</span>
+        </span>
+        <span class="model-accordion-badge${actionOverrideCount > 0 ? ' has-overrides' : ''}" data-accordion-badge="actions">${actionOverrideCount}</span>
+      </summary>
+      <div class="model-accordion-body">
+        <div class="model-action-grid">
+          ${actionControlsHtml}
+        </div>
       </div>
-    </div>
+    </details>
+
+    <details class="sec-card model-accordion" data-model-accordion="projects"${projectsOpen ? ' open' : ''}>
+      <summary class="model-accordion-summary">
+        <span class="model-accordion-title">
+          <span class="model-accordion-chevron" aria-hidden="true">▸</span>
+          <span>Per-Project Overrides</span>
+        </span>
+        <span class="model-accordion-badge${projectOverrideCount > 0 ? ' has-overrides' : ''}" data-accordion-badge="projects">${projectOverrideCount}</span>
+      </summary>
+      <div class="model-accordion-body">
+        <div class="model-project-list">
+          ${projectRowsHtml}
+        </div>
+      </div>
+    </details>
   `;
 }
 
@@ -607,6 +623,7 @@ export function createModelSettingsController({
   let draftByHarness = {};
   let dirty = false;
   let saving = false;
+  const expandedAccordions = new Set();
 
   const el = (id) => document.getElementById(id);
 
@@ -716,11 +733,13 @@ export function createModelSettingsController({
       projects: st.projects || [],
       selectedHarnessId: selectedHarness,
       defaultHarness: defHarness,
+      expandedAccordions,
     });
   };
 
   const open = async ({ harness = '' } = {}) => {
     setStatus('');
+    expandedAccordions.clear();
     const defHarness = getDefaultHarness();
     selectedHarness = String(harness || defHarness || 'agy').trim().toLowerCase() || 'agy';
     hydrateDraftFromState();
@@ -796,6 +815,18 @@ export function createModelSettingsController({
       render();
     });
 
+    el('modelSettingsFormBody')?.addEventListener(
+      'toggle',
+      (e) => {
+        const details = e.target;
+        const key = details?.dataset?.modelAccordion;
+        if (!key) return;
+        if (details.open) expandedAccordions.add(key);
+        else expandedAccordions.delete(key);
+      },
+      true
+    );
+
     el('modelSettingsFormBody')?.addEventListener('change', (e) => {
       if (e.target.tagName !== 'SELECT') return;
       captureCurrentFormIntoDraft();
@@ -814,6 +845,20 @@ export function createModelSettingsController({
             selectedHarness,
             getDefaultHarness()
           );
+        }
+        const curPolicy = draftByHarness[selectedHarness] || createEmptyHarnessPolicy();
+        const formBody = el('modelSettingsFormBody');
+        const actBadge = formBody?.querySelector('[data-accordion-badge="actions"]');
+        if (actBadge) {
+          const cnt = countActionPolicyOverrides(curPolicy);
+          actBadge.textContent = String(cnt);
+          actBadge.classList.toggle('has-overrides', cnt > 0);
+        }
+        const projBadge = formBody?.querySelector('[data-accordion-badge="projects"]');
+        if (projBadge) {
+          const cnt = countProjectPolicyOverrides(curPolicy);
+          projBadge.textContent = String(cnt);
+          projBadge.classList.toggle('has-overrides', cnt > 0);
         }
       }
     });

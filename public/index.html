@@ -296,24 +296,26 @@
               <span class="chat-harness-label">Model</span>
               <select id="chatModelSelect" class="chat-harness-select" aria-label="Select model"></select>
             </label>
-            <label class="chat-harness-field">
+            <div class="chat-harness-model-note hidden" id="chatModelCapabilityNote"></div>
+            <div class="chat-harness-field" id="chatEffortField">
               <span class="chat-harness-label">Effort</span>
-              <select id="chatEffortSelect" class="chat-harness-select" aria-label="Select reasoning effort"></select>
-            </label>
+              <div class="chat-effort-pills" id="chatEffortPills" role="radiogroup" aria-label="Select reasoning effort"></div>
+            </div>
             <label class="chat-harness-field hidden" id="chatTargetRunnerField">
               <span class="chat-harness-label">Runner</span>
               <select id="chatTargetRunnerSelect" class="chat-harness-select" aria-label="Select host runner"></select>
             </label>
-            <div class="chat-harness-hint hidden" id="chatStickyHint"></div>
-            <div class="chat-harness-hint hidden" id="chatRunnerRoutingHint"></div>
             <div class="chat-harness-hint hidden" id="chatHarnessSwitchHint"></div>
             <div class="chat-harness-popover-foot">
-              <button type="button" class="btn btn-ghost btn-xs chat-harness-reset-btn hidden" id="btnResetChatPrefs" title="Clear sticky per-chat model & effort and return to Policy Auto">
-                ↺ Reset to Auto
-              </button>
-              <button type="button" class="btn btn-ghost btn-xs chat-harness-policy-btn" id="btnOpenModelPolicy">
-                ◈ Model Policy &amp; Defaults…
-              </button>
+              <span class="chat-harness-foot-meta muted" id="chatPopoverFootMeta"></span>
+              <div class="chat-harness-foot-actions">
+                <button type="button" class="btn btn-ghost btn-xs chat-harness-reset-btn hidden" id="btnResetChatPrefs" title="Clear sticky per-chat model & effort and return to Policy Auto">
+                  ↺ Reset
+                </button>
+                <button type="button" class="btn btn-ghost btn-xs chat-harness-policy-btn" id="btnOpenModelPolicy">
+                  Policy…
+                </button>
+              </div>
             </div>
           </div>
 

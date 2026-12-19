@@ -14,10 +14,76 @@ import {
 import { probeAgyModels } from './model-discovery.js';
 import { cleanReasoningEffort } from '../model-policy.js';
 
+export const AGY_DEFAULT_SUPPORTED_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
+
 export const AGY_DEFAULT_MODELS = [
-  { id: 'pro', name: 'Pro (High)', provider: 'antigravity', tier: 'pro', isDefault: true },
-  { id: 'flash', name: 'Flash (Fast)', provider: 'antigravity', tier: 'fast', isFast: true },
-  { id: 'flash_lite', name: 'Flash Lite', provider: 'antigravity', tier: 'fast', isFast: true },
+  {
+    id: 'gemini-4-neon',
+    name: 'Gemini Neon',
+    provider: 'antigravity',
+    tier: 'pro',
+    hint: 'Flagship balanced',
+    description: 'Balanced flagship for coding, planning, and everyday work',
+    isDefault: true,
+  },
+  {
+    id: 'gemini-4-carbon',
+    name: 'Gemini Carbon',
+    provider: 'antigravity',
+    tier: 'pro',
+    hint: 'Deep reasoning',
+    description: 'Deep reasoning for complex architecture, debugging, and hard problems',
+  },
+  {
+    id: 'gemini-helium',
+    name: 'Gemini Helium',
+    provider: 'antigravity',
+    tier: 'fast',
+    hint: 'Fast workhorse',
+    description: 'Fast workhorse for quick edits, research, and reviews',
+    isFast: true,
+  },
+  {
+    id: 'gemini-4-hydrogen',
+    name: 'Gemini Hydrogen',
+    provider: 'antigravity',
+    tier: 'fast',
+    hint: 'Fast light',
+    description: 'Lightweight, ultra-fast model for simple lookups and summaries',
+    isFast: true,
+  },
+  {
+    id: 'gemini-pro-orchestrator-neon',
+    name: 'Orchestrator (Neon)',
+    provider: 'antigravity',
+    tier: 'pro',
+    hint: 'Planner + executor',
+    description: 'Multi-step planning and execution on Gemini Neon',
+  },
+  {
+    id: 'gemini-pro-orchestrator',
+    name: 'Orchestrator (Carbon)',
+    provider: 'antigravity',
+    tier: 'pro',
+    hint: 'Planner + executor',
+    description: 'Multi-step planning and deep execution on Gemini Carbon',
+  },
+  {
+    id: 'claude-opus-5-5',
+    name: 'Claude Opus 5.5',
+    provider: 'anthropic',
+    tier: 'pro',
+    hint: 'Deep reasoning',
+    description: 'Deep reasoning for complex refactors, design, and critical reviews',
+  },
+  {
+    id: 'claude-sonnet-5-5',
+    name: 'Claude Sonnet 5.5',
+    provider: 'anthropic',
+    tier: 'pro',
+    hint: 'Balanced coding',
+    description: 'Balanced everyday software engineering, debugging, and iteration',
+  },
 ];
 
 export function buildAgyStreamArgs({
@@ -67,6 +133,7 @@ export class AgyAdapter extends HarnessAdapter {
       transports: ['acp', 'stream-json'],
       defaultTransport: options.transport || 'acp',
       defaultModels: AGY_DEFAULT_MODELS,
+      supportedEfforts: AGY_DEFAULT_SUPPORTED_EFFORTS,
     });
   }
 
@@ -75,7 +142,7 @@ export class AgyAdapter extends HarnessAdapter {
     return id ? `agy --resume ${id}` : '';
   }
 
-  async detect({ command, execFn = defaultExecCommand, env = {}, fsImpl = fs } = {}) {
+  async detect({ command, execFn = defaultExecCommand, env = {}, fsImpl = fs, modelCachePath = '' } = {}) {
     const cmd = this.getCommand(command);
     const probe = await probeBinary({ command: cmd, versionArgs: ['--version'], execFn, env });
     const home = env.HOME || os.homedir();
@@ -89,8 +156,13 @@ export class AgyAdapter extends HarnessAdapter {
       fsImpl,
       defaultModels: this.defaultModels,
       installed: probe.installed,
+      modelCachePath,
     });
     const models = discovered.models;
+    const supportedEfforts =
+      Array.isArray(discovered.supportedEfforts) && discovered.supportedEfforts.length > 0
+        ? discovered.supportedEfforts
+        : [...this.supportedEfforts];
     return {
       id: this.id,
       name: this.name,
@@ -103,13 +175,14 @@ export class AgyAdapter extends HarnessAdapter {
       interactivePermissions: true,
       defaultModel: discovered.defaultModel || this.getDefaultModel(models),
       fastModel: this.getFastModel(models),
+      supportedEfforts,
       modelDiscoverySource: discovered.source,
       models,
       error: probe.installed ? '' : probe.stderr || '',
     };
   }
 
-  async listModels({ command, execFn = defaultExecCommand, env = {}, fsImpl = fs } = {}) {
+  async listModels({ command, execFn = defaultExecCommand, env = {}, fsImpl = fs, modelCachePath = '' } = {}) {
     const cmd = this.getCommand(command);
     const discovered = await probeAgyModels({
       command: cmd,
@@ -118,6 +191,7 @@ export class AgyAdapter extends HarnessAdapter {
       fsImpl,
       defaultModels: this.defaultModels,
       installed: true,
+      modelCachePath,
     });
     return discovered.models;
   }
@@ -142,6 +216,7 @@ export class AgyAdapter extends HarnessAdapter {
     onSpawn,
     onEvents,
     onPermissionRequest,
+    onDiscoveredConfig,
     acpSpawnFn = spawnAcpAgent,
     streamSpawnFn = spawnStreamingAgent,
   }) {
@@ -172,6 +247,7 @@ export class AgyAdapter extends HarnessAdapter {
           onSpawn,
           onEvents,
           onPermissionRequest,
+          onDiscoveredConfig,
         })
       : await streamSpawnFn({
           harness: this.id,
@@ -198,6 +274,9 @@ export class AgyAdapter extends HarnessAdapter {
     const normalized = normalizeTurnResult(rawRes, this.id);
     if (!normalized.reasoningEffort && cleanEffort) {
       normalized.reasoningEffort = cleanEffort;
+    }
+    if (rawRes?.discoveredConfig) {
+      normalized.discoveredConfig = rawRes.discoveredConfig;
     }
     return normalized;
   }

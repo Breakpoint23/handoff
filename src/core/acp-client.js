@@ -3,6 +3,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { normalizeUsage } from './stream-parser.js';
 import { cleanReasoningEffort } from './model-policy.js';
+import { normalizeModelEntry, normalizeSupportedEfforts } from './harnesses/base.js';
 
 const SUBAGENT_TOOL_NAMES = new Set([
   'invoke_subagent',
@@ -493,6 +494,119 @@ export function selectAcpEffortUpdate(sessionResult = {}, desiredEffort = '') {
   };
 }
 
+function flattenAcpSelectOptions(options) {
+  if (!Array.isArray(options)) return [];
+  const flat = [];
+  for (const item of options) {
+    if (!item || typeof item !== 'object') continue;
+    if (Array.isArray(item.options)) {
+      for (const nested of item.options) {
+        if (nested && typeof nested === 'object') flat.push(nested);
+      }
+    } else {
+      flat.push(item);
+    }
+  }
+  return flat;
+}
+
+/**
+ * Passively extract live available models, default model, and supported reasoning effort levels
+ * (`thought_level` / `reasoning_effort`) from a real ACP `session/new`, `session/resume`, or `session/load`
+ * response without ever creating dummy sessions.
+ */
+export function extractAcpDiscoveredConfig(sessionResult = {}, { harness = '' } = {}) {
+  if (!sessionResult || typeof sessionResult !== 'object') return null;
+  const fallbackProvider =
+    harness === 'agy'
+      ? 'antigravity'
+      : harness === 'gemini'
+        ? 'google'
+        : harness === 'claude'
+          ? 'anthropic'
+          : harness === 'codex'
+            ? 'openai'
+            : '';
+
+  const defaultModel = extractAcpCurrentModel(sessionResult);
+  const defaultEffort = extractAcpCurrentEffort(sessionResult);
+
+  const rawModels = [];
+  const seenModelIds = new Set();
+  const pushModel = (raw) => {
+    const entry = normalizeModelEntry(raw, fallbackProvider);
+    if (!entry) return;
+    const key = entry.id.toLowerCase();
+    if (seenModelIds.has(key)) return;
+    seenModelIds.add(key);
+    rawModels.push(entry);
+  };
+
+  if (Array.isArray(sessionResult.configOptions)) {
+    const modelOpt = sessionResult.configOptions.find(
+      (c) => String(c?.category || c?.id || '').trim().toLowerCase() === 'model'
+    );
+    if (modelOpt && Array.isArray(modelOpt.options)) {
+      const currentVal = sanitizeResolvedModel(String(modelOpt.currentValue || modelOpt.value || ''));
+      for (const opt of flattenAcpSelectOptions(modelOpt.options)) {
+        const id = sanitizeResolvedModel(String(opt.value ?? opt.id ?? opt.modelId ?? ''));
+        if (!id) continue;
+        pushModel({
+          id,
+          name: String(opt.name || opt.label || '').trim() || id,
+          description: String(opt.description || '').trim(),
+          provider: fallbackProvider,
+          isDefault: Boolean(currentVal && id.toLowerCase() === currentVal.toLowerCase()),
+        });
+      }
+    }
+  }
+
+  if (rawModels.length === 0 && Array.isArray(sessionResult.models?.availableModels)) {
+    const currentId = sanitizeResolvedModel(
+      String(sessionResult.models?.currentModelId || sessionResult.models?.current_model_id || '')
+    );
+    for (const m of sessionResult.models.availableModels) {
+      if (!m || typeof m !== 'object') continue;
+      const id = sanitizeResolvedModel(String(m.modelId || m.id || m.value || ''));
+      if (!id) continue;
+      pushModel({
+        id,
+        name: String(m.name || m.displayName || m.label || '').trim() || id,
+        description: String(m.description || '').trim(),
+        provider: fallbackProvider,
+        isDefault: Boolean(currentId && id.toLowerCase() === currentId.toLowerCase()),
+      });
+    }
+  }
+
+  const rawEfforts = [];
+  if (Array.isArray(sessionResult.configOptions)) {
+    const effortOpt = sessionResult.configOptions.find(isEffortConfigOption);
+    if (effortOpt && Array.isArray(effortOpt.options)) {
+      for (const opt of flattenAcpSelectOptions(effortOpt.options)) {
+        const mapped =
+          cleanReasoningEffort(opt.value ?? opt.id ?? '') ||
+          cleanReasoningEffort(opt.name ?? opt.label ?? '');
+        if (mapped) rawEfforts.push(mapped);
+      }
+    }
+  }
+  const supportedEfforts = normalizeSupportedEfforts(rawEfforts);
+
+  if (rawModels.length === 0 && supportedEfforts.length === 0 && !defaultModel && !defaultEffort) {
+    return null;
+  }
+
+  return {
+    harness: String(harness || '').trim().toLowerCase(),
+    models: rawModels,
+    defaultModel,
+    supportedEfforts,
+    defaultEffort,
+  };
+}
+
 /**
  * Translate a single ACP `session/update` notification payload into Handoff runner events.
  */
@@ -863,6 +977,7 @@ export async function spawnAcpAgent({
   onSpawn,
   onEvents,
   onPermissionRequest,
+  onDiscoveredConfig,
   spawnProcess = spawn,
 }) {
   const startedAt = Date.now();
@@ -1148,6 +1263,7 @@ export async function spawnAcpAgent({
   let numTurns = 0;
   let resolvedModel = '';
   let resolvedEffort = '';
+  let discoveredConfig = null;
   const requestedEffort = cleanReasoningEffort(reasoningEffort || effort);
 
   try {
@@ -1228,6 +1344,16 @@ export async function spawnAcpAgent({
     permissionMode = String(sessionResult?.modes?.currentModeId || '');
     resolvedModel = extractAcpCurrentModel(sessionResult);
     resolvedEffort = extractAcpCurrentEffort(sessionResult);
+
+    // Passively capture live models & thought_level options from the real session response
+    discoveredConfig = extractAcpDiscoveredConfig(sessionResult, { harness });
+    if (discoveredConfig && typeof onDiscoveredConfig === 'function') {
+      try {
+        onDiscoveredConfig(discoveredConfig);
+      } catch {
+        // Non-fatal: passive discovery must never interrupt a live agent turn
+      }
+    }
 
     if (activeSessionId && onEvents) {
       onEvents([
@@ -1452,5 +1578,6 @@ export async function spawnAcpAgent({
     stopReason,
     durationMs,
     logFile,
+    ...(discoveredConfig ? { discoveredConfig } : {}),
   };
 }

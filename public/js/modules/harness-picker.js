@@ -10,12 +10,69 @@ export const FALLBACK_HARNESSES = [
     name: 'Antigravity (agy)',
     installed: false,
     authenticated: false,
-    defaultModel: 'pro',
-    fastModel: 'flash',
+    defaultModel: 'gemini-4-neon',
+    fastModel: 'gemini-helium',
+    supportedEfforts: ['low', 'medium', 'high', 'xhigh'],
     models: [
-      { id: 'pro', name: 'Pro (High)', tier: 'pro', isDefault: true },
-      { id: 'flash', name: 'Flash (Fast)', tier: 'fast', isFast: true },
-      { id: 'flash_lite', name: 'Flash Lite', tier: 'fast', isFast: true },
+      {
+        id: 'gemini-4-neon',
+        name: 'Gemini Neon',
+        tier: 'pro',
+        hint: 'Flagship balanced',
+        description: 'Balanced flagship for coding, planning, and everyday work',
+        isDefault: true,
+      },
+      {
+        id: 'gemini-4-carbon',
+        name: 'Gemini Carbon',
+        tier: 'pro',
+        hint: 'Deep reasoning',
+        description: 'Deep reasoning for complex architecture, debugging, and hard problems',
+      },
+      {
+        id: 'gemini-helium',
+        name: 'Gemini Helium',
+        tier: 'fast',
+        hint: 'Fast workhorse',
+        description: 'Fast workhorse for quick edits, research, and reviews',
+        isFast: true,
+      },
+      {
+        id: 'gemini-4-hydrogen',
+        name: 'Gemini Hydrogen',
+        tier: 'fast',
+        hint: 'Fast light',
+        description: 'Lightweight, ultra-fast model for simple lookups and summaries',
+        isFast: true,
+      },
+      {
+        id: 'gemini-pro-orchestrator-neon',
+        name: 'Orchestrator (Neon)',
+        tier: 'pro',
+        hint: 'Planner + executor',
+        description: 'Multi-step planning and execution on Gemini Neon',
+      },
+      {
+        id: 'gemini-pro-orchestrator',
+        name: 'Orchestrator (Carbon)',
+        tier: 'pro',
+        hint: 'Planner + executor',
+        description: 'Multi-step planning and deep execution on Gemini Carbon',
+      },
+      {
+        id: 'claude-opus-5-5',
+        name: 'Claude Opus 5.5',
+        tier: 'pro',
+        hint: 'Deep reasoning',
+        description: 'Deep reasoning for complex refactors, design, and critical reviews',
+      },
+      {
+        id: 'claude-sonnet-5-5',
+        name: 'Claude Sonnet 5.5',
+        tier: 'pro',
+        hint: 'Balanced coding',
+        description: 'Balanced everyday software engineering, debugging, and iteration',
+      },
     ],
   },
   {
@@ -25,10 +82,32 @@ export const FALLBACK_HARNESSES = [
     authenticated: false,
     defaultModel: 'google/gemini-2.5-pro',
     fastModel: 'google/gemini-2.5-flash',
+    supportedEfforts: ['low', 'medium', 'high'],
     models: [
-      { id: 'google/gemini-2.5-pro', name: 'Gemini 2.5 Pro (Google)', tier: 'pro', isDefault: true },
-      { id: 'google/gemini-2.5-flash', name: 'Gemini 2.5 Flash (Google)', tier: 'fast', isFast: true },
-      { id: 'google/gemini-2.5-flash-lite', name: 'Gemini 2.5 Flash Lite (Google)', tier: 'fast', isFast: true },
+      {
+        id: 'google/gemini-2.5-pro',
+        name: 'Gemini 2.5 Pro (Google)',
+        tier: 'pro',
+        hint: 'Deep reasoning',
+        description: 'High-capability Gemini Pro for coding, planning, and long context',
+        isDefault: true,
+      },
+      {
+        id: 'google/gemini-2.5-flash',
+        name: 'Gemini 2.5 Flash (Google)',
+        tier: 'fast',
+        hint: 'Fast workhorse',
+        description: 'Fast, efficient model for quick turns, research, and reviews',
+        isFast: true,
+      },
+      {
+        id: 'google/gemini-2.5-flash-lite',
+        name: 'Gemini 2.5 Flash Lite (Google)',
+        tier: 'fast',
+        hint: 'Fast light',
+        description: 'Ultra-fast lightweight model for simple lookups and summaries',
+        isFast: true,
+      },
     ],
   },
   {
@@ -38,10 +117,32 @@ export const FALLBACK_HARNESSES = [
     authenticated: false,
     defaultModel: 'gemini-2.5-pro',
     fastModel: 'gemini-2.5-flash',
+    supportedEfforts: ['low', 'medium', 'high'],
     models: [
-      { id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', tier: 'pro', isDefault: true },
-      { id: 'gemini-2.5-flash', name: 'Gemini 2.5 Flash', tier: 'fast', isFast: true },
-      { id: 'gemini-2.5-flash-lite', name: 'Gemini 2.5 Flash Lite', tier: 'fast', isFast: true },
+      {
+        id: 'gemini-2.5-pro',
+        name: 'Gemini 2.5 Pro',
+        tier: 'pro',
+        hint: 'Deep reasoning',
+        description: 'High-capability Gemini Pro for coding, planning, and long context',
+        isDefault: true,
+      },
+      {
+        id: 'gemini-2.5-flash',
+        name: 'Gemini 2.5 Flash',
+        tier: 'fast',
+        hint: 'Fast workhorse',
+        description: 'Fast, efficient model for quick turns, research, and reviews',
+        isFast: true,
+      },
+      {
+        id: 'gemini-2.5-flash-lite',
+        name: 'Gemini 2.5 Flash Lite',
+        tier: 'fast',
+        hint: 'Fast light',
+        description: 'Ultra-fast lightweight model for simple lookups and summaries',
+        isFast: true,
+      },
     ],
   },
   {
@@ -51,10 +152,31 @@ export const FALLBACK_HARNESSES = [
     authenticated: false,
     defaultModel: 'claude-sonnet-4-5',
     fastModel: 'claude-haiku-4-5',
+    supportedEfforts: ['low', 'medium', 'high', 'max'],
     models: [
-      { id: 'claude-sonnet-4-5', name: 'Claude Sonnet 4.5', tier: 'pro', isDefault: true },
-      { id: 'claude-opus-4-1', name: 'Claude Opus 4.1', tier: 'pro' },
-      { id: 'claude-haiku-4-5', name: 'Claude Haiku 4.5', tier: 'fast', isFast: true },
+      {
+        id: 'claude-sonnet-4-5',
+        name: 'Claude Sonnet 4.5',
+        tier: 'pro',
+        hint: 'Balanced coding',
+        description: 'Balanced everyday software engineering and multi-file edits',
+        isDefault: true,
+      },
+      {
+        id: 'claude-opus-4-1',
+        name: 'Claude Opus 4.1',
+        tier: 'pro',
+        hint: 'Deep reasoning',
+        description: 'Deep reasoning for complex refactors, design, and critical reviews',
+      },
+      {
+        id: 'claude-haiku-4-5',
+        name: 'Claude Haiku 4.5',
+        tier: 'fast',
+        hint: 'Fast light',
+        description: 'Fast, low-latency model for quick edits and lookups',
+        isFast: true,
+      },
     ],
   },
   {
@@ -64,14 +186,282 @@ export const FALLBACK_HARNESSES = [
     authenticated: false,
     defaultModel: 'gpt-5.3-codex',
     fastModel: 'gpt-5.1-codex-mini',
+    supportedEfforts: ['none', 'low', 'medium', 'high', 'xhigh'],
     models: [
-      { id: 'gpt-5.3-codex', name: 'GPT-5.3 Codex', tier: 'pro', isDefault: true },
-      { id: 'gpt-5.2-codex', name: 'GPT-5.2 Codex', tier: 'pro' },
-      { id: 'gpt-5.1-codex-mini', name: 'GPT-5.1 Codex Mini', tier: 'fast', isFast: true },
-      { id: 'o4-mini', name: 'o4-mini', tier: 'fast', isFast: true },
+      {
+        id: 'gpt-5.3-codex',
+        name: 'GPT-5.3 Codex',
+        tier: 'pro',
+        hint: 'Heavy coding',
+        description: 'Heavy-duty autonomous coding, refactoring, and verification',
+        isDefault: true,
+      },
+      {
+        id: 'gpt-5.2-codex',
+        name: 'GPT-5.2 Codex',
+        tier: 'pro',
+        hint: 'Heavy coding',
+        description: 'Heavy-duty autonomous coding, refactoring, and verification',
+      },
+      {
+        id: 'gpt-5.1-codex-mini',
+        name: 'GPT-5.1 Codex Mini',
+        tier: 'fast',
+        hint: 'Fast coding',
+        description: 'Fast, lightweight Codex model for routine edits and tests',
+        isFast: true,
+      },
+      {
+        id: 'o4-mini',
+        name: 'o4-mini',
+        tier: 'fast',
+        hint: 'Fast reasoning',
+        description: 'Fast reasoning model for targeted analysis and reviews',
+        isFast: true,
+      },
     ],
   },
 ];
+
+const KNOWN_UI_MODEL_CAPABILITIES = {
+  'gemini-4-neon': {
+    displayName: 'Gemini Neon',
+    hint: 'Flagship balanced',
+    description: 'Balanced flagship for coding, planning, and everyday work',
+  },
+  'gemini-4-carbon': {
+    displayName: 'Gemini Carbon',
+    hint: 'Deep reasoning',
+    description: 'Deep reasoning for complex architecture, debugging, and hard problems',
+  },
+  'gemini-helium': {
+    displayName: 'Gemini Helium',
+    hint: 'Fast workhorse',
+    description: 'Fast workhorse for quick edits, research, and reviews',
+  },
+  'gemini-4-hydrogen': {
+    displayName: 'Gemini Hydrogen',
+    hint: 'Fast light',
+    description: 'Lightweight, ultra-fast model for simple lookups and summaries',
+  },
+  'gemini-pro-orchestrator-neon': {
+    displayName: 'Orchestrator (Neon)',
+    hint: 'Planner + executor',
+    description: 'Multi-step planning and execution on Gemini Neon',
+  },
+  'gemini-pro-orchestrator': {
+    displayName: 'Orchestrator (Carbon)',
+    hint: 'Planner + executor',
+    description: 'Multi-step planning and deep execution on Gemini Carbon',
+  },
+  'claude-opus-5-5': {
+    displayName: 'Claude Opus 5.5',
+    hint: 'Deep reasoning',
+    description: 'Deep reasoning for complex refactors, design, and critical reviews',
+  },
+  'claude-sonnet-5-5': {
+    displayName: 'Claude Sonnet 5.5',
+    hint: 'Balanced coding',
+    description: 'Balanced everyday software engineering, debugging, and iteration',
+  },
+  pro: {
+    displayName: 'Pro',
+    hint: 'Flagship balanced',
+    description: 'High-capability flagship model for coding and planning',
+  },
+  flash: {
+    displayName: 'Flash',
+    hint: 'Fast workhorse',
+    description: 'Fast, cost-effective model for quick turns and exploration',
+  },
+  flash_lite: {
+    displayName: 'Flash Lite',
+    hint: 'Fast light',
+    description: 'Lightweight, ultra-fast model for simple lookups and summaries',
+  },
+};
+
+const UI_MODEL_CAPABILITY_PATTERNS = [
+  {
+    match: /(?:^|[-_/\s])orchestrator(?:$|[-_/\s])/i,
+    hint: 'Planner + executor',
+    description: 'Multi-step planning and autonomous execution',
+  },
+  {
+    match: /(?:^|[-_/\s])carbon(?:$|[-_/\s])/i,
+    hint: 'Deep reasoning',
+    description: 'Deep reasoning for complex architecture and debugging',
+  },
+  {
+    match: /(?:^|[-_/\s])neon(?:$|[-_/\s])/i,
+    hint: 'Flagship balanced',
+    description: 'Balanced flagship for coding, planning, and everyday work',
+  },
+  {
+    match: /(?:^|[-_/\s])helium(?:$|[-_/\s])/i,
+    hint: 'Fast workhorse',
+    description: 'Fast workhorse for quick edits, research, and reviews',
+  },
+  {
+    match: /(?:^|[-_/\s])hydrogen(?:$|[-_/\s])/i,
+    hint: 'Fast light',
+    description: 'Lightweight, ultra-fast model for simple lookups and summaries',
+  },
+  {
+    match: /(?:^|[-_/\s])opus(?:$|[-_/\s\d])/i,
+    hint: 'Deep reasoning',
+    description: 'Deep reasoning for complex refactors, design, and critical reviews',
+  },
+  {
+    match: /(?:^|[-_/\s])sonnet(?:$|[-_/\s\d])/i,
+    hint: 'Balanced coding',
+    description: 'Balanced everyday software engineering and multi-file edits',
+  },
+  {
+    match: /(?:^|[-_/\s])haiku(?:$|[-_/\s\d])/i,
+    hint: 'Fast light',
+    description: 'Fast, low-latency model for quick edits and lookups',
+  },
+  {
+    match: /codex[-_\s]?mini/i,
+    hint: 'Fast coding',
+    description: 'Fast, lightweight Codex model for routine edits and tests',
+  },
+  {
+    match: /(?:^|[-_/\s])codex(?:$|[-_/\s\d])/i,
+    hint: 'Heavy coding',
+    description: 'Heavy-duty autonomous coding, refactoring, and verification',
+  },
+  {
+    match: /(?:^|[-_/\s])o[34]-mini(?:$|[-_/\s])/i,
+    hint: 'Fast reasoning',
+    description: 'Fast reasoning model for targeted analysis and reviews',
+  },
+  {
+    match: /(?:^|[-_/\s])o[134](?:$|[-_/\s])/i,
+    hint: 'Deep reasoning',
+    description: 'Deep multi-step reasoning for complex engineering problems',
+  },
+  {
+    match: /flash[-_\s]?lite/i,
+    hint: 'Fast light',
+    description: 'Ultra-fast lightweight model for simple lookups and summaries',
+  },
+  {
+    match: /(?:^|[-_/\s])flash(?:$|[-_/\s\d])/i,
+    hint: 'Fast workhorse',
+    description: 'Fast, efficient model for quick turns, research, and reviews',
+  },
+  {
+    match: /gemini[-_.\s\d]*pro/i,
+    hint: 'Deep reasoning',
+    description: 'High-capability Gemini Pro for coding, planning, and long context',
+  },
+  {
+    match: /(?:^|[-_/\s])gpt-(?:5|4\.1|4o)(?:$|[-_/\s])/i,
+    hint: 'Balanced coding',
+    description: 'General-purpose coding, planning, and explanation',
+  },
+];
+
+/**
+ * Resolve concise 2-3 word role hint and 1-line description for a model descriptor or slug.
+ */
+export function getModelCapabilityHint(modelOrId) {
+  const isObj = modelOrId && typeof modelOrId === 'object';
+  const rawId = String(isObj ? modelOrId.id || '' : modelOrId || '').trim();
+  const rawName = String(isObj ? modelOrId.name || '' : '').trim();
+  const explicitHint = String(isObj ? modelOrId.hint || '' : '').trim();
+  const explicitDesc = String(isObj ? modelOrId.description || '' : '').trim();
+
+  const lowerId = rawId.toLowerCase();
+  const shortId = lowerId.includes('/') ? lowerId.slice(lowerId.lastIndexOf('/') + 1) : lowerId;
+  const exact = KNOWN_UI_MODEL_CAPABILITIES[lowerId] || KNOWN_UI_MODEL_CAPABILITIES[shortId] || null;
+  if (exact) {
+    return {
+      displayName: exact.displayName || '',
+      hint: explicitHint || exact.hint || '',
+      description: explicitDesc || exact.description || '',
+    };
+  }
+
+  const probe = `${shortId} ${rawName.toLowerCase()}`.trim();
+  for (const rule of UI_MODEL_CAPABILITY_PATTERNS) {
+    if (rule.match.test(probe)) {
+      return {
+        displayName: '',
+        hint: explicitHint || rule.hint,
+        description: explicitDesc || rule.description,
+      };
+    }
+  }
+  return {
+    displayName: '',
+    hint: explicitHint,
+    description: explicitDesc,
+  };
+}
+
+/**
+ * Clean human-readable display name for a model without duplicate raw ID suffixes.
+ */
+export function getModelDisplayName(modelOrId) {
+  const isObj = modelOrId && typeof modelOrId === 'object';
+  const id = String(isObj ? modelOrId.id || '' : modelOrId || '').trim();
+  const rawName = String(isObj ? modelOrId.name || '' : '').trim();
+  const cap = getModelCapabilityHint(modelOrId);
+
+  if (rawName && rawName.toLowerCase() !== id.toLowerCase()) {
+    // Strip trailing duplicate raw slug like "Gemini Neon (gemini-4-neon)"
+    if (id) {
+      const escapedId = id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const stripped = rawName.replace(new RegExp(`\\s*\\(${escapedId}\\)$`, 'i'), '').trim();
+      if (stripped) return stripped;
+    }
+    return rawName;
+  }
+  if (cap.displayName) return cap.displayName;
+  return id;
+}
+
+/**
+ * Format a clean <option> label with an unobtrusive 2-3 word capability hint and no duplicate raw slug.
+ */
+export function formatModelOptionLabel(modelOrId, { includeHint = true } = {}) {
+  const displayName = getModelDisplayName(modelOrId);
+  if (!displayName) return '';
+  if (!includeHint) return displayName;
+  const { hint } = getModelCapabilityHint(modelOrId);
+  if (!hint) return displayName;
+  if (displayName.toLowerCase().includes(hint.toLowerCase())) return displayName;
+  return `${displayName} — ${hint}`;
+}
+
+/**
+ * Build a single muted 1-line capability description for the selected (or effective Auto) model.
+ */
+export function getSelectedModelCapabilityNote({
+  harnessesCatalog = null,
+  harnessId = 'agy',
+  selectedModelId = '',
+  autoModelId = '',
+} = {}) {
+  const models = getModelsForHarness(harnessesCatalog, harnessId);
+  const cleanSelected = String(selectedModelId || '').trim();
+  const targetId = cleanSelected || String(autoModelId || getDefaultModelForHarness(harnessesCatalog, harnessId) || '').trim();
+  if (!targetId) return '';
+
+  const matched =
+    models.find((m) => String(m.id || '').toLowerCase() === targetId.toLowerCase()) || { id: targetId };
+  const cap = getModelCapabilityHint(matched);
+  const desc = cap.description || cap.hint || '';
+  if (!desc) return '';
+  if (!cleanSelected) {
+    const label = getModelDisplayName(matched);
+    return `${label} · ${desc}`;
+  }
+  return desc;
+}
 
 export function getHarnessList(harnessesCatalog) {
   const list = harnessesCatalog?.harnesses;
@@ -97,9 +487,9 @@ export function getFastModelForHarness(harnessesCatalog, harnessId) {
     (m) =>
       m.isFast ||
       m.tier === 'fast' ||
-      /(?:^|[-_/])(flash|lite|mini|haiku)(?:$|[-_/\d])/i.test(m.id)
+      /(?:^|[-_/])(flash|lite|mini|haiku|helium|hydrogen)(?:$|[-_/\d])/i.test(m.id)
   );
-  return fast?.id || (info?.id === 'agy' ? 'flash' : '');
+  return fast?.id || (info?.id === 'agy' ? 'gemini-helium' : '');
 }
 
 export function getDefaultModelForHarness(harnessesCatalog, harnessId) {
@@ -111,23 +501,84 @@ export function getDefaultModelForHarness(harnessesCatalog, harnessId) {
 }
 
 export const REASONING_EFFORT_OPTIONS = [
-  { id: 'none', label: 'None', short: 'none' },
-  { id: 'low', label: 'Low', short: 'low' },
-  { id: 'medium', label: 'Medium', short: 'med' },
-  { id: 'high', label: 'High', short: 'high' },
-  { id: 'xhigh', label: 'Extra High', short: 'xhigh' },
-  { id: 'max', label: 'Max', short: 'max' },
+  { id: 'none', label: 'None', short: 'none', pill: 'None' },
+  { id: 'low', label: 'Low', short: 'low', pill: 'Low' },
+  { id: 'medium', label: 'Medium', short: 'med', pill: 'Med' },
+  { id: 'high', label: 'High', short: 'high', pill: 'High' },
+  { id: 'xhigh', label: 'Extra High', short: 'xhigh', pill: 'Extra' },
+  { id: 'max', label: 'Max', short: 'max', pill: 'Max' },
 ];
 
 export const REASONING_EFFORT_LABELS = Object.fromEntries(
   REASONING_EFFORT_OPTIONS.map((o) => [o.id, o.label])
 );
 
+export const EFFORT_PILL_LABELS = {
+  '': 'Auto',
+  ...Object.fromEntries(REASONING_EFFORT_OPTIONS.map((o) => [o.id, o.pill])),
+};
+
 export function normalizeUiEffort(value) {
   const clean = String(value || '').trim().toLowerCase();
   if (!clean || clean === 'auto' || clean === 'default' || clean === 'inherit') return '';
-  if (clean === 'extra-high' || clean === 'extra_high' || clean === 'extrahigh') return 'xhigh';
+  if (clean === 'extra-high' || clean === 'extra_high' || clean === 'extrahigh' || clean === 'extra') {
+    return 'xhigh';
+  }
   return REASONING_EFFORT_OPTIONS.some((o) => o.id === clean) ? clean : '';
+}
+
+/**
+ * Return the ordered reasoning effort levels supported by a harness (using live ACP/runner metadata
+ * when available, falling back to built-in per-harness defaults).
+ */
+export function getSupportedEffortsForHarness(harnessesCatalog, harnessId) {
+  const info = getHarnessInfo(harnessesCatalog, harnessId);
+  const fallbackInfo =
+    FALLBACK_HARNESSES.find((h) => h.id === String(harnessId || info?.id || '').toLowerCase()) || null;
+  const raw =
+    Array.isArray(info?.supportedEfforts) && info.supportedEfforts.length > 0
+      ? info.supportedEfforts
+      : Array.isArray(fallbackInfo?.supportedEfforts)
+        ? fallbackInfo.supportedEfforts
+        : ['low', 'medium', 'high'];
+  const allowed = new Set(raw.map((v) => normalizeUiEffort(v)).filter(Boolean));
+  return REASONING_EFFORT_OPTIONS.filter((o) => allowed.has(o.id)).map((o) => o.id);
+}
+
+/**
+ * Render compact inline Effort pill buttons (strictly CSP-safe, zero inline event handlers)
+ * scoped to the harness's supported effort levels (e.g. Auto / Low / Med / High / Extra for agy).
+ */
+export function renderEffortPillsHtml({
+  supportedEfforts = null,
+  selected = '',
+  defaultEffort = '',
+  escapeHtml = defaultEscapeHtml,
+} = {}) {
+  const cleanSelected = normalizeUiEffort(selected);
+  const cleanDefault = normalizeUiEffort(defaultEffort);
+  const levels = Array.isArray(supportedEfforts)
+    ? REASONING_EFFORT_OPTIONS.filter((o) => supportedEfforts.includes(o.id)).map((o) => o.id)
+    : REASONING_EFFORT_OPTIONS.map((o) => o.id);
+
+  const ordered = ['', ...levels];
+  if (cleanSelected && !ordered.includes(cleanSelected)) {
+    ordered.push(cleanSelected);
+  }
+
+  return ordered
+    .map((id) => {
+      const isSelected = cleanSelected === id;
+      const label = EFFORT_PILL_LABELS[id] || id;
+      const title =
+        id === ''
+          ? cleanDefault
+            ? `Auto (${REASONING_EFFORT_LABELS[cleanDefault] || cleanDefault})`
+            : 'Auto (harness / policy default)'
+          : REASONING_EFFORT_LABELS[id] || label;
+      return `<button type="button" class="chat-effort-pill${isSelected ? ' active' : ''}" data-chat-effort="${escapeHtml(id)}" role="radio" aria-checked="${isSelected ? 'true' : 'false'}" title="${escapeHtml(title)}">${escapeHtml(label)}</button>`;
+    })
+    .join('');
 }
 
 export function formatEffortBadge(effort) {
@@ -147,6 +598,7 @@ export function formatAutoEffortLabel(effectiveEffort = '', prefix = 'Auto') {
 export function renderDispatchEffortOptionsHtml({
   selected = '',
   defaultEffort = '',
+  supportedEfforts = null,
   escapeHtml = defaultEscapeHtml,
 } = {}) {
   const cleanSelected = normalizeUiEffort(selected);
@@ -154,7 +606,12 @@ export function renderDispatchEffortOptionsHtml({
   const opts = [
     `<option value="" ${!cleanSelected ? 'selected' : ''}>${escapeHtml(autoLabel)}</option>`,
   ];
+  const allowed =
+    Array.isArray(supportedEfforts) && supportedEfforts.length > 0
+      ? new Set(supportedEfforts.map((v) => normalizeUiEffort(v)).filter(Boolean))
+      : null;
   for (const opt of REASONING_EFFORT_OPTIONS) {
+    if (allowed && !allowed.has(opt.id) && cleanSelected !== opt.id) continue;
     const isSel = cleanSelected === opt.id;
     opts.push(
       `<option value="${escapeHtml(opt.id)}" ${isSel ? 'selected' : ''}>${escapeHtml(`Effort: ${opt.label}`)}</option>`
@@ -165,7 +622,7 @@ export function renderDispatchEffortOptionsHtml({
 
 export function populateEffortSelect(
   selectEl,
-  { selected = '', defaultLabel = 'Auto (default)' } = {}
+  { selected = '', defaultLabel = 'Auto (default)', supportedEfforts = null } = {}
 ) {
   if (!selectEl) return;
   const cleanSelected = normalizeUiEffort(selected);
@@ -175,10 +632,15 @@ export function populateEffortSelect(
   defOpt.textContent = defaultLabel;
   frag.appendChild(defOpt);
 
+  const allowed =
+    Array.isArray(supportedEfforts) && supportedEfforts.length > 0
+      ? new Set(supportedEfforts.map((v) => normalizeUiEffort(v)).filter(Boolean))
+      : null;
   for (const opt of REASONING_EFFORT_OPTIONS) {
+    if (allowed && !allowed.has(opt.id) && cleanSelected !== opt.id) continue;
     const el = document.createElement('option');
     el.value = opt.id;
-    el.textContent = `${opt.label} (${opt.id})`;
+    el.textContent = opt.label;
     frag.appendChild(el);
   }
   selectEl.innerHTML = '';
@@ -260,7 +722,7 @@ export function renderDispatchModelOptionsHtml(
     if (!id) continue;
     const isSel = cleanSelected && id === cleanSelected;
     if (isSel) matched = true;
-    const label = m.name && m.name !== id ? `${m.name} (${id})` : id;
+    const label = formatModelOptionLabel(m);
     opts.push(
       `<option value="${escapeHtml(id)}" ${isSel ? 'selected' : ''}>${escapeHtml(label)}</option>`
     );
@@ -358,15 +820,32 @@ export function resolveInitialChatSelection({
 }
 
 /**
+ * Filter harness list for compact composer UIs: hide uninstalled harnesses whenever at least
+ * one harness is detected on a connected runner (always preserving an explicitly selected harness).
+ */
+export function getVisibleHarnessesForPicker(harnessesCatalog, { selected = '', hideUninstalled = false } = {}) {
+  const list = getHarnessList(harnessesCatalog);
+  if (!hideUninstalled) return list;
+  const installed = list.filter((h) => h.installed);
+  if (installed.length === 0) return list;
+  const cleanSelected = String(selected || '').trim().toLowerCase();
+  if (cleanSelected && !installed.some((h) => String(h.id || '').toLowerCase() === cleanSelected)) {
+    const selectedEntry = list.find((h) => String(h.id || '').toLowerCase() === cleanSelected);
+    if (selectedEntry) return [...installed, selectedEntry];
+  }
+  return installed;
+}
+
+/**
  * Populate a <select> with available harnesses.
  */
 export function populateHarnessSelect(
   selectEl,
   harnessesCatalog,
-  { selected = '', includeInherit = false, inheritLabel = 'Workspace default' } = {}
+  { selected = '', includeInherit = false, inheritLabel = 'Workspace default', hideUninstalled = false } = {}
 ) {
   if (!selectEl) return;
-  const list = getHarnessList(harnessesCatalog);
+  const list = getVisibleHarnessesForPicker(harnessesCatalog, { selected, hideUninstalled });
   const frag = document.createDocumentFragment();
 
   if (includeInherit) {
@@ -379,9 +858,14 @@ export function populateHarnessSelect(
   for (const h of list) {
     const opt = document.createElement('option');
     opt.value = h.id;
-    const statusDot = h.installed ? '● ' : '○ ';
-    const suffix = h.installed ? (h.authenticated ? '' : ' (auth needed)') : ' (not detected)';
-    opt.textContent = `${statusDot}${h.name || h.id}${suffix}`;
+    if (hideUninstalled && h.installed) {
+      const suffix = h.authenticated ? '' : ' (auth needed)';
+      opt.textContent = `${h.name || h.id}${suffix}`;
+    } else {
+      const statusDot = h.installed ? '● ' : '○ ';
+      const suffix = h.installed ? (h.authenticated ? '' : ' (auth needed)') : ' (not detected)';
+      opt.textContent = `${statusDot}${h.name || h.id}${suffix}`;
+    }
     frag.appendChild(opt);
   }
 
@@ -425,7 +909,7 @@ export function populateModelSelect(
   for (const m of models) {
     const opt = document.createElement('option');
     opt.value = m.id;
-    opt.textContent = m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id;
+    opt.textContent = formatModelOptionLabel(m);
     if (m.id === selected) foundSelected = true;
     frag.appendChild(opt);
   }
@@ -433,7 +917,7 @@ export function populateModelSelect(
   if (selected && !foundSelected) {
     const customOpt = document.createElement('option');
     customOpt.value = selected;
-    customOpt.textContent = selected;
+    customOpt.textContent = formatModelOptionLabel(selected);
     frag.appendChild(customOpt);
   }
 

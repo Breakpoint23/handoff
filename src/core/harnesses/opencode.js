@@ -15,6 +15,8 @@ import {
 import { applyDefaultModelFlag, probeOpenCodeDefaultModel } from './model-discovery.js';
 import { cleanReasoningEffort } from '../model-policy.js';
 
+export const OPENCODE_DEFAULT_SUPPORTED_EFFORTS = ['low', 'medium', 'high'];
+
 export const OPENCODE_DEFAULT_MODELS = [
   {
     id: 'google/gemini-2.5-pro',
@@ -105,6 +107,7 @@ export class OpenCodeAdapter extends HarnessAdapter {
       transports: ['acp', 'stream-json'],
       defaultTransport: options.transport || 'acp',
       defaultModels: OPENCODE_DEFAULT_MODELS,
+      supportedEfforts: OPENCODE_DEFAULT_SUPPORTED_EFFORTS,
     });
   }
 
@@ -150,6 +153,7 @@ export class OpenCodeAdapter extends HarnessAdapter {
         interactivePermissions: true,
         defaultModel: fallback.defaultModel || this.getDefaultModel(fallback.models),
         fastModel: this.getFastModel(fallback.models),
+        supportedEfforts: [...this.supportedEfforts],
         modelDiscoverySource: configuredDefault ? 'config' : 'static',
         models: fallback.models,
         error: probe.stderr || '',
@@ -192,6 +196,7 @@ export class OpenCodeAdapter extends HarnessAdapter {
       interactivePermissions: true,
       defaultModel: merged.defaultModel || this.getDefaultModel(models),
       fastModel: this.getFastModel(models),
+      supportedEfforts: [...this.supportedEfforts],
       modelDiscoverySource: discovered.length > 0 ? 'cli' : configuredDefault ? 'config' : 'static',
       models,
       error: '',
@@ -216,6 +221,7 @@ export class OpenCodeAdapter extends HarnessAdapter {
     onSpawn,
     onEvents,
     onPermissionRequest,
+    onDiscoveredConfig,
     acpSpawnFn = spawnAcpAgent,
     streamSpawnFn = spawnStreamingAgent,
   }) {
@@ -244,6 +250,7 @@ export class OpenCodeAdapter extends HarnessAdapter {
           onSpawn,
           onEvents,
           onPermissionRequest,
+          onDiscoveredConfig,
         })
       : await streamSpawnFn({
           harness: this.id,
@@ -265,6 +272,9 @@ export class OpenCodeAdapter extends HarnessAdapter {
     const normalized = normalizeTurnResult(rawRes, this.id);
     if (!normalized.reasoningEffort && cleanEffort) {
       normalized.reasoningEffort = cleanEffort;
+    }
+    if (rawRes?.discoveredConfig) {
+      normalized.discoveredConfig = rawRes.discoveredConfig;
     }
     return normalized;
   }

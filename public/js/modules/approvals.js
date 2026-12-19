@@ -11,6 +11,7 @@
 
 import { escapeHtml } from './minimal-views.js';
 import {
+  getSupportedEffortsForHarness,
   renderDispatchHarnessOptionsHtml,
   renderDispatchModelOptionsHtml,
   renderDispatchEffortOptionsHtml,
@@ -287,7 +288,11 @@ export function renderProposalActionButtonsHtml(
     `;
     const effortSelectHtml = `
       <select class="select-sm dispatch-override-select dispatch-effort-select" data-dispatch-effort="${propId}" aria-label="Override reasoning effort" title="Override reasoning effort before running">
-        ${renderDispatchEffortOptionsHtml({ selected: reqEffort, escapeHtml })}
+        ${renderDispatchEffortOptionsHtml({
+          selected: reqEffort,
+          supportedEfforts: getSupportedEffortsForHarness(harnessesCatalog, reqHarness || harnessesCatalog?.defaultHarness || 'agy'),
+          escapeHtml,
+        })}
       </select>
     `;
     const runLabel = getDispatchButtonLabel(reqAction, targetId);
