@@ -14,14 +14,23 @@ export {
   HarnessAdapter,
   DEFAULT_HARNESS_ID,
   BUILTIN_HARNESS_IDS,
+  SUPPORTED_EFFORT_ORDER,
+  KNOWN_MODEL_CAPABILITIES,
   normalizeHarnessId,
   normalizeModelEntry,
+  normalizeSupportedEfforts,
+  inferModelCapability,
   normalizeTurnResult,
   probeBinary,
   defaultExecCommand,
 } from './base.js';
 export { spawnStreamingAgent } from './stream-exec.js';
-export { AgyAdapter, AGY_DEFAULT_MODELS, buildAgyStreamArgs } from './agy.js';
+export {
+  AgyAdapter,
+  AGY_DEFAULT_MODELS,
+  AGY_DEFAULT_SUPPORTED_EFFORTS,
+  buildAgyStreamArgs,
+} from './agy.js';
 export {
   OpenCodeAdapter,
   OPENCODE_DEFAULT_MODELS,
@@ -65,6 +74,12 @@ export {
   syncHarnessSkills,
 } from './skill-sync.js';
 export {
+  MODEL_CACHE_FILENAME,
+  getModelCachePath,
+  readAcpModelCache,
+  writeAcpModelCache,
+  mergeAcpDiscoveredIntoCache,
+  applyCachedAcpModelsToDetection,
   applyDefaultModelFlag,
   parseAgyModelsOutput,
   readAgyConfiguredDefaultModel,
@@ -123,13 +138,21 @@ export class HarnessRegistry {
       interactivePermissions: adapter.defaultTransport === 'acp',
       defaultModel: adapter.getDefaultModel(),
       fastModel: adapter.getFastModel(),
+      supportedEfforts: [...adapter.supportedEfforts],
       modelDiscoverySource: 'static',
       models: adapter.defaultModels.map((m) => ({ ...m })),
       availableRunners: [],
     }));
   }
 
-  async detectAll({ overrides = {}, execFn, env = {}, fsImpl, defaultHarness = DEFAULT_HARNESS_ID } = {}) {
+  async detectAll({
+    overrides = {},
+    execFn,
+    env = {},
+    fsImpl,
+    defaultHarness = DEFAULT_HARNESS_ID,
+    modelCachePath = '',
+  } = {}) {
     const adapters = this.list();
     const detected = await Promise.all(
       adapters.map(async (adapter) => {
@@ -140,9 +163,13 @@ export class HarnessRegistry {
             execFn,
             env,
             fsImpl,
+            modelCachePath,
           });
           return {
             ...info,
+            supportedEfforts: Array.isArray(info.supportedEfforts)
+              ? info.supportedEfforts
+              : [...adapter.supportedEfforts],
             defaultTransport: override.transport || info.defaultTransport || adapter.defaultTransport,
           };
         } catch (err) {
@@ -158,6 +185,7 @@ export class HarnessRegistry {
             interactivePermissions: (override.transport || adapter.defaultTransport) === 'acp',
             defaultModel: adapter.getDefaultModel(),
             fastModel: adapter.getFastModel(),
+            supportedEfforts: [...adapter.supportedEfforts],
             modelDiscoverySource: 'static',
             models: adapter.defaultModels.map((m) => ({ ...m })),
             error: err?.message || String(err),

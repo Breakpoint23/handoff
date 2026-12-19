@@ -1,7 +1,19 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { defaultExecCommand, normalizeModelEntry } from './base.js';
+import {
+  defaultExecCommand,
+  normalizeHarnessId,
+  normalizeModelEntry,
+  normalizeSupportedEfforts,
+} from './base.js';
+
+export const MODEL_CACHE_FILENAME = 'model-cache.json';
+
+export function getModelCachePath(logsDir) {
+  if (!logsDir) return '';
+  return path.join(String(logsDir), MODEL_CACHE_FILENAME);
+}
 
 function safeReadText(filePath, fsImpl = fs) {
   if (!filePath || !fsImpl) return '';
@@ -292,6 +304,7 @@ export async function probeAgyModels({
   fsImpl = fs,
   defaultModels = [],
   installed = true,
+  modelCachePath = '',
 } = {}) {
   const configuredDefault = readAgyConfiguredDefaultModel({ env, fsImpl });
   let discovered = { models: [], defaultModel: '' };
@@ -303,9 +316,12 @@ export async function probeAgyModels({
         discovered = parseAgyModelsOutput(res.stdout);
       }
     } catch {
-      // Fallback gracefully to static defaults
+      // Fallback gracefully to cached ACP models or static defaults
     }
   }
+
+  const cachedEntry = modelCachePath ? readAcpModelCache(modelCachePath, { fsImpl }).harnesses?.agy : null;
+  const cachedEfforts = Array.isArray(cachedEntry?.supportedEfforts) ? cachedEntry.supportedEfforts : [];
 
   const effectiveDefault = configuredDefault || discovered.defaultModel || '';
   if (discovered.models.length > 0) {
@@ -316,7 +332,22 @@ export async function probeAgyModels({
     return {
       models: merged.models.slice(0, 80),
       defaultModel: merged.defaultModel,
+      supportedEfforts: cachedEfforts,
       source: 'cli',
+    };
+  }
+
+  if (cachedEntry && Array.isArray(cachedEntry.models) && cachedEntry.models.length > 0) {
+    const cacheDefault = configuredDefault || cachedEntry.defaultModel || '';
+    const merged = applyDefaultModelFlag(cachedEntry.models, cacheDefault, {
+      fallbackProvider: 'antigravity',
+      fallbackModels: defaultModels,
+    });
+    return {
+      models: merged.models.slice(0, 80),
+      defaultModel: merged.defaultModel,
+      supportedEfforts: cachedEfforts,
+      source: 'acp',
     };
   }
 
@@ -326,6 +357,7 @@ export async function probeAgyModels({
   return {
     models: fallback.models,
     defaultModel: fallback.defaultModel,
+    supportedEfforts: cachedEfforts,
     source: configuredDefault ? 'config' : 'static',
   };
 }
@@ -557,4 +589,236 @@ export function probeOpenCodeDefaultModel({ env = {}, fsImpl = fs } = {}) {
     if (m) return m;
   }
   return '';
+}
+
+function defaultProviderForHarness(harnessId) {
+  const id = normalizeHarnessId(harnessId);
+  if (id === 'agy') return 'antigravity';
+  if (id === 'claude') return 'anthropic';
+  if (id === 'codex') return 'openai';
+  if (id === 'gemini') return 'google';
+  return '';
+}
+
+/**
+ * Read passively captured ACP model & thought_level cache from `.handoff-logs/model-cache.json`.
+ */
+export function readAcpModelCache(cachePath, { fsImpl = fs } = {}) {
+  const empty = { version: 1, updatedAt: null, harnesses: {} };
+  if (!cachePath) return empty;
+  const parsed = safeReadJson(cachePath, fsImpl);
+  if (!parsed || typeof parsed !== 'object') return empty;
+  const rawHarnesses = parsed.harnesses && typeof parsed.harnesses === 'object' ? parsed.harnesses : {};
+  const harnesses = {};
+  for (const [rawId, entry] of Object.entries(rawHarnesses)) {
+    const id = normalizeHarnessId(rawId);
+    if (!id || !entry || typeof entry !== 'object') continue;
+    const provider = defaultProviderForHarness(id);
+    const models = (Array.isArray(entry.models) ? entry.models : [])
+      .map((m) => normalizeModelEntry(m, provider))
+      .filter(Boolean)
+      .slice(0, 80);
+    const supportedEfforts = normalizeSupportedEfforts(entry.supportedEfforts || []);
+    const defaultModel = String(entry.defaultModel || '').trim();
+    const defaultEffort = String(entry.defaultEffort || '').trim().toLowerCase();
+    if (models.length === 0 && supportedEfforts.length === 0 && !defaultModel) continue;
+    const applied =
+      models.length > 0
+        ? applyDefaultModelFlag(models, defaultModel, { fallbackProvider: provider })
+        : { models: [], defaultModel };
+    harnesses[id] = {
+      models: applied.models,
+      defaultModel: applied.defaultModel || defaultModel,
+      supportedEfforts,
+      defaultEffort,
+      capturedAt: String(entry.capturedAt || parsed.updatedAt || ''),
+      source: 'acp',
+    };
+  }
+  return {
+    version: 1,
+    updatedAt: parsed.updatedAt || null,
+    harnesses,
+  };
+}
+
+/**
+ * Persist passively captured ACP model & thought_level cache to `.handoff-logs/model-cache.json`.
+ */
+export function writeAcpModelCache(cachePath, cacheData, { fsImpl = fs } = {}) {
+  if (!cachePath || !fsImpl) return false;
+  if (typeof fsImpl.writeFileSync !== 'function') return false;
+  try {
+    if (typeof fsImpl.mkdirSync === 'function') {
+      fsImpl.mkdirSync(path.dirname(cachePath), { recursive: true });
+    }
+    const payload = {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      harnesses: cacheData?.harnesses && typeof cacheData.harnesses === 'object' ? cacheData.harnesses : {},
+    };
+    const tmpPath = `${cachePath}.tmp-${process.pid}`;
+    if (typeof fsImpl.renameSync === 'function') {
+      fsImpl.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+      fsImpl.renameSync(tmpPath, cachePath);
+    } else {
+      fsImpl.writeFileSync(cachePath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Merge newly captured ACP `configOptions` (models + thought_level + currentValue) into the local cache file.
+ */
+export function mergeAcpDiscoveredIntoCache(cachePath, harnessId, discovered = {}, { fsImpl = fs } = {}) {
+  const id = normalizeHarnessId(harnessId);
+  if (!id || !discovered || typeof discovered !== 'object') return null;
+
+  const provider = defaultProviderForHarness(id);
+  const existingCache = cachePath ? readAcpModelCache(cachePath, { fsImpl }) : { version: 1, harnesses: {} };
+  const prev = existingCache.harnesses[id] || {
+    models: [],
+    defaultModel: '',
+    supportedEfforts: [],
+    defaultEffort: '',
+  };
+
+  const incomingModels = (Array.isArray(discovered.models) ? discovered.models : [])
+    .map((m) => normalizeModelEntry(m, provider))
+    .filter(Boolean)
+    .slice(0, 80);
+  const incomingEfforts = normalizeSupportedEfforts(discovered.supportedEfforts || []);
+  const incomingDefaultModel = String(discovered.defaultModel || '').trim();
+  const incomingDefaultEffort = String(discovered.defaultEffort || '').trim().toLowerCase();
+
+  if (
+    incomingModels.length === 0 &&
+    incomingEfforts.length === 0 &&
+    !incomingDefaultModel &&
+    !incomingDefaultEffort
+  ) {
+    return null;
+  }
+
+  const baseModels = incomingModels.length > 0 ? incomingModels : prev.models;
+  const effectiveDefaultModel = incomingDefaultModel || prev.defaultModel || '';
+  const applied =
+    baseModels.length > 0
+      ? applyDefaultModelFlag(baseModels, effectiveDefaultModel, { fallbackProvider: provider })
+      : { models: [], defaultModel: effectiveDefaultModel };
+
+  const mergedEntry = {
+    models: applied.models,
+    defaultModel: applied.defaultModel || effectiveDefaultModel,
+    supportedEfforts: incomingEfforts.length > 0 ? incomingEfforts : prev.supportedEfforts || [],
+    defaultEffort: incomingDefaultEffort || prev.defaultEffort || '',
+    capturedAt: new Date().toISOString(),
+    source: 'acp',
+  };
+
+  existingCache.harnesses[id] = mergedEntry;
+  if (cachePath) {
+    writeAcpModelCache(cachePath, existingCache, { fsImpl });
+  }
+  return mergedEntry;
+}
+
+function findFastModelId(models = [], fallback = '') {
+  const fast = (Array.isArray(models) ? models : []).find((m) => m?.isFast || m?.tier === 'fast');
+  return fast?.id || fallback || '';
+}
+
+/**
+ * Overlay cached/live ACP models & supportedEfforts onto a runner's harnessDetectionCache object.
+ * Returns `{ detection, changed }` without mutating callers unexpectedly.
+ */
+export function applyCachedAcpModelsToDetection(detection, cacheData) {
+  if (!detection || typeof detection !== 'object') {
+    return { detection, changed: false };
+  }
+  const cacheHarnesses = cacheData?.harnesses && typeof cacheData.harnesses === 'object' ? cacheData.harnesses : {};
+  const list = Array.isArray(detection.harnesses) ? detection.harnesses : [];
+  let changed = false;
+
+  const nextHarnesses = list.map((h) => {
+    if (!h || !h.id) return h;
+    const id = normalizeHarnessId(h.id);
+    const cached = cacheHarnesses[id];
+    if (!cached) return h;
+
+    const provider = defaultProviderForHarness(id);
+    const hasCachedModels = Array.isArray(cached.models) && cached.models.length > 0;
+    const hasCachedEfforts = Array.isArray(cached.supportedEfforts) && cached.supportedEfforts.length > 0;
+
+    let nextModels = Array.isArray(h.models) ? h.models : [];
+    let nextDefaultModel = String(h.defaultModel || '').trim();
+    let nextSource = String(h.modelDiscoverySource || 'static');
+
+    if (hasCachedModels) {
+      const targetDef = cached.defaultModel || nextDefaultModel;
+      const applied = applyDefaultModelFlag(cached.models, targetDef, { fallbackProvider: provider });
+      nextModels = applied.models;
+      nextDefaultModel = applied.defaultModel || targetDef;
+      nextSource = 'acp';
+    } else if (cached.defaultModel && cached.defaultModel !== nextDefaultModel) {
+      const applied = applyDefaultModelFlag(nextModels, cached.defaultModel, { fallbackProvider: provider });
+      nextModels = applied.models;
+      nextDefaultModel = applied.defaultModel || cached.defaultModel;
+      nextSource = 'acp';
+    }
+
+    const nextEfforts = hasCachedEfforts
+      ? normalizeSupportedEfforts(cached.supportedEfforts)
+      : normalizeSupportedEfforts(h.supportedEfforts || []);
+    const nextFastModel = findFastModelId(nextModels, h.fastModel || '');
+
+    const prevSig = JSON.stringify({
+      m: (h.models || []).map((m) => [m.id, m.name, m.hint || '', Boolean(m.isDefault)]),
+      d: h.defaultModel || '',
+      e: h.supportedEfforts || [],
+      s: h.modelDiscoverySource || '',
+    });
+    const nextSig = JSON.stringify({
+      m: nextModels.map((m) => [m.id, m.name, m.hint || '', Boolean(m.isDefault)]),
+      d: nextDefaultModel || '',
+      e: nextEfforts,
+      s: nextSource,
+    });
+    if (prevSig !== nextSig) {
+      changed = true;
+    }
+
+    return {
+      ...h,
+      models: nextModels,
+      defaultModel: nextDefaultModel,
+      fastModel: nextFastModel,
+      supportedEfforts: nextEfforts,
+      modelDiscoverySource: nextSource,
+    };
+  });
+
+  const defaultHarnessId = normalizeHarnessId(detection.defaultHarness);
+  const defEntry = nextHarnesses.find((h) => normalizeHarnessId(h.id) === defaultHarnessId) || nextHarnesses[0];
+  const nextTopDefaultModel =
+    defEntry?.defaultModel ||
+    defEntry?.models?.find((m) => m.isDefault)?.id ||
+    detection.defaultModel ||
+    '';
+  if (nextTopDefaultModel !== (detection.defaultModel || '')) {
+    changed = true;
+  }
+
+  return {
+    detection: {
+      ...detection,
+      defaultModel: nextTopDefaultModel,
+      harnesses: nextHarnesses,
+      probedAt: changed ? new Date().toISOString() : detection.probedAt,
+    },
+    changed,
+  };
 }

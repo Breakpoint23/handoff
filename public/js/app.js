@@ -11,12 +11,13 @@ import {
   getHarnessInfo,
   getFastModelForHarness,
   getDefaultModelForHarness,
-  formatAutoEffortLabel,
+  getSupportedEffortsForHarness,
+  getSelectedModelCapabilityNote,
+  renderEffortPillsHtml,
   buildResumeCommand,
   resolveInitialChatSelection,
   populateHarnessSelect,
   populateModelSelect,
-  populateEffortSelect,
   renderDispatchModelOptionsHtml,
 } from './modules/harness-picker.js';
 import {
@@ -2929,13 +2930,73 @@ async function persistActiveChatPreferences({ reset = false } = {}) {
   }
 }
 
+function syncChatModelCapabilityNote() {
+  const noteEl = $('chatModelCapabilityNote');
+  if (!noteEl) return;
+  const autoInfo = getChatAutoModelInfo();
+  const note = getSelectedModelCapabilityNote({
+    harnessesCatalog: state.harnesses,
+    harnessId: state.chatHarness || 'agy',
+    selectedModelId: state.chatModel || '',
+    autoModelId: autoInfo.model || '',
+  });
+  noteEl.textContent = note;
+  noteEl.title = note;
+  noteEl.classList.toggle('hidden', !note);
+}
+
+function syncChatEffortPills() {
+  const fieldEl = $('chatEffortField');
+  const pillsEl = $('chatEffortPills');
+  if (!pillsEl) return;
+  const supportedEfforts = getSupportedEffortsForHarness(state.harnesses, state.chatHarness || 'agy');
+  if (supportedEfforts.length === 0 && !state.chatEffort) {
+    pillsEl.innerHTML = '';
+    fieldEl?.classList.add('hidden');
+    return;
+  }
+  fieldEl?.classList.remove('hidden');
+  const autoEffortInfo = getChatAutoEffortInfo();
+  pillsEl.innerHTML = renderEffortPillsHtml({
+    supportedEfforts,
+    selected: state.chatEffort || '',
+    defaultEffort: autoEffortInfo.effort || '',
+    escapeHtml,
+  });
+}
+
+function syncChatPopoverFooterMeta() {
+  const metaEl = $('chatPopoverFootMeta');
+  if (!metaEl) return;
+  if (isActiveChatSticky()) {
+    metaEl.textContent = 'Pinned to chat';
+    return;
+  }
+  const runners = state.runners?.runners || [];
+  if (runners.length === 0) {
+    metaEl.textContent = 'No runner connected';
+    return;
+  }
+  if (runners.length > 1) {
+    const item = state.activeItem;
+    const proj = item ? state.projects.find((p) => p.slug === item.project) || null : null;
+    const info = buildChatRunnerRoutingInfo({
+      project: proj,
+      runners,
+      selectedTargetRunnerId: state.chatTargetRunnerId,
+    });
+    metaEl.textContent = info.ownership?.routingLabel || '';
+    return;
+  }
+  metaEl.textContent = 'Policy Auto';
+}
+
 function syncChatHarnessPill() {
   const labelEl = $('chatHarnessPillLabel');
   const pillBtn = $('btnChatHarnessPill');
   const dotEl = $('chatHarnessSwitchDot');
   const fastBtn = $('btnAgentFastModel');
   const resetPrefsBtn = $('btnResetChatPrefs');
-  const stickyHintEl = $('chatStickyHint');
   const item = state.activeItem;
   const switchingFrom = item?.chat_id ? item.chat_harness || 'agy' : '';
   const autoInfo = getChatAutoModelInfo();
@@ -2960,25 +3021,14 @@ function syncChatHarnessPill() {
   if (resetPrefsBtn) {
     resetPrefsBtn.classList.toggle('hidden', !isSticky);
   }
-  if (stickyHintEl) {
-    if (isSticky) {
-      const parts = [];
-      if (state.activeItem?.chat_pref_harness) parts.push(`harness=${state.activeItem.chat_pref_harness}`);
-      if (state.chatModel) parts.push(`model=${formatShortModelName(state.chatModel)}`);
-      if (state.chatEffort) parts.push(`effort=${state.chatEffort}`);
-      stickyHintEl.textContent = `📌 Sticky for this chat${parts.length ? ` (${parts.join(', ')})` : ''} — saved across turns`;
-      stickyHintEl.classList.remove('hidden');
-    } else {
-      stickyHintEl.textContent = '';
-      stickyHintEl.classList.add('hidden');
-    }
-  }
   if (fastBtn) {
-    const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness) || 'flash';
+    const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness) || 'gemini-helium';
     fastBtn.classList.toggle('active', state.agentFastModel);
     fastBtn.setAttribute('aria-pressed', state.agentFastModel ? 'true' : 'false');
     fastBtn.title = `Toggle fast model (${fastModel}) for ${state.chatHarness || 'agy'}`;
   }
+  syncChatModelCapabilityNote();
+  syncChatPopoverFooterMeta();
 }
 
 function syncChatHarnessSwitchHint() {
@@ -3113,7 +3163,6 @@ async function handleQuotaFailover({ harness, model = '', retry = false } = {}) 
 function syncChatRunnerRouting({ resetSelection = false } = {}) {
   const fieldEl = $('chatTargetRunnerField');
   const selEl = $('chatTargetRunnerSelect');
-  const hintEl = $('chatRunnerRoutingHint');
   if (!fieldEl || !selEl) return;
 
   const item = state.activeItem;
@@ -3130,7 +3179,7 @@ function syncChatRunnerRouting({ resetSelection = false } = {}) {
     selectedTargetRunnerId: state.chatTargetRunnerId,
   });
 
-  if (info.showSelector && runners.length > 0) {
+  if (info.showSelector && runners.length > 1) {
     const defaultLabel = info.ownership.preferredRunnerId
       ? `Project default (${info.ownership.effectiveRunnerName})`
       : info.ownership.owners.length === 1
@@ -3154,22 +3203,12 @@ function syncChatRunnerRouting({ resetSelection = false } = {}) {
     selEl.innerHTML = '';
     fieldEl.classList.add('hidden');
   }
-
-  if (hintEl) {
-    if (info.hintText) {
-      hintEl.textContent = `⚡ ${info.hintText}`;
-      hintEl.classList.remove('hidden');
-    } else {
-      hintEl.textContent = '';
-      hintEl.classList.add('hidden');
-    }
-  }
+  syncChatPopoverFooterMeta();
 }
 
 function syncChatHarnessPicker({ resetSelection = false } = {}) {
   const harnessSel = $('chatHarnessSelect');
   const modelSel = $('chatModelSelect');
-  const effortSel = $('chatEffortSelect');
   if (!harnessSel || !modelSel) return;
 
   if (resetSelection && state.activeItem) {
@@ -3190,7 +3229,10 @@ function syncChatHarnessPicker({ resetSelection = false } = {}) {
     $('btnAgentFastModel')?.classList.toggle('active', state.agentFastModel);
   }
 
-  populateHarnessSelect(harnessSel, state.harnesses, { selected: state.chatHarness });
+  populateHarnessSelect(harnessSel, state.harnesses, {
+    selected: state.chatHarness,
+    hideUninstalled: true,
+  });
   state.chatHarness = harnessSel.value || state.chatHarness || 'agy';
   const autoInfo = getChatAutoModelInfo();
   const autoLabel = autoInfo.model
@@ -3201,14 +3243,7 @@ function syncChatHarnessPicker({ resetSelection = false } = {}) {
     defaultLabel: autoLabel,
   });
   state.chatModel = modelSel.value || '';
-  if (effortSel) {
-    const autoEffortInfo = getChatAutoEffortInfo();
-    populateEffortSelect(effortSel, {
-      selected: state.chatEffort,
-      defaultLabel: formatAutoEffortLabel(autoEffortInfo.effort, 'Auto'),
-    });
-    state.chatEffort = effortSel.value || '';
-  }
+  syncChatEffortPills();
   const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness);
   state.agentFastModel = Boolean(fastModel && state.chatModel === fastModel);
   syncChatRunnerRouting({ resetSelection });
@@ -4409,6 +4444,10 @@ function bindEvents() {
   $('chatHarnessSelect')?.addEventListener('change', (e) => {
     state.chatHarness = e.target.value || 'agy';
     state.chatModel = '';
+    const supported = getSupportedEffortsForHarness(state.harnesses, state.chatHarness);
+    if (state.chatEffort && !supported.includes(state.chatEffort)) {
+      state.chatEffort = '';
+    }
     const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness);
     state.agentFastModel = Boolean(fastModel && state.chatModel === fastModel);
     const autoInfo = getChatAutoModelInfo();
@@ -4419,14 +4458,7 @@ function bindEvents() {
       selected: state.chatModel,
       defaultLabel: autoLabel,
     });
-    const effortSel = $('chatEffortSelect');
-    if (effortSel) {
-      const autoEffortInfo = getChatAutoEffortInfo();
-      populateEffortSelect(effortSel, {
-        selected: state.chatEffort,
-        defaultLabel: formatAutoEffortLabel(autoEffortInfo.effort, 'Auto'),
-      });
-    }
+    syncChatEffortPills();
     syncChatHarnessSwitchHint();
     renderComposerQuotaBanner();
     persistActiveChatPreferences();
@@ -4440,8 +4472,11 @@ function bindEvents() {
     persistActiveChatPreferences();
   });
 
-  $('chatEffortSelect')?.addEventListener('change', (e) => {
-    state.chatEffort = e.target.value || '';
+  $('chatEffortPills')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-chat-effort]');
+    if (!btn) return;
+    state.chatEffort = btn.dataset.chatEffort || '';
+    syncChatEffortPills();
     syncChatHarnessPill();
     persistActiveChatPreferences();
   });
@@ -4456,7 +4491,7 @@ function bindEvents() {
   });
 
   $('btnAgentFastModel')?.addEventListener('click', () => {
-    const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness) || 'flash';
+    const fastModel = getFastModelForHarness(state.harnesses, state.chatHarness) || 'gemini-helium';
     state.agentFastModel = !state.agentFastModel;
     state.chatModel = state.agentFastModel ? fastModel : '';
     const autoInfo = getChatAutoModelInfo();
@@ -4535,7 +4570,7 @@ function bindEvents() {
       const selectedHarness = $('chatHarnessSelect')?.value || state.chatHarness || 'agy';
       const selectedModel =
         $('chatModelSelect')?.value ?? (state.agentFastModel ? getFastModelForHarness(state.harnesses, selectedHarness) : state.chatModel || '');
-      const selectedEffort = $('chatEffortSelect')?.value ?? state.chatEffort ?? '';
+      const selectedEffort = state.chatEffort || '';
       const selectedTargetRunner = $('chatTargetRunnerSelect')?.value || state.chatTargetRunnerId || '';
       const drawerChatVal = $('drawerChatId')?.value?.trim() || '';
       const chatIdOverride =

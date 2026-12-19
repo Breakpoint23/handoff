@@ -13,6 +13,8 @@ import {
 import { probeClaudeModels } from './model-discovery.js';
 import { cleanReasoningEffort } from '../model-policy.js';
 
+export const CLAUDE_DEFAULT_SUPPORTED_EFFORTS = ['low', 'medium', 'high', 'max'];
+
 export const CLAUDE_DEFAULT_MODELS = [
   {
     id: 'claude-sonnet-4-5',
@@ -98,6 +100,7 @@ export class ClaudeCodeAdapter extends HarnessAdapter {
       transports: ['stream-json'],
       defaultTransport: options.transport || 'stream-json',
       defaultModels: CLAUDE_DEFAULT_MODELS,
+      supportedEfforts: CLAUDE_DEFAULT_SUPPORTED_EFFORTS,
     });
   }
 
@@ -139,6 +142,7 @@ export class ClaudeCodeAdapter extends HarnessAdapter {
       interactivePermissions: false,
       defaultModel: discovered.defaultModel || this.getDefaultModel(models),
       fastModel: this.getFastModel(models),
+      supportedEfforts: [...this.supportedEfforts],
       modelDiscoverySource: discovered.source,
       models,
       error: probe.installed ? '' : probe.stderr || '',

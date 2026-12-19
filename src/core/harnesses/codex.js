@@ -13,6 +13,8 @@ import {
 import { probeCodexModels } from './model-discovery.js';
 import { cleanReasoningEffort } from '../model-policy.js';
 
+export const CODEX_DEFAULT_SUPPORTED_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh'];
+
 export const CODEX_DEFAULT_MODELS = [
   {
     id: 'gpt-5.3-codex',
@@ -121,6 +123,7 @@ export class CodexCliAdapter extends HarnessAdapter {
       transports: ['stream-json'],
       defaultTransport: options.transport || 'stream-json',
       defaultModels: CODEX_DEFAULT_MODELS,
+      supportedEfforts: CODEX_DEFAULT_SUPPORTED_EFFORTS,
     });
   }
 
@@ -158,6 +161,7 @@ export class CodexCliAdapter extends HarnessAdapter {
       interactivePermissions: false,
       defaultModel: discovered.defaultModel || this.getDefaultModel(models),
       fastModel: this.getFastModel(models),
+      supportedEfforts: [...this.supportedEfforts],
       modelDiscoverySource: discovered.source,
       models,
       error: probe.installed ? '' : probe.stderr || '',

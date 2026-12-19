@@ -1,4 +1,10 @@
-import { createDefaultHarnessRegistry, normalizeHarnessId, normalizeModelEntry, DEFAULT_HARNESS_ID } from './index.js';
+import {
+  createDefaultHarnessRegistry,
+  normalizeHarnessId,
+  normalizeModelEntry,
+  normalizeSupportedEfforts,
+  DEFAULT_HARNESS_ID,
+} from './index.js';
 
 /**
  * Aggregate harness capabilities advertised by online runners with the built-in static catalog.
@@ -11,6 +17,7 @@ export function buildHarnessCatalog(runners = [], { defaultHarness = DEFAULT_HAR
   for (const entry of registry.getStaticCatalog()) {
     byId.set(entry.id, {
       ...entry,
+      supportedEfforts: Array.isArray(entry.supportedEfforts) ? [...entry.supportedEfforts] : [],
       models: entry.models.map((m) => ({ ...m })),
       availableRunners: [],
     });
@@ -67,6 +74,7 @@ export function buildHarnessCatalog(runners = [], { defaultHarness = DEFAULT_HAR
         interactivePermissions: Boolean(raw.interactivePermissions),
         defaultModel: raw.defaultModel || '',
         fastModel: raw.fastModel || '',
+        supportedEfforts: normalizeSupportedEfforts(raw.supportedEfforts || []),
         modelDiscoverySource: raw.modelDiscoverySource || 'static',
         models: [],
         availableRunners: [],
@@ -84,6 +92,15 @@ export function buildHarnessCatalog(runners = [], { defaultHarness = DEFAULT_HAR
       if (raw.interactivePermissions) existing.interactivePermissions = true;
       if (raw.installed && raw.defaultModel) {
         existing.defaultModel = String(raw.defaultModel).trim();
+      }
+      if (raw.installed && Array.isArray(raw.supportedEfforts) && raw.supportedEfforts.length > 0) {
+        const liveEfforts = normalizeSupportedEfforts(raw.supportedEfforts);
+        if (liveEfforts.length > 0) {
+          existing.supportedEfforts =
+            existing.availableRunners.length === 1
+              ? liveEfforts
+              : normalizeSupportedEfforts([...(existing.supportedEfforts || []), ...liveEfforts]);
+        }
       }
       if (raw.installed && raw.modelDiscoverySource) {
         existing.modelDiscoverySource = String(raw.modelDiscoverySource);

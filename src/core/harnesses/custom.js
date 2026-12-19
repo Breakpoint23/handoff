@@ -306,6 +306,9 @@ export class CustomHarnessAdapter extends HarnessAdapter {
       defaultModels: Array.isArray(merged.models)
         ? merged.models.map((m) => normalizeModelEntry(m, merged.provider || merged.id)).filter(Boolean)
         : [],
+      supportedEfforts: Array.isArray(merged.supportedEfforts)
+        ? merged.supportedEfforts
+        : ['low', 'medium', 'high'],
     });
 
     this.spec = {
@@ -375,6 +378,7 @@ export class CustomHarnessAdapter extends HarnessAdapter {
       interactivePermissions: this.defaultTransport === 'acp',
       defaultModel: this.getDefaultModel(models),
       fastModel: this.getFastModel(models),
+      supportedEfforts: [...this.supportedEfforts],
       modelDiscoverySource: 'config',
       models,
       error: probe.installed ? '' : probe.stderr || '',
@@ -405,6 +409,7 @@ export class CustomHarnessAdapter extends HarnessAdapter {
     onSpawn,
     onEvents,
     onPermissionRequest,
+    onDiscoveredConfig,
     acpSpawnFn = spawnAcpAgent,
     streamSpawnFn = spawnStreamingAgent,
   }) {
@@ -447,6 +452,7 @@ export class CustomHarnessAdapter extends HarnessAdapter {
           onSpawn,
           onEvents,
           onPermissionRequest,
+          onDiscoveredConfig,
         })
       : await streamSpawnFn({
           harness: this.id,
@@ -478,6 +484,9 @@ export class CustomHarnessAdapter extends HarnessAdapter {
     const normalized = normalizeTurnResult(rawRes, this.id);
     if (!normalized.reasoningEffort && cleanEffort) {
       normalized.reasoningEffort = cleanEffort;
+    }
+    if (rawRes?.discoveredConfig) {
+      normalized.discoveredConfig = rawRes.discoveredConfig;
     }
     return normalized;
   }

@@ -14,6 +14,8 @@ import {
 import { probeGeminiModels } from './model-discovery.js';
 import { cleanReasoningEffort } from '../model-policy.js';
 
+export const GEMINI_DEFAULT_SUPPORTED_EFFORTS = ['low', 'medium', 'high'];
+
 export const GEMINI_CLI_DEFAULT_MODELS = [
   {
     id: 'gemini-2.5-pro',
@@ -86,6 +88,7 @@ export class GeminiCliAdapter extends HarnessAdapter {
       transports: ['stream-json', 'acp'],
       defaultTransport: options.transport || 'stream-json',
       defaultModels: GEMINI_CLI_DEFAULT_MODELS,
+      supportedEfforts: GEMINI_DEFAULT_SUPPORTED_EFFORTS,
     });
   }
 
@@ -124,6 +127,7 @@ export class GeminiCliAdapter extends HarnessAdapter {
       interactivePermissions: this.defaultTransport === 'acp',
       defaultModel: discovered.defaultModel || this.getDefaultModel(models),
       fastModel: this.getFastModel(models),
+      supportedEfforts: [...this.supportedEfforts],
       modelDiscoverySource: discovered.source,
       models,
       error: probe.installed ? '' : probe.stderr || '',
@@ -157,6 +161,7 @@ export class GeminiCliAdapter extends HarnessAdapter {
     onSpawn,
     onEvents,
     onPermissionRequest,
+    onDiscoveredConfig,
     acpSpawnFn = spawnAcpAgent,
     streamSpawnFn = spawnStreamingAgent,
   }) {
@@ -185,6 +190,7 @@ export class GeminiCliAdapter extends HarnessAdapter {
           onSpawn,
           onEvents,
           onPermissionRequest,
+          onDiscoveredConfig,
         })
       : await streamSpawnFn({
           harness: this.id,
@@ -207,6 +213,9 @@ export class GeminiCliAdapter extends HarnessAdapter {
     const normalized = normalizeTurnResult(rawRes, this.id);
     if (!normalized.reasoningEffort && cleanEffort) {
       normalized.reasoningEffort = cleanEffort;
+    }
+    if (rawRes?.discoveredConfig) {
+      normalized.discoveredConfig = rawRes.discoveredConfig;
     }
     return normalized;
   }

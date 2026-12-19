@@ -279,6 +279,7 @@ export async function runCrossHarnessOrchestration({
   onSpawn,
   onEvents,
   onPermissionRequest,
+  onDiscoveredConfig,
   isCancelled = () => false,
   acpSpawnFn,
   streamSpawnFn,
@@ -402,6 +403,7 @@ export async function runCrossHarnessOrchestration({
           if (tagged.length > 0) emitEvents(tagged);
         },
         onPermissionRequest,
+        onDiscoveredConfig,
         acpSpawnFn,
         streamSpawnFn,
       });

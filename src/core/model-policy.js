@@ -887,6 +887,7 @@ export function extractRunnerModelDefaults(harnessesCatalog = null) {
       installed: Boolean(h.installed),
       defaultModel: String(h.defaultModel || '').trim(),
       fastModel: String(h.fastModel || '').trim(),
+      supportedEfforts: Array.isArray(h.supportedEfforts) ? [...h.supportedEfforts] : [],
       modelDiscoverySource: String(h.modelDiscoverySource || 'static'),
       availableRunners: Array.isArray(h.availableRunners) ? [...h.availableRunners] : [],
     };

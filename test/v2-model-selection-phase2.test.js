@@ -788,10 +788,10 @@ test('Model Settings UI renders runner defaults, per-action, sub-agent & per-pro
   assert.equal(initAuto.model, '');
 
   const bannerHtml = renderRunnerDefaultsBannerHtml(catalog, 'codex', 'agy');
+  assert.ok(bannerHtml.includes('model-banner-inline'));
   assert.ok(bannerHtml.includes('gpt-5.4-codex'));
   assert.ok(bannerHtml.includes('gemini-3-pro-high'));
-  assert.ok(bannerHtml.includes('Connected agy default'));
-  assert.ok(bannerHtml.includes('Per-dispatch override'));
+  assert.ok(bannerHtml.includes('Precedence:'));
 
   const tabsHtml = renderHarnessTabsHtml(catalog, { agy: agyPolicy }, 'agy', 'agy');
   assert.ok(tabsHtml.includes('data-model-harness="agy"'));

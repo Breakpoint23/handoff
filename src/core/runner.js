@@ -32,6 +32,10 @@ import {
   createDefaultHarnessRegistry,
   buildAgyStreamArgs,
   spawnStreamingAgent,
+  getModelCachePath,
+  readAcpModelCache,
+  mergeAcpDiscoveredIntoCache,
+  applyCachedAcpModelsToDetection,
 } from './harnesses/index.js';
 import {
   DEFAULT_QUOTA_PROBE_INTERVAL_MS,
@@ -483,6 +487,7 @@ export async function startRunnerLoop({
     ...terminalClientOptions,
   });
   let ghStatusCache = { installed: false, authenticated: false, version: '' };
+  const modelCachePath = getModelCachePath(logsDir);
   let harnessDetectionCache = {
     defaultHarness: configuredDefaultHarness,
     defaultModel: '',
@@ -494,6 +499,7 @@ export async function startRunnerLoop({
   let quotaProbeCache = null;
   let discoveredReposCache = { roots: [], repos: [], scannedAt: null };
   let provisioningBusy = false;
+  let pendingDiscoveryHeartbeat = null;
 
   async function refreshHarnessDetection() {
     try {
@@ -502,10 +508,12 @@ export async function startRunnerLoop({
             registry,
             overrides: harnessOverrides,
             defaultHarness: configuredDefaultHarness,
+            modelCachePath,
           })
         : await registry.detectAll({
             overrides: harnessOverrides,
             defaultHarness: configuredDefaultHarness,
+            modelCachePath,
           });
       const harnessesList = Array.isArray(detected?.harnesses)
         ? detected.harnesses
@@ -540,7 +548,34 @@ export async function startRunnerLoop({
         probedAt: harnessDetectionCache.probedAt || new Date().toISOString(),
       };
     }
+    const cachedAcp = readAcpModelCache(modelCachePath);
+    if (Object.keys(cachedAcp.harnesses || {}).length > 0) {
+      const overlaid = applyCachedAcpModelsToDetection(harnessDetectionCache, cachedAcp);
+      harnessDetectionCache = overlaid.detection;
+    }
     return harnessDetectionCache;
+  }
+
+  function handleDiscoveredConfig(discovered) {
+    if (!discovered || typeof discovered !== 'object') return;
+    const targetHarness = normalizeHarnessId(discovered.harness, configuredDefaultHarness);
+    if (!targetHarness) return;
+    const mergedEntry = mergeAcpDiscoveredIntoCache(modelCachePath, targetHarness, discovered);
+    if (!mergedEntry) return;
+    const overlaid = applyCachedAcpModelsToDetection(harnessDetectionCache, {
+      harnesses: { [targetHarness]: mergedEntry },
+    });
+    harnessDetectionCache = overlaid.detection;
+    if (overlaid.changed) {
+      logger.log(
+        `[runner] Passively captured ${mergedEntry.models.length} live ACP model(s) for ${targetHarness}${mergedEntry.defaultModel ? ` (default: ${mergedEntry.defaultModel})` : ''}`
+      );
+      const hb = sendHeartbeat(latestCwdByProject, getLiveConfig()).catch(() => {});
+      pendingDiscoveryHeartbeat = hb;
+      hb.finally(() => {
+        if (pendingDiscoveryHeartbeat === hb) pendingDiscoveryHeartbeat = null;
+      });
+    }
   }
 
   async function refreshDiscoveredRepos(cwdByProject = latestCwdByProject, liveCfg = null) {
@@ -1435,6 +1470,7 @@ export async function startRunnerLoop({
             onSpawn: handleSpawn,
             onEvents: handleEvents,
             onPermissionRequest: handlePermissionRequest,
+            onDiscoveredConfig: handleDiscoveredConfig,
             isCancelled: () => Boolean(activeChildren.get(session.id)?.cancelled),
             acpSpawnFn,
             streamSpawnFn: effectiveSpawnFn,
@@ -1461,9 +1497,13 @@ export async function startRunnerLoop({
             onSpawn: handleSpawn,
             onEvents: handleEvents,
             onPermissionRequest: handlePermissionRequest,
+            onDiscoveredConfig: handleDiscoveredConfig,
             acpSpawnFn,
             streamSpawnFn: effectiveSpawnFn,
           });
+          if (runRes?.discoveredConfig) {
+            handleDiscoveredConfig({ harness: sessionHarness, ...runRes.discoveredConfig });
+          }
         }
       } catch (err) {
         logger.error(`[runner] Adapter runTurn threw for ${item.id} (${session.id.slice(0, 8)}): ${err.message}`);
@@ -1772,6 +1812,9 @@ export async function startRunnerLoop({
   if (once) {
     if (inFlightPromises.size > 0) {
       await Promise.allSettled(Array.from(inFlightPromises));
+    }
+    if (pendingDiscoveryHeartbeat) {
+      await pendingDiscoveryHeartbeat;
     }
     if (restartPromise) {
       await restartPromise;
