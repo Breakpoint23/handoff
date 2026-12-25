@@ -426,7 +426,8 @@ function createStageExecutor({
     const stageLogFile = path.join(logsDir, `${session.id}-${stageKey}.log`);
     const stagePermissionHandler =
       typeof onPermissionRequest === 'function'
-        ? (reqInfo, opts) => onPermissionRequest(reqInfo, { ...(opts || {}), stageSandbox })
+        ? (reqInfo, opts) =>
+            onPermissionRequest(reqInfo, { ...(opts || {}), stageSandbox, stageKey })
         : undefined;
 
     let rawRes;
