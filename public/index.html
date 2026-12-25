@@ -259,6 +259,8 @@
           <div class="chat-subagents-list" id="chatSubagentsList"></div>
         </div>
 
+        <div class="chat-pending-strip hidden" id="chatPendingApprovalsStrip" role="region" aria-label="Pending approvals"></div>
+
         <div class="chat-timeline-wrap">
           <div class="chat-timeline" id="chatTimeline"></div>
           <button type="button" class="chat-scroll-bottom-btn hidden" id="btnChatScrollBottom" title="Jump to latest">↓ Latest</button>
@@ -1095,6 +1097,19 @@
           </div>
         </form>
       </div>
+    </div>
+  </div>
+
+  <!-- Approval Detail & Queue Modal (FEAT-042) -->
+  <div class="modal-backdrop hidden" id="approvalDetailModal" aria-hidden="true">
+    <div class="modal modal-lg approval-detail-modal" role="dialog" aria-modal="true" aria-labelledby="approvalDetailTitle">
+      <div class="modal-header approval-detail-modal-header">
+        <div class="approval-detail-header-slot" id="approvalDetailHeader"></div>
+        <button type="button" class="icon-btn" id="btnCloseApprovalDetail" data-close-approval-detail="true" title="Close (Esc)" aria-label="Close approval details">✕</button>
+      </div>
+      <div class="approval-queue-nav hidden" id="approvalDetailQueueNav"></div>
+      <div class="modal-body approval-detail-body" id="approvalDetailBody"></div>
+      <div class="approval-detail-footer" id="approvalDetailFooter"></div>
     </div>
   </div>
 
