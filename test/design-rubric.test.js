@@ -20,6 +20,7 @@ const EXPECTED_STAGES = [
   'review',
   'review_fix',
   'plan_review',
+  'agent_plan_review',
   'plan_revision',
   'project_agent',
 ];
@@ -29,7 +30,7 @@ function estimateTokens(text) {
   return Math.ceil(String(text || '').length / 4);
 }
 
-test('design-rubric exports all 8 concise, sandbox-safe stage blocks', () => {
+test('design-rubric exports all 9 concise, sandbox-safe stage blocks', () => {
   assert.deepEqual([...DESIGN_RUBRIC_STAGES], EXPECTED_STAGES);
 
   for (const stage of EXPECTED_STAGES) {
@@ -106,6 +107,18 @@ test('review, plan_review, and review_fix rubrics enforce two-bucket objectivity
   assert.match(planReview, /Blocking.*CHANGES_REQUESTED/i);
   assert.match(planReview, /Non-blocking.*APPROVE/i);
   assert.match(planReview, /empirical probe/i);
+
+  const agentPlanReview = getDesignRubric('agent_plan_review');
+  assert.match(agentPlanReview, /Blocking.*CHANGES_REQUESTED/i);
+  assert.match(agentPlanReview, /Non-blocking.*APPROVE/i);
+  assert.match(agentPlanReview, /cross-repo/i);
+  assert.match(agentPlanReview, /ticket boundaries/i);
+  assert.match(agentPlanReview, /branch_only/i);
+  assert.match(agentPlanReview, /pr_approval/i);
+  assert.match(agentPlanReview, /AGENTS\.md/);
+  assert.match(agentPlanReview, /YAGNI/i);
+  assert.match(agentPlanReview, /empirical probe/i);
+  assert.equal(agentPlanReview.includes('NEEDS APPROVAL:'), false);
 
   const reviewFix = getDesignRubric('review_fix');
   assert.match(reviewFix, /False-positive pushback/i);

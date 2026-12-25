@@ -347,3 +347,67 @@ test('Host runner automatically maps and executes Workspace Agent (general) with
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('buildProjectAgentPrompt renders strictly read-only Research & Plan instructions for Workspace & Project Agents while keeping Advisor/Hands-On intact', () => {
+  const projPlanPrompt = buildProjectAgentPrompt({
+    item: { id: 'AGENT-ALPHA', project: 'alpha', type: 'agent', title: 'Alpha Agent', chat_id: '' },
+    project: { slug: 'alpha', name: 'Alpha', repo: '/tmp/alpha' },
+    session: { id: 's-plan-1', action: 'plan', sandbox: true, user_message: 'Design caching layer' },
+    dispatchPolicy: 'direct',
+  });
+  assert.match(projPlanPrompt, /RESEARCH & PLAN \(STRICTLY READ-ONLY — NO MUTATIONS OR PREMATURE TICKETS\)/);
+  assert.match(projPlanPrompt, /Engineering & Solution Design Rubric/);
+  assert.match(projPlanPrompt, /Available Read-Only Handoff Inspection Commands/);
+  assert.match(projPlanPrompt, /Do NOT call `propose-create`/);
+  assert.match(projPlanPrompt, /Options & Trade-offs/);
+  assert.match(projPlanPrompt, /Risks, Failure Modes & Verification Strategy/);
+  assert.match(projPlanPrompt, /Proposed Ticket Breakdown/);
+  assert.match(projPlanPrompt, /branch_only.*pr_approval/i);
+  assert.doesNotMatch(projPlanPrompt, /Direct Dispatch Enabled/);
+
+  const wsPlanPrompt = buildProjectAgentPrompt({
+    item: { id: 'AGENT-WORKSPACE', project: 'general', type: 'agent', title: 'Workspace Agent', chat_id: '' },
+    project: { slug: 'general', name: 'General' },
+    session: { id: 's-plan-2', action: 'plan', sandbox: true, user_message: 'Cross-repo auth migration' },
+    dispatchPolicy: 'approval',
+  });
+  assert.match(wsPlanPrompt, /Handoff Workspace Agent/);
+  assert.match(wsPlanPrompt, /across all mapped workspace repositories/);
+  assert.match(wsPlanPrompt, /Architecture & Cross-Repo Analysis/);
+  assert.match(wsPlanPrompt, /Proposed Ticket Breakdown/);
+  assert.doesNotMatch(wsPlanPrompt, /init-project --name/);
+});
+
+test('Agent Research & Plan sessions force sandbox=true and claim concurrently with active feature runs', async () => {
+  const store = new MemoryDbStore();
+  await store.createProject({ name: 'Alpha', slug: 'alpha' });
+  const feat = await store.createItem({ project: 'alpha', type: 'feature', title: 'Active feature' });
+
+  await store.enqueueSession({ itemId: feat.id, action: 'work', message: 'Working' });
+  const claimedFeat = await store.claimNextSession({
+    runnerId: 'r1',
+    projects: ['alpha', 'general'],
+    cwdByProject: { alpha: '/tmp/alpha', general: '/tmp' },
+  });
+  assert.equal(claimedFeat.item.id, feat.id);
+
+  // Even if caller passes sandbox: false, Agent action='plan' MUST force sandbox: true
+  const queued = await store.enqueueSession({
+    itemId: 'AGENT-ALPHA',
+    action: 'plan',
+    sandbox: false,
+    message: 'Research & plan caching',
+  });
+  assert.equal(queued.session.sandbox, true, 'Agent action=plan must always force sandbox=true');
+
+  // Because sandbox=true on an agent item, it can be claimed concurrently with the active feature run
+  const claimedAgentPlan = await store.claimNextSession({
+    runnerId: 'r1',
+    projects: ['alpha', 'general'],
+    cwdByProject: { alpha: '/tmp/alpha', general: '/tmp' },
+  });
+  assert.ok(claimedAgentPlan, 'Read-only Agent Research & Plan should claim concurrently');
+  assert.equal(claimedAgentPlan.item.id, 'AGENT-ALPHA');
+  assert.equal(claimedAgentPlan.session.action, 'plan');
+  assert.equal(claimedAgentPlan.session.sandbox, true);
+});

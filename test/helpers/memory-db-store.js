@@ -795,7 +795,11 @@ export class MemoryDbStore {
     const resumeAgyId = effectiveHarness === DEFAULT_HARNESS_ID ? resumeExternalId : '';
 
     const isSandbox =
-      sandbox !== undefined ? Boolean(sandbox) : isAgent && (action === 'message' || action === 'plan');
+      isAgent && action === 'plan'
+        ? true
+        : sandbox !== undefined
+          ? Boolean(sandbox)
+          : isAgent && action === 'message';
     const sessionMeta =
       metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? { ...metadata } : {};
     sessionMeta.model_source = resolvedModelInfo.source;
@@ -1467,6 +1471,25 @@ export class MemoryDbStore {
       }
     }
 
+    if (mode === 'plan') {
+      const rawPlanScope = String(
+        normalizedPayload.plan_scope ?? normalizedPayload.planScope ?? ''
+      )
+        .trim()
+        .toLowerCase();
+      const effectivePlanScope =
+        rawPlanScope === 'agent' ||
+        (rawPlanScope !== 'ticket' && resolvedItem?.type === ITEM_AGENT_TYPE)
+          ? 'agent'
+          : rawPlanScope === 'ticket'
+            ? 'ticket'
+            : '';
+      if (effectivePlanScope) {
+        normalizedPayload = { ...normalizedPayload, plan_scope: effectivePlanScope };
+      }
+      delete normalizedPayload.planScope;
+    }
+
     const id = crypto.randomUUID();
     const finalTitle =
       title ||
@@ -1476,7 +1499,11 @@ export class MemoryDbStore {
           ? normalizedPayload.code_branch
             ? `Merge ${resolvedItem.id}: ${normalizedPayload.code_branch} → ${normalizedPayload.target_branch}`
             : `Merge Approval for ${resolvedItem.id} → ${normalizedPayload.target_branch}`
-          : `Proposal for ${resolvedItem?.id || 'new'}`);
+          : mode === 'plan' && resolvedItem?.type === ITEM_AGENT_TYPE
+            ? resolvedItem.project === 'general'
+              ? 'Workspace Research & Plan'
+              : `Research & Plan for ${resolvedItem.project}`
+            : `Proposal for ${resolvedItem?.id || 'new'}`);
 
     let message = null;
     if (postChatMessage && resolvedItem) {
@@ -1673,6 +1700,7 @@ export class MemoryDbStore {
       continueAgent,
       startWork = false,
       runPipeline = false,
+      createTickets = false,
       followUpAction = '',
       deliveryPolicy = '',
       harness,
@@ -1875,68 +1903,128 @@ export class MemoryDbStore {
     }
 
     if (!isAcp && prop.mode === 'plan' && resultItem) {
-      const hasValidFollowUpAction = VALID_DISPATCH_ACTIONS.includes(followUpAction);
-      const shouldContinuePlan =
-        continueAgent !== false &&
-        (Boolean(startWork) ||
-          Boolean(runPipeline) ||
-          continueAgent === true ||
-          hasValidFollowUpAction);
-      if (shouldContinuePlan) {
-        const effectiveFollowUpAction = hasValidFollowUpAction ? followUpAction : 'orchestrate';
-        const effectiveDeliveryPolicy = normalizeDeliveryPolicy(
-          deliveryPolicy || prop.payload?.delivery_policy || prop.payload?.deliveryPolicy,
-          DEFAULT_DELIVERY_POLICY
-        );
-        const continueMessage = trimmedNote
-          ? `Plan approved! ${trimmedNote}`
-          : effectiveFollowUpAction === 'orchestrate'
-            ? 'Plan approved! Proceed with the unified pipeline using the approved plan.'
-            : 'Plan approved! Proceed with implementation using the approved plan.';
-        const continued = await this.enqueueSession({
-          itemId: resultItem.id,
-          action: effectiveFollowUpAction,
-          message: continueMessage,
-          harness: harness || resultItem.chat_harness || '',
-          model: model || '',
-          reasoningEffort: (reasoningEffort !== undefined ? reasoningEffort : effort) || '',
-          author,
-          deliveryPolicy: effectiveDeliveryPolicy,
-          metadata: {
-            approved_plan_proposal_id: proposalId,
-          },
-          excludeProposalIds: [proposalId],
-        });
-        resultItem = continued.item;
-        followUp = {
-          item: continued.item,
-          session: continued.session,
-          message: continued.message,
-        };
-        if (continued.supersededProposals?.length) {
-          supersededProposals.push(...continued.supersededProposals);
+      const isAgentPlan =
+        resultItem.type === ITEM_AGENT_TYPE ||
+        String(prop.payload?.plan_scope ?? prop.payload?.planScope ?? '').trim().toLowerCase() ===
+          'agent';
+      if (isAgentPlan) {
+        const shouldCreateTickets =
+          continueAgent !== false && (Boolean(createTickets) || continueAgent === true);
+        if (shouldCreateTickets) {
+          const ticketCreationPrompt = [
+            `The user approved your Research & Plan ("${prop.title}") and clicked **Create Tickets from Plan**.`,
+            `Using your Advisor triage permissions, emit a Handoff ticket proposal (\`handoff propose-create --from-item ${resultItem.id} ...\`) for each ticket in the approved Proposed Ticket Breakdown, in dependency order.`,
+            'Include clear descriptions, acceptance criteria, dependencies, and delivery policy notes (`branch_only` vs `pr_approval`) in each ticket body. Do NOT dispatch any ticket runs yet unless explicitly asked.',
+            ...(trimmedNote ? [`User note: ${trimmedNote}`] : []),
+          ].join(' ');
+          const continued = await this.enqueueSession({
+            itemId: resultItem.id,
+            action: 'message',
+            sandbox: true,
+            message: ticketCreationPrompt,
+            harness: harness || resultItem.chat_harness || '',
+            model: model || '',
+            reasoningEffort: (reasoningEffort !== undefined ? reasoningEffort : effort) || '',
+            author,
+            metadata: {
+              approved_plan_proposal_id: proposalId,
+              create_tickets_from_plan: true,
+            },
+            excludeProposalIds: [proposalId],
+          });
+          resultItem = continued.item;
+          followUp = {
+            item: continued.item,
+            session: continued.session,
+            message: continued.message,
+          };
+          if (continued.supersededProposals?.length) {
+            supersededProposals.push(...continued.supersededProposals);
+          }
+          resolution = {
+            outcome: 'tickets_requested',
+            plan_scope: 'agent',
+            continued: true,
+            action: 'message',
+            dispatched_session_id: continued.session.id,
+            decidedBy: String(author || 'user'),
+            decidedAt: new Date().toISOString(),
+          };
+          prop.payload = { ...prop.payload, plan_scope: 'agent', resolution };
+        } else {
+          resolution = {
+            continued: false,
+            plan_only: true,
+            plan_scope: 'agent',
+            decidedBy: String(author || 'user'),
+            decidedAt: new Date().toISOString(),
+          };
+          prop.payload = { ...prop.payload, plan_scope: 'agent', resolution };
         }
-        resolution = {
-          outcome:
-            effectiveFollowUpAction === 'orchestrate'
-              ? 'pipeline_dispatched'
-              : 'work_dispatched',
-          continued: true,
-          action: effectiveFollowUpAction,
-          delivery_policy: effectiveDeliveryPolicy,
-          dispatched_session_id: continued.session.id,
-          decidedBy: String(author || 'user'),
-          decidedAt: new Date().toISOString(),
-        };
-        prop.payload = { ...prop.payload, resolution };
       } else {
-        resolution = {
-          continued: false,
-          plan_only: true,
-          decidedBy: String(author || 'user'),
-          decidedAt: new Date().toISOString(),
-        };
-        prop.payload = { ...prop.payload, resolution };
+        const hasValidFollowUpAction = VALID_DISPATCH_ACTIONS.includes(followUpAction);
+        const shouldContinuePlan =
+          continueAgent !== false &&
+          (Boolean(startWork) ||
+            Boolean(runPipeline) ||
+            continueAgent === true ||
+            hasValidFollowUpAction);
+        if (shouldContinuePlan) {
+          const effectiveFollowUpAction = hasValidFollowUpAction ? followUpAction : 'orchestrate';
+          const effectiveDeliveryPolicy = normalizeDeliveryPolicy(
+            deliveryPolicy || prop.payload?.delivery_policy || prop.payload?.deliveryPolicy,
+            DEFAULT_DELIVERY_POLICY
+          );
+          const continueMessage = trimmedNote
+            ? `Plan approved! ${trimmedNote}`
+            : effectiveFollowUpAction === 'orchestrate'
+              ? 'Plan approved! Proceed with the unified pipeline using the approved plan.'
+              : 'Plan approved! Proceed with implementation using the approved plan.';
+          const continued = await this.enqueueSession({
+            itemId: resultItem.id,
+            action: effectiveFollowUpAction,
+            message: continueMessage,
+            harness: harness || resultItem.chat_harness || '',
+            model: model || '',
+            reasoningEffort: (reasoningEffort !== undefined ? reasoningEffort : effort) || '',
+            author,
+            deliveryPolicy: effectiveDeliveryPolicy,
+            metadata: {
+              approved_plan_proposal_id: proposalId,
+            },
+            excludeProposalIds: [proposalId],
+          });
+          resultItem = continued.item;
+          followUp = {
+            item: continued.item,
+            session: continued.session,
+            message: continued.message,
+          };
+          if (continued.supersededProposals?.length) {
+            supersededProposals.push(...continued.supersededProposals);
+          }
+          resolution = {
+            outcome:
+              effectiveFollowUpAction === 'orchestrate'
+                ? 'pipeline_dispatched'
+                : 'work_dispatched',
+            continued: true,
+            action: effectiveFollowUpAction,
+            delivery_policy: effectiveDeliveryPolicy,
+            dispatched_session_id: continued.session.id,
+            decidedBy: String(author || 'user'),
+            decidedAt: new Date().toISOString(),
+          };
+          prop.payload = { ...prop.payload, resolution };
+        } else {
+          resolution = {
+            continued: false,
+            plan_only: true,
+            decidedBy: String(author || 'user'),
+            decidedAt: new Date().toISOString(),
+          };
+          prop.payload = { ...prop.payload, resolution };
+        }
       }
     }
 
@@ -2029,10 +2117,14 @@ export class MemoryDbStore {
       sysContent = `Permission granted (${resolution.optionName}): ${prop.title}`;
     } else if (prop.mode === 'merge' && targetItem && dispatchedSession) {
       sysContent = `Merge approved — dispatched merge agent on **${targetItem.id}** (${resolution?.code_branch || 'feature branch'} → ${resolution?.target_branch || 'default'})${resolution?.code_pr ? ` · ${resolution.code_pr}` : ''}.${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
+    } else if (prop.mode === 'plan' && resolution?.outcome === 'tickets_requested' && resultItem) {
+      sysContent = `Plan approved — Advisor creating ticket proposals in **${resultItem.id}**.${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
     } else if (prop.mode === 'plan' && resolution?.outcome === 'pipeline_dispatched' && resultItem) {
       sysContent = `Plan approved — dispatched Run Pipeline on **${resultItem.id}** (${resolution.delivery_policy || DEFAULT_DELIVERY_POLICY}).${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
     } else if (prop.mode === 'plan' && resolution?.outcome === 'work_dispatched' && resultItem) {
       sysContent = `Plan approved — dispatched **${resolution.action || 'work'}** on **${resultItem.id}**.${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
+    } else if (prop.mode === 'plan' && resolution?.plan_only && resolution?.plan_scope === 'agent' && resultItem) {
+      sysContent = `Research plan saved to **${resultItem.id}** (no tickets created): ${prop.title}${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
     } else if (prop.mode === 'plan' && resolution?.plan_only && resultItem) {
       sysContent = `Plan saved to **${resultItem.id}** (no pipeline dispatched): ${prop.title}${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
     } else if (prop.mode === 'approval' && resolution?.continued) {

@@ -628,7 +628,8 @@ ${deliveryInstructions}`;
 }
 
 /**
- * Stage 2 (Independent Plan Review) prompt for ticket action=plan and orchestrate Stage 1b.
+ * Stage 2 (Independent Plan Review) prompt for ticket action=plan, orchestrate Stage 1b,
+ * and Workspace/Project Agent Research & Plan (planScope='agent').
  * Runs read-only in a fresh session on the configured review harness/model.
  */
 export function buildPlanReviewStagePrompt({
@@ -636,9 +637,37 @@ export function buildPlanReviewStagePrompt({
   project,
   session,
   proposedPlan = '',
+  planScope = '',
 }) {
   const ctx = buildSharedItemContext({ item, project, session });
+  const isAgentPlan = planScope ? planScope === 'agent' : item?.type === 'agent';
   const planSnippet = String(proposedPlan || '(no plan output)').slice(0, 12000);
+
+  if (isAgentPlan) {
+    return `You are the **Independent Plan Reviewer** (Stage 2 of Handoff Agent Research & Plan Review, session: ${session?.id || 'local'}) for ${item.id}.
+This stage is strictly **READ-ONLY** — do NOT edit files, create branches, modify git state, or call Handoff triage/dispatch CLI commands (\`propose-create\`, \`propose-update\`, \`propose-dispatch\`, \`dispatch\`).
+
+${ctx.summaryBlock}
+
+User Instruction:
+${ctx.userMsg}
+
+---
+
+### Stage 1 Research & Plan Proposal
+${planSnippet}
+
+---
+
+### Agent Plan Review Instructions
+1. Fact-check the research and architecture plan across the actual repository (and any mapped workspace repositories) using strictly read-only commands and file reads: verify cited file paths, symbols, existing helpers/modules to reuse, cross-repo impacts, state/schema invariants, and repo \`AGENTS.md\` constraints.
+2. Audit the **Proposed Ticket Breakdown**: check ticket boundaries, overlaps, dependency ordering, project/type/priority accuracy, and \`branch_only\` vs \`pr_approval\` delivery ordering against the Objective Agent Research & Plan Review Rubric below.
+3. Start your final response with a single explicit verdict line:
+   \`VERDICT: APPROVE\` or \`VERDICT: CHANGES_REQUESTED\`
+4. Follow with a concise bulleted list of concrete findings (exact repos/file paths, symbols, cross-repo impacts, or ticket breakdown flaws).
+
+${getDesignRubric('agent_plan_review')}`;
+  }
 
   return `You are the **Independent Plan Reviewer** (Stage 1b/2 of Handoff Plan Review, session: ${session?.id || 'local'}) for item ${item.id}.
 This stage is strictly **READ-ONLY** — do NOT edit files, create branches, or modify git state.
@@ -679,12 +708,32 @@ export function buildPlanRevisionStagePrompt({
   proposedPlan = '',
   planReviewOutput = '',
   resumeChatId = '',
+  planScope = '',
 }) {
   const ctx = buildSharedItemContext({ item, project, session, resumeChatId });
+  const isAgentPlan = planScope ? planScope === 'agent' : item?.type === 'agent';
   const originalPlanSection =
     !ctx.effectiveChatId && proposedPlan
       ? `\n\n### Original Stage 1 Proposed Plan\n${String(proposedPlan).slice(0, 8000)}`
       : '';
+
+  if (isAgentPlan) {
+    return `You are the **Plan Reviser** (Stage 2b of Handoff Agent Research & Plan Review, session: ${session?.id || 'local'}) for ${item.id}.
+This stage remains strictly **READ-ONLY** — do NOT edit files, create branches, commit changes, or call Handoff triage/dispatch CLI commands (\`propose-create\`, \`propose-update\`, \`propose-dispatch\`, \`dispatch\`).
+
+The Independent Plan Reviewer returned **CHANGES_REQUESTED** with the following findings:
+
+${String(planReviewOutput || '(no review output)').slice(0, 4000)}${originalPlanSection}
+
+---
+
+### Revision Instructions
+1. Address every verified blocking finding above while keeping the architecture and ticket breakdown surgical and YAGNI-aligned.
+2. Output the **complete, finalized Markdown Research & Plan and Proposed Ticket Breakdown** (not just a diff or delta) so it can be presented directly to the user on the Agent Plan Card.
+3. If you decline any false-positive or speculative finding, include a concise note with file/line evidence explaining why.
+
+${getDesignRubric('plan_revision')}`;
+  }
 
   return `You are the **Plan Reviser** (Stage 2b of Handoff Plan Review, session: ${session?.id || 'local'}) for item ${item.id}.
 This stage remains strictly **READ-ONLY** — do NOT edit files, create branches, commit changes, or run the handoff CLI.

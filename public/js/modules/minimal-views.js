@@ -40,6 +40,7 @@ export function stripMarkdownPreview(text, maxLen = 120) {
 
 export function defaultActionLabel(action, { isAgent = false } = {}) {
   if (isAgent) {
+    if (action === 'plan') return 'Research & Plan';
     if (action === 'work') return 'Hands-On';
     return 'Advisor';
   }

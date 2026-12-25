@@ -254,12 +254,17 @@ export function buildProjectAgentPrompt({
   const isWorkspace = item.project === 'general';
   const resolvedCli = cliPath || path.join(TOOL_ROOT, 'bin/handoff.js');
   const cliRef = /\s/.test(resolvedCli) ? `"${resolvedCli}"` : resolvedCli;
-  const isReadOnly = Boolean(session?.sandbox) || session?.action === 'plan';
+  const isPlan = session?.action === 'plan';
+  const isReadOnly = Boolean(session?.sandbox) || isPlan;
   const userMsg =
     session?.user_message ||
-    (isWorkspace
-      ? 'Give me a concise status briefing across all projects, active runs, and top priorities.'
-      : 'Give me a concise status briefing of this repository, open items, and anything needing attention.');
+    (isPlan
+      ? isWorkspace
+        ? 'Conduct a deep read-only cross-repo research & architecture analysis and propose an ordered ticket breakdown.'
+        : 'Conduct a deep read-only architecture research & analysis of this repository and propose an ordered ticket breakdown.'
+      : isWorkspace
+        ? 'Give me a concise status briefing across all projects, active runs, and top priorities.'
+        : 'Give me a concise status briefing of this repository, open items, and anything needing attention.');
 
   const roleHeader = isWorkspace
     ? `You are the **Handoff Workspace Agent** (\`${item.id}\`, session: ${session?.id || 'local'}).
@@ -275,12 +280,18 @@ You act as a persistent tech lead and coordinator for this repository and its Ha
       ? `\n> **Concurrency Notice:** ${activeInProject.length} item agent(s) are currently active (${activeInProject.map((s) => `${s.item_id} [${s.status}]`).join(', ')}). Never run \`git checkout\`, \`git reset\`, or edit files in an active project's repo while another item agent is running.`
       : '';
 
-  const modeInstructions = isReadOnly
-    ? `### Execution Mode: ADVISOR (READ-ONLY + TRIAGE/DISPATCH)
+  const modeInstructions = isPlan
+    ? `### Execution Mode: RESEARCH & PLAN (STRICTLY READ-ONLY — NO MUTATIONS OR PREMATURE TICKETS)
+- You are running in **deep read-only Research & Plan** mode${isWorkspace ? ' across all mapped workspace repositories' : ' for this repository'}.
+- Inspect files, architecture, git history/diffs, and Handoff items freely — strictly read-only inspection commands are silently auto-approved.
+- File edits, mutating shell/git commands, and all Handoff ticket-creation/mutation/dispatch CLI commands (\`propose-create\`, \`propose-update\`, \`propose-dispatch\`, \`dispatch\`) are **strictly forbidden and blocked** during Research & Plan stages.
+- Do NOT call \`propose-create\`, \`propose-update\`, \`propose-dispatch\`, or \`dispatch\` yet — an **Independent Plan Reviewer** will fact-check and stress-test your plan first, and the user will decide whether to create tickets from the finalized Agent Plan Card.`
+    : isReadOnly
+      ? `### Execution Mode: ADVISOR (READ-ONLY + TRIAGE/DISPATCH)
 - Inspect files, git status/logs/diffs, and Handoff items freely — strictly read-only inspection commands are silently auto-approved.
 - File edits and mutating shell/git commands are automatically blocked in Advisor mode. If the user asks for direct code modifications, suggest switching this chat to **Hands-On** mode or proposing/dispatching a dedicated Bug/Feature item.
 - Dispatch authority is controlled solely by your Dispatch Policy below.`
-    : `### Execution Mode: HANDS-ON (REPO ACCESS)
+      : `### Execution Mode: HANDS-ON (REPO ACCESS)
 - You have direct repository access (strictly read-only inspection commands are silently auto-approved; edits and mutating commands are gated by ACP permission cards).
 - Stay careful with git branches — avoid committing directly to \`main\` or switching branches underneath an active item agent unless explicitly requested.
 - Dispatch authority is controlled solely by your Dispatch Policy below.${concurrencyWarning}`;
@@ -320,23 +331,16 @@ ${ticketModesGuide}
     }
   }
 
-  return `${roleHeader}
-
-${modeInstructions}
-
-${getDesignRubric('project_agent')}
-
----
-
-## Live Workspace Snapshot
-
-${formatBoardContext(projectContext, isWorkspace)}
-
-${formatGitContext({ isWorkspace, gitSnapshot, workspaceSnapshots })}
-
----
-
-## Available Handoff Coordinator Commands
+  const rubricBlock = isPlan ? getDesignRubric('plan') : getDesignRubric('project_agent');
+  const commandsSection = isPlan
+    ? `## Available Read-Only Handoff Inspection Commands
+1. **Inspect any item, project, or status (read-only):**
+   - node ${cliRef} list ${isWorkspace ? '' : `--project ${item.project} `}--json
+   - node ${cliRef} show <ITEM-ID>
+   - node ${cliRef} status
+2. **No Premature Ticket Creation or Dispatch:**
+   - Do NOT call \`propose-create\`, \`propose-update\`, \`propose-dispatch\`, or \`dispatch\` during Research & Plan. Those commands are blocked until Independent Plan Review completes and the user approves **Create Tickets from Plan** on the Agent Plan Card.`
+    : `## Available Handoff Coordinator Commands
 Use single quotes around text flags and avoid backticks or shell expansions inside single-quoted values:
 
 1. **Inspect any item or project in detail:**
@@ -348,19 +352,50 @@ Use single quotes around text flags and avoid backticks or shell expansions insi
    - To propose updates to an existing item:
      node ${cliRef} propose-update <ITEM-ID> --status <status> --priority <priority> --append-note '<note>' --author agent:project
 ${dispatchInstructions}${
-    isWorkspace
-      ? `\n4. **Start & map a new project on the VPS (uses \`gh\` CLI, places repo sibling to Handoff, registers in DB, and hot-maps on the runner):**
+        isWorkspace
+          ? `\n4. **Start & map a new project on the VPS (uses \`gh\` CLI, places repo sibling to Handoff, registers in DB, and hot-maps on the runner):**
    - New project with private GitHub repo: node ${cliRef} init-project --name '<Project Name>' --description '<short description>' --private --json
    - Clone existing GitHub repo: node ${cliRef} init-project --name '<Project Name>' --repo '<owner/repo>' --json
    - Local git repo only: node ${cliRef} init-project --name '<Project Name>' --local-only --json
    - Queue provisioning on the VPS runner remotely: node ${cliRef} init-project --name '<Project Name>' --private --remote --json`
-      : ''
-  }
+          : ''
+      }`;
+
+  const outputClosing = isPlan
+    ? `## Required Research & Plan Output Structure (Markdown)
+Output a clear, evidence-backed Markdown plan citing exact ${isWorkspace ? 'repositories, ' : ''}file paths, and symbols:
+1. **Architecture & ${isWorkspace ? 'Cross-Repo ' : ''}Analysis** — current codebase facts, existing helpers/modules to reuse, repo \`AGENTS.md\` constraints, and core state/schema invariants.
+2. **Options & Trade-offs** — compare 2–3 concrete options (with a concise options table and measured numbers if a non-mutating empirical probe was run), naming the recommended YAGNI-aligned option.
+3. **Risks, Failure Modes & Verification Strategy** — key edge cases, rollback/compatibility considerations, and exact verification commands.
+4. **Proposed Ticket Breakdown** — an ordered, dependency-aware breakdown ready to become Handoff tickets once approved. For each ticket include:
+   - **Order & Dependencies** (e.g., #1 foundation, #2 depends on #1)
+   - **Project** (\`${isWorkspace ? '<project-slug>' : item.project}\`), **Type** (\`feature\` | \`bug\`), **Priority** (\`low\` | \`medium\` | \`high\` | \`critical\`)
+   - **Title & Scope** (exact files/modules and acceptance criteria)
+   - **Delivery Policy** (\`branch_only\` for intermediate stacked/batch tickets, \`pr_approval\` for standalone or final batch tickets)`
+    : 'Respond clearly, concisely, and directly in Markdown. Cite exact item IDs, branches, and file paths where helpful.';
+
+  return `${roleHeader}
+
+${modeInstructions}
+
+${rubricBlock}
+
+---
+
+## Live Workspace Snapshot
+
+${formatBoardContext(projectContext, isWorkspace)}
+
+${formatGitContext({ isWorkspace, gitSnapshot, workspaceSnapshots })}
+
+---
+
+${commandsSection}
 
 ---
 
 ## User Message
 ${userMsg}${historyBlock}
 
-Respond clearly, concisely, and directly in Markdown. Cite exact item IDs, branches, and file paths where helpful.`;
+${outputClosing}`;
 }

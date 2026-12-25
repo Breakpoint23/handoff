@@ -23,6 +23,7 @@ import {
   shouldHandleInspectorShortcut,
 } from '../public/js/modules/chat-workbench.js';
 import { renderComposerQuotaBannerHtml } from '../public/js/modules/quota-dashboard.js';
+import { defaultActionLabel } from '../public/js/modules/minimal-views.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -89,13 +90,18 @@ test('Composer mode helpers unify ticket and agent modes cleanly without inline 
   const agentModes = getComposerModes(true);
   assert.deepEqual(
     agentModes.map((m) => m.action),
-    ['message', 'work']
+    ['message', 'plan', 'work']
   );
   assert.equal(getComposerModeMeta('message', true).label, 'Advisor');
+  assert.equal(getComposerModeMeta('plan', true).label, 'Research & Plan');
   assert.equal(getComposerModeMeta('work', true).label, 'Hands-On');
+  assert.equal(defaultActionLabel('plan', { isAgent: true }), 'Research & Plan');
+  assert.equal(defaultActionLabel('message', { isAgent: true }), 'Advisor');
+  assert.equal(defaultActionLabel('work', { isAgent: true }), 'Hands-On');
 
-  // Agent channels clamp ticket-only actions back to Advisor ('message'); tickets default to Run Pipeline ('orchestrate')
+  // Agent channels clamp ticket-only actions back to Advisor ('message') while preserving 'plan'; tickets default to Run Pipeline ('orchestrate')
   assert.equal(normalizeChatAction('orchestrate', true), 'message');
+  assert.equal(normalizeChatAction('plan', true), 'plan');
   assert.equal(normalizeChatAction('orchestrate', false), 'orchestrate');
   assert.equal(normalizeChatAction('unknown', false), 'orchestrate');
   assert.equal(normalizeChatAction('', false), 'orchestrate');
@@ -112,13 +118,17 @@ test('Composer mode helpers unify ticket and agent modes cleanly without inline 
   assert.ok(ticketHtml.includes('Merge (Manual)'));
   assert.ok(!/\son[a-z]+\s*=/i.test(ticketHtml));
 
-  const agentHtml = renderModePopoverOptionsHtml({ isAgent: true, activeAction: 'work' });
+  const agentHtml = renderModePopoverOptionsHtml({ isAgent: true, activeAction: 'plan' });
   assert.ok(agentHtml.includes('Advisor'));
+  assert.ok(agentHtml.includes('Research &amp; Plan'));
+  assert.ok(agentHtml.includes('data-chat-action="plan"'));
   assert.ok(agentHtml.includes('Hands-On'));
   assert.ok(!agentHtml.includes('Run Pipeline'));
   assert.ok(!agentHtml.includes('Manual fallback'));
   assert.ok(!/\son[a-z]+\s*=/i.test(agentHtml));
 
+  assert.ok(getChatInputPlaceholder({ action: 'plan', isAgent: true, isWorkspaceAgent: true }).includes('Workspace Agent (Research & Plan)'));
+  assert.ok(getChatInputPlaceholder({ action: 'plan', isAgent: true, isWorkspaceAgent: false }).includes('Project Agent (Research & Plan)'));
   assert.ok(getChatInputPlaceholder({ action: 'work', isAgent: true, isWorkspaceAgent: true }).includes('Workspace Agent (Hands-On)'));
   assert.ok(getChatInputPlaceholder({ action: 'message', isAgent: true, isWorkspaceAgent: false }).includes('Project Agent (Advisor)'));
   assert.ok(getChatInputPlaceholder({ action: 'orchestrate', isAgent: false }).includes('Run Pipeline'));

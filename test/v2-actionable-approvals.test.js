@@ -9,6 +9,7 @@ import { MemoryDbStore, startTestServer } from './helpers/memory-db-store.js';
 import {
   formatAcpOptionLabel,
   getDispatchButtonLabel,
+  isAgentPlanProposal,
   isProposalLiveBlocker,
   isProposalStale,
   partitionProposals,
@@ -970,4 +971,295 @@ test('UI approvals module renders explicit side-effect labels, groups Live Block
   // Strict CSP check on new frontend module
   const moduleSrc = fs.readFileSync(path.join(ROOT, 'public/js/modules/approvals.js'), 'utf8');
   assert.ok(!/\son(?:click|change|input|submit|keydown)\s*=/i.test(moduleSrc));
+});
+
+test('Agent Plan Card renders Create Tickets from Plan / Save Plan Only / Dismiss (never Start Work or Run Pipeline) and stays strictly CSP-compliant', () => {
+  const agentPropTagged = {
+    id: 'p-agent-plan-1',
+    item_id: 'AGENT-WORKSPACE',
+    mode: 'plan',
+    payload: { plan_scope: 'agent' },
+  };
+  const agentPropFallback = {
+    id: 'p-agent-plan-2',
+    item_id: 'AGENT-HANDOFF',
+    mode: 'plan',
+    payload: {},
+  };
+  const ticketProp = {
+    id: 'p-ticket-plan-1',
+    item_id: 'FEAT-039',
+    mode: 'plan',
+    payload: {},
+  };
+
+  assert.equal(isAgentPlanProposal(agentPropTagged), true);
+  assert.equal(isAgentPlanProposal(agentPropFallback), true);
+  assert.equal(isAgentPlanProposal(ticketProp), false);
+
+  const agentHtml = renderProposalActionButtonsHtml(agentPropTagged, { openItemId: 'AGENT-WORKSPACE' });
+  assert.ok(agentHtml.includes('data-approve-create-tickets="p-agent-plan-1"'));
+  assert.ok(agentHtml.includes('>Create Tickets from Plan<'));
+  assert.ok(agentHtml.includes('data-approve="p-agent-plan-1"'));
+  assert.ok(agentHtml.includes('data-approve-kind="agent_plan"'));
+  assert.ok(agentHtml.includes('>Save Plan Only<'));
+  assert.ok(agentHtml.includes('data-dismiss="p-agent-plan-1"'));
+  assert.ok(agentHtml.includes('>Dismiss<'));
+  assert.ok(!agentHtml.includes('data-approve-pipeline'));
+  assert.ok(!agentHtml.includes('Approve &amp; Run Pipeline'));
+  assert.ok(!agentHtml.includes('Start Work'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(agentHtml));
+
+  assert.equal(
+    formatProposalStatusLabel({
+      status: 'approved',
+      mode: 'plan',
+      payload: { plan_scope: 'agent', resolution: { outcome: 'tickets_requested', continued: true } },
+    }),
+    'approved · creating tickets'
+  );
+});
+
+test('Agent Plan approval: Create Tickets from Plan enqueues Advisor (action=message, sandbox=true) turn; Save Plan Only and startWork/runPipeline never enqueue orchestrate/work', async () => {
+  const store = new MemoryDbStore();
+  const { server, baseUrl } = await startTestServer(store, {
+    auth: { passwordHash: '', password: '' },
+    runnerToken: '',
+  });
+
+  try {
+    await store.createProject({ name: 'Handoff', slug: 'handoff' });
+    const agentItem = await store.ensureProjectAgent('handoff');
+
+    // 1. Creating a plan proposal on an agent item auto-tags payload.plan_scope='agent'
+    const p1 = await store.createProposal({
+      mode: 'plan',
+      itemId: agentItem.id,
+      title: 'Research & Plan for Handoff',
+      summary: 'Cross-module breakdown',
+      author: 'agent:agy',
+      payload: {
+        append_note: '#### Research & Plan\n1. Ticket A\n2. Ticket B',
+      },
+    });
+    assert.equal(p1.proposal.payload.plan_scope, 'agent');
+
+    // 2. Approving with createTickets: true enqueues Advisor (action='message', sandbox=true) follow-up
+    const resCreate = await fetch(`${baseUrl}/api/proposals/${p1.proposal.id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ createTickets: true, note: 'Prioritize Ticket A' }),
+    });
+    assert.equal(resCreate.status, 200);
+    const dataCreate = await resCreate.json();
+    assert.equal(dataCreate.proposal.status, 'approved');
+    assert.equal(dataCreate.proposal.payload.plan_scope, 'agent');
+    assert.equal(dataCreate.proposal.payload.resolution.outcome, 'tickets_requested');
+    assert.equal(dataCreate.proposal.payload.resolution.action, 'message');
+    assert.ok(dataCreate.followUp?.session, 'Create Tickets from Plan must enqueue Advisor session');
+    assert.equal(dataCreate.followUp.session.action, 'message');
+    assert.equal(dataCreate.followUp.session.sandbox, true);
+    assert.equal(dataCreate.followUp.session.metadata.approved_plan_proposal_id, p1.proposal.id);
+    assert.equal(dataCreate.followUp.session.metadata.create_tickets_from_plan, true);
+    assert.match(dataCreate.followUp.session.user_message, /propose-create/);
+    assert.match(dataCreate.followUp.session.user_message, /Prioritize Ticket A/);
+    assert.equal((await store.listSessions({ itemId: agentItem.id })).length, 1);
+
+    // 3. Save Plan Only ({}) saves note without enqueuing any session
+    const p2 = await store.createProposal({
+      mode: 'plan',
+      itemId: agentItem.id,
+      title: 'Research Plan Save Only',
+      summary: 'Save only',
+      author: 'agent:agy',
+      payload: { plan_scope: 'agent', append_note: '#### Research & Plan\nSaved only.' },
+    });
+    const resSave = await fetch(`${baseUrl}/api/proposals/${p2.proposal.id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(resSave.status, 200);
+    const dataSave = await resSave.json();
+    assert.equal(dataSave.proposal.payload.resolution.plan_only, true);
+    assert.equal(dataSave.proposal.payload.resolution.plan_scope, 'agent');
+    assert.equal(dataSave.followUp, null);
+    assert.equal((await store.listSessions({ itemId: agentItem.id })).length, 1);
+
+    // 4. Passing startWork/runPipeline/followUpAction='orchestrate' on an agent plan MUST NOT enqueue orchestrate/work
+    const p3 = await store.createProposal({
+      mode: 'plan',
+      itemId: agentItem.id,
+      title: 'Guard against Start Work',
+      summary: 'Guard test',
+      author: 'agent:agy',
+      payload: { plan_scope: 'agent', append_note: '#### Research & Plan\nGuarded.' },
+    });
+    const resGuard = await fetch(`${baseUrl}/api/proposals/${p3.proposal.id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ startWork: true, runPipeline: true, followUpAction: 'orchestrate' }),
+    });
+    assert.equal(resGuard.status, 200);
+    const dataGuard = await resGuard.json();
+    assert.equal(dataGuard.followUp, null, 'Agent plan must NEVER enqueue orchestrate or work');
+    assert.equal(dataGuard.proposal.payload.resolution.plan_only, true);
+    assert.equal((await store.listSessions({ itemId: agentItem.id })).length, 1);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test('DbStore SQL contract: Agent plan Create Tickets from Plan enqueues Advisor (action=message, sandbox=true) atomically', async () => {
+  const executedQueries = [];
+  const fakeAgentPlanRow = {
+    id: '33333333-3333-4333-8333-333333333333',
+    item_id: 'AGENT-WORKSPACE',
+    session_id: null,
+    message_id: 77,
+    mode: 'plan',
+    title: 'Workspace Research & Plan',
+    summary: 'Cross-repo plan',
+    author: 'agent:agy',
+    payload: {
+      plan_scope: 'agent',
+      append_note: '#### Research & Plan\n1. Ticket 1',
+    },
+    status: 'pending',
+    decision_note: '',
+    created_at: new Date(),
+    resolved_at: null,
+  };
+  const fakeAgentRow = {
+    id: 'AGENT-WORKSPACE',
+    project_slug: 'general',
+    type: 'agent',
+    title: 'Workspace Agent',
+    status: 'in_progress',
+    priority: 'medium',
+    labels: [],
+    body: 'Workspace channel',
+    code_branch: '',
+    code_pr: '',
+    chat_id: 'ws-chat-1',
+    chat_harness: 'agy',
+    author: 'system',
+    created_at: new Date(),
+    updated_at: new Date(),
+  };
+
+  const fakeClient = {
+    async query(sql, params = []) {
+      const normalized = String(sql).replace(/\s+/g, ' ').trim();
+      executedQueries.push({ sql: normalized, params });
+
+      if (normalized === 'BEGIN' || normalized === 'COMMIT' || normalized === 'ROLLBACK') {
+        return { rows: [], rowCount: 0 };
+      }
+      if (normalized.startsWith('SELECT * FROM proposals WHERE id = $1 FOR UPDATE')) {
+        return { rows: [fakeAgentPlanRow], rowCount: 1 };
+      }
+      if (normalized.startsWith('SELECT * FROM items WHERE LOWER(id) = LOWER($1)')) {
+        return { rows: [fakeAgentRow], rowCount: 1 };
+      }
+      if (normalized.startsWith('SELECT default_harness, default_model FROM projects')) {
+        return { rows: [{ default_harness: 'agy', default_model: '' }], rowCount: 1 };
+      }
+      if (normalized.startsWith('SELECT value FROM app_settings')) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (normalized.startsWith('UPDATE items SET')) {
+        return { rows: [{ ...fakeAgentRow, body: 'Workspace channel\n\n#### Research & Plan' }], rowCount: 1 };
+      }
+      if (normalized.startsWith('INSERT INTO agent_sessions')) {
+        return {
+          rows: [
+            {
+              id: params[0],
+              item_id: params[1],
+              project_slug: params[2],
+              harness: params[3],
+              external_session_id: params[4],
+              agy_conversation_id: params[5],
+              role: 'coordinator',
+              model: params[6],
+              action: params[7],
+              user_message: params[8],
+              mode: params[9],
+              sandbox: params[10],
+              status: 'queued',
+              metadata: JSON.parse(params[11] || '{}'),
+              created_at: new Date(),
+              updated_at: new Date(),
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (normalized.startsWith('INSERT INTO messages')) {
+        return {
+          rows: [
+            {
+              id: 202,
+              item_id: params[0],
+              session_id: params[1],
+              sender_type: params[2],
+              sender_name: params[3],
+              kind: params[4],
+              content: params[5],
+              metadata: JSON.parse(params[6] || '{}'),
+              created_at: new Date(),
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (normalized.startsWith('SELECT i.*') && normalized.includes('FROM items i')) {
+        return { rows: [{ ...fakeAgentRow, messages_count: 1, pending_proposals_count: 0 }], rowCount: 1 };
+      }
+      if (normalized.startsWith("UPDATE proposals SET status = 'approved'")) {
+        return {
+          rows: [
+            {
+              ...fakeAgentPlanRow,
+              status: 'approved',
+              payload: JSON.parse(params[2]),
+              decision_note: params[3],
+              resolved_at: new Date(),
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    release() {},
+  };
+
+  const dbStore = new DbStore({
+    async connect() {
+      return fakeClient;
+    },
+    async query(sql, params) {
+      return fakeClient.query(sql, params);
+    },
+  });
+
+  const res = await dbStore.approveProposal(fakeAgentPlanRow.id, {
+    createTickets: true,
+    note: 'Break into 3 tickets',
+    author: 'admin',
+  });
+
+  assert.equal(res.proposal.status, 'approved');
+  assert.equal(res.proposal.payload.plan_scope, 'agent');
+  assert.equal(res.proposal.payload.resolution.outcome, 'tickets_requested');
+  assert.equal(res.proposal.payload.resolution.action, 'message');
+  assert.ok(res.followUp?.session);
+  assert.equal(res.followUp.session.action, 'message');
+  assert.equal(res.followUp.session.sandbox, true);
+  assert.equal(res.followUp.session.metadata.create_tickets_from_plan, true);
+  assert.equal(res.followUp.session.metadata.approved_plan_proposal_id, fakeAgentPlanRow.id);
+  assert.match(res.followUp.session.user_message, /propose-create/);
+  assert.ok(executedQueries.some((q) => q.sql.startsWith('INSERT INTO agent_sessions')));
 });
