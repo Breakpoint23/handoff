@@ -1,0 +1,1014 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { createAppServer } from '../src/server.js';
+import { startRunnerLoop } from '../src/core/runner.js';
+import { createDefaultHarnessRegistry } from '../src/core/harnesses/index.js';
+import {
+  resolveOrchestrationPipeline,
+  runCrossHarnessOrchestration,
+  runPlanWithReview,
+  inspectGitAndPrState,
+  extractPrUrlFromText,
+} from '../src/core/cross-harness-orchestrator.js';
+import { MemoryDbStore } from './helpers/memory-db-store.js';
+
+function makeMockAdapter(harnessId, handler) {
+  return {
+    id: harnessId,
+    defaultTransport: 'stream-json',
+    defaultCommand: harnessId,
+    runTurn: async (opts) => handler(opts),
+  };
+}
+
+function makeBaseTargets({ plannerHandler, reviewHandler, exploreHandler = null, implementHandler = null } = {}) {
+  const plannerTarget = {
+    stage: 'plan',
+    enabled: true,
+    harness: 'claude',
+    requestedHarness: 'claude',
+    model: 'claude-sonnet-4-5',
+    reasoningEffort: 'high',
+    transport: 'stream-json',
+    command: 'claude',
+    adapter: makeMockAdapter('claude', plannerHandler || implementHandler),
+    fallbackReason: '',
+  };
+  const reviewTarget = {
+    stage: 'review',
+    enabled: true,
+    harness: 'codex',
+    requestedHarness: 'codex',
+    model: 'gpt-5.1-codex-mini',
+    reasoningEffort: '',
+    transport: 'stream-json',
+    command: 'codex',
+    adapter: makeMockAdapter('codex', reviewHandler),
+    fallbackReason: '',
+  };
+  const exploreTarget = {
+    stage: 'explore',
+    enabled: Boolean(exploreHandler),
+    harness: 'gemini',
+    requestedHarness: 'gemini',
+    model: 'gemini-2.5-flash',
+    reasoningEffort: '',
+    transport: 'stream-json',
+    command: 'gemini',
+    adapter: exploreHandler ? makeMockAdapter('gemini', exploreHandler) : null,
+    fallbackReason: '',
+  };
+  return { plannerTarget, reviewTarget, exploreTarget };
+}
+
+const sampleItem = {
+  id: 'FEAT-037',
+  project: 'handoff',
+  type: 'feature',
+  status: 'todo',
+  priority: 'high',
+  title: 'Independent Plan Reviewer & Post-Review Merge Gate',
+  body: 'Add plan review and post-review merge approval.',
+};
+
+const sampleProject = {
+  slug: 'handoff',
+  name: 'Handoff',
+  default_branch: 'v2',
+  repo: 'https://github.com/Breakpoint23/handoff',
+};
+
+async function startTestServer(store, customConfig = {}) {
+  const server = createAppServer({ store, customConfig });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  return { server, baseUrl: `http://127.0.0.1:${port}` };
+}
+
+test('runPlanWithReview: Stage 1 Planner -> Stage 2 Independent Plan Reviewer APPROVE returns primary plan with compact verdict footer', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-plan-approve-'));
+  const calls = [];
+  const emittedEvents = [];
+
+  try {
+    const { plannerTarget, reviewTarget } = makeBaseTargets({
+      plannerHandler: async (opts) => {
+        calls.push({ stage: opts.env.HANDOFF_ORCHESTRATE_STAGE, harness: 'claude', sandbox: opts.sandbox, mode: opts.mode, resume: opts.resumeSessionId });
+        opts.onEvents?.([{ type: 'conversation_id', conversationId: 'plan-sess-1' }]);
+        return {
+          ok: true,
+          code: 0,
+          externalSessionId: 'plan-sess-1',
+          model: 'claude-sonnet-4-5',
+          response: '### Implementation Plan\n1. Reuse `parseReviewVerdict` in `src/core/orchestrator.js`.\n2. Add unit tests.',
+          usage: { input_tokens: 1000, output_tokens: 250, total_tokens: 1250 },
+          numTurns: 1,
+          durationMs: 120,
+        };
+      },
+      reviewHandler: async (opts) => {
+        calls.push({ stage: opts.env.HANDOFF_ORCHESTRATE_STAGE, harness: 'codex', sandbox: opts.sandbox, mode: opts.mode, resume: opts.resumeSessionId, prompt: opts.prompt });
+        // Reviewer's conversation_id must NOT overwrite Stage 1's conversation_id
+        opts.onEvents?.([{ type: 'conversation_id', conversationId: 'reviewer-sess-should-not-leak' }]);
+        return {
+          ok: true,
+          code: 0,
+          externalSessionId: 'rev-plan-1',
+          model: 'gpt-5.1-codex-mini',
+          response: 'VERDICT: APPROVE\n- Verified file paths and helper reuse.',
+          usage: { input_tokens: 500, output_tokens: 80, total_tokens: 580 },
+          numTurns: 1,
+          durationMs: 90,
+        };
+      },
+    });
+
+    const res = await runPlanWithReview({
+      plannerTarget,
+      reviewTarget,
+      planPrompt: 'Draft a plan for FEAT-037',
+      session: { id: 'sess-plan-1', harness: 'claude', action: 'plan', user_message: 'Plan FEAT-037' },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      mode: 'auto',
+      sandbox: false,
+      onEvents: (evs) => emittedEvents.push(...evs),
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.externalSessionId, 'plan-sess-1');
+    assert.equal(res.usage.total_tokens, 1830);
+    assert.equal(res.orchestrationMeta.mode, 'plan_review');
+    assert.equal(res.orchestrationMeta.reviewerVerdict, 'APPROVE');
+    assert.equal(res.orchestrationMeta.revised, false);
+    assert.deepEqual(
+      calls.map((c) => `${c.stage}:${c.harness}:sandbox=${c.sandbox}:mode=${c.mode}:resume=${c.resume}`),
+      [
+        'stage-plan:claude:sandbox=false:mode=auto:resume=',
+        'stage-plan-review:codex:sandbox=true:mode=plan:resume=',
+      ]
+    );
+    assert.match(calls[1].prompt, /Reuse `parseReviewVerdict`/);
+    assert.ok(res.response.startsWith('### Implementation Plan'));
+    assert.match(res.response, /Plan Review \(`APPROVE`\)/);
+    assert.match(res.response, /codex \/ gpt-5\.1-codex-mini/);
+
+    // Verify reviewer conversation_id was filtered out of top-level events
+    const convEvents = emittedEvents.filter((e) => e.type === 'conversation_id');
+    assert.deepEqual(convEvents.map((e) => e.conversationId), ['plan-sess-1']);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runPlanWithReview: CHANGES_REQUESTED triggers exactly 1 Stage 2b Plan Revision resuming Stage 1 externalSessionId', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-plan-revise-'));
+  const calls = [];
+
+  try {
+    const { plannerTarget, reviewTarget } = makeBaseTargets({
+      plannerHandler: async (opts) => {
+        const stage = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        calls.push({ stage, harness: 'claude', resume: opts.resumeSessionId, prompt: opts.prompt });
+        if (stage === 'stage-plan') {
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'planner-ext-42',
+            response: '### Draft Plan v1\n1. Edit orchestrator.js',
+            usage: { input_tokens: 800, output_tokens: 200, total_tokens: 1000 },
+            numTurns: 1,
+            durationMs: 100,
+          };
+        }
+        if (stage === 'stage-plan-revise') {
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'planner-ext-42',
+            response: '### Finalized Plan v2\n1. Edit orchestrator.js.\n2. Handle reviewer quota fallback cleanly.\n3. Add full unit tests.',
+            usage: { input_tokens: 600, output_tokens: 250, total_tokens: 850 },
+            numTurns: 1,
+            durationMs: 110,
+          };
+        }
+        throw new Error(`Unexpected planner stage: ${stage}`);
+      },
+      reviewHandler: async (opts) => {
+        calls.push({ stage: opts.env.HANDOFF_ORCHESTRATE_STAGE, harness: 'codex', resume: opts.resumeSessionId });
+        return {
+          ok: true,
+          code: 0,
+          externalSessionId: 'plan-rev-99',
+          response: 'VERDICT: CHANGES_REQUESTED\n- Missing graceful fallback when reviewer hits quota.',
+          usage: { input_tokens: 400, output_tokens: 100, total_tokens: 500 },
+          numTurns: 1,
+          durationMs: 80,
+        };
+      },
+    });
+
+    const res = await runPlanWithReview({
+      plannerTarget,
+      reviewTarget,
+      planPrompt: 'Create plan',
+      session: { id: 'sess-plan-2', harness: 'claude', action: 'plan', user_message: 'Plan it' },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.externalSessionId, 'planner-ext-42');
+    assert.equal(res.orchestrationMeta.reviewerVerdict, 'CHANGES_REQUESTED');
+    assert.equal(res.orchestrationMeta.revised, true);
+    assert.equal(res.usage.total_tokens, 2350);
+
+    // Strictly 3 stages: Planner -> Plan Reviewer -> 1x Plan Reviser (never a second review)
+    assert.deepEqual(
+      calls.map((c) => `${c.stage}:${c.harness}:resume=${c.resume}`),
+      [
+        'stage-plan:claude:resume=',
+        'stage-plan-review:codex:resume=',
+        'stage-plan-revise:claude:resume=planner-ext-42',
+      ]
+    );
+    assert.match(calls[2].prompt, /Missing graceful fallback when reviewer hits quota/);
+    assert.ok(res.response.startsWith('### Finalized Plan v2'), 'Revised plan must be the primary body');
+    assert.doesNotMatch(res.response, /Draft Plan v1/);
+    assert.match(res.response, /Plan Review \(`CHANGES_REQUESTED` → Revised\)/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runPlanWithReview: gracefully falls back to Stage 1 plan when Plan Reviewer fails or hits quota', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-plan-fallback-'));
+
+  try {
+    // Case A: Reviewer hits HTTP 429 / quota exhausted
+    const quotaTargets = makeBaseTargets({
+      plannerHandler: async () => ({
+        ok: true,
+        code: 0,
+        externalSessionId: 'plan-quota-1',
+        response: '### Solid Stage 1 Plan\n1. Step A\n2. Step B',
+        usage: { input_tokens: 700, output_tokens: 150, total_tokens: 850 },
+        numTurns: 1,
+        durationMs: 90,
+      }),
+      reviewHandler: async () => ({
+        ok: false,
+        code: 1,
+        error: 'HTTP 429 rate limit exceeded: weekly quota exhausted',
+        stderr: '429 Too Many Requests',
+        response: '',
+        durationMs: 40,
+      }),
+    });
+
+    const quotaRes = await runPlanWithReview({
+      plannerTarget: quotaTargets.plannerTarget,
+      reviewTarget: quotaTargets.reviewTarget,
+      planPrompt: 'Plan with fallback',
+      session: { id: 'sess-plan-quota', harness: 'claude', action: 'plan' },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(quotaRes.ok, true, 'Plan run must succeed despite reviewer quota error');
+    assert.equal(quotaRes.quotaAlert, null, 'Reviewer quota must NOT fail or poison overall plan session');
+    assert.equal(quotaRes.externalSessionId, 'plan-quota-1');
+    assert.equal(quotaRes.orchestrationMeta.reviewerVerdict, 'SKIPPED');
+    assert.ok(quotaRes.response.startsWith('### Solid Stage 1 Plan'));
+    assert.match(quotaRes.response, /Plan Review \(`SKIPPED`\)/);
+    assert.match(quotaRes.response, /delivering Stage 1 plan/i);
+
+    // Case B: Reviewer throws / exits non-zero
+    const crashTargets = makeBaseTargets({
+      plannerHandler: async () => ({
+        ok: true,
+        code: 0,
+        externalSessionId: 'plan-crash-1',
+        response: '### Stage 1 Plan Surviving Reviewer Crash\n1. Step X',
+        numTurns: 1,
+        durationMs: 70,
+      }),
+      reviewHandler: async () => {
+        throw new Error('spawn codex ENOENT');
+      },
+    });
+
+    const crashRes = await runPlanWithReview({
+      plannerTarget: crashTargets.plannerTarget,
+      reviewTarget: crashTargets.reviewTarget,
+      planPrompt: 'Plan with crash fallback',
+      session: { id: 'sess-plan-crash', harness: 'claude', action: 'plan' },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(crashRes.ok, true);
+    assert.equal(crashRes.quotaAlert, null);
+    assert.equal(crashRes.orchestrationMeta.reviewerVerdict, 'SKIPPED');
+    assert.match(crashRes.orchestrationMeta.reviewSkippedReason, /spawn codex ENOENT/);
+    assert.ok(crashRes.response.startsWith('### Stage 1 Plan Surviving Reviewer Crash'));
+    assert.match(crashRes.response, /Plan Review \(`SKIPPED`\)/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Runner integration: ticket plan routes through runPlanWithReview when review.enabled=true, skips when review.enabled=false, and never runs on Agent Advisor chat', async () => {
+  const store = new MemoryDbStore();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-runner-plan-rev-'));
+  const repoDir = path.join(tmpRoot, 'handoff');
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken: 'tok-plan-rev',
+    auth: { username: 'admin', password: '', passwordHash: '', sessionSecret: 'test-secret' },
+  });
+
+  const mockDetect = async () => ({
+    defaultHarness: 'claude',
+    installedIds: ['agy', 'claude', 'codex', 'gemini'],
+    harnesses: createDefaultHarnessRegistry()
+      .getStaticCatalog()
+      .map((h) => ({ ...h, installed: true, authenticated: true })),
+  });
+
+  try {
+    await store.createProject({
+      name: 'Handoff',
+      slug: 'handoff',
+      default_branch: 'v2',
+      default_harness: 'claude',
+      default_model: 'claude-sonnet-4-5',
+    });
+
+    // Configure review.enabled = true on codex
+    await store.updateHarnessSettings({
+      defaultHarness: 'claude',
+      defaultModel: 'claude-sonnet-4-5',
+      orchestration: {
+        engine: 'runner',
+        maxReviewCycles: 1,
+        stages: {
+          explore: { enabled: true, harness: 'gemini', model: 'gemini-2.5-flash' },
+          implement: { enabled: true, harness: 'claude', model: 'claude-sonnet-4-5' },
+          review: { enabled: true, harness: 'codex', model: 'gpt-5.1-codex-mini' },
+        },
+      },
+    });
+
+    // 1. Ticket action=plan with stages.review.enabled=true -> Stage 1 -> Stage 2 -> Stage 2b
+    const item1 = await store.createItem({
+      project: 'handoff',
+      type: 'feature',
+      title: 'Reviewed Plan Ticket',
+      body: 'Need reviewed plan.',
+    });
+    const disp1 = await fetch(`${baseUrl}/api/items/${item1.id}/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'plan', message: 'Design this cleanly' }),
+    });
+    assert.equal(disp1.status, 201);
+    const { session: sess1 } = await disp1.json();
+
+    const calls1 = [];
+    await startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerToken: 'tok-plan-rev',
+        runnerId: 'runner-plan-1',
+        projectPaths: { handoff: repoDir },
+        runner: { maxConcurrency: 1, harness: 'claude' },
+      },
+      once: true,
+      logsDir: path.join(tmpRoot, 'logs-1'),
+      detectHarnessesFn: mockDetect,
+      detectGhFn: async () => ({ installed: false, authenticated: false, version: '' }),
+      spawnFn: async (opts) => {
+        const stage = opts.env?.HANDOFF_ORCHESTRATE_STAGE || 'single-turn';
+        calls1.push(`${stage}:${opts.harness}`);
+        if (stage === 'stage-plan') {
+          return { ok: true, code: 0, externalSessionId: 'c-plan-1', response: '### Initial Plan\n- Step 1', numTurns: 1, durationMs: 50 };
+        }
+        if (stage === 'stage-plan-review') {
+          return { ok: true, code: 0, externalSessionId: 'x-rev-1', response: 'VERDICT: CHANGES_REQUESTED\n- Add tests.', numTurns: 1, durationMs: 40 };
+        }
+        if (stage === 'stage-plan-revise') {
+          return { ok: true, code: 0, externalSessionId: 'c-plan-1', response: '### Final Plan\n- Step 1\n- Add unit tests', numTurns: 1, durationMs: 50 };
+        }
+        throw new Error(`Unexpected stage ${stage}`);
+      },
+      logger: { log() {}, error() {} },
+    });
+
+    assert.deepEqual(calls1, [
+      'stage-plan:claude',
+      'stage-plan-review:codex',
+      'stage-plan-revise:claude',
+    ]);
+    const completed1 = await store.getSession(sess1.id);
+    assert.equal(completed1.status, 'completed');
+    assert.equal(completed1.metadata.orchestration.mode, 'plan_review');
+    assert.equal(completed1.metadata.orchestration.revised, true);
+    const props1 = await store.listProposals({ itemId: item1.id, status: 'pending' });
+    assert.equal(props1.length, 1);
+    assert.equal(props1[0].mode, 'plan');
+    assert.match(props1[0].payload.append_note, /#### Proposed Plan\n\n### Final Plan/);
+    assert.match(props1[0].payload.append_note, /Plan Review \(`CHANGES_REQUESTED` → Revised\)/);
+
+    // 2. Project Agent Advisor chat (item.type === 'agent') with action='plan' must NEVER run Plan Reviewer
+    const agentItem = await store.ensureProjectAgent('handoff');
+    const dispAgent = await fetch(`${baseUrl}/api/items/${agentItem.id}/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'plan', message: 'Advise on backlog' }),
+    });
+    assert.equal(dispAgent.status, 201);
+
+    const callsAgent = [];
+    await startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerToken: 'tok-plan-rev',
+        runnerId: 'runner-plan-agent',
+        projectPaths: { handoff: repoDir },
+        runner: { maxConcurrency: 1, harness: 'claude' },
+      },
+      once: true,
+      logsDir: path.join(tmpRoot, 'logs-agent'),
+      detectHarnessesFn: mockDetect,
+      detectGhFn: async () => ({ installed: false, authenticated: false, version: '' }),
+      spawnFn: async (opts) => {
+        callsAgent.push(`${opts.env?.HANDOFF_ORCHESTRATE_STAGE || 'single-turn'}:${opts.harness}`);
+        return { ok: true, code: 0, externalSessionId: 'agent-chat-1', response: 'Advisor advice only.', numTurns: 1, durationMs: 30 };
+      },
+      logger: { log() {}, error() {} },
+    });
+    assert.deepEqual(callsAgent, ['single-turn:claude']);
+
+    // 3. Ticket action=plan with stages.review.enabled=false -> single-turn adapter.runTurn
+    await store.updateHarnessSettings({
+      defaultHarness: 'claude',
+      defaultModel: 'claude-sonnet-4-5',
+      orchestration: {
+        engine: 'runner',
+        maxReviewCycles: 1,
+        stages: {
+          explore: { enabled: true, harness: 'gemini', model: 'gemini-2.5-flash' },
+          implement: { enabled: true, harness: 'claude', model: 'claude-sonnet-4-5' },
+          review: { enabled: false, harness: 'codex', model: 'gpt-5.1-codex-mini' },
+        },
+      },
+    });
+    const item2 = await store.createItem({
+      project: 'handoff',
+      type: 'feature',
+      title: 'Unreviewed Plan Ticket',
+      body: 'Review disabled.',
+    });
+    await fetch(`${baseUrl}/api/items/${item2.id}/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'plan', message: 'Draft quick plan' }),
+    });
+
+    const calls2 = [];
+    await startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerToken: 'tok-plan-rev',
+        runnerId: 'runner-plan-2',
+        projectPaths: { handoff: repoDir },
+        runner: { maxConcurrency: 1, harness: 'claude' },
+      },
+      once: true,
+      logsDir: path.join(tmpRoot, 'logs-2'),
+      detectHarnessesFn: mockDetect,
+      detectGhFn: async () => ({ installed: false, authenticated: false, version: '' }),
+      spawnFn: async (opts) => {
+        calls2.push(`${opts.env?.HANDOFF_ORCHESTRATE_STAGE || 'single-turn'}:${opts.harness}`);
+        return { ok: true, code: 0, externalSessionId: 'c-plan-2', response: '### Direct Plan\n- Step 1', numTurns: 1, durationMs: 30 };
+      },
+      logger: { log() {}, error() {} },
+    });
+
+    assert.deepEqual(calls2, ['single-turn:claude']);
+    const props2 = await store.listProposals({ itemId: item2.id, status: 'pending' });
+    assert.equal(props2.length, 1);
+    assert.equal(props2[0].mode, 'plan');
+    assert.doesNotMatch(props2[0].payload.append_note, /Plan Review/);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('runCrossHarnessOrchestration: post-review merge proposal fires only AFTER Stage 3 / Stage 3b completes with final branch, SHA, PR URL, and verdict', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-merge-gate-'));
+  const timeline = [];
+  const mergeSubmissions = [];
+
+  try {
+    const { plannerTarget: implementTarget, reviewTarget, exploreTarget } = makeBaseTargets({
+      implementHandler: async (opts) => {
+        const stage = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        timeline.push(stage);
+        if (stage === 'stage-implement') {
+          assert.match(opts.prompt, /do NOT call `propose-merge` yet/i);
+          assert.equal(mergeSubmissions.length, 0, 'Merge proposal must NOT be submitted before Stage 3 review');
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'impl-sess-1',
+            response: 'Committed & pushed feat/feat-037. Opened PR https://github.com/Breakpoint23/handoff/pull/10',
+            numTurns: 2,
+            durationMs: 120,
+          };
+        }
+        if (stage === 'stage-implement-fix-1') {
+          assert.equal(mergeSubmissions.length, 0, 'Merge proposal must NOT be submitted before Stage 3b finishes');
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'impl-sess-1',
+            response: 'Fixed review issue and pushed new commit to PR https://github.com/Breakpoint23/handoff/pull/10',
+            numTurns: 1,
+            durationMs: 90,
+          };
+        }
+        throw new Error(`Unexpected implement stage: ${stage}`);
+      },
+      reviewHandler: async (opts) => {
+        timeline.push(opts.env.HANDOFF_ORCHESTRATE_STAGE);
+        return {
+          ok: true,
+          code: 0,
+          externalSessionId: 'rev-sess-1',
+          response: 'VERDICT: CHANGES_REQUESTED\n- Guard missing PR URL.',
+          numTurns: 1,
+          durationMs: 70,
+        };
+      },
+    });
+
+    const res = await runCrossHarnessOrchestration({
+      pipeline: {
+        engine: 'runner',
+        maxReviewCycles: 1,
+        stages: {
+          explore: { ...exploreTarget, enabled: false },
+          implement: implementTarget,
+          review: reviewTarget,
+        },
+      },
+      session: {
+        id: 'sess-merge-gate',
+        harness: 'claude',
+        action: 'orchestrate',
+        metadata: {
+          delivery_policy: 'pr_approval',
+          target_branch: 'v2',
+          batch_items: ['FEAT-036', 'FEAT-037'],
+        },
+      },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      inspectRepoStateFn: async ({ implementSummary }) => {
+        assert.match(implementSummary, /pull\/10/);
+        return {
+          branch: 'feat/feat-037-plan-reviewer-merge-gate',
+          headSha: 'abc1234',
+          prUrl: 'https://github.com/Breakpoint23/handoff/pull/10',
+        };
+      },
+      onSubmitMergeProposal: async (payload) => {
+        timeline.push('submit-merge-proposal');
+        mergeSubmissions.push(payload);
+        return { proposal: { id: 'prop-merge-1' } };
+      },
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(res.ok, true);
+    assert.deepEqual(timeline, [
+      'stage-implement',
+      'stage-review',
+      'stage-implement-fix-1',
+      'submit-merge-proposal',
+    ]);
+    assert.equal(mergeSubmissions.length, 1);
+    const sub = mergeSubmissions[0];
+    assert.equal(sub.mode, 'merge');
+    assert.equal(sub.itemId, 'FEAT-037');
+    assert.equal(sub.codeBranch, 'feat/feat-037-plan-reviewer-merge-gate');
+    assert.equal(sub.targetBranch, 'v2');
+    assert.equal(sub.headSha, 'abc1234');
+    assert.equal(sub.codePr, 'https://github.com/Breakpoint23/handoff/pull/10');
+    assert.deepEqual(sub.batchItems, ['FEAT-036', 'FEAT-037']);
+    assert.equal(sub.reviewerVerdict, 'CHANGES_REQUESTED');
+    assert.match(sub.verification, /CHANGES_REQUESTED.*1 cycle/);
+    assert.match(sub.summary, /abc1234/);
+    assert.equal(res.orchestrationMeta.mergeProposalSubmitted, true);
+    assert.equal(res.orchestrationMeta.mergeProposalId, 'prop-merge-1');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runCrossHarnessOrchestration: never submits merge proposal on NEEDS APPROVAL, branch_only, or Stage 3 failure', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-no-merge-'));
+
+  try {
+    // Case 1: NEEDS APPROVAL short-circuit in Stage 2
+    let mergeCalls = 0;
+    const t1 = makeBaseTargets({
+      implementHandler: async () => ({
+        ok: true,
+        code: 0,
+        response: 'NEEDS APPROVAL: Should we drop column legacy_x?',
+        durationMs: 30,
+      }),
+      reviewHandler: async () => {
+        throw new Error('Review must not run after NEEDS APPROVAL');
+      },
+    });
+    const r1 = await runCrossHarnessOrchestration({
+      pipeline: { engine: 'runner', maxReviewCycles: 1, stages: { explore: { ...t1.exploreTarget, enabled: false }, implement: t1.plannerTarget, review: t1.reviewTarget } },
+      session: { id: 's-na', harness: 'claude', action: 'orchestrate', metadata: { delivery_policy: 'pr_approval' } },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      onSubmitMergeProposal: async () => { mergeCalls += 1; },
+      logger: { log() {}, error() {} },
+    });
+    assert.equal(r1.ok, true);
+    assert.match(r1.response, /NEEDS APPROVAL:/);
+    assert.equal(mergeCalls, 0);
+    assert.equal(r1.orchestrationMeta.mergeProposalSubmitted, false);
+
+    // Case 2: branch_only delivery policy
+    const t2 = makeBaseTargets({
+      implementHandler: async () => ({
+        ok: true,
+        code: 0,
+        response: 'Pushed checkpoint branch.',
+        durationMs: 30,
+      }),
+      reviewHandler: async () => ({
+        ok: true,
+        code: 0,
+        response: 'VERDICT: APPROVE\n- Clean checkpoint.',
+        durationMs: 25,
+      }),
+    });
+    const r2 = await runCrossHarnessOrchestration({
+      pipeline: { engine: 'runner', maxReviewCycles: 1, stages: { explore: { ...t2.exploreTarget, enabled: false }, implement: t2.plannerTarget, review: t2.reviewTarget } },
+      session: { id: 's-br', harness: 'claude', action: 'orchestrate', metadata: { delivery_policy: 'branch_only' } },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      onSubmitMergeProposal: async () => { mergeCalls += 1; },
+      logger: { log() {}, error() {} },
+    });
+    assert.equal(r2.ok, true);
+    assert.equal(r2.orchestrationMeta.reviewerVerdict, 'APPROVE');
+    assert.equal(mergeCalls, 0, 'branch_only must never submit merge proposal');
+
+    // Case 3: Stage 3 review fails (non-zero exit)
+    const t3 = makeBaseTargets({
+      implementHandler: async () => ({ ok: true, code: 0, response: 'Implemented.', durationMs: 30 }),
+      reviewHandler: async () => ({ ok: false, code: 1, error: 'Reviewer crashed', response: '', durationMs: 20 }),
+    });
+    const r3 = await runCrossHarnessOrchestration({
+      pipeline: { engine: 'runner', maxReviewCycles: 1, stages: { explore: { ...t3.exploreTarget, enabled: false }, implement: t3.plannerTarget, review: t3.reviewTarget } },
+      session: { id: 's-fail', harness: 'claude', action: 'orchestrate', metadata: { delivery_policy: 'pr_approval' } },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      onSubmitMergeProposal: async () => { mergeCalls += 1; },
+      logger: { log() {}, error() {} },
+    });
+    assert.equal(r3.ok, false);
+    assert.equal(mergeCalls, 0, 'Failed Stage 3 must never submit merge proposal');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runCrossHarnessOrchestration: maxReviewCycles bounded loop supports 2 cycles (re-review -> APPROVE and 2-cycle cap) and 0 cycles', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-max-cycles-'));
+
+  try {
+    // Case A: maxReviewCycles=2, Cycle 1 CHANGES_REQUESTED -> Fix 1 -> Cycle 2 APPROVE
+    const stagesA = [];
+    const mergeA = [];
+    const tA = makeBaseTargets({
+      implementHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        stagesA.push(st);
+        return { ok: true, code: 0, externalSessionId: 'impl-loop-a', response: `Done ${st}`, durationMs: 30 };
+      },
+      reviewHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        stagesA.push(st);
+        if (st === 'stage-review') {
+          return { ok: true, code: 0, response: 'VERDICT: CHANGES_REQUESTED\n- Fix edge case 1.', durationMs: 25 };
+        }
+        if (st === 'stage-review-2') {
+          return { ok: true, code: 0, response: 'VERDICT: APPROVE\n- Edge case fixed cleanly.', durationMs: 25 };
+        }
+        throw new Error(`Unexpected review stage: ${st}`);
+      },
+    });
+
+    const resA = await runCrossHarnessOrchestration({
+      pipeline: { engine: 'runner', maxReviewCycles: 2, stages: { explore: { ...tA.exploreTarget, enabled: false }, implement: tA.plannerTarget, review: tA.reviewTarget } },
+      session: { id: 's-loop-a', harness: 'claude', action: 'orchestrate', metadata: { delivery_policy: 'pr_approval', target_branch: 'v2' } },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      inspectRepoStateFn: async () => ({ branch: 'feat/loop-a', headSha: '111aaaa', prUrl: 'https://github.com/o/r/pull/11' }),
+      onSubmitMergeProposal: async (p) => { mergeA.push(p); return { proposal: { id: 'pm-a' } }; },
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(resA.ok, true);
+    assert.deepEqual(stagesA, ['stage-implement', 'stage-review', 'stage-implement-fix-1', 'stage-review-2']);
+    assert.equal(resA.orchestrationMeta.reviewerVerdict, 'APPROVE');
+    assert.equal(resA.orchestrationMeta.reviewCycles, 1);
+    assert.equal(mergeA.length, 1);
+    assert.match(mergeA[0].verification, /APPROVE \(after 1 fix cycle\)/);
+
+    // Case B: maxReviewCycles=2, both cycles return CHANGES_REQUESTED -> capped at 2 fix cycles
+    const stagesB = [];
+    const mergeB = [];
+    const tB = makeBaseTargets({
+      implementHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        stagesB.push(st);
+        return { ok: true, code: 0, externalSessionId: 'impl-loop-b', response: `Done ${st}`, durationMs: 30 };
+      },
+      reviewHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        stagesB.push(st);
+        return { ok: true, code: 0, response: `VERDICT: CHANGES_REQUESTED\n- Issue on ${st}`, durationMs: 25 };
+      },
+    });
+
+    const resB = await runCrossHarnessOrchestration({
+      pipeline: { engine: 'runner', maxReviewCycles: 2, stages: { explore: { ...tB.exploreTarget, enabled: false }, implement: tB.plannerTarget, review: tB.reviewTarget } },
+      session: { id: 's-loop-b', harness: 'claude', action: 'orchestrate', metadata: { delivery_policy: 'pr_approval', target_branch: 'v2' } },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      inspectRepoStateFn: async () => ({ branch: 'feat/loop-b', headSha: '222bbbb', prUrl: 'https://github.com/o/r/pull/12' }),
+      onSubmitMergeProposal: async (p) => { mergeB.push(p); return { proposal: { id: 'pm-b' } }; },
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(resB.ok, true);
+    assert.deepEqual(stagesB, [
+      'stage-implement',
+      'stage-review',
+      'stage-implement-fix-1',
+      'stage-review-2',
+      'stage-implement-fix-2',
+    ]);
+    assert.equal(resB.orchestrationMeta.reviewerVerdict, 'CHANGES_REQUESTED');
+    assert.equal(resB.orchestrationMeta.reviewCycles, 2);
+    assert.equal(mergeB.length, 1);
+    assert.match(mergeB[0].verification, /CHANGES_REQUESTED \(fixed in 2 cycles\)/);
+
+    // Case C: maxReviewCycles=0 -> 1 review, 0 fixes, no merge proposal if CHANGES_REQUESTED
+    const stagesC = [];
+    let mergeCCount = 0;
+    const tC = makeBaseTargets({
+      implementHandler: async (opts) => {
+        stagesC.push(opts.env.HANDOFF_ORCHESTRATE_STAGE);
+        return { ok: true, code: 0, response: 'Done', durationMs: 20 };
+      },
+      reviewHandler: async (opts) => {
+        stagesC.push(opts.env.HANDOFF_ORCHESTRATE_STAGE);
+        return { ok: true, code: 0, response: 'VERDICT: CHANGES_REQUESTED\n- Unfixed issue.', durationMs: 20 };
+      },
+    });
+    const resC = await runCrossHarnessOrchestration({
+      pipeline: { engine: 'runner', maxReviewCycles: 0, stages: { explore: { ...tC.exploreTarget, enabled: false }, implement: tC.plannerTarget, review: tC.reviewTarget } },
+      session: { id: 's-loop-c', harness: 'claude', action: 'orchestrate', metadata: { delivery_policy: 'pr_approval' } },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      onSubmitMergeProposal: async () => { mergeCCount += 1; },
+      logger: { log() {}, error() {} },
+    });
+    assert.equal(resC.ok, true);
+    assert.deepEqual(stagesC, ['stage-implement', 'stage-review']);
+    assert.equal(resC.orchestrationMeta.reviewCycles, 0);
+    assert.equal(mergeCCount, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Runner integration: orchestrate with pr_approval submits real POST /api/proposals mode=merge AFTER Stage 3 review', async () => {
+  const store = new MemoryDbStore();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-runner-merge-e2e-'));
+  const repoDir = path.join(tmpRoot, 'handoff');
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken: 'tok-merge-e2e',
+    auth: { username: 'admin', password: '', passwordHash: '', sessionSecret: 'test-secret' },
+  });
+
+  try {
+    await store.createProject({
+      name: 'Handoff',
+      slug: 'handoff',
+      default_branch: 'v2',
+      default_harness: 'claude',
+      default_model: 'claude-sonnet-4-5',
+    });
+    await store.updateHarnessSettings({
+      defaultHarness: 'claude',
+      defaultModel: 'claude-sonnet-4-5',
+      orchestration: {
+        engine: 'runner',
+        maxReviewCycles: 1,
+        stages: {
+          explore: { enabled: false },
+          implement: { enabled: true, harness: 'claude', model: 'claude-sonnet-4-5' },
+          review: { enabled: true, harness: 'codex', model: 'gpt-5.1-codex-mini' },
+        },
+      },
+    });
+    const item = await store.createItem({
+      project: 'handoff',
+      type: 'feature',
+      title: 'Post-review merge proposal E2E',
+      body: 'Verify merge proposal timing via live server API.',
+    });
+
+    const disp = await fetch(`${baseUrl}/api/items/${item.id}/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'orchestrate',
+        deliveryPolicy: 'pr_approval',
+        message: 'Implement and review',
+      }),
+    });
+    assert.equal(disp.status, 201);
+
+    await startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerToken: 'tok-merge-e2e',
+        runnerId: 'runner-merge-e2e',
+        projectPaths: { handoff: repoDir },
+        runner: { maxConcurrency: 1, harness: 'claude' },
+      },
+      once: true,
+      logsDir: path.join(tmpRoot, 'logs'),
+      detectHarnessesFn: async () => ({
+        defaultHarness: 'claude',
+        installedIds: ['claude', 'codex'],
+        harnesses: createDefaultHarnessRegistry()
+          .getStaticCatalog()
+          .map((h) => ({ ...h, installed: true, authenticated: true })),
+      }),
+      detectGhFn: async () => ({ installed: false, authenticated: false, version: '' }),
+      inspectRepoStateFn: async () => ({
+        branch: 'feat/feat-037-e2e',
+        headSha: '9f8e7d6',
+        prUrl: 'https://github.com/Breakpoint23/handoff/pull/99',
+      }),
+      spawnFn: async (opts) => {
+        const st = opts.env?.HANDOFF_ORCHESTRATE_STAGE;
+        if (st === 'stage-implement') {
+          // Confirm NO merge proposal exists yet during Stage 2
+          const midProps = await store.listProposals({ itemId: item.id, status: 'pending' });
+          assert.equal(midProps.length, 0);
+          return { ok: true, code: 0, externalSessionId: 'impl-e2e-1', response: 'Opened PR #99.', numTurns: 1, durationMs: 40 };
+        }
+        if (st === 'stage-review') {
+          // Confirm STILL no merge proposal exists during Stage 3
+          const revProps = await store.listProposals({ itemId: item.id, status: 'pending' });
+          assert.equal(revProps.length, 0);
+          return { ok: true, code: 0, externalSessionId: 'rev-e2e-1', response: 'VERDICT: APPROVE\n- Looks great.', numTurns: 1, durationMs: 30 };
+        }
+        throw new Error(`Unexpected stage ${st}`);
+      },
+      logger: { log() {}, error() {} },
+    });
+
+    const finalProps = await store.listProposals({ itemId: item.id, status: 'pending' });
+    assert.equal(finalProps.length, 1);
+    assert.equal(finalProps[0].mode, 'merge');
+    assert.equal(finalProps[0].payload.code_branch, 'feat/feat-037-e2e');
+    assert.equal(finalProps[0].payload.target_branch, 'v2');
+    assert.equal(finalProps[0].payload.code_pr, 'https://github.com/Breakpoint23/handoff/pull/99');
+    assert.match(finalProps[0].payload.verification, /Reviewer Verdict: APPROVE/);
+    assert.match(finalProps[0].summary, /9f8e7d6/);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('inspectGitAndPrState and extractPrUrlFromText collect branch, HEAD SHA, and PR URL safely', () => {
+  assert.equal(
+    extractPrUrlFromText('Opened PR https://github.com/Breakpoint23/handoff/pull/42. Ready!'),
+    'https://github.com/Breakpoint23/handoff/pull/42'
+  );
+  assert.equal(extractPrUrlFromText('No PR here'), '');
+
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-git-inspect-'));
+  try {
+    execFileSync('git', ['init', '-b', 'feat/inspect-test'], { cwd: tmpRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmpRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: tmpRepo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(tmpRepo, 'hello.txt'), 'world\n');
+    execFileSync('git', ['add', 'hello.txt'], { cwd: tmpRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: tmpRepo, stdio: 'ignore' });
+
+    const info = inspectGitAndPrState({
+      cwd: tmpRepo,
+      targetBranch: 'v2',
+      implementSummary: 'Created https://github.com/Breakpoint23/handoff/pull/101',
+      fixSummary: 'Updated https://github.com/Breakpoint23/handoff/pull/102',
+    });
+    assert.equal(info.branch, 'feat/inspect-test');
+    assert.match(info.headSha, /^[0-9a-f]{7,}$/i);
+    assert.equal(info.prUrl, 'https://github.com/Breakpoint23/handoff/pull/102');
+
+    // Non-git directory does not throw and falls back to item metadata
+    const nonGit = inspectGitAndPrState({
+      cwd: os.tmpdir(),
+      targetBranch: 'v2',
+      item: { code_branch: 'feat/fallback', code_pr: 'https://github.com/o/r/pull/7' },
+    });
+    assert.equal(nonGit.branch, 'feat/fallback');
+    assert.equal(nonGit.prUrl, 'https://github.com/o/r/pull/7');
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
+});
+
+test('resolveOrchestrationPipeline falls back review harness to planner sessionHarness on plan runs', () => {
+  const registry = createDefaultHarnessRegistry();
+  const pipeline = resolveOrchestrationPipeline({
+    session: {
+      id: 's-plan-fb',
+      harness: 'claude',
+      action: 'plan',
+      metadata: {
+        orchestration: {
+          stages: {
+            implement: { harness: 'codex', enabled: true },
+            review: { harness: 'nonexistent-cli', enabled: true },
+          },
+        },
+      },
+    },
+    item: sampleItem,
+    registry,
+    harnessDetectionCache: {
+      installedIds: ['claude', 'codex'],
+      harnesses: registry.getStaticCatalog(),
+    },
+    allowUninstalled: false,
+  });
+
+  assert.equal(pipeline.stages.review.harness, 'claude');
+  assert.match(pipeline.stages.review.fallbackReason, /fell back to "claude"/);
+});

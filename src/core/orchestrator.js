@@ -323,12 +323,16 @@ export function buildImplementStagePrompt({
 
   const deliverySteps =
     ctx.deliveryPolicy === 'branch_only'
-      ? `3. Commit your verified changes on the feature/fix branch and push to \`origin\` (NEVER force-push \`${ctx.targetBranch}\` or \`main\`; do NOT open a PR yet).
-4. Keep ${item.id} in \`in_progress\` and submit a batch checkpoint proposal (use single quotes, avoid backticks/shell expansions):
+      ? `4. Commit your verified changes on the feature/fix branch and push to \`origin\` (NEVER force-push \`${ctx.targetBranch}\` or \`main\`; do NOT open a PR yet).
+5. Keep ${item.id} in \`in_progress\` and submit a batch checkpoint proposal (use single quotes, avoid backticks/shell expansions):
    node ${cliRef} propose-update ${item.id} --status in_progress --branch <your-branch>${chatIdFlag} --append-note 'Orchestrated Batch Checkpoint: Branch <branch> (<sha>), Verification: <commands & results>' --author ${authorTag}`
-      : `3. Commit your verified changes on the feature/fix branch and push to \`origin\` (NEVER force-push \`${ctx.targetBranch}\` or \`main\`).
-4. When \`gh\` is authenticated, open or update a Pull Request targeting \`${ctx.targetBranch}\` via \`gh pr create --base ${ctx.targetBranch} --head <your-branch> --title '<title>' --body '<summary & verification>'\`.
-5. Keep ${item.id} in \`in_progress\` and submit a Merge Approval card to Handoff (use single quotes, avoid backticks/shell expansions):
+      : hasReviewStage
+        ? `4. Commit your verified changes on the feature/fix branch and push to \`origin\` (NEVER force-push \`${ctx.targetBranch}\` or \`main\`).
+5. When \`gh\` is authenticated, open or update a Pull Request targeting \`${ctx.targetBranch}\` via \`gh pr create --base ${ctx.targetBranch} --head <your-branch> --title '<title>' --body '<summary & verification>'\` (include the PR URL in your final summary; if a PR already exists for this branch, reuse its URL).
+6. Keep ${item.id} in \`in_progress\` and do NOT call \`propose-merge\` yet — the Handoff runner will submit the Merge Approval card automatically after the Independent Code Reviewer stage (and any follow-up fix turn) completes with the final branch, HEAD SHA, PR URL, and Reviewer Verdict.`
+        : `4. Commit your verified changes on the feature/fix branch and push to \`origin\` (NEVER force-push \`${ctx.targetBranch}\` or \`main\`).
+5. When \`gh\` is authenticated, open or update a Pull Request targeting \`${ctx.targetBranch}\` via \`gh pr create --base ${ctx.targetBranch} --head <your-branch> --title '<title>' --body '<summary & verification>'\`.
+6. Keep ${item.id} in \`in_progress\` and submit a Merge Approval card to Handoff (use single quotes, avoid backticks/shell expansions):
    node ${cliRef} propose-merge ${item.id} --branch <your-branch> --target ${ctx.targetBranch} --pr <pr-url>${batchFlag}${chatIdFlag} --verification '<tests & checks passed>' --summary 'Implemented in commit <sha> on branch <branch>. Verified with <tests>.' --author ${authorTag}`;
 
   const reviewNotice = hasReviewStage
@@ -420,6 +424,12 @@ export function buildReviewFixStagePrompt({
   const ctx = buildSharedItemContext({ item, project, session, resumeChatId });
   const chatIdFlag = ctx.effectiveChatId ? ` --chat-id ${ctx.effectiveChatId}` : '';
 
+  const postFixStep =
+    ctx.deliveryPolicy === 'branch_only'
+      ? `4. If you already submitted a Handoff proposal, you may leave a concise update note via:
+   node ${cliRef} propose-update ${item.id} --status in_progress${ctx.sourceBranch ? ` --branch ${ctx.sourceBranch}` : ''}${chatIdFlag} --append-note 'Addressed independent code review findings in commit <sha>. Verification: <tests passed>.' --author ${authorTag}`
+      : `4. Do NOT call \`propose-merge\` yourself — after your fix turn finishes, the Handoff runner will automatically submit the Merge Approval card with the final branch, HEAD SHA, PR URL, and Reviewer Verdict.`;
+
   return `You are the **Review Fixer** (Stage 3b of Handoff Cross-Harness Orchestration, session: ${session?.id || 'local'}) for item ${item.id}.
 
 The Independent Code Reviewer returned **CHANGES_REQUESTED** with the following findings:
@@ -432,9 +442,84 @@ ${String(reviewOutput || '(no review output)').slice(0, 3500)}
 1. Address every verified blocking bug, regression, security issue, complexity/I/O defect, or missing test identified above.
 2. Re-run the repository's tests and verification checks and confirm everything passes.
 3. Commit your fixes to the feature branch and push to \`origin\` (NEVER force-push \`${ctx.targetBranch}\` or \`main\`).
-4. If you already submitted a Handoff proposal, you may leave a concise update note via:
-   node ${cliRef} propose-update ${item.id} --status in_progress${ctx.sourceBranch ? ` --branch ${ctx.sourceBranch}` : ''}${chatIdFlag} --append-note 'Addressed independent code review findings in commit <sha>. Verification: <tests passed>.' --author ${authorTag}
+${postFixStep}
 5. Summarize the exact fixes, any declined false positives with evidence, and test results in your final response.
 
 ${getDesignRubric('review_fix')}`;
+}
+
+/**
+ * Stage 2 (Independent Plan Review) prompt for ticket action=plan runs.
+ * Runs read-only in a fresh session on the configured review harness/model.
+ */
+export function buildPlanReviewStagePrompt({
+  item,
+  project,
+  session,
+  proposedPlan = '',
+}) {
+  const ctx = buildSharedItemContext({ item, project, session });
+  const planSnippet = String(proposedPlan || '(no plan output)').slice(0, 12000);
+
+  return `You are the **Independent Plan Reviewer** (Stage 2 of Handoff Plan Review, session: ${session?.id || 'local'}) for item ${item.id}.
+This stage is strictly **READ-ONLY** — do NOT edit files, create branches, or modify git state.
+
+${ctx.summaryBlock}
+
+User Instruction:
+${ctx.userMsg}
+
+Item Description:
+${item.body || '(no description)'}
+
+---
+
+### Stage 1 Proposed Plan
+${planSnippet}
+
+---
+
+### Plan Review Instructions
+1. Fact-check the proposed plan against the actual codebase using read-only commands and file reads: verify cited file paths, symbols, existing helpers/modules to reuse, schema/store/test parity points, and repo \`AGENTS.md\` constraints.
+2. Evaluate solution optimality, YAGNI discipline, state invariants, failure modes, and testability against ${item.id}'s requirements and the Objective Plan Review Rubric below.
+3. Start your final response with a single explicit verdict line:
+   \`VERDICT: APPROVE\` or \`VERDICT: CHANGES_REQUESTED\`
+4. Follow with a concise bulleted list of concrete findings (exact file paths, symbols, or missing plan steps).
+
+${getDesignRubric('plan_review')}`;
+}
+
+/**
+ * Stage 2b (Plan Revision) prompt when Independent Plan Reviewer returns CHANGES_REQUESTED.
+ * Runs read-only (capped at 1 cycle), resuming Stage 1 Planner's session when available.
+ */
+export function buildPlanRevisionStagePrompt({
+  item,
+  project,
+  session,
+  proposedPlan = '',
+  planReviewOutput = '',
+  resumeChatId = '',
+}) {
+  const ctx = buildSharedItemContext({ item, project, session, resumeChatId });
+  const originalPlanSection =
+    !ctx.effectiveChatId && proposedPlan
+      ? `\n\n### Original Stage 1 Proposed Plan\n${String(proposedPlan).slice(0, 8000)}`
+      : '';
+
+  return `You are the **Plan Reviser** (Stage 2b of Handoff Plan Review, session: ${session?.id || 'local'}) for item ${item.id}.
+This stage remains strictly **READ-ONLY** — do NOT edit files, create branches, commit changes, or run the handoff CLI.
+
+The Independent Plan Reviewer returned **CHANGES_REQUESTED** with the following findings:
+
+${String(planReviewOutput || '(no review output)').slice(0, 4000)}${originalPlanSection}
+
+---
+
+### Revision Instructions
+1. Address every verified blocking finding above while keeping the design surgical and YAGNI-aligned.
+2. Output the **complete, finalized Markdown implementation plan** (not just a diff or delta) so it can be presented directly to the user as the Proposed Plan card.
+3. If you decline any false-positive or speculative finding, include a concise note with file/line evidence explaining why.
+
+${getDesignRubric('plan_revision')}`;
 }
