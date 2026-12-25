@@ -380,6 +380,10 @@ test('End-to-end: runner quota probes -> /api/quota -> 429/weekly quota alert in
       'Content-Type': 'application/json',
     };
 
+    await store.updateHarnessSettings({
+      orchestration: { stages: { review: { enabled: false } } },
+    });
+
     // 1. Dispatch a session on `agy`
     const firstDispatch = await fetch(`${baseUrl}/api/items/${item.id}/messages`, {
       method: 'POST',

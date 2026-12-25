@@ -57,7 +57,7 @@ export function normalizeOrchestrationConfig(raw = null) {
 }
 
 /**
- * Parse an Independent Code Reviewer response for `APPROVE` vs `CHANGES_REQUESTED`.
+ * Parse an Independent Code/Plan Reviewer response for `APPROVE` vs `CHANGES_REQUESTED`.
  */
 export function parseReviewVerdict(text = '') {
   const raw = String(text || '');
@@ -87,9 +87,12 @@ export function hasExistingPlan(body, recentMessages = []) {
 }
 
 /**
- * Build a quota-aware multi-agent orchestration prompt for `agy` (Handoff v2 DB/Chat).
- * Uses `agy`'s native `invoke_subagent` / `run_workflow` primitives with cheap model tiers
- * (`flash` / `flash_lite`) for exploration & independent code review.
+ * Build a quota-aware multi-agent orchestration prompt for `agy` (native engine).
+ * Unified pipeline:
+ * Stage 1 Plan + Stage 1b Independent Plan Reviewer (skipped when approved plan exists)
+ * -> Stage 2 Implement (local feature-branch commit only)
+ * -> Stage 3 Independent Code Review (+ max 1 Stage 3b fix cycle)
+ * -> Stage 4 Push & PR + PR/Merge Readiness Check -> Merge Approval Card (or branch_only checkpoint).
  */
 export function buildOrchestratorPrompt({
   item,
@@ -126,35 +129,41 @@ export function buildOrchestratorPrompt({
   const userMsg =
     session?.user_message ||
     item.dispatch_message ||
-    'Orchestrate end-to-end implementation with independent code review.';
+    'Orchestrate end-to-end implementation with independent plan and code review.';
   const planAlreadyPresent = hasExistingPlan(item.body, recentMessages);
   const chatIdFlag = effectiveChatId ? ` --chat-id ${effectiveChatId}` : '';
   const batchFlag = batchItems.length > 0 ? ` --batch-items ${batchItems.join(',')}` : '';
 
   const stage1Instructions = planAlreadyPresent
-    ? `### Stage 1 — Plan Check (SKIP REDUNDANT EXPLORATION)
-An approved plan already exists in the item history/chat. Do NOT burn tokens spawning an explorer sub-agent unless a specific referenced file has moved; go directly to Stage 2.`
-    : `### Stage 1 — Lightweight Codebase Exploration (Cheap \`${researchModel}\` Sub-Agent)
-Before editing code, spawn ONE read-only \`research\` sub-agent via \`invoke_subagent\`:
-- \`TypeName: "research"\`, \`Model: "${researchModel}"\`, \`Role: "Codebase Explorer"\`
-- Ask it to locate the exact files, symbols, existing patterns, and test commands relevant to ${item.id} and return a concise brief (under 25 lines).
+    ? `### Stage 1 — Plan Check (SKIP REDUNDANT PLANNING)
+An approved plan already exists in the item history/chat. Do NOT burn tokens re-planning or spawning a plan reviewer; go directly to Stage 2.`
+    : `### Stage 1 — Implementation Plan & Stage 1b Independent Plan Reviewer
+Before editing any files:
+1. Inspect the relevant files read-only and draft a concise, file-exact implementation plan for ${item.id}.
+2. Spawn ONE fresh read-only \`Independent Plan Reviewer\` via \`invoke_subagent\`:
+   - \`TypeName: "research"\`, \`Model: "${researchModel}"\`, \`Role: "Independent Plan Reviewer"\`
+   - Ask it to fact-check your plan against the codebase and return \`VERDICT: APPROVE\` or \`VERDICT: CHANGES_REQUESTED\`.
+3. If it returns \`CHANGES_REQUESTED\`, revise the plan once (max **1 plan revision cycle**) before proceeding to Stage 2.
 
-${getDesignRubric('explore')}`;
+${getDesignRubric('plan')}
+
+${getDesignRubric('plan_review')}`;
 
   const stage4Instructions =
     deliveryPolicy === 'branch_only'
-      ? `### Stage 4 — Commit, Push Feature Branch & Report Batch Checkpoint to Handoff
-1. Commit your verified changes on the feature/fix branch and push that branch to \`origin\` (NEVER force-push \`${targetBranch}\` or \`main\`; do NOT open a PR yet — this is an intermediate batched run).
-2. Keep ${item.id} in \`in_progress\` (do NOT mark \`done\` until the final batch PR is merged) and submit a structured checkpoint proposal to Handoff (use single quotes around --append-note and avoid backticks/shell expansions so CLI allowlists match cleanly):
+      ? `### Stage 4 — Push Feature Branch & Report Batch Checkpoint (After Stage 3 Review)
+1. Confirm working tree is clean (\`git status --porcelain\` empty) on your feature/fix branch and push that branch to \`origin\` via \`git push -u origin <your-branch>\` (NEVER force-push; NEVER push \`${targetBranch}\`, \`main\`, or \`master\`; do NOT open a PR yet).
+2. Keep ${item.id} in \`in_progress\` (do NOT mark \`done\` until the final batch PR is merged) and submit a structured checkpoint proposal to Handoff (use single quotes around --append-note and avoid backticks/shell expansions):
    node ${cliRef} propose-update ${item.id} --status in_progress --branch <your-branch>${chatIdFlag} --append-note 'Orchestrated Batch Checkpoint: Branch <branch> (<sha>), Sub-Agents Used: <roles/models>, Reviewer Verdict: <verdict>, Verification: <commands & results>' --author ${authorTag}`
-      : `### Stage 4 — Commit, Push, Open PR & Raise Merge Approval Card
-1. Commit your verified changes on the feature/fix branch and push that branch to \`origin\` (NEVER force-push \`${targetBranch}\` or \`main\`).
-2. When \`gh\` is authenticated, open (or update) a Pull Request targeting \`${targetBranch}\` via \`gh pr create --base ${targetBranch} --head <your-branch> --title '<title>' --body '<concise summary & verification>'\` and record the PR URL (if a PR already exists for this branch, reuse its URL; if \`gh\` is not authenticated, omit \`--pr\`).
-3. Keep ${item.id} in \`in_progress\` (do NOT mark it \`done\` yet — it will be marked \`done\` only after Merge Approval dispatches the merge agent and the merge succeeds) and submit a **Merge Approval Card** to Handoff (use single quotes around text flags and avoid backticks/shell expansions so CLI allowlists match cleanly):
-   node ${cliRef} propose-merge ${item.id} --branch <your-branch> --target ${targetBranch} --pr <pr-url>${batchFlag}${chatIdFlag} --verification 'Reviewer: <verdict>; Verification: <commands & results>' --summary 'Orchestrated Run Summary: Branch <branch> (<sha>), Sub-Agents Used: <roles/models>, Reviewer Verdict: <verdict>, Verification: <commands & results>' --author ${authorTag}`;
+      : `### Stage 4 — Push, Open PR, PR/Merge Readiness Check & Merge Approval Card (After Stage 3 Review)
+1. Confirm working tree is clean (\`git status --porcelain\` empty) on your feature/fix branch, then push to \`origin\` via \`git push -u origin <your-branch>\` (NEVER force-push; NEVER push \`${targetBranch}\`, \`main\`, or \`master\`).
+2. When \`gh\` is authenticated, open (or update) a Pull Request targeting \`${targetBranch}\` via \`gh pr create --base ${targetBranch} --head <your-branch> --title '<title>' --body '<concise summary, reviewer verdict & verification>'\` (reuse/update an existing PR URL if one already exists; omit \`--pr\` if \`gh\` is not authenticated).
+3. Run a **PR/Merge Readiness Check** before raising the Merge Approval Card: verify (a) clean working tree, (b) feature branch pushed and local \`HEAD\` matches \`origin/<your-branch>\`, (c) PR is \`OPEN\` and mergeable with no conflicts against \`${targetBranch}\`, and (d) Independent Code Reviewer verdict is recorded.
+4. Keep ${item.id} in \`in_progress\` (do NOT mark \`done\` yet — Handoff will auto-close it after verified merge completion) and submit a **Merge Approval Card** to Handoff (use single quotes around text flags and avoid backticks/shell expansions):
+   node ${cliRef} propose-merge ${item.id} --branch <your-branch> --target ${targetBranch} --pr <pr-url>${batchFlag}${chatIdFlag} --verification 'Reviewer: <verdict>; Readiness: clean/pushed/mergeable; Verification: <commands & results>' --summary 'Orchestrated Run Summary: Branch <branch> (<sha>), Sub-Agents Used: <roles/models>, Reviewer Verdict: <verdict>, Verification: <commands & results>' --author ${authorTag}`;
 
   return `You are the **Handoff Orchestrator** (session: ${session?.id || 'local'}) for item ${item.id}.
-Your job is to deliver a verified, independently reviewed solution while staying **quota-conscious** (use \`${researchModel}\` / \`${reviewModel}\` for read-only sub-agents; avoid redundant sub-agents).
+Your job is to deliver a verified, independently reviewed solution while staying **quota-conscious** (use \`${researchModel}\` / \`${reviewModel}\` for read-only reviewers; avoid redundant sub-agents).
 
 Item Summary:
 - ID: ${item.id}
@@ -170,25 +179,26 @@ ${item.body || '(no description)'}
 
 ---
 
-## Orchestration Pipeline
+## Unified Orchestration Pipeline
 
 ${stage1Instructions}
 
-### Stage 2 — Implementation (Branch-Isolated)
-1. Create or switch to a clean feature/fix branch off \`${targetBranch}\` (e.g. \`${sourceBranch || `${item.type === 'bug' ? 'fix' : 'feat'}/${item.id.toLowerCase()}`}\`). Never commit directly to \`${targetBranch}\` or \`main\` unless explicitly requested.
+### Stage 2 — Implementation (Branch-Isolated, Local Commit Only)
+1. Create or switch to a clean feature/fix branch off \`${targetBranch}\` (e.g. \`${sourceBranch || `${item.type === 'bug' ? 'fix' : 'feat'}/${item.id.toLowerCase()}`}\`). Never commit directly to \`${targetBranch}\`, \`main\`, or \`master\`.
 2. Implement the solution cleanly:
    - If the task is cohesive, implement it directly in this coordinator session to maximize prompt-cache reuse.
    - Only fan out parallel \`self\` sub-agents (\`invoke_subagent\` with \`Workspace: "branch"\` or \`run_workflow\`) if the work genuinely splits into independent modules, then integrate their results cleanly on your feature branch.
-3. Run the repository's relevant tests, typechecks, and build checks and confirm they pass.
+3. Run the repository's relevant tests, syntax/type checks, and builds and confirm they pass.
+4. Commit your verified changes **locally** on the feature branch (do NOT run \`git push\`, \`gh pr create\`, or \`propose-merge\` yet — wait until Stage 3 Review completes).
 
 ${getDesignRubric('implement')}
 
 ### Stage 3 — Independent Code Review (Fresh \`${reviewModel}\` Reviewer Sub-Agent)
-Before committing and reporting completion, spawn ONE independent read-only reviewer via \`invoke_subagent\`:
+Before pushing or opening a PR, spawn ONE independent read-only reviewer via \`invoke_subagent\`:
 - \`TypeName: "research"\`, \`Model: "${reviewModel}"\`, \`Role: "Independent Code Reviewer"\`
-- Instruct it to inspect \`git diff\` and changed files against ${item.id}'s acceptance criteria and the Objective Two-Bucket Review Rubric below.
-- Require it to return either **\`APPROVE\`** or **\`CHANGES_REQUESTED\`** with a concise bulleted list of concrete findings.
-- If **\`CHANGES_REQUESTED\`** identifies real bugs or regressions, run Stage 3b below (maximum **1 review-fix cycle** to protect quota) and re-run verification tests.
+- Instruct it to inspect \`git diff ${targetBranch}...HEAD\` and changed files against ${item.id}'s acceptance criteria and the Objective Two-Bucket Review Rubric below.
+- Require it to return either **\`VERDICT: APPROVE\`** or **\`VERDICT: CHANGES_REQUESTED\`** with a concise bulleted list of concrete findings.
+- If **\`CHANGES_REQUESTED\`** identifies real bugs or regressions, run Stage 3b below (maximum **1 review-fix cycle** to protect quota), re-run verification tests, and commit fixes locally before Stage 4.
 
 ${getDesignRubric('review')}
 
@@ -247,8 +257,45 @@ function buildSharedItemContext({ item, project, session, resumeChatId = '' }) {
 }
 
 /**
- * Stage 1 (Explore) prompt for runner-driven cross-harness orchestration.
- * Runs read-only on a fast/cheap harness & model.
+ * Stage 1 (Plan) prompt for unified runner-driven orchestrate when no approved plan exists.
+ * Runs strictly read-only and feeds into Stage 1b Independent Plan Reviewer -> Stage 2 Implement.
+ */
+export function buildOrchestratePlanStagePrompt({ item, project, session, recentMessages = [] }) {
+  const ctx = buildSharedItemContext({ item, project, session });
+  const historyLines = (Array.isArray(recentMessages) ? recentMessages : [])
+    .slice(-6)
+    .filter((m) => m.kind === 'text' || m.kind === 'plan' || m.kind === 'approval_request')
+    .map((m) => `[${m.sender_name || m.sender_type}]: ${String(m.content || '').slice(0, 400)}`);
+  const historyBlock = historyLines.length
+    ? `\n\nRecent Item Chat History:\n${historyLines.join('\n\n')}`
+    : '';
+
+  return `You are the **Implementation Planner** (Stage 1 of Handoff Unified Orchestration, session: ${session?.id || 'local'}) for item ${item.id}.
+This stage is strictly **READ-ONLY** — do NOT edit files, create branches, commit changes, or run the handoff CLI.
+
+${ctx.summaryBlock}
+
+User Instruction:
+${ctx.userMsg}
+
+Item Description:
+${item.body || '(no description)'}${historyBlock}
+
+---
+
+### Your Task
+Explore the relevant files read-only and output a concise, file-exact Markdown implementation plan (under ~6,000 characters) for the Stage 2 Implementer:
+1. Exact file paths, symbols, and existing helpers/modules to reuse.
+2. Core state invariants, schema/store/test parity requirements, and failure modes.
+3. Step-by-step file-exact implementation plan and exact verification commands.
+
+Note: Immediately after your turn, an Independent Plan Reviewer will fact-check this plan read-only before Stage 2 Implement begins.
+
+${getDesignRubric('plan')}`;
+}
+
+/**
+ * Legacy Stage 1 (Explore) prompt retained for backward compatibility with direct callers.
  */
 export function buildExploreStagePrompt({ item, project, session, recentMessages = [] }) {
   const ctx = buildSharedItemContext({ item, project, session });
@@ -285,17 +332,21 @@ ${getDesignRubric('explore')}`;
 
 /**
  * Stage 2 (Implement) prompt for runner-driven cross-harness orchestration.
+ * Commits locally on a feature/fix branch only; push & PR happen in Stage 4 (`stage-deliver`)
+ * AFTER Stage 3 Independent Code Review (+ bounded Stage 3b fix loop) completes.
  */
 export function buildImplementStagePrompt({
   item,
   project,
   session,
   recentMessages = [],
+  planBrief = '',
   exploreBrief = '',
   cliPath,
   harnessId = 'agy',
   resumeChatId = '',
   hasReviewStage = true,
+  hasDeliveryStage = true,
 }) {
   const resolvedCli = cliPath || path.join(TOOL_ROOT, 'bin/handoff.js');
   const cliRef = /\s/.test(resolvedCli) ? `"${resolvedCli}"` : resolvedCli;
@@ -317,26 +368,29 @@ export function buildImplementStagePrompt({
     }
   }
 
-  const exploreSection = exploreBrief
-    ? `\n\n---\n\n### Stage 1 Codebase Explorer Brief\n${String(exploreBrief).trim()}`
-    : '';
+  const effectiveBrief = String(planBrief || exploreBrief || '').trim();
+  const briefHeading = planBrief
+    ? '### Stage 1 Reviewed Implementation Plan'
+    : '### Stage 1 Codebase Explorer Brief';
+  const briefSection = effectiveBrief ? `\n\n---\n\n${briefHeading}\n${effectiveBrief}` : '';
 
-  const deliverySteps =
-    ctx.deliveryPolicy === 'branch_only'
-      ? `4. Commit your verified changes on the feature/fix branch and push to \`origin\` (NEVER force-push \`${ctx.targetBranch}\` or \`main\`; do NOT open a PR yet).
+  let deliverySteps = '';
+  if (hasDeliveryStage) {
+    deliverySteps = `4. Commit your verified changes **locally** on the feature/fix branch and leave the working tree clean (\`git status --porcelain\` empty).
+5. Do NOT run \`git push\`, \`gh pr create\`, or \`propose-merge\` in this stage — the Handoff runner will execute ${hasReviewStage ? 'an **Independent Code Reviewer** stage (and any follow-up fix turn) first, then ' : ''}a dedicated **Delivery** stage to push the feature branch${ctx.deliveryPolicy === 'branch_only' ? ' and record the batch checkpoint' : ', open/update the PR, run the deterministic PR/Merge Readiness Check, and submit the Merge Approval Card'}.`;
+  } else if (ctx.deliveryPolicy === 'branch_only') {
+    deliverySteps = `4. Commit your verified changes on the feature/fix branch and push to \`origin\` (NEVER force-push \`${ctx.targetBranch}\` or \`main\`; do NOT open a PR yet).
 5. Keep ${item.id} in \`in_progress\` and submit a batch checkpoint proposal (use single quotes, avoid backticks/shell expansions):
-   node ${cliRef} propose-update ${item.id} --status in_progress --branch <your-branch>${chatIdFlag} --append-note 'Orchestrated Batch Checkpoint: Branch <branch> (<sha>), Verification: <commands & results>' --author ${authorTag}`
-      : hasReviewStage
-        ? `4. Commit your verified changes on the feature/fix branch and push to \`origin\` (NEVER force-push \`${ctx.targetBranch}\` or \`main\`).
-5. When \`gh\` is authenticated, open or update a Pull Request targeting \`${ctx.targetBranch}\` via \`gh pr create --base ${ctx.targetBranch} --head <your-branch> --title '<title>' --body '<summary & verification>'\` (include the PR URL in your final summary; if a PR already exists for this branch, reuse its URL).
-6. Keep ${item.id} in \`in_progress\` and do NOT call \`propose-merge\` yet — the Handoff runner will submit the Merge Approval card automatically after the Independent Code Reviewer stage (and any follow-up fix turn) completes with the final branch, HEAD SHA, PR URL, and Reviewer Verdict.`
-        : `4. Commit your verified changes on the feature/fix branch and push to \`origin\` (NEVER force-push \`${ctx.targetBranch}\` or \`main\`).
+   node ${cliRef} propose-update ${item.id} --status in_progress --branch <your-branch>${chatIdFlag} --append-note 'Orchestrated Batch Checkpoint: Branch <branch> (<sha>), Verification: <commands & results>' --author ${authorTag}`;
+  } else {
+    deliverySteps = `4. Commit your verified changes on the feature/fix branch and push to \`origin\` (NEVER force-push \`${ctx.targetBranch}\` or \`main\`).
 5. When \`gh\` is authenticated, open or update a Pull Request targeting \`${ctx.targetBranch}\` via \`gh pr create --base ${ctx.targetBranch} --head <your-branch> --title '<title>' --body '<summary & verification>'\`.
 6. Keep ${item.id} in \`in_progress\` and submit a Merge Approval card to Handoff (use single quotes, avoid backticks/shell expansions):
    node ${cliRef} propose-merge ${item.id} --branch <your-branch> --target ${ctx.targetBranch} --pr <pr-url>${batchFlag}${chatIdFlag} --verification '<tests & checks passed>' --summary 'Implemented in commit <sha> on branch <branch>. Verified with <tests>.' --author ${authorTag}`;
+  }
 
   const reviewNotice = hasReviewStage
-    ? `\nNote: Immediately after your turn, the Handoff runner will execute an **Independent Code Reviewer** stage (read-only) against your git diff/commits. If it returns \`CHANGES_REQUESTED\`, you will automatically receive a follow-up fix turn.`
+    ? `\nNote: Immediately after your turn, the Handoff runner will execute an **Independent Code Reviewer** stage (read-only) against your local git commits. If it returns \`CHANGES_REQUESTED\`, you will automatically receive a follow-up fix turn before push/PR delivery.`
     : '';
 
   return `You are the **Implementer** (Stage 2 of Handoff Cross-Harness Orchestration, session: ${session?.id || 'local'}) for item ${item.id}.
@@ -347,12 +401,12 @@ User Instruction:
 ${ctx.userMsg}
 
 Item Description:
-${item.body || '(no description)'}${historyBlock}${exploreSection}
+${item.body || '(no description)'}${historyBlock}${briefSection}
 
 ---
 
 ### Implementation Instructions
-1. Create or switch to a clean feature/fix branch off \`${ctx.targetBranch}\` (e.g. \`${suggestedBranch}\`). Never commit directly to \`${ctx.targetBranch}\` or \`main\` unless explicitly requested.
+1. Create or switch to a clean feature/fix branch off \`${ctx.targetBranch}\` (e.g. \`${suggestedBranch}\`). Never commit directly to \`${ctx.targetBranch}\`, \`main\`, or \`master\`.
 2. Implement the solution cleanly, keeping modules small and cohesive, and add/update tests.
 3. Run the repository's tests, syntax checks, and builds and confirm they pass.
 ${deliverySteps}${reviewNotice}
@@ -367,7 +421,71 @@ If you hit an ambiguity, destructive action, or design choice requiring user app
 }
 
 /**
- * Stage 3 (Independent Review) prompt for runner-driven cross-harness orchestration.
+ * Quick Work (`ticket action=work`) Implement prompt:
+ * Commits locally on a feature/fix branch only; never auto-pushes, never opens a PR,
+ * and never raises a Merge Approval Card. Hands back to user for manual delivery after
+ * Independent Code Review (+ optional 1-cycle blocking fix).
+ */
+export function buildQuickWorkImplementPrompt({
+  item,
+  project,
+  session,
+  recentMessages = [],
+  cliPath,
+  harnessId = 'agy',
+  resumeChatId = '',
+  hasReviewStage = true,
+}) {
+  const resolvedCli = cliPath || path.join(TOOL_ROOT, 'bin/handoff.js');
+  const cliRef = /\s/.test(resolvedCli) ? `"${resolvedCli}"` : resolvedCli;
+  const authorTag = `agent:${normalizeHarnessId(harnessId, 'agy')}`;
+  const ctx = buildSharedItemContext({ item, project, session, resumeChatId });
+  const chatIdFlag = ctx.effectiveChatId ? ` --chat-id ${ctx.effectiveChatId}` : '';
+  const suggestedBranch =
+    ctx.sourceBranch || `${item.type === 'bug' ? 'fix' : 'feat'}/${item.id.toLowerCase()}`;
+
+  let historyBlock = '';
+  if (!ctx.effectiveChatId && Array.isArray(recentMessages) && recentMessages.length > 1) {
+    const lines = recentMessages
+      .slice(-8)
+      .filter((m) => m.kind === 'text' || m.kind === 'plan' || m.kind === 'approval_request')
+      .map((m) => `[${m.sender_name || m.sender_type}]: ${String(m.content || '').slice(0, 600)}`);
+    if (lines.length > 0) {
+      historyBlock = `\n\nRecent Item Chat History:\n${lines.join('\n\n')}`;
+    }
+  }
+
+  const reviewStep = hasReviewStage
+    ? `\nNote: Immediately after your local commit, the Handoff runner will run a fresh read-only **Independent Code Reviewer** (and at most 1 local fix cycle for verified blocking bugs) before handing back to the user for manual \`git push\` / PR / merge.`
+    : '';
+
+  return `You were dispatched by Handoff (session: ${session?.id || 'local'}) for item ${item.id}.
+
+${ctx.summaryBlock}
+
+User Message:
+${ctx.userMsg}
+
+Item Description:
+${item.body || '(no description)'}${historyBlock}
+
+Action requested: QUICK WORK (LOCAL FEATURE-BRANCH COMMIT ONLY — MANUAL DELIVERY)
+Implement the bug fix or feature described in this Handoff item (following any approved plan in the chat history):
+1. Create or switch to a clean feature/fix branch off \`${ctx.targetBranch}\` (e.g. \`${suggestedBranch}\`). Never commit directly to \`${ctx.targetBranch}\`, \`main\`, or \`master\`.
+2. Implement the solution cleanly and run relevant tests, syntax checks, and builds to verify your changes.
+3. Commit your verified changes **locally** on your feature/fix branch and leave the working tree clean (\`git status --porcelain\` empty).
+4. **Do NOT run \`git push\`, do NOT open a Pull Request (\`gh pr create\`), and do NOT call \`propose-merge\`.** Quick Work keeps remote delivery manual — stop after your local commit and report the branch name, commit SHA, and test results.${reviewStep}
+
+${getDesignRubric('implement')}
+
+If you run into an ambiguity, risky/destructive choice, or anything requiring user approval before proceeding:
+- STOP cleanly without guessing and begin a line with \`NEEDS APPROVAL:\` explaining the exact question, trade-offs, and recommended option.
+- Submit an interactive approval card into the Handoff chat:
+  node ${cliRef} propose-update ${item.id} --mode approval --status in_progress${chatIdFlag} --append-note 'NEEDS APPROVAL: <exact question, trade-offs, and recommended option>' --author ${authorTag}`;
+}
+
+/**
+ * Stage 3 (Independent Review) prompt for runner-driven orchestration & Quick Work.
  * Runs read-only in a fresh session (often on a different harness/model than the Implementer).
  */
 export function buildReviewStagePrompt({
@@ -383,7 +501,7 @@ export function buildReviewStagePrompt({
     ? `\n\n### Implementer Summary\n${String(implementSummary).slice(0, 2400)}`
     : '';
 
-  return `You are the **Independent Code Reviewer** (Stage 3 of Handoff Cross-Harness Orchestration, session: ${session?.id || 'local'}) for item ${item.id}.
+  return `You are the **Independent Code Reviewer** (Stage 3 of Handoff Code Review, session: ${session?.id || 'local'}) for item ${item.id}.
 This stage is strictly **READ-ONLY** — do NOT edit files or modify git state.
 
 ${ctx.summaryBlock}
@@ -408,6 +526,8 @@ ${getDesignRubric('review')}`;
 
 /**
  * Stage 3b (Review Fix Cycle) prompt when Independent Review returns CHANGES_REQUESTED.
+ * Defaults to `localOnly = true` (commit fixes locally; push/PR run in Stage 4 Delivery for
+ * `orchestrate`, or stay manual for Quick Work).
  */
 export function buildReviewFixStagePrompt({
   item,
@@ -417,6 +537,7 @@ export function buildReviewFixStagePrompt({
   cliPath,
   harnessId = 'agy',
   resumeChatId = '',
+  localOnly = true,
 }) {
   const resolvedCli = cliPath || path.join(TOOL_ROOT, 'bin/handoff.js');
   const cliRef = /\s/.test(resolvedCli) ? `"${resolvedCli}"` : resolvedCli;
@@ -424,13 +545,20 @@ export function buildReviewFixStagePrompt({
   const ctx = buildSharedItemContext({ item, project, session, resumeChatId });
   const chatIdFlag = ctx.effectiveChatId ? ` --chat-id ${ctx.effectiveChatId}` : '';
 
-  const postFixStep =
-    ctx.deliveryPolicy === 'branch_only'
+  const commitStep = localOnly
+    ? `3. Commit your fixes **locally** to the feature branch and leave the working tree clean (\`git status --porcelain\` empty). Do NOT run \`git push\`, \`gh pr create\`, or \`propose-merge\` in this stage.`
+    : `3. Commit your fixes to the feature branch and push to \`origin\` (NEVER force-push \`${ctx.targetBranch}\` or \`main\`).`;
+
+  const postFixStep = localOnly
+    ? session?.action === 'work'
+      ? `4. Stop cleanly after your local commit so the user can manually push, open a PR, and merge.`
+      : `4. Do NOT call \`propose-merge\` yourself — after review completes, the Handoff runner will execute the Delivery stage, run the PR/Merge Readiness Check, and submit the Merge Approval Card automatically.`
+    : ctx.deliveryPolicy === 'branch_only'
       ? `4. If you already submitted a Handoff proposal, you may leave a concise update note via:
    node ${cliRef} propose-update ${item.id} --status in_progress${ctx.sourceBranch ? ` --branch ${ctx.sourceBranch}` : ''}${chatIdFlag} --append-note 'Addressed independent code review findings in commit <sha>. Verification: <tests passed>.' --author ${authorTag}`
       : `4. Do NOT call \`propose-merge\` yourself — after your fix turn finishes, the Handoff runner will automatically submit the Merge Approval card with the final branch, HEAD SHA, PR URL, and Reviewer Verdict.`;
 
-  return `You are the **Review Fixer** (Stage 3b of Handoff Cross-Harness Orchestration, session: ${session?.id || 'local'}) for item ${item.id}.
+  return `You are the **Review Fixer** (Stage 3b of Handoff Code Review, session: ${session?.id || 'local'}) for item ${item.id}.
 
 The Independent Code Reviewer returned **CHANGES_REQUESTED** with the following findings:
 
@@ -441,7 +569,7 @@ ${String(reviewOutput || '(no review output)').slice(0, 3500)}
 ### Fix Instructions
 1. Address every verified blocking bug, regression, security issue, complexity/I/O defect, or missing test identified above.
 2. Re-run the repository's tests and verification checks and confirm everything passes.
-3. Commit your fixes to the feature branch and push to \`origin\` (NEVER force-push \`${ctx.targetBranch}\` or \`main\`).
+${commitStep}
 ${postFixStep}
 5. Summarize the exact fixes, any declined false positives with evidence, and test results in your final response.
 
@@ -449,7 +577,58 @@ ${getDesignRubric('review_fix')}`;
 }
 
 /**
- * Stage 2 (Independent Plan Review) prompt for ticket action=plan runs.
+ * Stage 4 (Delivery) prompt for runner-driven `orchestrate`, executed strictly AFTER
+ * Stage 3 Independent Code Review (+ bounded Stage 3b fix loop) completes.
+ */
+export function buildDeliveryStagePrompt({
+  item,
+  project,
+  session,
+  sourceBranch = '',
+  codePr = '',
+  reviewVerdict = '',
+  fixCyclesCompleted = 0,
+  cliPath,
+  harnessId = 'agy',
+  resumeChatId = '',
+}) {
+  const resolvedCli = cliPath || path.join(TOOL_ROOT, 'bin/handoff.js');
+  const cliRef = /\s/.test(resolvedCli) ? `"${resolvedCli}"` : resolvedCli;
+  const authorTag = `agent:${normalizeHarnessId(harnessId, 'agy')}-orchestrator`;
+  const ctx = buildSharedItemContext({ item, project, session, resumeChatId });
+  const chatIdFlag = ctx.effectiveChatId ? ` --chat-id ${ctx.effectiveChatId}` : '';
+  const activeBranch = String(sourceBranch || ctx.sourceBranch || '<your-branch>').trim();
+  const activePr = String(codePr || ctx.effectivePr || '').trim();
+  const verdictText = reviewVerdict
+    ? `${reviewVerdict}${fixCyclesCompleted > 0 ? ` (after ${fixCyclesCompleted} fix cycle${fixCyclesCompleted > 1 ? 's' : ''})` : ''}`
+    : 'SKIPPED';
+
+  const deliveryInstructions =
+    ctx.deliveryPolicy === 'branch_only'
+      ? `1. Verify the working tree is clean (\`git status --porcelain\` empty) on feature branch \`${activeBranch}\` (NEVER commit to or push \`${ctx.targetBranch}\`, \`main\`, or \`master\`).
+2. Push your verified feature branch to \`origin\` via \`git push -u origin ${activeBranch}\` (non-force only; do NOT open a Pull Request — \`delivery_policy\` is \`branch_only\`).
+3. Keep ${item.id} in \`in_progress\` (do NOT mark \`done\`) and submit a batch checkpoint proposal (use single quotes, avoid backticks/shell expansions):
+   node ${cliRef} propose-update ${item.id} --status in_progress --branch ${activeBranch}${chatIdFlag} --append-note 'Orchestrated Batch Checkpoint: Branch ${activeBranch} (<sha>), Reviewer Verdict: ${verdictText}, Verification: <commands & results>' --author ${authorTag}
+4. Report the pushed branch name and final HEAD SHA in your response.`
+      : `1. Verify the working tree is clean (\`git status --porcelain\` empty) on feature branch \`${activeBranch}\` (NEVER push \`${ctx.targetBranch}\`, \`main\`, or \`master\`).
+2. Push your verified feature branch to \`origin\` via \`git push -u origin ${activeBranch}\` (non-force only).
+3. When \`gh\` is authenticated, ${activePr ? `update existing Pull Request ${activePr} via \`gh pr edit\` (or verify it targets \`${ctx.targetBranch}\`)` : `open (or update) a Pull Request targeting \`${ctx.targetBranch}\` via \`gh pr create --base ${ctx.targetBranch} --head ${activeBranch} --title '<title>' --body '<concise summary, Reviewer Verdict: ${verdictText}, and verification results>'\``} and include the exact PR URL in your final response.
+4. Keep ${item.id} in \`in_progress\` and do NOT call \`propose-merge\` — immediately after this stage finishes, the Handoff runner will execute a deterministic **PR/Merge Readiness Check** (clean tree, remote HEAD match, open mergeable PR, reviewer verdict) and submit the Merge Approval Card automatically.`;
+
+  return `You are in **Stage 4 — Delivery** (Handoff Unified Orchestration, session: ${session?.id || 'local'}) for item ${item.id}.
+Implementation and Independent Code Review (Verdict: \`${verdictText}\`) are complete.
+
+${ctx.summaryBlock}
+- Active feature branch: ${activeBranch}${activePr ? `\n- Existing PR: ${activePr}` : ''}
+
+---
+
+### Delivery Instructions
+${deliveryInstructions}`;
+}
+
+/**
+ * Stage 2 (Independent Plan Review) prompt for ticket action=plan and orchestrate Stage 1b.
  * Runs read-only in a fresh session on the configured review harness/model.
  */
 export function buildPlanReviewStagePrompt({
@@ -461,7 +640,7 @@ export function buildPlanReviewStagePrompt({
   const ctx = buildSharedItemContext({ item, project, session });
   const planSnippet = String(proposedPlan || '(no plan output)').slice(0, 12000);
 
-  return `You are the **Independent Plan Reviewer** (Stage 2 of Handoff Plan Review, session: ${session?.id || 'local'}) for item ${item.id}.
+  return `You are the **Independent Plan Reviewer** (Stage 1b/2 of Handoff Plan Review, session: ${session?.id || 'local'}) for item ${item.id}.
 This stage is strictly **READ-ONLY** — do NOT edit files, create branches, or modify git state.
 
 ${ctx.summaryBlock}
@@ -518,7 +697,7 @@ ${String(planReviewOutput || '(no review output)').slice(0, 4000)}${originalPlan
 
 ### Revision Instructions
 1. Address every verified blocking finding above while keeping the design surgical and YAGNI-aligned.
-2. Output the **complete, finalized Markdown implementation plan** (not just a diff or delta) so it can be presented directly to the user as the Proposed Plan card.
+2. Output the **complete, finalized Markdown implementation plan** (not just a diff or delta) so it can be presented directly to the user or passed to Stage 2 Implementer.
 3. If you decline any false-positive or speculative finding, include a concise note with file/line evidence explaining why.
 
 ${getDesignRubric('plan_revision')}`;

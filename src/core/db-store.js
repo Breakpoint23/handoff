@@ -2505,6 +2505,93 @@ export class DbStore {
     });
   }
 
+  /**
+   * Deterministically close a ticket (and any batch_items recorded in session.metadata)
+   * after an `action === 'merge'` session completes and the runner verifies clean merged state.
+   * Authoritative closable IDs are derived strictly from the server-side session record.
+   */
+  async autoCloseMergedItems({
+    sessionId,
+    note = '',
+    codeBranch = '',
+    codePr = '',
+    author = 'system',
+    verification = null,
+  } = {}) {
+    return withTransaction(this.pool, async (client) => {
+      const sRes = await client.query('SELECT * FROM agent_sessions WHERE id = $1', [sessionId]);
+      const sessRow = sRes.rows[0];
+      if (!sessRow || sessRow.action !== 'merge') {
+        return { closedItems: [], supersededProposals: [], messages: [] };
+      }
+      const sessMeta = sessRow.metadata && typeof sessRow.metadata === 'object' ? sessRow.metadata : {};
+      const batchIds = normalizeBatchItems(sessMeta.batch_items);
+      const seen = new Set();
+      const targetIds = [];
+      for (const rawId of [sessRow.item_id, ...batchIds]) {
+        const clean = String(rawId || '').trim();
+        if (!clean) continue;
+        const key = clean.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        targetIds.push(clean);
+      }
+
+      const branchVal = String(codeBranch || sessMeta.source_branch || '').trim();
+      const prVal = String(codePr || sessMeta.code_pr || '').trim();
+      const targetBranch = String(sessMeta.target_branch || 'main').trim() || 'main';
+      const completionNote =
+        String(note || '').trim() ||
+        `Merged ${branchVal || sessRow.item_id} into ${targetBranch}${prVal ? ` · PR: ${prVal}` : ''}. Auto-closed after verified merge completion.`;
+
+      const closedItems = [];
+      const supersededProposals = [];
+      const messages = [];
+
+      for (const candidateId of targetIds) {
+        const item = await this.getItem(candidateId, client);
+        if (!item || item.type === ITEM_AGENT_TYPE || CLOSED_ITEM_STATUSES.includes(item.status)) {
+          continue;
+        }
+        const updated = await this.updateItem(
+          item.id,
+          {
+            status: 'done',
+            ...(branchVal ? { code_branch: branchVal } : {}),
+            ...(prVal ? { code_pr: prVal } : {}),
+            append_note: completionNote,
+            author: String(author || 'system'),
+          },
+          client,
+          { supersededOut: supersededProposals }
+        );
+        closedItems.push(updated);
+
+        const msg = await this.addMessage(
+          {
+            itemId: updated.id,
+            sessionId: sessRow.id,
+            senderType: 'system',
+            senderName: 'Handoff Auto-Close',
+            kind: 'text',
+            content: completionNote,
+            metadata: {
+              action: 'merge',
+              auto_closed: true,
+              merge_session_id: sessRow.id,
+              ...(verification ? { merge_verification: verification } : {}),
+            },
+            skipSupersede: true,
+          },
+          client
+        );
+        messages.push(msg);
+      }
+
+      return { closedItems, supersededProposals, messages };
+    });
+  }
+
   // ---- DB-Native Proposals ----
 
   async listProposals({ status = 'pending', itemId = null } = {}) {
@@ -3442,7 +3529,7 @@ export class DbStore {
             ).trim();
             const effectiveAction = VALID_DISPATCH_ACTIONS.includes(followUpAction)
               ? followUpAction
-              : 'work';
+              : 'orchestrate';
             const feedbackMsg = `Changes requested on ${sourceBranch ? `branch ${sourceBranch}` : targetItem.id}${codePr ? ` (${codePr})` : ''}: ${trimmedNote || 'Please address the requested changes on this branch/PR and submit a new merge approval.'}`;
             const dispatched = await this._enqueueSessionWithClient(client, {
               itemId: targetItem.id,

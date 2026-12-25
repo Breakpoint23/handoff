@@ -513,18 +513,30 @@ test('Runner-driven cross-harness orchestration executes Explore (gemini) -> Imp
       });
 
       const stage = opts.env?.HANDOFF_ORCHESTRATE_STAGE;
-      if (stage === 'stage-explore') {
-        assert.equal(opts.harness, 'gemini');
-        assert.ok(opts.args.includes('gemini-2.5-flash'));
-        assert.ok(opts.args.includes('-s'), 'Explore stage must run read-only sandbox');
+      if (stage === 'stage-plan') {
+        assert.equal(opts.harness, 'claude');
+        assert.ok(opts.args.includes('claude-sonnet-4-5'));
         return {
           ok: true,
           code: 0,
-          externalSessionId: 'gem-exp-1',
-          response: '- Target file: src/validator.js\n- Test cmd: npm test',
+          externalSessionId: 'claude-plan-1',
+          response: '### Implementation Plan\n- Target file: src/validator.js\n- Test cmd: npm test',
           usage: { input_tokens: 500, output_tokens: 100, total_tokens: 600 },
           numTurns: 1,
           durationMs: 100,
+        };
+      }
+      if (stage === 'stage-plan-review') {
+        assert.equal(opts.harness, 'codex');
+        assert.ok(opts.args.includes('read-only'), 'Plan review stage must run read-only sandbox');
+        return {
+          ok: true,
+          code: 0,
+          externalSessionId: 'codex-plan-rev-1',
+          response: 'VERDICT: APPROVE\n- Plan looks solid.',
+          usage: { input_tokens: 200, output_tokens: 50, total_tokens: 250 },
+          numTurns: 1,
+          durationMs: 60,
         };
       }
       if (stage === 'stage-implement') {
@@ -535,7 +547,7 @@ test('Runner-driven cross-harness orchestration executes Explore (gemini) -> Imp
           ok: true,
           code: 0,
           externalSessionId: 'claude-impl-99',
-          response: 'Implemented validation on feat/demo branch and ran npm test.',
+          response: 'Implemented validation locally on feat/demo branch and ran npm test.',
           usage: { input_tokens: 2000, output_tokens: 500, total_tokens: 2500 },
           numTurns: 2,
           durationMs: 300,
@@ -569,6 +581,20 @@ test('Runner-driven cross-harness orchestration executes Explore (gemini) -> Imp
           durationMs: 150,
         };
       }
+      if (stage === 'stage-deliver') {
+        assert.equal(opts.harness, 'claude');
+        assert.ok(opts.args.includes('--resume'));
+        assert.ok(opts.args.includes('claude-impl-99'), 'Delivery stage should resume implement session');
+        return {
+          ok: true,
+          code: 0,
+          externalSessionId: 'claude-impl-99',
+          response: 'Pushed feat/demo checkpoint to origin.',
+          usage: { input_tokens: 300, output_tokens: 100, total_tokens: 400 },
+          numTurns: 1,
+          durationMs: 80,
+        };
+      }
       throw new Error(`Unexpected stage: ${stage}`);
     };
 
@@ -589,34 +615,38 @@ test('Runner-driven cross-harness orchestration executes Explore (gemini) -> Imp
       logger: { log() {}, error() {} },
     });
 
-    // Verify all 4 stages executed in order across 3 different harnesses!
+    // Verify all 6 unified pipeline stages executed in order across harnesses!
     assert.deepEqual(
       stageCalls.map((c) => `${c.stageEnv}:${c.harness}`),
       [
-        'stage-explore:gemini',
+        'stage-plan:claude',
+        'stage-plan-review:codex',
         'stage-implement:claude',
         'stage-review:codex',
         'stage-implement-fix-1:claude',
+        'stage-deliver:claude',
       ]
     );
 
     const completed = await store.getSession(orchSession.id);
     assert.equal(completed.status, 'completed');
     assert.equal(completed.external_session_id, 'claude-impl-99');
-    // Total tokens aggregated across all 4 stages (600 + 2500 + 950 + 1200 = 5250)
-    assert.equal(completed.usage.total_tokens, 5250);
+    // Total tokens aggregated across all 6 stages (600 + 250 + 2500 + 950 + 1200 + 400 = 5900)
+    assert.equal(completed.usage.total_tokens, 5900);
     assert.equal(completed.metadata.orchestration.reviewerVerdict, 'CHANGES_REQUESTED');
-    assert.equal(completed.metadata.orchestration.stages.length, 4);
+    assert.equal(completed.metadata.orchestration.stages.length, 6);
 
     // Subagent child sessions recorded per stage with distinct harnesses
     const childSessions = (await store.listSessions({ itemId: item.id })).filter(
       (s) => s.parent_session_id === orchSession.id
     );
-    assert.equal(childSessions.length, 4);
-    assert.ok(childSessions.some((s) => s.harness === 'gemini' && s.role === 'Codebase Explorer'));
+    assert.equal(childSessions.length, 6);
+    assert.ok(childSessions.some((s) => s.harness === 'claude' && s.role === 'Planner'));
+    assert.ok(childSessions.some((s) => s.harness === 'codex' && s.role === 'Independent Plan Reviewer'));
     assert.ok(childSessions.some((s) => s.harness === 'claude' && s.role === 'Implementer'));
     assert.ok(childSessions.some((s) => s.harness === 'codex' && s.role === 'Independent Code Reviewer'));
     assert.ok(childSessions.some((s) => s.harness === 'claude' && s.role === 'Review Fixer'));
+    assert.ok(childSessions.some((s) => s.harness === 'claude' && s.role === 'Delivery'));
   } finally {
     await new Promise((r) => server.close(r));
     fs.rmSync(tmpRoot, { recursive: true, force: true });

@@ -180,7 +180,7 @@ test('End-to-end auth, runner token gating, live SSE streaming, sub-agent tracki
     assert.notEqual(bootItem.last_message.kind, 'tool_call');
     assert.ok(bootItem.last_message.content.length > 0);
 
-    // 9. Approve plan with startWork=true -> updates item body & queues 'work' session!
+    // 9. Approve plan with startWork=true -> updates item body & queues unified 'orchestrate' session!
     const approveRes = await fetch(`${baseUrl}/api/proposals/${chat.proposals[0].id}/approve`, {
       method: 'POST',
       headers: { Cookie: cookie, 'Content-Type': 'application/json' },
@@ -189,7 +189,7 @@ test('End-to-end auth, runner token gating, live SSE streaming, sub-agent tracki
     assert.equal(approveRes.status, 200);
     const approved = await approveRes.json();
     assert.equal(approved.proposal.status, 'approved');
-    assert.equal(approved.followUp.session.action, 'work');
+    assert.equal(approved.followUp.session.action, 'orchestrate');
     assert.equal(approved.followUp.session.status, 'queued');
 
     // 10. Verify global /api/events SSE fires item_updated on non-dispatch messages and session cancel

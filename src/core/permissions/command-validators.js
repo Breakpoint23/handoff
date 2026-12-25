@@ -6,8 +6,13 @@ import {
   validateGitMergeSessionSubcommand,
   validateGhMergeSegment,
 } from './merge-validators.js';
+import {
+  isProtectedBranchName,
+  validateGitDeliverySubcommand,
+  validateGhDeliverySegment,
+} from './delivery-validators.js';
 
-export { parsePrIdentity };
+export { parsePrIdentity, isProtectedBranchName };
 
 export const READ_ONLY_SHELL_COMMANDS = Object.freeze([
   // Original 9 inspection commands (preserved for backward compatibility)
@@ -1364,8 +1369,10 @@ function validateGitStashArgs(args) {
   };
 }
 
-function parseGitSafeGlobalFlags(tokens) {
+function parseGitSafeGlobalFlags(tokens, cwd = '') {
   let idx = 1;
+  let hasDirOverride = false;
+  let dirTarget = '';
   while (idx < tokens.length && tokens[idx].startsWith('-')) {
     const flag = tokens[idx];
     if (flag === '--no-pager' || flag === '--no-optional-locks') {
@@ -1376,10 +1383,14 @@ function parseGitSafeGlobalFlags(tokens) {
       if (idx + 1 >= tokens.length || !tokens[idx + 1] || tokens[idx + 1].startsWith('-')) {
         return { ok: false, reason: 'Invalid git -C target directory', rule: 'git_unsafe_global_flag' };
       }
+      hasDirOverride = true;
+      dirTarget = path.resolve(dirTarget || cwd || process.cwd(), tokens[idx + 1]);
       idx += 2;
       continue;
     }
     if (flag.startsWith('-C') && flag.length > 2) {
+      hasDirOverride = true;
+      dirTarget = path.resolve(dirTarget || cwd || process.cwd(), flag.slice(2));
       idx++;
       continue;
     }
@@ -1392,18 +1403,32 @@ function parseGitSafeGlobalFlags(tokens) {
   if (idx >= tokens.length) {
     return { ok: false, reason: 'Missing git subcommand', rule: 'git_mutating_subcommand' };
   }
-  return { ok: true, subcommand: tokens[idx], subArgs: tokens.slice(idx + 1) };
+  return {
+    ok: true,
+    subcommand: tokens[idx],
+    subArgs: tokens.slice(idx + 1),
+    hasDirOverride,
+    dirTarget,
+  };
 }
 
-function validateGitSegment(tokens, { mergeContext = null } = {}) {
-  const parsed = parseGitSafeGlobalFlags(tokens);
+function validateGitSegment(tokens, { mergeContext = null, deliveryContext = null, cwd = '' } = {}) {
+  const parsed = parseGitSafeGlobalFlags(tokens, cwd);
   if (!parsed.ok) return parsed;
 
-  const { subcommand, subArgs } = parsed;
+  const { subcommand, subArgs, hasDirOverride, dirTarget } = parsed;
   if (!READ_ONLY_GIT_SET.has(subcommand)) {
     if (mergeContext?.approved) {
       const mergeRes = validateGitMergeSessionSubcommand(subcommand, subArgs, mergeContext);
       if (mergeRes) return mergeRes;
+    }
+    if (deliveryContext?.approved) {
+      const deliveryRes = validateGitDeliverySubcommand(subcommand, subArgs, deliveryContext, {
+        hasDirOverride,
+        dirTarget,
+        cwd,
+      });
+      if (deliveryRes) return deliveryRes;
     }
     return {
       ok: false,
@@ -1480,7 +1505,7 @@ function validateGitSegment(tokens, { mergeContext = null } = {}) {
   };
 }
 
-function validateGhSegment(tokens, { mergeContext = null } = {}) {
+function validateGhSegment(tokens, { mergeContext = null, deliveryContext = null } = {}) {
   const args = tokens.slice(1);
   if (args.length === 0) {
     return { ok: false, category: 'mutating', reason: 'Missing gh subcommand', rule: 'gh_mutating_subcommand', commandName: 'gh' };
@@ -1502,6 +1527,10 @@ function validateGhSegment(tokens, { mergeContext = null } = {}) {
 
   if (group === 'pr' && sub === 'merge' && mergeContext?.approved) {
     return validateGhMergeSegment(rest, mergeContext);
+  }
+  if (group === 'pr' && (sub === 'create' || sub === 'edit') && deliveryContext?.approved) {
+    const deliveryRes = validateGhDeliverySegment(sub, rest, deliveryContext);
+    if (deliveryRes) return deliveryRes;
   }
 
   const allowedSubs = GH_READ_ONLY_SUBCOMMANDS[group];
@@ -1633,7 +1662,15 @@ function parseHandoffCliSegment(tokens, { cliPath, cwd } = {}) {
 
 export function validateSingleSegment(
   tokens,
-  { cliPath, cwd, inPipeline = false, prevPipeSegment = null, mergeContext = null, xargsDepth = 0 } = {}
+  {
+    cliPath,
+    cwd,
+    inPipeline = false,
+    prevPipeSegment = null,
+    mergeContext = null,
+    deliveryContext = null,
+    xargsDepth = 0,
+  } = {}
 ) {
   if (!Array.isArray(tokens) || tokens.length === 0) {
     return { ok: false, category: 'unsafe', reason: 'Empty command segment', rule: 'empty_command' };
@@ -1740,14 +1777,14 @@ export function validateSingleSegment(
     return nodeRes;
   }
 
-  // 4. Git (strict read-only subcommands + optional approved merge subcommands)
+  // 4. Git (strict read-only subcommands + optional approved merge/delivery subcommands)
   if (cmd === 'git') {
-    return validateGitSegment(tokens, { mergeContext });
+    return validateGitSegment(tokens, { mergeContext, deliveryContext, cwd });
   }
 
-  // 5. GitHub CLI `gh` (strict read-only subcommands + optional approved `gh pr merge`)
+  // 5. GitHub CLI `gh` (strict read-only subcommands + optional approved `gh pr merge` / `create` / `edit`)
   if (cmd === 'gh') {
-    return validateGhSegment(tokens, { mergeContext });
+    return validateGhSegment(tokens, { mergeContext, deliveryContext });
   }
 
   // 6. npm (only `npm test` / `npm run test` for verification-eligible stages / merge)
@@ -1822,7 +1859,10 @@ export function validateSingleSegment(
  * - `unsafe`: disallowed shell syntax (redirection, backgrounding, substitution, env prefix, etc.)
  * - `mutating`: denied command, unknown binary, or dangerous flag
  */
-export function classifyShellCommand(command, { cliPath, cwd, mergeContext = null } = {}) {
+export function classifyShellCommand(
+  command,
+  { cliPath, cwd, mergeContext = null, deliveryContext = null } = {}
+) {
   const parsed = tokenizeShellCommand(command);
   if (!parsed.ok) {
     return {
@@ -1839,6 +1879,7 @@ export function classifyShellCommand(command, { cliPath, cwd, mergeContext = nul
       cwd,
       inPipeline: false,
       mergeContext,
+      deliveryContext,
     });
     return {
       category: res.category,
@@ -1853,6 +1894,7 @@ export function classifyShellCommand(command, { cliPath, cwd, mergeContext = nul
   const names = [];
   let hasVerify = false;
   let hasMerge = false;
+  let hasDelivery = false;
 
   for (let i = 0; i < segments.length; i++) {
     const prevOp = i > 0 ? operators[i - 1] : '';
@@ -1863,18 +1905,24 @@ export function classifyShellCommand(command, { cliPath, cwd, mergeContext = nul
       inPipeline: true,
       prevPipeSegment,
       mergeContext,
+      deliveryContext,
     });
 
     const segmentAllowed =
       res.ok &&
       (res.category === 'read_only' ||
         res.category === 'read_only_verify' ||
-        res.category === 'merge_allowed');
+        res.category === 'merge_allowed' ||
+        res.category === 'delivery_allowed');
 
     if (!segmentAllowed) {
-      if (res.category === 'merge_denied_force_push') {
+      if (
+        res.category === 'merge_denied_force_push' ||
+        res.category === 'delivery_denied_force_push' ||
+        res.category === 'delivery_denied_protected_branch'
+      ) {
         return {
-          category: 'merge_denied_force_push',
+          category: res.category,
           reason: res.reason,
           rule: res.rule,
           commandName: res.commandName || segments[i][0] || '',
@@ -1895,6 +1943,7 @@ export function classifyShellCommand(command, { cliPath, cwd, mergeContext = nul
 
     if (res.category === 'read_only_verify') hasVerify = true;
     if (res.category === 'merge_allowed') hasMerge = true;
+    if (res.category === 'delivery_allowed') hasDelivery = true;
     names.push(res.subcommand ? `${res.commandName} ${res.subcommand}` : res.commandName);
   }
 
@@ -1908,6 +1957,14 @@ export function classifyShellCommand(command, { cliPath, cwd, mergeContext = nul
       category: 'merge_allowed',
       rule: 'merge_approved_chain',
       reason: `Approved merge command chain (${summary})`,
+      commandName: names[0] || '',
+    };
+  }
+  if (hasDelivery) {
+    return {
+      category: 'delivery_allowed',
+      rule: 'delivery_approved_chain',
+      reason: `Approved delivery command chain (${summary})`,
       commandName: names[0] || '',
     };
   }

@@ -2,10 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildOrchestratorPrompt,
+  buildOrchestratePlanStagePrompt,
   buildExploreStagePrompt,
   buildImplementStagePrompt,
+  buildQuickWorkImplementPrompt,
   buildReviewStagePrompt,
   buildReviewFixStagePrompt,
+  buildDeliveryStagePrompt,
   buildPlanReviewStagePrompt,
   buildPlanRevisionStagePrompt,
 } from '../src/core/orchestrator.js';
@@ -30,7 +33,7 @@ const sampleProject = {
   repo: 'https://github.com/Breakpoint23/handoff',
 };
 
-test('native buildOrchestratorPrompt embeds stage-tailored rubrics and skips explore rubric when plan exists', () => {
+test('native buildOrchestratorPrompt embeds unified Plan + Plan Reviewer when no plan exists, skips when plan exists, and runs readiness check after review', () => {
   const freshPrompt = buildOrchestratorPrompt({
     item: sampleItem,
     project: sampleProject,
@@ -38,7 +41,10 @@ test('native buildOrchestratorPrompt embeds stage-tailored rubrics and skips exp
     recentMessages: [],
   });
 
-  assert.ok(freshPrompt.includes(getDesignRubric('explore')), 'fresh native orchestrator includes explore rubric');
+  assert.ok(freshPrompt.includes(getDesignRubric('plan')), 'fresh native orchestrator includes plan rubric');
+  assert.ok(freshPrompt.includes(getDesignRubric('plan_review')), 'fresh native orchestrator includes plan_review rubric');
+  assert.match(freshPrompt, /Independent Plan Reviewer/);
+  assert.match(freshPrompt, /PR\/Merge Readiness Check/);
   assert.ok(freshPrompt.includes(getDesignRubric('implement')), 'fresh native orchestrator includes implement rubric');
   assert.ok(freshPrompt.includes(getDesignRubric('review')), 'fresh native orchestrator includes review rubric');
   assert.ok(freshPrompt.includes(getDesignRubric('review_fix')), 'fresh native orchestrator includes review_fix rubric');
@@ -50,11 +56,11 @@ test('native buildOrchestratorPrompt embeds stage-tailored rubrics and skips exp
     recentMessages: [{ kind: 'plan', content: '### Proposed Plan\n1. Step one' }],
   });
 
-  assert.match(plannedPrompt, /SKIP REDUNDANT EXPLORATION/);
+  assert.match(plannedPrompt, /SKIP REDUNDANT PLANNING/);
   assert.equal(
-    plannedPrompt.includes(getDesignRubric('explore')),
+    plannedPrompt.includes(getDesignRubric('plan_review')),
     false,
-    'planned native orchestrator omits explore rubric when skipping Stage 1'
+    'planned native orchestrator omits plan_review rubric when skipping Stage 1'
   );
   assert.ok(plannedPrompt.includes(getDesignRubric('implement')));
   assert.ok(plannedPrompt.includes(getDesignRubric('review')));
@@ -210,7 +216,7 @@ test('buildPlanReviewStagePrompt and buildPlanRevisionStagePrompt embed plan_rev
   assert.ok(revisionWithoutResume.includes(getDesignRubric('plan_revision')));
 });
 
-test('buildImplementStagePrompt and buildReviewFixStagePrompt defer propose-merge when hasReviewStage is true', () => {
+test('buildImplementStagePrompt and buildReviewFixStagePrompt stay local-only before Stage 4 Delivery, and new FEAT-040 stage prompts enforce delivery/manual boundaries', () => {
   const sessionPr = {
     id: 'sess-pr',
     action: 'orchestrate',
@@ -222,52 +228,86 @@ test('buildImplementStagePrompt and buildReviewFixStagePrompt defer propose-merg
     metadata: { delivery_policy: 'branch_only' },
   };
 
-  // With hasReviewStage=true and pr_approval: commit, push, open PR, do NOT call propose-merge prematurely
-  const withReview = buildImplementStagePrompt({
+  // Stage 1 unified orchestrate Plan prompt is strictly read-only with plan rubric
+  const planStage = buildOrchestratePlanStagePrompt({
     item: sampleItem,
     project: sampleProject,
     session: sessionPr,
-    hasReviewStage: true,
   });
-  assert.match(withReview, /gh pr create --base v2/);
-  assert.match(withReview, /do NOT call `propose-merge` yet/i);
-  assert.doesNotMatch(withReview, /node .* propose-merge FEAT-036/);
+  assert.match(planStage, /READ-ONLY/);
+  assert.match(planStage, /Independent Plan Reviewer/);
+  assert.ok(planStage.includes(getDesignRubric('plan')));
 
-  // With hasReviewStage=false and pr_approval: Stage 2 submits propose-merge itself
-  const withoutReview = buildImplementStagePrompt({
+  // Stage 2 Implement with default hasDeliveryStage=true: local commit only (no git push, gh pr create, or propose-merge)
+  const withDelivery = buildImplementStagePrompt({
+    item: sampleItem,
+    project: sampleProject,
+    session: sessionPr,
+    planBrief: '### Reviewed Plan\n1. Edit src/core/orchestrator.js',
+    hasReviewStage: true,
+    hasDeliveryStage: true,
+  });
+  assert.match(withDelivery, /Stage 1 Reviewed Implementation Plan/);
+  assert.match(withDelivery, /Commit your verified changes \*\*locally\*\*/i);
+  assert.match(withDelivery, /Do NOT run `git push`, `gh pr create`, or `propose-merge` in this stage/i);
+  assert.doesNotMatch(withDelivery, /node .* propose-merge FEAT-036/);
+
+  // Explicit legacy fallback (hasDeliveryStage=false, hasReviewStage=false): Stage 2 submits propose-merge itself
+  const withoutDelivery = buildImplementStagePrompt({
     item: sampleItem,
     project: sampleProject,
     session: sessionPr,
     hasReviewStage: false,
+    hasDeliveryStage: false,
   });
-  assert.match(withoutReview, /propose-merge FEAT-036 --branch <your-branch> --target v2/);
-  assert.doesNotMatch(withoutReview, /do NOT call `propose-merge` yet/i);
+  assert.match(withoutDelivery, /propose-merge FEAT-036 --branch <your-branch> --target v2/);
 
-  // With branch_only: Stage 2 uses propose-update checkpoint, never propose-merge
-  const branchOnly = buildImplementStagePrompt({
-    item: sampleItem,
-    project: sampleProject,
-    session: sessionBranch,
-    hasReviewStage: true,
-  });
-  assert.match(branchOnly, /propose-update FEAT-036 --status in_progress/);
-  assert.doesNotMatch(branchOnly, /propose-merge/);
-
-  // Review Fix prompt under pr_approval tells fixer not to call propose-merge
-  const fixPr = buildReviewFixStagePrompt({
+  // Review Fix prompt defaults to localOnly=true (no push/PR/propose-merge during Stage 3b)
+  const fixLocal = buildReviewFixStagePrompt({
     item: sampleItem,
     project: sampleProject,
     session: sessionPr,
     reviewOutput: 'VERDICT: CHANGES_REQUESTED\n- Fix null guard.',
   });
-  assert.match(fixPr, /Do NOT call `propose-merge` yourself/i);
+  assert.match(fixLocal, /Commit your fixes \*\*locally\*\*/i);
+  assert.match(fixLocal, /Do NOT run `git push`, `gh pr create`, or `propose-merge`/i);
 
-  // Review Fix prompt under branch_only retains propose-update note
-  const fixBranch = buildReviewFixStagePrompt({
+  // Stage 4 Delivery prompt: pr_approval pushes + opens PR and lets runner submit Merge Card after Readiness Check
+  const deliverPr = buildDeliveryStagePrompt({
+    item: sampleItem,
+    project: sampleProject,
+    session: sessionPr,
+    sourceBranch: 'feat/feat-036',
+    reviewVerdict: 'APPROVE',
+  });
+  assert.match(deliverPr, /Stage 4 — Delivery/);
+  assert.match(deliverPr, /git push -u origin feat\/feat-036/);
+  assert.match(deliverPr, /gh pr create --base v2 --head feat\/feat-036/);
+  assert.match(deliverPr, /PR\/Merge Readiness Check/);
+  assert.match(deliverPr, /do NOT call `propose-merge`/i);
+
+  // Stage 4 Delivery prompt: branch_only pushes feature branch + checkpoint, never opens PR or Merge Card
+  const deliverBranch = buildDeliveryStagePrompt({
     item: sampleItem,
     project: sampleProject,
     session: sessionBranch,
-    reviewOutput: 'VERDICT: CHANGES_REQUESTED\n- Fix null guard.',
+    sourceBranch: 'feat/feat-036',
+    reviewVerdict: 'APPROVE',
   });
-  assert.match(fixBranch, /propose-update FEAT-036 --status in_progress/);
+  assert.match(deliverBranch, /git push -u origin feat\/feat-036/);
+  assert.match(deliverBranch, /do NOT open a Pull Request/i);
+  assert.match(deliverBranch, /propose-update FEAT-036 --status in_progress --branch feat\/feat-036/);
+  assert.doesNotMatch(deliverBranch, /gh pr create/);
+
+  // Quick Work prompt: local feature-branch commit only; explicitly forbids push, PR, and propose-merge
+  const quickWork = buildQuickWorkImplementPrompt({
+    item: sampleItem,
+    project: sampleProject,
+    session: { id: 'sess-qw', action: 'work', user_message: 'Quick local fix' },
+  });
+  assert.match(quickWork, /QUICK WORK \(LOCAL FEATURE-BRANCH COMMIT ONLY — MANUAL DELIVERY\)/);
+  assert.match(quickWork, /Do NOT run `git push`, do NOT open a Pull Request/i);
+  assert.match(quickWork, /Independent Code Reviewer/);
+  assert.ok(quickWork.includes(getDesignRubric('implement')));
+  assert.doesNotMatch(quickWork, /node .* propose-merge/);
 });

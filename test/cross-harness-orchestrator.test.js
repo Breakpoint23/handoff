@@ -11,7 +11,9 @@ import {
   resolveOrchestrationPipeline,
   runCrossHarnessOrchestration,
   runPlanWithReview,
+  runQuickWorkWithReview,
   inspectGitAndPrState,
+  checkPrMergeReadiness,
   extractPrUrlFromText,
 } from '../src/core/cross-harness-orchestrator.js';
 import { MemoryDbStore } from './helpers/memory-db-store.js';
@@ -524,7 +526,7 @@ test('Runner integration: ticket plan routes through runPlanWithReview when revi
   }
 });
 
-test('runCrossHarnessOrchestration: post-review merge proposal fires only AFTER Stage 3 / Stage 3b completes with final branch, SHA, PR URL, and verdict', async () => {
+test('runCrossHarnessOrchestration: post-review delivery & merge proposal fire only AFTER Stage 3 / Stage 3b completes with final branch, SHA, PR URL, and verdict', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-merge-gate-'));
   const timeline = [];
   const mergeSubmissions = [];
@@ -535,13 +537,13 @@ test('runCrossHarnessOrchestration: post-review merge proposal fires only AFTER 
         const stage = opts.env.HANDOFF_ORCHESTRATE_STAGE;
         timeline.push(stage);
         if (stage === 'stage-implement') {
-          assert.match(opts.prompt, /do NOT call `propose-merge` yet/i);
+          assert.match(opts.prompt, /Do NOT run `git push`, `gh pr create`, or `propose-merge`/i);
           assert.equal(mergeSubmissions.length, 0, 'Merge proposal must NOT be submitted before Stage 3 review');
           return {
             ok: true,
             code: 0,
             externalSessionId: 'impl-sess-1',
-            response: 'Committed & pushed feat/feat-037. Opened PR https://github.com/Breakpoint23/handoff/pull/10',
+            response: 'Committed locally on feat/feat-037.',
             numTurns: 2,
             durationMs: 120,
           };
@@ -552,9 +554,21 @@ test('runCrossHarnessOrchestration: post-review merge proposal fires only AFTER 
             ok: true,
             code: 0,
             externalSessionId: 'impl-sess-1',
-            response: 'Fixed review issue and pushed new commit to PR https://github.com/Breakpoint23/handoff/pull/10',
+            response: 'Fixed review issue locally on feat/feat-037.',
             numTurns: 1,
             durationMs: 90,
+          };
+        }
+        if (stage === 'stage-deliver') {
+          assert.equal(opts.resumeSessionId, 'impl-sess-1');
+          assert.equal(mergeSubmissions.length, 0, 'Merge proposal must NOT be submitted before Stage 4 delivery finishes');
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'impl-sess-1',
+            response: 'Pushed feat/feat-037 and opened PR https://github.com/Breakpoint23/handoff/pull/10',
+            numTurns: 1,
+            durationMs: 60,
           };
         }
         throw new Error(`Unexpected implement stage: ${stage}`);
@@ -596,14 +610,11 @@ test('runCrossHarnessOrchestration: post-review merge proposal fires only AFTER 
       project: sampleProject,
       cwd: tmpDir,
       logsDir: tmpDir,
-      inspectRepoStateFn: async ({ implementSummary }) => {
-        assert.match(implementSummary, /pull\/10/);
-        return {
-          branch: 'feat/feat-037-plan-reviewer-merge-gate',
-          headSha: 'abc1234',
-          prUrl: 'https://github.com/Breakpoint23/handoff/pull/10',
-        };
-      },
+      inspectRepoStateFn: async () => ({
+        branch: 'feat/feat-037-plan-reviewer-merge-gate',
+        headSha: 'abc1234',
+        prUrl: 'https://github.com/Breakpoint23/handoff/pull/10',
+      }),
       onSubmitMergeProposal: async (payload) => {
         timeline.push('submit-merge-proposal');
         mergeSubmissions.push(payload);
@@ -617,6 +628,7 @@ test('runCrossHarnessOrchestration: post-review merge proposal fires only AFTER 
       'stage-implement',
       'stage-review',
       'stage-implement-fix-1',
+      'stage-deliver',
       'submit-merge-proposal',
     ]);
     assert.equal(mergeSubmissions.length, 1);
@@ -760,7 +772,7 @@ test('runCrossHarnessOrchestration: maxReviewCycles bounded loop supports 2 cycl
     });
 
     assert.equal(resA.ok, true);
-    assert.deepEqual(stagesA, ['stage-implement', 'stage-review', 'stage-implement-fix-1', 'stage-review-2']);
+    assert.deepEqual(stagesA, ['stage-implement', 'stage-review', 'stage-implement-fix-1', 'stage-review-2', 'stage-deliver']);
     assert.equal(resA.orchestrationMeta.reviewerVerdict, 'APPROVE');
     assert.equal(resA.orchestrationMeta.reviewCycles, 1);
     assert.equal(mergeA.length, 1);
@@ -801,6 +813,7 @@ test('runCrossHarnessOrchestration: maxReviewCycles bounded loop supports 2 cycl
       'stage-implement-fix-1',
       'stage-review-2',
       'stage-implement-fix-2',
+      'stage-deliver',
     ]);
     assert.equal(resB.orchestrationMeta.reviewerVerdict, 'CHANGES_REQUESTED');
     assert.equal(resB.orchestrationMeta.reviewCycles, 2);
@@ -926,6 +939,12 @@ test('Runner integration: orchestrate with pr_approval submits real POST /api/pr
           assert.equal(revProps.length, 0);
           return { ok: true, code: 0, externalSessionId: 'rev-e2e-1', response: 'VERDICT: APPROVE\n- Looks great.', numTurns: 1, durationMs: 30 };
         }
+        if (st === 'stage-deliver') {
+          // Confirm STILL no merge proposal exists before Stage 4 delivery finishes
+          const delProps = await store.listProposals({ itemId: item.id, status: 'pending' });
+          assert.equal(delProps.length, 0);
+          return { ok: true, code: 0, externalSessionId: 'impl-e2e-1', response: 'Pushed feat/feat-037-e2e and opened PR https://github.com/Breakpoint23/handoff/pull/99.', numTurns: 1, durationMs: 25 };
+        }
         throw new Error(`Unexpected stage ${st}`);
       },
       logger: { log() {}, error() {} },
@@ -1011,4 +1030,435 @@ test('resolveOrchestrationPipeline falls back review harness to planner sessionH
 
   assert.equal(pipeline.stages.review.harness, 'claude');
   assert.match(pipeline.stages.review.fallbackReason, /fell back to "claude"/);
+});
+
+test('FEAT-040: unified orchestrate runs Stage 1 Plan -> Stage 1b Plan Review -> optional Plan Revision when no plan exists, and skips straight to Stage 2 when plan exists', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-unified-orch-'));
+
+  try {
+    // Case A: No existing plan -> Plan -> Plan Review (CHANGES_REQUESTED) -> Plan Revise -> Implement -> Code Review -> Deliver -> Merge Card
+    const stagesNoPlan = [];
+    let capturedImplPrompt = '';
+    const mergesA = [];
+    const tA = makeBaseTargets({
+      implementHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        stagesNoPlan.push(`${st}:sandbox=${opts.sandbox}`);
+        if (st === 'stage-plan') {
+          return { ok: true, code: 0, externalSessionId: 'plan-1', response: '### Draft Plan\n1. Draft', durationMs: 20 };
+        }
+        if (st === 'stage-plan-revise') {
+          assert.equal(opts.resumeSessionId, 'plan-1');
+          return { ok: true, code: 0, externalSessionId: 'plan-1', response: '### Revised Final Plan\n1. Reuse git-delivery.js\n2. Add tests', durationMs: 20 };
+        }
+        if (st === 'stage-implement') {
+          capturedImplPrompt = opts.prompt;
+          return { ok: true, code: 0, externalSessionId: 'impl-1', response: 'Committed locally on feat/feat-040.', durationMs: 30 };
+        }
+        if (st === 'stage-deliver') {
+          assert.equal(opts.resumeSessionId, 'impl-1');
+          return { ok: true, code: 0, externalSessionId: 'impl-1', response: 'Pushed & opened https://github.com/Breakpoint23/handoff/pull/40', durationMs: 20 };
+        }
+        throw new Error(`Unexpected implement/planner stage: ${st}`);
+      },
+      reviewHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        stagesNoPlan.push(`${st}:sandbox=${opts.sandbox}`);
+        if (st === 'stage-plan-review') {
+          return { ok: true, code: 0, response: 'VERDICT: CHANGES_REQUESTED\n- Reuse git-delivery.js.', durationMs: 15 };
+        }
+        if (st === 'stage-review') {
+          return { ok: true, code: 0, response: 'VERDICT: APPROVE\n- Clean diff.', durationMs: 15 };
+        }
+        throw new Error(`Unexpected review stage: ${st}`);
+      },
+    });
+
+    const resA = await runCrossHarnessOrchestration({
+      pipeline: {
+        engine: 'runner',
+        maxReviewCycles: 1,
+        stages: {
+          plan: { ...tA.plannerTarget, enabled: true },
+          explore: { ...tA.exploreTarget, enabled: true },
+          implement: tA.plannerTarget,
+          review: tA.reviewTarget,
+        },
+      },
+      session: { id: 's-uni-a', harness: 'claude', action: 'orchestrate', metadata: { delivery_policy: 'pr_approval', target_branch: 'v2' } },
+      item: sampleItem,
+      project: sampleProject,
+      recentMessages: [],
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      inspectRepoStateFn: async () => ({
+        branch: 'feat/feat-040',
+        headSha: 'abc4040',
+        prUrl: 'https://github.com/Breakpoint23/handoff/pull/40',
+      }),
+      onSubmitMergeProposal: async (p) => { mergesA.push(p); return { proposal: { id: 'pm-40' } }; },
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(resA.ok, true);
+    assert.deepEqual(stagesNoPlan, [
+      'stage-plan:sandbox=true',
+      'stage-plan-review:sandbox=true',
+      'stage-plan-revise:sandbox=true',
+      'stage-implement:sandbox=false',
+      'stage-review:sandbox=true',
+      'stage-deliver:sandbox=false',
+    ]);
+    assert.match(capturedImplPrompt, /Reuse git-delivery\.js/);
+    assert.equal(resA.orchestrationMeta.planReviewVerdict, 'CHANGES_REQUESTED');
+    assert.equal(resA.orchestrationMeta.planRevised, true);
+    assert.equal(resA.orchestrationMeta.reviewerVerdict, 'APPROVE');
+    assert.equal(mergesA.length, 1);
+
+    // Case B: Approved plan already exists -> skips Stage 1 Plan & Plan Reviewer straight to Stage 2 Implement
+    const stagesWithPlan = [];
+    const tB = makeBaseTargets({
+      implementHandler: async (opts) => {
+        stagesWithPlan.push(opts.env.HANDOFF_ORCHESTRATE_STAGE);
+        return { ok: true, code: 0, externalSessionId: 'impl-b', response: `Done ${opts.env.HANDOFF_ORCHESTRATE_STAGE}`, durationMs: 20 };
+      },
+      reviewHandler: async (opts) => {
+        stagesWithPlan.push(opts.env.HANDOFF_ORCHESTRATE_STAGE);
+        return { ok: true, code: 0, response: 'VERDICT: APPROVE\n- Looks solid.', durationMs: 15 };
+      },
+    });
+    const resB = await runCrossHarnessOrchestration({
+      pipeline: {
+        engine: 'runner',
+        maxReviewCycles: 1,
+        stages: {
+          plan: { ...tB.plannerTarget, enabled: true },
+          explore: { ...tB.exploreTarget, enabled: true },
+          implement: tB.plannerTarget,
+          review: tB.reviewTarget,
+        },
+      },
+      session: { id: 's-uni-b', harness: 'claude', action: 'orchestrate', metadata: { delivery_policy: 'pr_approval', target_branch: 'v2' } },
+      item: { ...sampleItem, body: '### Proposed Plan\n1. Already approved step.' },
+      project: sampleProject,
+      recentMessages: [],
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      inspectRepoStateFn: async () => ({
+        branch: 'feat/feat-040-b',
+        headSha: 'def4040',
+        prUrl: 'https://github.com/Breakpoint23/handoff/pull/41',
+      }),
+      onSubmitMergeProposal: async () => ({ proposal: { id: 'pm-41' } }),
+      logger: { log() {}, error() {} },
+    });
+    assert.equal(resB.ok, true);
+    assert.deepEqual(stagesWithPlan, ['stage-implement', 'stage-review', 'stage-deliver']);
+    assert.equal(resB.orchestrationMeta.stages[0].stage, 'stage-plan');
+    assert.equal(resB.orchestrationMeta.stages[0].status, 'skipped');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FEAT-040: deterministic PR/Merge Readiness Check blocks Merge Approval Card on dirty tree, unpushed HEAD, or conflicting PR', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-readiness-'));
+  const bareOrigin = path.join(tmpDir, 'origin.git');
+  const workRepo = path.join(tmpDir, 'work');
+
+  try {
+    execFileSync('git', ['init', '--bare', bareOrigin], { stdio: 'ignore' });
+    execFileSync('git', ['init', '-b', 'v2', workRepo], { stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workRepo, stdio: 'ignore' });
+    execFileSync('git', ['remote', 'add', 'origin', bareOrigin], { cwd: workRepo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(workRepo, 'README.md'), 'base\n');
+    execFileSync('git', ['add', 'README.md'], { cwd: workRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'base'], { cwd: workRepo, stdio: 'ignore' });
+    execFileSync('git', ['push', '-u', 'origin', 'v2'], { cwd: workRepo, stdio: 'ignore' });
+
+    // Create feature branch and local commit (not pushed yet)
+    execFileSync('git', ['checkout', '-b', 'feat/feat-040-ready'], { cwd: workRepo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(workRepo, 'feature.js'), 'export const ok = true;\n');
+    execFileSync('git', ['add', 'feature.js'], { cwd: workRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'feat'], { cwd: workRepo, stdio: 'ignore' });
+
+    // 1. Fails when unpushed
+    const unpushed = await checkPrMergeReadiness({
+      cwd: workRepo,
+      targetBranch: 'v2',
+      reviewerVerdict: 'APPROVE',
+      ghAvailable: false,
+    });
+    assert.equal(unpushed.ready, false);
+    assert.ok(unpushed.failures.some((f) => /not been pushed/i.test(f)));
+
+    // 2. Push feature branch -> git-only readiness passes when gh unavailable
+    execFileSync('git', ['push', '-u', 'origin', 'feat/feat-040-ready'], { cwd: workRepo, stdio: 'ignore' });
+    const gitOnlyOk = await checkPrMergeReadiness({
+      cwd: workRepo,
+      targetBranch: 'v2',
+      reviewerVerdict: 'APPROVE',
+      ghAvailable: false,
+    });
+    assert.equal(gitOnlyOk.ready, true);
+    assert.equal(gitOnlyOk.checks.prOpenAndMergeable, 'skipped_no_gh');
+
+    // 3. With ghAvailable=true & conflicting PR -> fails
+    const headOid = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: workRepo, encoding: 'utf8' }).trim();
+    const conflictCheck = await checkPrMergeReadiness({
+      cwd: workRepo,
+      targetBranch: 'v2',
+      reviewerVerdict: 'APPROVE',
+      ghAvailable: true,
+      execFn: (cmd, args, cwd) => {
+        if (cmd === 'gh') {
+          return {
+            ok: true,
+            stdout: JSON.stringify({
+              url: 'https://github.com/Breakpoint23/handoff/pull/40',
+              state: 'OPEN',
+              mergeable: 'CONFLICTING',
+              mergeStateStatus: 'DIRTY',
+              headRefName: 'feat/feat-040-ready',
+              baseRefName: 'v2',
+              headRefOid: headOid,
+            }),
+            stderr: '',
+          };
+        }
+        return {
+          ok: true,
+          stdout: execFileSync(cmd, args, { cwd, encoding: 'utf8' }).trim(),
+          stderr: '',
+        };
+      },
+    });
+    assert.equal(conflictCheck.ready, false);
+    assert.ok(conflictCheck.failures.some((f) => /merge conflicts/i.test(f)));
+
+    // 4. With ghAvailable=true & UNKNOWN -> retry -> MERGEABLE -> passes
+    let ghCalls = 0;
+    const retryOk = await checkPrMergeReadiness({
+      cwd: workRepo,
+      targetBranch: 'v2',
+      reviewerVerdict: 'APPROVE',
+      ghAvailable: true,
+      retryDelayMs: 1,
+      sleepFn: async () => {},
+      execFn: (cmd, args, cwd) => {
+        if (cmd === 'gh') {
+          ghCalls += 1;
+          return {
+            ok: true,
+            stdout: JSON.stringify({
+              url: 'https://github.com/Breakpoint23/handoff/pull/40',
+              state: 'OPEN',
+              mergeable: ghCalls === 1 ? 'UNKNOWN' : 'MERGEABLE',
+              mergeStateStatus: 'CLEAN',
+              headRefName: 'feat/feat-040-ready',
+              baseRefName: 'v2',
+              headRefOid: headOid,
+            }),
+            stderr: '',
+          };
+        }
+        return {
+          ok: true,
+          stdout: execFileSync(cmd, args, { cwd, encoding: 'utf8' }).trim(),
+          stderr: '',
+        };
+      },
+    });
+    assert.equal(retryOk.ready, true);
+    assert.equal(ghCalls, 2);
+
+    // 5. Dirty working tree blocks Merge Approval Card inside runCrossHarnessOrchestration
+    fs.writeFileSync(path.join(workRepo, 'untracked.tmp'), 'dirty\n');
+    let mergeSubmitted = 0;
+    const tDirty = makeBaseTargets({
+      implementHandler: async (opts) => ({
+        ok: true,
+        code: 0,
+        externalSessionId: 'impl-dirty',
+        response: `Done ${opts.env.HANDOFF_ORCHESTRATE_STAGE}`,
+        durationMs: 20,
+      }),
+      reviewHandler: async () => ({
+        ok: true,
+        code: 0,
+        response: 'VERDICT: APPROVE\n- Good.',
+        durationMs: 15,
+      }),
+    });
+    const resDirty = await runCrossHarnessOrchestration({
+      pipeline: {
+        engine: 'runner',
+        maxReviewCycles: 1,
+        stages: {
+          plan: { ...tDirty.plannerTarget, enabled: false },
+          explore: { ...tDirty.exploreTarget, enabled: false },
+          implement: tDirty.plannerTarget,
+          review: tDirty.reviewTarget,
+        },
+      },
+      session: { id: 's-dirty', harness: 'claude', action: 'orchestrate', metadata: { delivery_policy: 'pr_approval', target_branch: 'v2' } },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: workRepo,
+      logsDir: tmpDir,
+      ghAvailable: false,
+      onSubmitMergeProposal: async () => { mergeSubmitted += 1; },
+      logger: { log() {}, error() {} },
+    });
+    assert.equal(mergeSubmitted, 0, 'Dirty tree must block Merge Approval Card');
+    assert.match(resDirty.response, /^NEEDS APPROVAL: PR\/Merge Readiness Check failed/);
+    assert.match(resDirty.response, /Working tree is not clean/i);
+    assert.equal(resDirty.orchestrationMeta.mergeProposalSubmitted, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FEAT-040: Quick Work (ticket action=work) routes through Implement -> Independent Code Review -> optional 1-cycle local fix -> manual delivery (never pushes/PRs/Merge Card)', async () => {
+  const store = new MemoryDbStore();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-quick-work-'));
+  const repoDir = path.join(tmpRoot, 'handoff');
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken: 'tok-qw',
+    auth: { username: 'admin', password: '', passwordHash: '', sessionSecret: 'test-secret' },
+  });
+
+  try {
+    await store.createProject({
+      name: 'Handoff',
+      slug: 'handoff',
+      default_branch: 'v2',
+      default_harness: 'claude',
+      default_model: 'claude-sonnet-4-5',
+    });
+    await store.updateHarnessSettings({
+      defaultHarness: 'claude',
+      defaultModel: 'claude-sonnet-4-5',
+      orchestration: {
+        engine: 'runner',
+        maxReviewCycles: 2, // Quick Work must still cap at 1 fix cycle!
+        stages: {
+          explore: { enabled: true },
+          implement: { enabled: true, harness: 'claude', model: 'claude-sonnet-4-5' },
+          review: { enabled: true, harness: 'codex', model: 'gpt-5.1-codex-mini' },
+        },
+      },
+    });
+
+    const item = await store.createItem({
+      project: 'handoff',
+      type: 'bug',
+      title: 'Fix null pointer locally',
+      body: 'Fix bug locally without pushing.',
+    });
+
+    const disp = await fetch(`${baseUrl}/api/items/${item.id}/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'work', message: 'Quick local fix' }),
+    });
+    assert.equal(disp.status, 201);
+    const { session: qwSess } = await disp.json();
+
+    const stages = [];
+    await startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerToken: 'tok-qw',
+        runnerId: 'runner-qw',
+        projectPaths: { handoff: repoDir },
+        runner: { maxConcurrency: 1, harness: 'claude' },
+      },
+      once: true,
+      logsDir: path.join(tmpRoot, 'logs'),
+      detectHarnessesFn: async () => ({
+        defaultHarness: 'claude',
+        installedIds: ['claude', 'codex'],
+        harnesses: createDefaultHarnessRegistry()
+          .getStaticCatalog()
+          .map((h) => ({ ...h, installed: true, authenticated: true })),
+      }),
+      detectGhFn: async () => ({ installed: true, authenticated: true, version: '2.50' }),
+      spawnFn: async (opts) => {
+        const st = opts.env?.HANDOFF_ORCHESTRATE_STAGE || 'single-turn';
+        stages.push(`${st}:${opts.harness}`);
+        if (st === 'stage-implement') {
+          assert.match(opts.args[1], /LOCAL FEATURE-BRANCH COMMIT ONLY/i);
+          return { ok: true, code: 0, externalSessionId: 'qw-impl-1', response: 'Committed locally on fix/bug-001.', numTurns: 1, durationMs: 30 };
+        }
+        if (st === 'stage-review') {
+          assert.ok(opts.args.includes('read-only'), 'Quick Work review must be read-only');
+          return { ok: true, code: 0, externalSessionId: 'qw-rev-1', response: 'VERDICT: CHANGES_REQUESTED\n- Add null guard.', numTurns: 1, durationMs: 25 };
+        }
+        if (st === 'stage-implement-fix-1') {
+          assert.ok(opts.args.includes('--resume'));
+          assert.ok(opts.args.includes('qw-impl-1'));
+          assert.match(opts.args[1], /Commit your fixes \*\*locally\*\*/i);
+          return { ok: true, code: 0, externalSessionId: 'qw-impl-1', response: 'Added null guard locally.', numTurns: 1, durationMs: 25 };
+        }
+        throw new Error(`Unexpected Quick Work stage: ${st}`);
+      },
+      logger: { log() {}, error() {} },
+    });
+
+    assert.deepEqual(stages, [
+      'stage-implement:claude',
+      'stage-review:codex',
+      'stage-implement-fix-1:claude',
+    ]);
+    const completed = await store.getSession(qwSess.id);
+    assert.equal(completed.status, 'completed');
+    assert.equal(completed.metadata.orchestration.mode, 'quick_work');
+    assert.equal(completed.metadata.orchestration.reviewCycles, 1);
+    assert.equal(completed.metadata.orchestration.mergeProposalSubmitted, false);
+
+    // Quick Work must NEVER submit a Merge Approval Card
+    const proposals = await store.listProposals({ itemId: item.id, status: 'all' });
+    assert.equal(proposals.length, 0);
+
+    // Direct unit check: Quick Work gracefully falls back when reviewer hits quota
+    const { plannerTarget: implTarget, reviewTarget } = makeBaseTargets({
+      implementHandler: async () => ({
+        ok: true,
+        code: 0,
+        externalSessionId: 'qw-fb-1',
+        response: 'Committed locally.',
+        durationMs: 20,
+      }),
+      reviewHandler: async () => ({
+        ok: false,
+        code: 1,
+        error: 'HTTP 429 rate limit exceeded',
+        stderr: '429 Too Many Requests',
+        response: '',
+        durationMs: 15,
+      }),
+    });
+    const fbRes = await runQuickWorkWithReview({
+      implementTarget: implTarget,
+      reviewTarget,
+      implementPrompt: 'Fix locally',
+      session: { id: 's-qw-fb', harness: 'claude', action: 'work' },
+      item,
+      project: sampleProject,
+      cwd: repoDir,
+      logsDir: tmpRoot,
+      logger: { log() {}, error() {} },
+    });
+    assert.equal(fbRes.ok, true, 'Quick Work must still succeed when reviewer hits quota');
+    assert.equal(fbRes.quotaAlert, null);
+    assert.equal(fbRes.orchestrationMeta.reviewerVerdict, 'SKIPPED');
+    assert.match(fbRes.response, /Manual Delivery Next Steps/);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });

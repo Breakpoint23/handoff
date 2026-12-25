@@ -12,13 +12,15 @@ import {
   normalizeDeliveryPolicy,
   normalizeBatchItems,
 } from './markdown.js';
-import { buildOrchestratorPrompt } from './orchestrator.js';
+import { buildOrchestratorPrompt, buildQuickWorkImplementPrompt } from './orchestrator.js';
 import { getDesignRubric } from './design-rubric.js';
 import {
   resolveOrchestrationPipeline,
   runCrossHarnessOrchestration,
   runPlanWithReview,
+  runQuickWorkWithReview,
 } from './cross-harness-orchestrator.js';
+import { verifyCompletedMerge, parseRepoOwnerSlug } from './git-delivery.js';
 import {
   buildProjectAgentPrompt,
   collectLocalGitSnapshot,
@@ -151,6 +153,21 @@ export function buildRunnerPrompt({
       resumeChatId,
     });
   }
+  if (action === 'work') {
+    const harnessName = normalizeHarnessId(session?.harness, DEFAULT_HARNESS_ID);
+    const effectiveChatId =
+      resumeChatId !== undefined ? String(resumeChatId || '').trim() : String(item.chat_id || '').trim();
+    return buildQuickWorkImplementPrompt({
+      item,
+      project,
+      session,
+      recentMessages,
+      cliPath,
+      harnessId: harnessName,
+      resumeChatId: effectiveChatId,
+      hasReviewStage: true,
+    });
+  }
 
   const resolvedCli = cliPath || path.join(TOOL_ROOT, 'bin/handoff.js');
   const cliRef = /\s/.test(resolvedCli) ? `"${resolvedCli}"` : resolvedCli;
@@ -208,43 +225,21 @@ ${getDesignRubric('plan')}`;
   } else if (action === 'merge') {
     const mergeBranchLabel = sourceBranch || 'check git branch / chat history';
     const itemsToClose = batchItems.length > 0 ? batchItems : [item.id];
-    const doneCommands = itemsToClose
-      .map(
-        (id) =>
-          `   node ${cliRef} propose-update ${id} --status done${sourceBranch ? ` --branch ${sourceBranch}` : ''}${effectivePr ? ` --code-pr ${effectivePr}` : ''}${id === item.id && chatIdFlag ? ` ${chatIdFlag}` : ''} --append-note 'Merged ${sourceBranch || '<branch>'} into ${targetBranch} (commit <sha>) and pushed. Verified with <tests>.' --author ${authorTag}`
-      )
-      .join('\n');
+    const itemsLabel =
+      itemsToClose.length > 1 ? `all batch items (${itemsToClose.join(', ')})` : item.id;
     actionInstructions = `Action requested: APPROVE & MERGE CODE
 1. Inspect git status, fetch origin, and check out the source branch (${mergeBranchLabel})${effectivePr ? ` for PR ${effectivePr}` : ''}.
 2. Ensure the branch is up to date with origin/${targetBranch} and resolve any merge conflicts cleanly if needed.
 3. Verify all tests, syntax checks, and builds pass with no unintended uncommitted changes.
 4. Merge the approved branch/PR into \`${targetBranch}\` (e.g. via \`gh pr merge\` when a PR exists, or \`git merge\` into \`${targetBranch}\` and push to \`origin/${targetBranch}\`; NEVER force-push \`${targetBranch}\` or \`main\`).
-5. Only AFTER the merge and push to \`origin/${targetBranch}\` succeed, mark ${itemsToClose.length > 1 ? `all batch items (${itemsToClose.join(', ')})` : item.id} done in Handoff (use single quotes around --append-note, avoid backticks/shell expansions):
-${doneCommands}`;
+5. Ensure the git working tree is clean (\`git status --porcelain\` empty) after the merge completes. Do **NOT** call \`propose-update --status done\` — once your run exits cleanly and the Handoff runner verifies the merge into \`${targetBranch}\` with clean git state, Handoff will automatically mark ${itemsLabel} \`done\` with a completion note. If you hit unresolved conflicts, failing tests, or blockers, STOP cleanly and report \`NEEDS APPROVAL: <details>\`.`;
   } else if (action === 'message') {
     actionInstructions = `Action requested: CHAT MESSAGE / FOLLOW-UP
 Respond directly to the user's message below. If you make code changes or want to update item status/branch, submit a proposal via:
    node ${cliRef} propose-update ${item.id}${chatIdFlag ? ` ${chatIdFlag}` : ''}${sourceBranch ? ` --branch ${sourceBranch}` : ''} --append-note '<concise summary>' --author ${authorTag}`;
-  } else if (deliveryPolicy === 'branch_only') {
-    actionInstructions = `Action requested: START WORK (BRANCH-ONLY BATCH CHECKPOINT)
-Implement the bug fix or feature described in this Handoff item as part of a multi-ticket batch:
-1. Implement a clean solution on an appropriate feature/fix branch off \`${targetBranch}\` (or the shared batch branch specified in the user message). Never commit directly to \`${targetBranch}\` or \`main\`.
-2. Run relevant tests/checks to verify your changes.
-3. Commit your work and push the branch to \`origin\` (do NOT open a PR yet and do NOT force-push \`${targetBranch}\` or \`main\`).
-4. Keep ${item.id} in \`in_progress\` (do NOT mark \`done\` until the final batch PR is merged) and report the checkpoint back to Handoff (use single quotes around --append-note, avoid backticks/shell expansions):
-   node ${cliRef} propose-update ${item.id} --status in_progress --branch <your-branch>${chatIdFlag ? ` ${chatIdFlag}` : ''} --append-note 'Batch checkpoint in commit <sha> on branch <branch>. Verified with <tests>. Ready for next ticket in batch.' --author ${authorTag}
-
-${getDesignRubric('implement')}`;
   } else {
-    const batchFlag = batchItems.length > 0 ? ` --batch-items ${batchItems.join(',')}` : '';
-    actionInstructions = `Action requested: START WORK (APPROVED TO IMPLEMENT — PR & MERGE APPROVAL)
-Implement the bug fix or feature described in this Handoff item (following any approved plan in the chat history):
-1. Implement a clean solution on a feature/fix branch off \`${targetBranch}\` (e.g. \`${sourceBranch || `${item.type === 'bug' ? 'fix' : 'feat'}/${item.id.toLowerCase()}`}\`). Never commit directly to \`${targetBranch}\` or \`main\`.
-2. Run relevant tests/checks to verify your changes.
-3. Commit your work and push the feature/fix branch to \`origin\` (do NOT force-push \`${targetBranch}\` or \`main\`).
-4. When \`gh\` is authenticated, open or update a Pull Request targeting \`${targetBranch}\` via \`gh pr create --base ${targetBranch} --head <your-branch> --title '<title>' --body '<summary & verification>'\` (if a PR already exists for this branch, reuse its URL; if \`gh\` is not authenticated, omit \`--pr\`).
-5. Keep ${item.id} in \`in_progress\` (do NOT mark \`done\` yet — it will be marked \`done\` only after merge approval succeeds) and submit a Merge Approval card to Handoff (use single quotes around text flags, avoid backticks/shell expansions):
-   node ${cliRef} propose-merge ${item.id} --branch <your-branch> --target ${targetBranch} --pr <pr-url>${batchFlag}${chatIdFlag ? ` ${chatIdFlag}` : ''} --verification '<tests & checks passed>' --summary 'Implemented in commit <sha> on branch <branch>. Verified with <tests>.' --author ${authorTag}
+    actionInstructions = `Action requested: START WORK (LOCAL FEATURE-BRANCH COMMIT ONLY)
+Implement the bug fix or feature described in this Handoff item on a feature/fix branch off \`${targetBranch}\` and commit locally.
 
 ${getDesignRubric('implement')}`;
   }
@@ -399,6 +394,8 @@ export async function startRunnerLoop({
   completeRetryOptions = {},
   forceDrainTimeoutMs = 5000,
   inspectRepoStateFn = null,
+  checkReadinessFn = null,
+  verifyMergeFn = null,
   fetchImpl = fetch,
   logger = console,
 }) {
@@ -1354,10 +1351,28 @@ export async function startRunnerLoop({
 
     const handlePermissionRequest = async (
       reqInfo,
-      { signal, stageSandbox = false, stageKey = '' } = {}
+      { signal, stageSandbox = false, stageKey = '', deliveryBranch = '', deliveryPr = '' } = {}
     ) => {
       const effectiveStageSandbox = Boolean(stageSandbox || sessionSandbox);
       const effectiveStageReadOnly = Boolean(stageSandbox || isReadOnlySession);
+      const sessionDeliveryContext =
+        !isAgent &&
+        session.action === 'orchestrate' &&
+        !effectiveStageReadOnly &&
+        stageKey === 'stage-deliver'
+          ? {
+              approved: true,
+              stageKey,
+              deliveryPolicy: normalizeDeliveryPolicy(
+                session?.metadata?.delivery_policy,
+                DEFAULT_DELIVERY_POLICY
+              ),
+              targetBranch: mergeTargetBranch,
+              sourceBranch: String(deliveryBranch || mergeSourceBranch || '').trim(),
+              codePr: String(deliveryPr || mergeCodePr || '').trim(),
+              repoOwnerSlug: parseRepoOwnerSlug(project?.repo || ''),
+            }
+          : null;
       const policyDecision = evaluatePermissionRequest(reqInfo, {
         isAgent,
         action: session.action,
@@ -1365,6 +1380,7 @@ export async function startRunnerLoop({
         readOnly: effectiveStageReadOnly,
         stageKey,
         mergeContext: sessionMergeContext,
+        deliveryContext: sessionDeliveryContext,
         dispatchPolicy,
         cliPath,
         cwd,
@@ -1461,8 +1477,9 @@ export async function startRunnerLoop({
     const useCrossHarnessOrchestrator =
       session.action === 'orchestrate' && !isAgent;
     const isTicketPlan = isPlan && !isAgent;
+    const isTicketWork = session.action === 'work' && !isAgent;
     const orchestrationPipeline =
-      useCrossHarnessOrchestrator || isTicketPlan
+      useCrossHarnessOrchestrator || isTicketPlan || isTicketWork
         ? resolveOrchestrationPipeline({
             session,
             item,
@@ -1516,12 +1533,14 @@ export async function startRunnerLoop({
             resumeChatId,
             addDir: sessionAddDir,
             addDirs: sessionAddDirs,
+            ghAvailable: Boolean(ghStatusCache.authenticated),
             onSpawn: handleSpawn,
             onEvents: handleEvents,
             onPermissionRequest: handlePermissionRequest,
             onDiscoveredConfig: handleDiscoveredConfig,
             onSubmitMergeProposal: submitMergeProposal,
             inspectRepoStateFn,
+            checkReadinessFn,
             isCancelled: () => Boolean(activeChildren.get(session.id)?.cancelled),
             acpSpawnFn,
             streamSpawnFn: effectiveSpawnFn,
@@ -1559,6 +1578,46 @@ export async function startRunnerLoop({
             onEvents: handleEvents,
             onPermissionRequest: handlePermissionRequest,
             onDiscoveredConfig: handleDiscoveredConfig,
+            isCancelled: () => Boolean(activeChildren.get(session.id)?.cancelled),
+            acpSpawnFn,
+            streamSpawnFn: effectiveSpawnFn,
+            logger,
+          });
+        } else if (isTicketWork && orchestrationPipeline?.stages?.review?.enabled) {
+          runRes = await runQuickWorkWithReview({
+            implementTarget: {
+              stage: 'implement',
+              enabled: true,
+              harness: sessionHarness,
+              requestedHarness: sessionHarness,
+              model: sessionModel,
+              reasoningEffort: sessionEffort,
+              transport: sessionTransport,
+              command: sessionCommand,
+              adapter,
+              fallbackReason: '',
+            },
+            reviewTarget: orchestrationPipeline.stages.review,
+            implementPrompt: prompt,
+            maxReviewCycles: orchestrationPipeline.maxReviewCycles,
+            session,
+            item,
+            project,
+            cwd,
+            logsDir,
+            env: runEnv,
+            cliPath,
+            mode: sessionMode,
+            sandbox: sessionSandbox,
+            timeoutSeconds: effectiveTimeout,
+            resumeChatId,
+            addDir: sessionAddDir,
+            addDirs: sessionAddDirs,
+            onSpawn: handleSpawn,
+            onEvents: handleEvents,
+            onPermissionRequest: handlePermissionRequest,
+            onDiscoveredConfig: handleDiscoveredConfig,
+            inspectRepoStateFn,
             isCancelled: () => Boolean(activeChildren.get(session.id)?.cancelled),
             acpSpawnFn,
             streamSpawnFn: effectiveSpawnFn,
@@ -1706,6 +1765,71 @@ export async function startRunnerLoop({
       sessionHarness === DEFAULT_HARNESS_ID ? resolvedExternalSessionId : '';
 
     let createProposal = null;
+    let autoClose = null;
+    let mergeVerification = null;
+
+    if (
+      session.action === 'merge' &&
+      !isAgent &&
+      finalStatus === 'completed' &&
+      !needsApproval &&
+      !wasCancelled &&
+      !quotaAlert
+    ) {
+      mergeVerification =
+        typeof verifyMergeFn === 'function'
+          ? await verifyMergeFn({
+              cwd,
+              targetBranch: mergeTargetBranch,
+              sourceBranch: mergeSourceBranch,
+              codePr: mergeCodePr,
+              ghAvailable: Boolean(ghStatusCache.authenticated),
+              item,
+              session,
+            })
+          : verifyCompletedMerge({
+              cwd,
+              targetBranch: mergeTargetBranch,
+              sourceBranch: mergeSourceBranch,
+              codePr: mergeCodePr,
+              ghAvailable: Boolean(ghStatusCache.authenticated),
+            });
+
+      if (mergeVerification?.verified) {
+        const shaTag = mergeVerification.mergeCommitSha
+          ? ` (${mergeVerification.mergeCommitSha})`
+          : '';
+        const prTag = mergeVerification.prUrl ? ` · PR: ${mergeVerification.prUrl}` : '';
+        autoClose = {
+          verified: true,
+          sourceBranch: mergeSourceBranch,
+          targetBranch: mergeTargetBranch,
+          codePr: mergeVerification.prUrl || mergeCodePr,
+          mergeCommitSha: mergeVerification.mergeCommitSha || '',
+          summary: mergeVerification.summary || '',
+          note: `Merged ${mergeSourceBranch || item.id} into ${mergeTargetBranch}${shaTag}${prTag}. Auto-closed after verified merge completion.`,
+          author: agentAuthorTag,
+        };
+      } else {
+        const reasonText =
+          Array.isArray(mergeVerification?.failures) && mergeVerification.failures.length
+            ? mergeVerification.failures.join(' ')
+            : mergeVerification?.summary || 'Post-merge verification did not pass.';
+        responseText += `\n\n> **Merge Verification Failed (Ticket NOT auto-closed):** ${reasonText}`;
+        createProposal = {
+          mode: 'approval',
+          title: `Merge Verification Failed on ${item.id}`,
+          summary: `Automatic ticket closure paused because post-merge verification failed: ${reasonText}`,
+          author: agentAuthorTag,
+          payload: {
+            status: 'in_progress',
+            chat_id: resolvedExternalSessionId || undefined,
+          },
+          postChatMessage: true,
+        };
+      }
+    }
+
     if (isPlan && !isAgent && runRes.ok && hasRealResponse && deniedList.length === 0 && !wasCancelled) {
       createProposal = {
         mode: 'plan',
@@ -1718,7 +1842,7 @@ export async function startRunnerLoop({
         },
         postChatMessage: true,
       };
-    } else if (needsApproval && !wasCancelled) {
+    } else if (!createProposal && needsApproval && !wasCancelled) {
       createProposal = {
         mode: 'approval',
         title: `Approval Needed on ${item.id}`,
@@ -1754,11 +1878,13 @@ export async function startRunnerLoop({
             metadata: {
               ...(quotaAlert ? { quota_alert: quotaAlert } : {}),
               ...(runRes.orchestrationMeta ? { orchestration: runRes.orchestrationMeta } : {}),
+              ...(mergeVerification ? { merge_verification: mergeVerification } : {}),
             },
             finalMessage: responseText,
             messageKind,
             author: agentSenderName,
             createProposal,
+            ...(autoClose ? { autoClose } : {}),
           },
         }),
       {
