@@ -346,6 +346,7 @@ function createStageExecutor({
     stageMeta = null,
     suppressQuotaPropagation = false,
     ignoreDeniedActions = false,
+    requireNonEmptyResponse = false,
   }) => {
     if (!target?.adapter) {
       const errorMsg = `Harness adapter "${target?.harness || 'unknown'}" not available on this runner.`;
@@ -499,9 +500,18 @@ function createStageExecutor({
       state.quotaHarness = target.harness;
     }
 
+    const emptyRequiredResponse = Boolean(
+      requireNonEmptyResponse && !cancelledNow && !stageQuota && res.ok && !hasRealResp
+    );
+    const effectiveError =
+      res.error ||
+      (emptyRequiredResponse
+        ? `Stage ${stageKey} (${target.harness}) returned empty output (stopReason=${res.stopReason || 'end_turn'}). Possible cause: blocked/denied tool call or interrupted ACP turn.`
+        : '');
+
     const stageStatus = cancelledNow
       ? 'cancelled'
-      : stageQuota || !res.ok
+      : stageQuota || !res.ok || emptyRequiredResponse
         ? 'failed'
         : 'completed';
 
@@ -531,17 +541,37 @@ function createStageExecutor({
         status: stageStatus,
         conversationId: res.externalSessionId || '',
         externalSessionId: res.externalSessionId || '',
-        summary: (res.response || res.error || '').slice(0, 1200),
+        summary: (res.response || effectiveError || '').slice(0, 1200),
         usage: res.usage || null,
         durationMs: res.durationMs || 0,
-        postMessage: Boolean(res.response || res.error),
+        postMessage: Boolean(res.response || effectiveError),
       },
     ]);
 
-    return { ...res, stageStatus, stageQuota };
+    return {
+      ...res,
+      ok: Boolean(res.ok && !emptyRequiredResponse),
+      code: emptyRequiredResponse ? res.code || 1 : res.code,
+      error: effectiveError,
+      stageStatus,
+      stageQuota,
+    };
   };
 
   return { state, runStage };
+}
+
+function buildEmptyPlanRetryPrompt({ item, originalPrompt = '', resuming = false }) {
+  const itemId = item?.id || 'this item';
+  const sections = [
+    `Your previous Stage 1 planning turn for ${itemId} ended with an empty response (for example, after a blocked or denied tool call or an interrupted parallel tool execution).`,
+    'Do NOT run blocked, mutating, or non-read-only commands.',
+    `Immediately output the complete, file-exact Markdown implementation plan for ${itemId} using your already-inspected context (and strictly read-only file reads only if still needed).`,
+  ];
+  if (!resuming && originalPrompt && String(originalPrompt).trim()) {
+    sections.push('', '---', '', 'Original planning task:', String(originalPrompt).trim());
+  }
+  return sections.join('\n');
 }
 
 /**
@@ -579,11 +609,12 @@ async function executePlanAndReviewStages({
   let reviewSkippedReason = '';
   let revisionSkippedReason = '';
 
+  const effectivePlanPrompt = planPrompt || session?.user_message || item?.body || '';
   const planRes = await runStage({
     stageKey: 'stage-plan',
     role: 'Planner',
     target: plannerTarget,
-    prompt: planPrompt || session?.user_message || item?.body || '',
+    prompt: effectivePlanPrompt,
     stageMode,
     stageSandbox,
     stageResumeId: resumeChatId,
@@ -591,6 +622,8 @@ async function executePlanAndReviewStages({
     stageAddDirs: addDirs,
   });
 
+  let effectivePlanRes = planRes;
+  let retriedEmptyPlan = false;
   stage1Plan = (planRes.response || '').trim();
   finalPlanText = stage1Plan;
   plannerExternalSessionId = planRes.externalSessionId || '';
@@ -598,16 +631,69 @@ async function executePlanAndReviewStages({
   lastError = planRes.error || '';
   lastStderr = planRes.stderr || '';
 
+  const initialHasDenied = Boolean(planRes.deniedActions && planRes.deniedActions.length > 0);
+  const canRetryEmptyPlan =
+    !isCancelled() && !planRes.stageQuota && planRes.ok && !stage1Plan && !initialHasDenied;
+
+  if (canRetryEmptyPlan) {
+    retriedEmptyPlan = true;
+    const retryResumeId = plannerExternalSessionId || resumeChatId || '';
+    logger.log(
+      `${logPrefix} Stage 1 Planner (${plannerTarget?.harness || 'unknown'}) returned empty output (stopReason=${planRes.stopReason || 'end_turn'}); running 1 bounded recovery turn${retryResumeId ? ` (resuming ${retryResumeId})` : ''}.`
+    );
+    const retryRes = await runStage({
+      stageKey: 'stage-plan-retry',
+      role: 'Planner (Retry)',
+      target: plannerTarget,
+      prompt: buildEmptyPlanRetryPrompt({
+        item,
+        originalPrompt: effectivePlanPrompt,
+        resuming: Boolean(retryResumeId),
+      }),
+      stageMode,
+      stageSandbox,
+      stageResumeId: retryResumeId,
+      stageAddDir: addDir,
+      stageAddDirs: addDirs,
+      requireNonEmptyResponse: true,
+    });
+
+    effectivePlanRes = retryRes;
+    stage1Plan = (retryRes.response || '').trim();
+    finalPlanText = stage1Plan;
+    if (retryRes.externalSessionId) {
+      plannerExternalSessionId = retryRes.externalSessionId;
+    }
+    lastExitCode = retryRes.code;
+    lastError = retryRes.error || '';
+    lastStderr = retryRes.stderr || '';
+  }
+
+  const hasDenied = Boolean(
+    initialHasDenied ||
+      (effectivePlanRes.deniedActions && effectivePlanRes.deniedActions.length > 0)
+  );
+
   if (
     isCancelled() ||
-    planRes.stageQuota ||
-    !planRes.ok ||
+    effectivePlanRes.stageQuota ||
+    !effectivePlanRes.ok ||
     !stage1Plan ||
-    (planRes.deniedActions && planRes.deniedActions.length > 0)
+    hasDenied
   ) {
+    if (!isCancelled() && !effectivePlanRes.stageQuota && !hasDenied) {
+      if (!lastError) {
+        const harnessLabel = plannerTarget?.harness || 'unknown';
+        const stopLabel = effectivePlanRes.stopReason || 'end_turn';
+        lastError = retriedEmptyPlan
+          ? `Stage 1 Planner (${harnessLabel}) returned empty output after 1 recovery retry turn (stopReason=${stopLabel}). Possible cause: blocked/denied tool call or interrupted ACP turn.`
+          : `Stage 1 Planner (${harnessLabel}) failed to produce a plan (stopReason=${stopLabel}, exit code ${lastExitCode || 1}).`;
+      }
+      lastExitCode = lastExitCode || 1;
+    }
     return {
       ok: false,
-      planRes,
+      planRes: effectivePlanRes,
       stage1Plan,
       finalPlanText,
       plannerExternalSessionId,
@@ -647,7 +733,7 @@ async function executePlanAndReviewStages({
     if (isCancelled()) {
       return {
         ok: false,
-        planRes,
+        planRes: effectivePlanRes,
         stage1Plan,
         finalPlanText,
         plannerExternalSessionId,
@@ -679,7 +765,7 @@ async function executePlanAndReviewStages({
       );
       return {
         ok: true,
-        planRes,
+        planRes: effectivePlanRes,
         stage1Plan,
         finalPlanText,
         plannerExternalSessionId,
@@ -725,7 +811,7 @@ async function executePlanAndReviewStages({
       if (isCancelled()) {
         return {
           ok: false,
-          planRes,
+          planRes: effectivePlanRes,
           stage1Plan,
           finalPlanText,
           plannerExternalSessionId,
@@ -766,7 +852,7 @@ async function executePlanAndReviewStages({
 
   return {
     ok: true,
-    planRes,
+    planRes: effectivePlanRes,
     stage1Plan,
     finalPlanText,
     plannerExternalSessionId,
@@ -854,7 +940,7 @@ export async function runPlanWithReview({
     env,
     timeoutSeconds,
     sessionHarness,
-    primaryStageKeys: new Set(['stage-plan', 'stage-plan-revise']),
+    primaryStageKeys: new Set(['stage-plan', 'stage-plan-retry', 'stage-plan-revise']),
     logPrefix: '[runner][plan-review]',
     onSpawn,
     onEvents,
@@ -888,11 +974,10 @@ export async function runPlanWithReview({
     resolvedPlanner?.harness === sessionHarness ? planRun.plannerExternalSessionId || '' : '';
   const durationMs = Date.now() - startedAt;
   const cancelledNow = Boolean(isCancelled());
-  const stage1Record = state.stageRecords.find((s) => s.stage === 'stage-plan') || null;
   const overallOk =
     !cancelledNow &&
     !state.quotaAlert &&
-    stage1Record?.status === 'completed' &&
+    Boolean(planRun.ok) &&
     planRun.lastExitCode === 0 &&
     Boolean(planRun.finalPlanText);
 
@@ -917,14 +1002,24 @@ export async function runPlanWithReview({
   const plannerRecord =
     [...state.stageRecords]
       .reverse()
-      .find((s) => (s.stage === 'stage-plan' || s.stage === 'stage-plan-revise') && s.model) || null;
+      .find(
+        (s) =>
+          (s.stage === 'stage-plan' ||
+            s.stage === 'stage-plan-retry' ||
+            s.stage === 'stage-plan-revise') &&
+          s.model
+      ) || null;
 
   return {
     ...normalizeTurnResult(
       {
         ok: overallOk,
         code: overallOk ? 0 : planRun.lastExitCode || 1,
-        error: overallOk ? '' : planRun.lastError,
+        error: overallOk
+          ? ''
+          : planRun.lastError ||
+            state.quotaAlert?.message ||
+            (cancelledNow ? '' : 'Stage 1 Planner failed to produce a plan.'),
         stderr: overallOk ? '' : planRun.lastStderr,
         model: plannerRecord?.model || resolvedPlanner?.model || '',
         reasoningEffort:
@@ -1390,7 +1485,10 @@ export async function runCrossHarnessOrchestration({
 
     if (!planRun.ok || isCancelled() || state.quotaAlert) {
       lastExitCode = planRun.lastExitCode || 1;
-      lastError = planRun.lastError || state.quotaAlert?.message || '';
+      lastError =
+        planRun.lastError ||
+        state.quotaAlert?.message ||
+        (isCancelled() ? '' : 'Stage 1 Planner failed to produce an implementation plan.');
       lastStderr = planRun.lastStderr || '';
       return buildFinalResult();
     }
@@ -1838,6 +1936,9 @@ export async function runCrossHarnessOrchestration({
       }
       if (deliverySummary) {
         lines.push('', '#### Delivery', deliverySummary.trim());
+      }
+      if (!overallOk && lastError) {
+        lines.push('', `> **Error:** ${lastError}`);
       }
       response = lines.join('\n');
     }

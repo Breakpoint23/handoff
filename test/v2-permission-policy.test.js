@@ -1083,6 +1083,96 @@ test('FEAT-034: stage-scoped verification (npm test) auto-allows in explore/revi
   }
 });
 
+test('BUG-005: stage-plan, stage-plan-revise, and stage-plan-retry auto-allow read-only verification while Advisor, generic sandbox, and mutating npm stay blocked', () => {
+  const verifyCommands = [
+    'npm test',
+    'npm run test',
+    'npm test --silent',
+    'git status && npm test && find src bin public/js test -name "*.js" -print0 | xargs -0 -n1 node --check',
+  ];
+
+  for (const cmd of verifyCommands) {
+    for (const stageKey of ['stage-plan', 'stage-plan-revise', 'stage-plan-retry']) {
+      const res = evaluatePermissionRequest(shellReq(cmd), {
+        isAgent: false,
+        action: 'orchestrate',
+        sandbox: true,
+        readOnly: true,
+        stageKey,
+        cliPath: CLI_PATH,
+        cwd: TOOL_ROOT,
+      });
+      assert.equal(
+        res.decision,
+        'allow',
+        `Expected ALLOW in ${stageKey} for: ${cmd} (got ${res.decision}: ${res.reason})`
+      );
+      assert.equal(res.resolution?.optionId, 'allow_once');
+    }
+
+    // Advisor mode remains hard-denied even if a plan stageKey is passed
+    for (const advisorStageKey of ['', 'stage-plan', 'stage-plan-revise']) {
+      const advisorRes = evaluatePermissionRequest(shellReq(cmd), {
+        isAgent: true,
+        action: 'message',
+        sandbox: true,
+        readOnly: true,
+        stageKey: advisorStageKey,
+        cliPath: CLI_PATH,
+        cwd: TOOL_ROOT,
+      });
+      assert.equal(
+        advisorRes.decision,
+        'deny',
+        `Expected DENY in Advisor (stageKey="${advisorStageKey}") for: ${cmd}`
+      );
+    }
+
+    // Generic sandboxed plan without a verification stageKey remains denied
+    const genericPlanRes = evaluatePermissionRequest(shellReq(cmd), {
+      isAgent: false,
+      action: 'plan',
+      sandbox: true,
+      readOnly: true,
+      stageKey: '',
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+    });
+    assert.equal(
+      genericPlanRes.decision,
+      'deny',
+      `Expected DENY in generic sandboxed plan for: ${cmd}`
+    );
+  }
+
+  // Mutating or unsafe npm commands remain hard-denied in stage-plan and stage-plan-revise
+  const unsafeCommands = [
+    'npm install lodash',
+    'npm run build',
+    'npm test -- --require=/tmp/evil.js',
+    'npm --prefix /tmp/evil test',
+    'npm test && rm -rf /tmp/x',
+  ];
+  for (const stageKey of ['stage-plan', 'stage-plan-revise']) {
+    for (const cmd of unsafeCommands) {
+      const res = evaluatePermissionRequest(shellReq(cmd), {
+        isAgent: false,
+        action: 'orchestrate',
+        sandbox: true,
+        readOnly: true,
+        stageKey,
+        cliPath: CLI_PATH,
+        cwd: TOOL_ROOT,
+      });
+      assert.equal(
+        res.decision,
+        'deny',
+        `Expected DENY in ${stageKey} for unsafe command: ${cmd}`
+      );
+    }
+  }
+});
+
 test('FEAT-034: scoped merge-session auto-approval allows non-destructive merge commands and blocks force-push/admin/mismatches', () => {
   const mergeCtx = {
     isAgent: false,

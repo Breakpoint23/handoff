@@ -398,7 +398,7 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       if (isReadOnly) {
         const reason = buildReadOnlyDenyReason({
           isAgent,
-          detail: `${shell.reason} is only auto-allowed in explore/review verification stages`,
+          detail: `${shell.reason} is only auto-allowed in plan/explore/review verification stages`,
         });
         return {
           decision: 'deny',

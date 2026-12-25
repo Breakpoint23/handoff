@@ -106,8 +106,10 @@ export const AGENT_TRIAGE_HANDOFF_SUBCOMMANDS = Object.freeze([
 
 export const VERIFICATION_ELIGIBLE_STAGE_PREFIXES = Object.freeze([
   'stage-explore',
-  'stage-review',
+  'stage-plan',
+  'stage-plan-revise',
   'stage-plan-review',
+  'stage-review',
 ]);
 
 export const DENIED_SHELL_COMMANDS = Object.freeze({
