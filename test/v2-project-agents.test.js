@@ -61,6 +61,12 @@ test('project-agent helpers collect git snapshots, find common workspace root, a
   assert.match(projPrompt, /Project Agent.*Alpha/);
   assert.match(projPrompt, /ADVISOR \(READ-ONLY \+ TRIAGE\/DISPATCH\)/);
   assert.match(projPrompt, /propose-dispatch/);
+  assert.match(projPrompt, /Unified 4-Mode Ticket Workflow/);
+  assert.match(projPrompt, /Run Pipeline/);
+  assert.match(projPrompt, /Plan First/);
+  assert.match(projPrompt, /Quick Work/);
+  assert.match(projPrompt, /--action orchestrate/);
+  assert.match(projPrompt, /--delivery-policy branch_only/);
   assert.match(projPrompt, /FEAT-001/);
   assert.match(projPrompt, /Initial commit/);
 
@@ -82,6 +88,17 @@ test('project-agent helpers collect git snapshots, find common workspace root, a
   assert.match(wsPrompt, /HANDS-ON \(REPO ACCESS\)/);
   assert.match(wsPrompt, /Concurrency Notice/);
   assert.match(wsPrompt, /Direct Dispatch Enabled/);
+  assert.match(wsPrompt, /Unified 4-Mode Ticket Workflow/);
+  assert.match(wsPrompt, /Default to `--action orchestrate`/);
+
+  const skillText = fs.readFileSync(path.resolve('skills/handoff/SKILL.md'), 'utf8');
+  assert.match(skillText, /Unified 4-Mode Ticket Workflow/);
+  assert.match(skillText, /Run Pipeline/);
+  assert.match(skillText, /Plan First/);
+  assert.match(skillText, /Quick Work/);
+  assert.match(skillText, /propose-dispatch <ID> --action orchestrate/);
+  assert.match(skillText, /\{\{CLI_PATH\}\}/);
+  assert.match(skillText, /\{\{AUTHOR_TAG\}\}/);
 
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });

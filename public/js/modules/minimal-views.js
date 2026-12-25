@@ -43,10 +43,10 @@ export function defaultActionLabel(action, { isAgent = false } = {}) {
     if (action === 'work') return 'Hands-On';
     return 'Advisor';
   }
+  if (action === 'orchestrate') return 'Run Pipeline';
   if (action === 'plan') return 'Plan First';
-  if (action === 'work') return 'Start Work';
-  if (action === 'orchestrate') return 'Orchestrate';
-  if (action === 'merge') return 'Approve & Merge';
+  if (action === 'work') return 'Quick Work';
+  if (action === 'merge') return 'Merge (Manual)';
   return 'Chat';
 }
 

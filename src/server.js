@@ -1211,9 +1211,11 @@ export function createAppServer({
               ? Boolean(body.continueAgent)
               : body.continue_agent !== undefined
                 ? Boolean(body.continue_agent)
-                : body.startWork
-                  ? true
-                  : undefined;
+                : undefined;
+          const startWork = Boolean(body.startWork ?? body.start_work);
+          const runPipeline = Boolean(body.runPipeline ?? body.run_pipeline);
+          const rawFollowUpAction = body.followUpAction ?? body.follow_up_action ?? '';
+          const rawDeliveryPolicy = body.deliveryPolicy ?? body.delivery_policy ?? '';
           const result = await store.approveProposal(approveMatch[1], {
             note: body.note || '',
             author: authState.username || 'user',
@@ -1221,8 +1223,10 @@ export function createAppServer({
             overrideAction: body.overrideAction ?? body.override_action ?? '',
             overrideMessage: body.overrideMessage ?? body.override_message,
             continueAgent,
-            followUpAction:
-              body.followUpAction ?? body.follow_up_action ?? (body.startWork ? 'orchestrate' : ''),
+            startWork,
+            runPipeline,
+            followUpAction: rawFollowUpAction,
+            deliveryPolicy: rawDeliveryPolicy,
             harness: body.harness !== undefined ? String(body.harness || '') : undefined,
             model: body.model !== undefined ? String(body.model || '') : undefined,
             effort:
@@ -1242,14 +1246,20 @@ export function createAppServer({
             }
             hub.emitItem(followUp.item.id, 'session_update', { session: followUp.session });
             hub.emitGlobal('runner_updated', { sessionId: followUp.session.id });
-          } else if (body.startWork && result.item && !result.dispatchedSession) {
+          } else if (
+            continueAgent !== false &&
+            (startWork || runPipeline) &&
+            result.item &&
+            !result.dispatchedSession
+          ) {
             followUp = await store.enqueueSession({
               itemId: result.item.id,
-              action: body.followUpAction || body.follow_up_action || 'orchestrate',
+              action: rawFollowUpAction || 'orchestrate',
               message: body.note || 'Plan approved! Proceed with implementation.',
               harness: body.harness || '',
               model: body.model || '',
               reasoningEffort: body.reasoningEffort ?? body.reasoning_effort ?? body.effort ?? '',
+              deliveryPolicy: rawDeliveryPolicy || 'pr_approval',
               author: authState.username || 'user',
             });
             hub.emitItem(result.item.id, 'message', { message: followUp.message });

@@ -476,6 +476,269 @@ test('DbStore SQL contract executes auto-supersede and approveProposal continueA
   );
 });
 
+test('Ticket Plan approval routes to Run Pipeline (orchestrate + pr_approval), keeps Save Plan Only, and preserves followUpAction=work backward compatibility', async () => {
+  const store = new MemoryDbStore();
+  const { server, baseUrl } = await startTestServer(store, {
+    auth: { passwordHash: '', password: '' },
+    runnerToken: '',
+  });
+
+  try {
+    await store.createProject({ name: 'Handoff', slug: 'handoff' });
+    const item = await store.createItem({
+      project: 'handoff',
+      type: 'feature',
+      title: 'Unified UI modes',
+      status: 'todo',
+      body: 'Initial ticket body',
+    });
+
+    // 1. Approve & Run Pipeline (runPipeline/startWork) -> orchestrate + delivery_policy=pr_approval, single session
+    const pPipeline = await store.createProposal({
+      mode: 'plan',
+      itemId: item.id,
+      title: 'Implementation Plan',
+      summary: 'Plan summary',
+      author: 'agent:agy',
+      payload: {
+        status: 'in_progress',
+        append_note: '#### Proposed Plan (agent:agy)\n1. Update store\n2. Update UI',
+      },
+    });
+    const resPipeline = await fetch(`${baseUrl}/api/proposals/${pPipeline.proposal.id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        startWork: true,
+        runPipeline: true,
+        deliveryPolicy: 'pr_approval',
+        note: 'Proceed with full pipeline',
+      }),
+    });
+    assert.equal(resPipeline.status, 200);
+    const dataPipeline = await resPipeline.json();
+    assert.equal(dataPipeline.proposal.status, 'approved');
+    assert.equal(dataPipeline.proposal.payload.resolution.outcome, 'pipeline_dispatched');
+    assert.equal(dataPipeline.proposal.payload.resolution.continued, true);
+    assert.equal(dataPipeline.proposal.payload.resolution.action, 'orchestrate');
+    assert.equal(dataPipeline.proposal.payload.resolution.delivery_policy, 'pr_approval');
+    assert.ok(dataPipeline.followUp?.session, 'followUp orchestrate session must be enqueued');
+    assert.equal(dataPipeline.followUp.session.action, 'orchestrate');
+    assert.equal(dataPipeline.followUp.session.metadata.delivery_policy, 'pr_approval');
+    assert.equal(
+      dataPipeline.followUp.session.metadata.approved_plan_proposal_id,
+      pPipeline.proposal.id
+    );
+    assert.match(dataPipeline.item.body, /Proposed Plan/);
+    assert.equal((await store.listSessions({ itemId: item.id })).length, 1, 'Must not double-enqueue');
+
+    // 2. Backward compatibility: explicit followUpAction='work' still dispatches 'work'
+    const pWork = await store.createProposal({
+      mode: 'plan',
+      itemId: item.id,
+      title: 'Quick work plan',
+      summary: 'Local work plan',
+      author: 'agent:agy',
+      payload: { append_note: '#### Proposed Plan (quick)\n1. Patch file' },
+    });
+    const resWork = await fetch(`${baseUrl}/api/proposals/${pWork.proposal.id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ startWork: true, followUpAction: 'work', note: 'Keep local' }),
+    });
+    assert.equal(resWork.status, 200);
+    const dataWork = await resWork.json();
+    assert.equal(dataWork.proposal.payload.resolution.outcome, 'work_dispatched');
+    assert.equal(dataWork.proposal.payload.resolution.action, 'work');
+    assert.equal(dataWork.followUp.session.action, 'work');
+    assert.equal((await store.listSessions({ itemId: item.id })).length, 2);
+
+    // 3. Save Plan Only ({}) updates item body without enqueuing a session
+    const pSaveOnly = await store.createProposal({
+      mode: 'plan',
+      itemId: item.id,
+      title: 'Save only plan',
+      summary: 'Just persist plan',
+      author: 'agent:agy',
+      payload: { append_note: '#### Proposed Plan (saved)\n1. Defer execution' },
+    });
+    const resSaveOnly = await fetch(`${baseUrl}/api/proposals/${pSaveOnly.proposal.id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(resSaveOnly.status, 200);
+    const dataSaveOnly = await resSaveOnly.json();
+    assert.equal(dataSaveOnly.proposal.status, 'approved');
+    assert.equal(dataSaveOnly.proposal.payload.resolution.continued, false);
+    assert.equal(dataSaveOnly.proposal.payload.resolution.plan_only, true);
+    assert.equal(dataSaveOnly.followUp, null);
+    assert.match(dataSaveOnly.item.body, /Defer execution/);
+    assert.equal(
+      (await store.listSessions({ itemId: item.id })).length,
+      2,
+      'Save Plan Only must not enqueue a session'
+    );
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test('DbStore SQL contract executes plan-to-pipeline continuation atomically inside approveProposal transaction', async () => {
+  const executedQueries = [];
+  const fakePlanProposalRow = {
+    id: '22222222-2222-4222-8222-222222222222',
+    item_id: 'FEAT-041',
+    session_id: null,
+    message_id: 55,
+    mode: 'plan',
+    title: 'Reviewed Plan for FEAT-041',
+    summary: 'Plan summary',
+    author: 'agent:agy',
+    payload: {
+      status: 'in_progress',
+      append_note: '#### Proposed Plan\n1. Implement continuation',
+    },
+    status: 'pending',
+    decision_note: '',
+    created_at: new Date(),
+    resolved_at: null,
+  };
+  const fakeItemRow = {
+    id: 'FEAT-041',
+    project_slug: 'handoff',
+    type: 'feature',
+    title: 'Unified Ticket UI Modes',
+    status: 'todo',
+    priority: 'high',
+    labels: [],
+    body: 'Initial body',
+    code_branch: '',
+    code_pr: '',
+    chat_id: 'chat-plan',
+    chat_harness: 'agy',
+    author: 'user',
+    created_at: new Date(),
+    updated_at: new Date(),
+  };
+
+  const fakeClient = {
+    async query(sql, params = []) {
+      const normalized = String(sql).replace(/\s+/g, ' ').trim();
+      executedQueries.push({ sql: normalized, params });
+
+      if (normalized === 'BEGIN' || normalized === 'COMMIT' || normalized === 'ROLLBACK') {
+        return { rows: [], rowCount: 0 };
+      }
+      if (normalized.startsWith('SELECT * FROM proposals WHERE id = $1 FOR UPDATE')) {
+        return { rows: [fakePlanProposalRow], rowCount: 1 };
+      }
+      if (normalized.startsWith('SELECT * FROM items WHERE LOWER(id) = LOWER($1)')) {
+        return { rows: [fakeItemRow], rowCount: 1 };
+      }
+      if (normalized.startsWith('SELECT default_harness, default_model FROM projects')) {
+        return { rows: [{ default_harness: 'agy', default_model: '' }], rowCount: 1 };
+      }
+      if (normalized.startsWith('SELECT value FROM app_settings')) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (normalized.startsWith('UPDATE items SET')) {
+        return { rows: [{ ...fakeItemRow, status: 'in_progress', body: 'Initial body\n\n#### Proposed Plan' }], rowCount: 1 };
+      }
+      if (normalized.startsWith('INSERT INTO agent_sessions')) {
+        return {
+          rows: [
+            {
+              id: params[0],
+              item_id: params[1],
+              project_slug: params[2],
+              harness: params[3],
+              external_session_id: params[4],
+              agy_conversation_id: params[5],
+              role: 'coordinator',
+              model: params[6],
+              action: params[7],
+              user_message: params[8],
+              mode: params[9],
+              sandbox: params[10],
+              status: 'queued',
+              metadata: JSON.parse(params[11] || '{}'),
+              created_at: new Date(),
+              updated_at: new Date(),
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (normalized.startsWith('INSERT INTO messages')) {
+        return {
+          rows: [
+            {
+              id: 101,
+              item_id: params[0],
+              session_id: params[1],
+              sender_type: params[2],
+              sender_name: params[3],
+              kind: params[4],
+              content: params[5],
+              metadata: JSON.parse(params[6] || '{}'),
+              created_at: new Date(),
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (normalized.startsWith('SELECT i.*') && normalized.includes('FROM items i')) {
+        return { rows: [{ ...fakeItemRow, status: 'in_progress', messages_count: 1, pending_proposals_count: 0 }], rowCount: 1 };
+      }
+      if (normalized.startsWith("UPDATE proposals SET status = 'approved'")) {
+        return {
+          rows: [
+            {
+              ...fakePlanProposalRow,
+              status: 'approved',
+              payload: JSON.parse(params[2]),
+              decision_note: params[3],
+              resolved_at: new Date(),
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    release() {},
+  };
+
+  const dbStore = new DbStore({
+    async connect() {
+      return fakeClient;
+    },
+    async query(sql, params) {
+      return fakeClient.query(sql, params);
+    },
+  });
+
+  const res = await dbStore.approveProposal(fakePlanProposalRow.id, {
+    runPipeline: true,
+    deliveryPolicy: 'pr_approval',
+    note: 'Ship pipeline',
+    author: 'admin',
+  });
+
+  assert.equal(res.proposal.status, 'approved');
+  assert.equal(res.proposal.payload.resolution.outcome, 'pipeline_dispatched');
+  assert.equal(res.proposal.payload.resolution.action, 'orchestrate');
+  assert.equal(res.proposal.payload.resolution.delivery_policy, 'pr_approval');
+  assert.ok(res.followUp?.session, 'DbStore.approveProposal should enqueue orchestrate followUp');
+  assert.equal(res.followUp.session.action, 'orchestrate');
+  assert.equal(res.followUp.session.metadata.delivery_policy, 'pr_approval');
+  assert.equal(res.followUp.session.metadata.approved_plan_proposal_id, fakePlanProposalRow.id);
+  const insertSessionIdx = executedQueries.findIndex((q) => q.sql.startsWith('INSERT INTO agent_sessions'));
+  const updateItemIdx = executedQueries.findIndex((q) => q.sql.startsWith('UPDATE items SET'));
+  assert.ok(updateItemIdx >= 0 && insertSessionIdx > updateItemIdx, 'Plan body must be updated before session enqueue');
+});
+
 test('UI approvals module renders explicit side-effect labels, groups Live Blockers vs Suggested Changes, and stays strictly CSP-compliant', () => {
   // 1. ACP permission option labels
   const acpHtml = renderProposalActionButtonsHtml({
@@ -497,10 +760,13 @@ test('UI approvals module renders explicit side-effect labels, groups Live Block
 
   // 2. Plan labels
   const planHtml = renderProposalActionButtonsHtml({ id: 'p-plan', mode: 'plan', payload: {} });
-  assert.ok(planHtml.includes('>Start Work<'));
+  assert.ok(planHtml.includes('data-approve-pipeline="p-plan"'));
+  assert.ok(planHtml.includes('>Approve &amp; Run Pipeline<'));
   assert.ok(planHtml.includes('>Save Plan Only<'));
   assert.ok(planHtml.includes('>Dismiss<'));
+  assert.ok(!planHtml.includes('>Start Work<'));
   assert.ok(!planHtml.includes('>Approve<'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(planHtml));
 
   // 3. Non-ACP approval labels (with inline note input)
   const approvalHtml = renderProposalActionButtonsHtml(
@@ -525,15 +791,27 @@ test('UI approvals module renders explicit side-effect labels, groups Live Block
   assert.ok(updateHtml.includes('>Dismiss<'));
   assert.ok(!updateHtml.includes('>Approve<'));
 
-  // 6. Dispatch labels
+  // 6. Dispatch labels & 4-mode override dropdown + Manual fallback optgroup
   const dispatchHtml = renderProposalActionButtonsHtml({
     id: 'p-disp',
     mode: 'dispatch',
     payload: { target_item_id: 'FEAT-027', action: 'orchestrate' },
   });
-  assert.ok(dispatchHtml.includes('>Run Orchestrate on FEAT-027<'));
+  assert.ok(dispatchHtml.includes('>Run Pipeline on FEAT-027<'));
+  assert.ok(!dispatchHtml.includes('Run Run Pipeline'));
+  assert.ok(dispatchHtml.includes('⚡ Run Pipeline'));
+  assert.ok(dispatchHtml.includes('📋 Plan First'));
+  assert.ok(dispatchHtml.includes('▶ Quick Work'));
+  assert.ok(dispatchHtml.includes('✉ Chat'));
+  assert.ok(dispatchHtml.includes('<optgroup label="Manual fallback">'));
+  assert.ok(dispatchHtml.includes('✓ Merge (Manual)'));
   assert.ok(dispatchHtml.includes('>Dismiss<'));
-  assert.equal(getDispatchButtonLabel('work', 'BUG-004'), 'Run Work on BUG-004');
+  assert.ok(!/\son[a-z]+\s*=/i.test(dispatchHtml));
+  assert.equal(getDispatchButtonLabel('orchestrate', 'FEAT-041'), 'Run Pipeline on FEAT-041');
+  assert.equal(getDispatchButtonLabel('plan', 'FEAT-041'), 'Run Plan First on FEAT-041');
+  assert.equal(getDispatchButtonLabel('work', 'BUG-004'), 'Run Quick Work on BUG-004');
+  assert.equal(getDispatchButtonLabel('message', 'FEAT-041'), 'Run Chat on FEAT-041');
+  assert.equal(getDispatchButtonLabel('merge', 'FEAT-041'), 'Run Merge (Manual) on FEAT-041');
 
   // 7. Live Blockers vs Suggested Changes partitioning & staleness
   const now = Date.parse('2026-12-15T18:00:00Z');
@@ -652,6 +930,27 @@ test('UI approvals module renders explicit side-effect labels, groups Live Block
       payload: { resolution: { outcome: 'superseded' } },
     }),
     'status-superseded'
+  );
+  assert.equal(
+    formatProposalStatusLabel({
+      status: 'approved',
+      payload: { resolution: { outcome: 'pipeline_dispatched', continued: true, action: 'orchestrate' } },
+    }),
+    'approved · pipeline dispatched'
+  );
+  assert.equal(
+    formatProposalStatusLabel({
+      status: 'approved',
+      payload: { resolution: { outcome: 'work_dispatched', continued: true, action: 'work' } },
+    }),
+    'approved · work dispatched'
+  );
+  assert.equal(
+    formatProposalStatusLabel({
+      status: 'approved',
+      payload: { resolution: { continued: false, plan_only: true } },
+    }),
+    'approved · plan saved'
   );
   assert.equal(
     formatProposalStatusLabel({

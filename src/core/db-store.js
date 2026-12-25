@@ -3044,7 +3044,10 @@ export class DbStore {
       overrideAction = '',
       overrideMessage,
       continueAgent,
+      startWork = false,
+      runPipeline = false,
       followUpAction = '',
+      deliveryPolicy = '',
       harness,
       model,
       effort,
@@ -3289,6 +3292,72 @@ export class DbStore {
         );
       }
 
+      if (!isAcpPermission && prop.mode === 'plan' && resultItem) {
+        const hasValidFollowUpAction = VALID_DISPATCH_ACTIONS.includes(followUpAction);
+        const shouldContinuePlan =
+          continueAgent !== false &&
+          (Boolean(startWork) ||
+            Boolean(runPipeline) ||
+            continueAgent === true ||
+            hasValidFollowUpAction);
+        if (shouldContinuePlan) {
+          const effectiveFollowUpAction = hasValidFollowUpAction ? followUpAction : 'orchestrate';
+          const effectiveDeliveryPolicy = normalizeDeliveryPolicy(
+            deliveryPolicy || payload.delivery_policy || payload.deliveryPolicy,
+            DEFAULT_DELIVERY_POLICY
+          );
+          const continueMessage = trimmedNote
+            ? `Plan approved! ${trimmedNote}`
+            : effectiveFollowUpAction === 'orchestrate'
+              ? 'Plan approved! Proceed with the unified pipeline using the approved plan.'
+              : 'Plan approved! Proceed with implementation using the approved plan.';
+          const continued = await this._enqueueSessionWithClient(client, {
+            itemId: resultItem.id,
+            action: effectiveFollowUpAction,
+            message: continueMessage,
+            harness: harness || resultItem.chat_harness || '',
+            model: model || '',
+            reasoningEffort: (reasoningEffort !== undefined ? reasoningEffort : effort) || '',
+            author,
+            deliveryPolicy: effectiveDeliveryPolicy,
+            metadata: {
+              approved_plan_proposal_id: proposalId,
+            },
+            excludeProposalIds: [proposalId],
+          });
+          resultItem = continued.item;
+          followUp = {
+            item: continued.item,
+            session: continued.session,
+            message: continued.message,
+          };
+          if (continued.supersededProposals?.length) {
+            supersededProposals.push(...continued.supersededProposals);
+          }
+          resolution = {
+            outcome:
+              effectiveFollowUpAction === 'orchestrate'
+                ? 'pipeline_dispatched'
+                : 'work_dispatched',
+            continued: true,
+            action: effectiveFollowUpAction,
+            delivery_policy: effectiveDeliveryPolicy,
+            dispatched_session_id: continued.session.id,
+            decidedBy: String(author || 'user'),
+            decidedAt: new Date().toISOString(),
+          };
+          nextPayload = { ...payload, resolution };
+        } else {
+          resolution = {
+            continued: false,
+            plan_only: true,
+            decidedBy: String(author || 'user'),
+            decidedAt: new Date().toISOString(),
+          };
+          nextPayload = { ...payload, resolution };
+        }
+      }
+
       if (!isAcpPermission && prop.mode === 'approval' && resultItem) {
         const shouldContinue = continueAgent !== false;
         if (shouldContinue) {
@@ -3417,6 +3486,12 @@ export class DbStore {
           content = `Merge approved — dispatched merge agent on **${targetItem.id}** (${resolution?.code_branch || 'feature branch'} → ${resolution?.target_branch || 'default'})${resolution?.code_pr ? ` · ${resolution.code_pr}` : ''}.${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
         } else if (prop.mode === 'create' && resultItem) {
           content = `Created **${resultItem.id}**: ${resultItem.title}${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
+        } else if (prop.mode === 'plan' && resolution?.outcome === 'pipeline_dispatched' && resultItem) {
+          content = `Plan approved — dispatched Run Pipeline on **${resultItem.id}** (${resolution.delivery_policy || DEFAULT_DELIVERY_POLICY}).${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
+        } else if (prop.mode === 'plan' && resolution?.outcome === 'work_dispatched' && resultItem) {
+          content = `Plan approved — dispatched **${resolution.action || 'work'}** on **${resultItem.id}**.${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
+        } else if (prop.mode === 'plan' && resolution?.plan_only && resultItem) {
+          content = `Plan saved to **${resultItem.id}** (no pipeline dispatched): ${prop.title}${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
         } else if (prop.mode === 'approval' && resolution?.continued) {
           content = `Approved & continued agent: ${prop.title}${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
         } else if (prop.mode === 'approval' && resolution?.note_only) {

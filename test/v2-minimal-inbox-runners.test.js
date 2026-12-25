@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  defaultActionLabel,
   getItemLiveMeta,
   collectLiveNowEntries,
   renderLiveNowStripHtml,
@@ -114,9 +115,16 @@ test('Live Now strip stays hidden when idle and renders crisp single-row entries
   assert.ok(html.includes('id="inboxLiveNow"'));
   assert.ok(html.includes('Live Now'));
   assert.ok(html.includes('✦ Workspace Agent'));
-  assert.ok(html.includes('Start Work'));
+  assert.ok(html.includes('Quick Work'));
   assert.ok(html.includes('Needs Approval'));
   assert.ok(html.includes('Queued'));
+  assert.equal(defaultActionLabel('orchestrate'), 'Run Pipeline');
+  assert.equal(defaultActionLabel('plan'), 'Plan First');
+  assert.equal(defaultActionLabel('work'), 'Quick Work');
+  assert.equal(defaultActionLabel('merge'), 'Merge (Manual)');
+  assert.equal(defaultActionLabel('message'), 'Chat');
+  assert.equal(defaultActionLabel('message', { isAgent: true }), 'Advisor');
+  assert.equal(defaultActionLabel('work', { isAgent: true }), 'Hands-On');
   assert.ok(html.includes('data-open-item="FEAT-026"'));
   assert.ok(html.includes('data-cancel-session="sess-run"'));
   assert.ok(html.includes('Force Stop'));
@@ -226,7 +234,7 @@ test('Board cards & List indicators differentiate active agents while reducing i
   );
   assert.ok(liveCardHtml.includes('card is-live'));
   assert.ok(liveCardHtml.includes('card-live-pill is-live'));
-  assert.ok(liveCardHtml.includes('Orchestrate'));
+  assert.ok(liveCardHtml.includes('Run Pipeline'));
   assert.ok(liveCardHtml.includes('priority-high'));
   assert.ok(liveCardHtml.includes('card-meta-secondary'));
   assert.ok(!/\son[a-z]+\s*=/i.test(liveCardHtml));

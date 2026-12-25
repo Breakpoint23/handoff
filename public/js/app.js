@@ -39,6 +39,7 @@ import { createRunnerPairingController } from './modules/runner-pairing.js';
 import {
   writeInspectorOpenPreference,
   resolveInitialInspectorOpen,
+  getDefaultChatAction,
   normalizeChatAction,
   getComposerModeMeta,
   getChatInputPlaceholder,
@@ -52,6 +53,7 @@ import {
   shouldHandleInspectorShortcut,
 } from './modules/chat-workbench.js';
 import {
+  defaultActionLabel,
   getItemLiveMeta,
   collectLiveNowEntries,
   renderLiveNowStripHtml,
@@ -245,7 +247,7 @@ const state = {
   streamingText: '',
   streamingAfterTool: false,
   liveThought: null,
-  chatAction: 'message',
+  chatAction: 'orchestrate',
   chatHarness: 'agy',
   chatModel: '',
   chatEffort: '',
@@ -319,16 +321,8 @@ function formatSessionDuration(s) {
   return formatDuration(s.duration_ms);
 }
 
-function actionLabel(action, { isAgent = false } = {}) {
-  if (isAgent) {
-    if (action === 'work') return 'Hands-On';
-    return 'Advisor';
-  }
-  if (action === 'plan') return 'Plan';
-  if (action === 'work') return 'Work';
-  if (action === 'orchestrate') return 'Orchestrate';
-  if (action === 'merge') return 'Merge';
-  return 'Chat';
+function actionLabel(action, opts = {}) {
+  return defaultActionLabel(action, opts);
 }
 
 function getProjectMap() {
@@ -2098,7 +2092,7 @@ function bindProposalActionButtons(container) {
       try {
         const res = await api.approveProposal(propId, approveOpts);
         const targetId = res?.targetItem?.id || 'item';
-        const act = res?.dispatchedSession?.action || overrideAction || 'plan';
+        const act = res?.dispatchedSession?.action || overrideAction || 'orchestrate';
         const dispHarness = res?.dispatchedSession?.harness || '';
         const dispModel = res?.dispatchedSession?.model || '';
         const dispEffort = res?.dispatchedSession?.reasoning_effort || '';
@@ -2114,18 +2108,24 @@ function bindProposalActionButtons(container) {
       }
     });
   });
-  container.querySelectorAll('[data-approve-work]').forEach((btn) => {
+  container.querySelectorAll('[data-approve-pipeline], [data-approve-work]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      const propId = btn.dataset.approvePipeline || btn.dataset.approveWork;
       setGroupDisabled(btn, true);
       try {
-        const opts = { startWork: true };
+        const opts = {
+          startWork: true,
+          runPipeline: true,
+          followUpAction: 'orchestrate',
+          deliveryPolicy: 'pr_approval',
+        };
         if (state.activeItemId) {
           opts.harness = state.chatHarness || '';
           opts.model = state.chatModel || '';
           opts.effort = state.chatEffort || '';
         }
-        await api.approveProposal(btn.dataset.approveWork, opts);
-        showToast('Plan approved — Start Work dispatched!', 'success');
+        await api.approveProposal(propId, opts);
+        showToast('Plan approved — Run Pipeline dispatched!', 'success');
         await refreshData();
         if (state.activeItemId) await loadItemChat(state.activeItemId);
       } catch (err) {
@@ -2872,7 +2872,7 @@ function getChatAutoModelInfo() {
   return resolveUiEffectiveModel({
     harness: state.chatHarness || 'agy',
     defaultHarness: state.harnessSettings?.defaultHarness || 'agy',
-    action: state.chatAction || 'message',
+    action: state.chatAction || getDefaultChatAction(isAgent),
     isAgent,
     project: proj,
     modelSettings: state.modelSettings,
@@ -2888,7 +2888,7 @@ function getChatAutoEffortInfo() {
   return resolveUiEffectiveEffort({
     harness: state.chatHarness || 'agy',
     defaultHarness: state.harnessSettings?.defaultHarness || 'agy',
-    action: state.chatAction || 'message',
+    action: state.chatAction || getDefaultChatAction(isAgent),
     isAgent,
     project: proj,
     modelSettings: state.modelSettings,
@@ -3121,8 +3121,8 @@ async function handleQuotaFailover({ harness, model = '', retry = false } = {}) 
     }
   }
   const retryContent = lastUserMsg?.content || '';
-  const retryAction = lastUserMsg?.metadata?.action || state.chatAction || 'message';
   const isAgent = isAgentChannel(state.activeItem);
+  const retryAction = lastUserMsg?.metadata?.action || state.chatAction || getDefaultChatAction(isAgent);
 
   if (!retryContent && (retryAction === 'message' || isAgent)) {
     showToast(`Switched to ${harness}. Type a message to continue.`, 'info');
@@ -3384,8 +3384,13 @@ function disconnectItemStream() {
 
 async function openItemDrawer(itemId, initialPane = 'chat') {
   disconnectItemStream();
+  const cached =
+    state.items.find((i) => i.id === itemId) || state.agents.find((a) => a.id === itemId);
+  const isInitiallyAgent = cached
+    ? isAgentChannel(cached)
+    : /^AGENT-/i.test(String(itemId || ''));
   state.activeItemId = itemId;
-  state.chatAction = 'message';
+  state.chatAction = getDefaultChatAction(isInitiallyAgent);
   state.chatSelectionInitializedFor = null;
   state.activeChat = {
     messages: [],
@@ -3414,8 +3419,6 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
   $('itemDrawer').classList.remove('hidden');
   $('itemDrawer').setAttribute('aria-hidden', 'false');
 
-  const cached =
-    state.items.find((i) => i.id === itemId) || state.agents.find((a) => a.id === itemId);
   if (cached) populateDrawerFields(cached);
 
   // Connect SSE stream before fetching initial chat so events emitted mid-fetch are never missed
@@ -4558,7 +4561,9 @@ function bindEvents() {
     const text = $('chatInput').value.trim();
     if (!text && (state.chatAction === 'message' || isAgent)) {
       showToast(
-        isAgent ? 'Type a message or click a Quick Action chip' : 'Type a message or pick Plan / Work / Orchestrate',
+        isAgent
+          ? 'Type a message or click a Quick Action chip'
+          : 'Type a message or pick Run Pipeline / Plan First / Quick Work',
         'error'
       );
       return;
