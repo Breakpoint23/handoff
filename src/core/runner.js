@@ -1335,7 +1335,27 @@ export async function startRunnerLoop({
       }
     };
 
-    const handlePermissionRequest = async (reqInfo, { signal, stageSandbox = false } = {}) => {
+    const mergeTargetBranch =
+      String(session?.metadata?.target_branch || project?.default_branch || 'main').trim() || 'main';
+    const mergeSourceBranch = String(
+      session?.metadata?.source_branch || item?.code_branch || ''
+    ).trim();
+    const mergeCodePr = String(session?.metadata?.code_pr || item?.code_pr || '').trim();
+    const sessionMergeContext =
+      session.action === 'merge' && !isAgent
+        ? {
+            approved: true,
+            mergeProposalId: String(session?.metadata?.merge_proposal_id || '').trim(),
+            targetBranch: mergeTargetBranch,
+            sourceBranch: mergeSourceBranch,
+            codePr: mergeCodePr,
+          }
+        : null;
+
+    const handlePermissionRequest = async (
+      reqInfo,
+      { signal, stageSandbox = false, stageKey = '' } = {}
+    ) => {
       const effectiveStageSandbox = Boolean(stageSandbox || sessionSandbox);
       const effectiveStageReadOnly = Boolean(stageSandbox || isReadOnlySession);
       const policyDecision = evaluatePermissionRequest(reqInfo, {
@@ -1343,6 +1363,8 @@ export async function startRunnerLoop({
         action: session.action,
         sandbox: effectiveStageSandbox,
         readOnly: effectiveStageReadOnly,
+        stageKey,
+        mergeContext: sessionMergeContext,
         dispatchPolicy,
         cliPath,
         cwd,

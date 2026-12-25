@@ -8,11 +8,13 @@ import { createAppServer } from '../src/server.js';
 import { startRunnerLoop } from '../src/core/runner.js';
 import { spawnAcpAgent } from '../src/core/acp-client.js';
 import {
+  tokenizeShellCommand,
   tokenizeShellPipeline,
   classifyShellCommand,
   classifyToolRequest,
   selectPermissionOption,
   evaluatePermissionRequest,
+  MAX_COMMAND_SEGMENTS,
 } from '../src/core/permission-policy.js';
 import { MemoryDbStore } from './helpers/memory-db-store.js';
 
@@ -86,11 +88,45 @@ test('permission-policy auto-approves strictly read-only shell, git, handoff CLI
     `node ${CLI_PATH} status`,
     `node ${CLI_PATH} projects --json`,
     `node ${CLI_PATH} proposals --status pending`,
-    // Safe pipelines of strictly allowlisted commands
+    // Safe pipelines, compound chains, stderr redirects, and expanded read-only commands
     'rg -n "sandbox" src/ | head -n 20',
     'git log --oneline | head -n 15',
     'find src -name "*.js" | wc -l',
     `node ${CLI_PATH} list --json | head -n 30`,
+    'git status --short && git log -n 5 --oneline',
+    'ls -la && rg -n "evaluatePermissionRequest" src/',
+    'ls -la || pwd',
+    'ls -la; id',
+    'ls -la 2>/dev/null',
+    'ls -la 2> /dev/null',
+    'ls -la 2>&1',
+    'git status 2>&1 | head -n 20',
+    'ls | sed s/a/b/',
+    "sed -n '1,40p' src/server.js",
+    "sed -n '/write/,+5p' src/server.js",
+    "sed 's/new/old/g' package.json",
+    'sort -u package.json | uniq -c',
+    'cut -d: -f1 package.json | tr a-z A-Z',
+    'diff -u package.json package.json',
+    'file package.json && which node && pwd',
+    'jq .name package.json',
+    'node --check src/server.js',
+    'node -c src/core/runner.js',
+    'node --version',
+    'find src bin public/js test -name "*.js" -print0 | xargs -0 -n1 node --check',
+    'git ls-files -z | xargs -0 -n1 node --check',
+    'rg --files src | xargs -n1 node --check',
+    'find src -name "*.js" | xargs wc -l',
+    'git tag -l',
+    'git remote -v',
+    'git stash list',
+    'git ls-files src/',
+    'gh pr view 10',
+    'gh pr list --state open',
+    'gh pr diff 10',
+    'gh pr checks 10',
+    'gh pr status',
+    'rg "foo$" src/',
   ];
 
   for (const cmd of allowedCommands) {
@@ -107,50 +143,82 @@ test('permission-policy auto-approves strictly read-only shell, git, handoff CLI
   }
 });
 
-test('permission-policy strictly rejects shell injection, chaining, redirection, substitution, and bypass flags', () => {
+test('permission-policy strictly rejects shell injection, unsafe chaining, redirection, substitution, denylist, and bypass flags', () => {
   const blockedCommands = [
-    // Chaining & backgrounding
-    'ls -la; id',
+    // Unsafe chaining, backgrounding, & malformed chains
+    'ls -la; rm -rf /tmp/x',
     'ls -la && rm -rf /tmp/x',
-    'ls -la || whoami',
+    'ls -la || bash -c id',
     'ls -la & id',
-    // Redirections
+    'ls -la 2>/dev/null& id',
+    'ls ;; pwd',
+    'ls &&',
+    '&& ls',
+    '|| ls',
+    '; ls',
+    'ls ;',
+    // File-write / input / disguised redirections
     'cat package.json > /tmp/out',
     'cat package.json >> /tmp/out',
     'cat < /etc/passwd',
-    'ls -la 2>/dev/null',
-    'ls -la 2>&1',
+    'ls -la 1>/dev/null',
+    'ls -la >/dev/null',
+    'ls -la 2>/tmp/out',
+    'ls -la 2>/dev/null/evil',
+    'ls -la 2>>/dev/null',
+    'ls -la 2>&12',
+    'ls -la 2>&2',
+    'ls -la 2>&-',
+    "ls -la '2'>/dev/null",
+    'ls -la "2">/dev/null',
+    'ls -la \\2>/dev/null',
+    'ls -la foo2>/dev/null',
+    'ls -la 2>/dev/null>/tmp/evil',
+    '2>/dev/null',
     'ls |& head -n 5',
     'cat <<EOF',
     'cat <<<hello',
-    // Command / parameter / process substitution & ANSI-C quoting
+    // Command / parameter / process substitution & ANSI-C/locale quoting
     'ls $(whoami)',
     'ls "$(whoami)"',
     'ls `whoami`',
     'ls "`whoami`"',
     'ls ${HOME}',
     'ls "${HOME}"',
+    'echo $HANDOFF_RUNNER_TOKEN',
+    'echo "$HANDOFF_RUNNER_TOKEN"',
+    'find . $FLAGS',
     'cat <(id)',
     'ls >(cat)',
     "ls $'a\\nb'",
+    'ls $"hello"',
     // Subshells, brace grouping, multiline, malformed quotes
     '(ls -la)',
     '{ ls -la; }',
     'ls -la\nrm -rf /',
     'ls -la\rwhoami',
+    'ls -la\0id',
     "ls 'unterminated",
     'ls "unterminated',
     'ls \\',
-    // Non-allowlisted pipe targets & malformed pipes
+    // Denied / unsafe pipe targets & malformed pipes
     'cat package.json | sh',
     'cat package.json | bash',
     'ls | xargs rm -f',
+    'ls | xargs find .',
+    'ls | xargs xargs ls',
+    'ls | xargs -o ls',
+    'ls | xargs -p ls',
+    'ls | xargs -a /etc/passwd cat',
+    'echo --require=/tmp/evil.js | xargs -n1 node --check',
+    'printf "--import=/tmp/evil.js\\0" | xargs -0 -n1 node --check',
+    'find . -printf "--require=/tmp/evil.js\\0" | xargs -0 -n1 node --check',
+    'cat files.txt | xargs node --check',
     'git diff | tee /tmp/diff.txt',
-    'ls | sed s/a/b/',
     'ls |',
     '| ls',
     'ls | | head',
-    // Dangerous flags on allowlisted binaries
+    // Dangerous flags on validated inspection binaries
     'find . -name "*.js" -exec rm {} +',
     'find . -execdir sh -c id {} ;',
     'find . -ok rm {} +',
@@ -166,13 +234,34 @@ test('permission-policy strictly rejects shell injection, chaining, redirection,
     'tail -nf app.log',
     'tail -10f app.log',
     'tail -20F app.log',
-    // Mutating / code-executing git invocations
+    'sed -i "s/a/b/" package.json',
+    'sed -ni.bak "s/a/b/" package.json',
+    'sed --in-place "s/a/b/" package.json',
+    'sed -f evil.sed package.json',
+    'sed --file=evil.sed package.json',
+    'sed "s/a/b/e" package.json',
+    'sed "s|a|b|w /tmp/out" package.json',
+    'sed "s#a#b#ge" package.json',
+    'sed "1e id" package.json',
+    'sed "1,5{e id}" package.json',
+    'sed "1,5w /tmp/out" package.json',
+    'sed "s/a/b/;e id" package.json',
+    'sed -e "1p" -e "e id" package.json',
+    'sed --expression="1w /tmp/out" package.json',
+    'sort -o /tmp/out package.json',
+    'sort -uo /tmp/out package.json',
+    'sort --output=/tmp/out package.json',
+    'sort --compress-program=sh package.json',
+    'uniq package.json /tmp/out.txt',
+    // Mutating / code-executing git & gh invocations
     'git -c core.pager="sh -c evil" log',
     'git --config-env=core.pager=EVIL log',
     'git --exec-path=/tmp status',
     'git diff --output=/tmp/leak.patch',
     'git log --output /tmp/leak.txt',
     'git show --ext-diff HEAD',
+    'git grep -O sh foo',
+    'git grep --open-files-in-pager=sh foo',
     'git branch feat/new-branch',
     'git branch -d old-branch',
     'git branch -D old-branch',
@@ -181,20 +270,74 @@ test('permission-policy strictly rejects shell injection, chaining, redirection,
     'git branch -M old new',
     'git branch --set-upstream-to=origin/v2',
     'git branch --delete old-branch',
+    'git tag v9.9.9',
+    'git tag -d v1.0.0',
+    'git remote add evil https://evil.test/repo.git',
+    'git stash drop',
+    'git stash pop',
     'git checkout v2',
     'git commit -m "nope"',
     'git push origin v2',
     'git reset --hard HEAD',
-    // Env-prefix & fake handoff CLI bypasses
+    'gh pr create --title x --body y',
+    'gh pr merge 10 --squash',
+    'gh pr edit 10 --title x',
+    'gh pr checks 10 --watch',
+    'gh pr view 10 --web',
+    'gh api repos/org/repo',
+    // Env-prefix, path-qualified, versioned interpreters, denylist, unknown binaries, & node/npm bypasses
     'LD_PRELOAD=/tmp/evil.so ls',
     'GIT_PAGER=sh git log',
+    'NODE_OPTIONS=--require=/tmp/evil.js node --check src/server.js',
+    'X=1; ls',
+    './evil.sh',
+    '../evil.sh',
+    '/bin/rm -rf /tmp/x',
+    '/tmp/evil',
+    'python3 -c "import os"',
+    'python3.12 -c "import os"',
+    'perl5.38 -e "system(1)"',
+    'ruby -e "puts 1"',
+    'awk \'BEGIN{system("id")}\'',
+    'env',
+    'printenv',
+    'sudo ls',
+    'eval ls',
+    'mv a b',
+    'cp a b',
+    'touch /tmp/a',
+    'mkdir /tmp/a',
+    'chmod +x a',
+    'chown root a',
+    'ln -s a b',
+    'patch -p1',
+    'dd if=/dev/zero of=/tmp/x',
+    'truncate -s 0 /tmp/x',
+    'docker ps',
+    'kubectl get pods',
+    'systemctl restart handoff',
+    'kill -9 1',
+    'curl https://evil.test',
+    'wget https://evil.test',
+    'ssh user@host',
+    'scp a user@host:/tmp',
+    'rsync -a a b',
+    'unknown-custom-tool --flag',
+    'node',
     'node -e "console.log(1)"',
+    'node -p "1+1"',
+    'node --check --require=/tmp/evil.js src/server.js',
+    'node --import=/tmp/evil.js --check src/server.js',
+    'node --test test/v2-permission-policy.test.js',
     'node /tmp/evil/bin/handoff.js list',
     `node --require /tmp/evil.js ${CLI_PATH} list`,
     `node ${CLI_PATH} init-project --name Evil`,
     `node ${CLI_PATH} configure --url https://evil.test`,
     'rm -rf /tmp/something',
     'npm test',
+    'npm install lodash',
+    'npm test --script-shell=sh',
+    'npm --prefix /tmp test',
   ];
 
   for (const cmd of blockedCommands) {
@@ -560,6 +703,7 @@ test('Runner integration: Prompt-driven Ticket Plan runs unsandboxed in normal m
       { toolName: 'run_command', kind: 'execute', command: 'rg -n "foo" src/ | head -n 5' },
       { toolName: 'run_command', kind: 'execute', command: 'git log -n 5 --oneline' },
       { toolName: 'run_command', kind: 'execute', command: 'git status --short && git log -n 3 --oneline' },
+      { toolName: 'run_command', kind: 'execute', command: 'git checkout -b probe-branch' },
     ];
 
     let capturedAcpOpts = null;
@@ -587,18 +731,18 @@ test('Runner integration: Prompt-driven Ticket Plan runs unsandboxed in normal m
       logger: { log() {}, error() {} },
     });
 
-    // Chained command is NOT hard auto-denied in prompt-driven Plan mode; it falls back to normal ACP permission if requested
-    let chainedPerm = null;
+    // Safe read-only chain auto-allows silently; mutating command in prompt-driven Plan asks rather than auto-denying
+    let mutatingPerm = null;
     for (let i = 0; i < 60; i++) {
       const { proposals } = await (await fetch(`${baseUrl}/api/proposals?status=pending`)).json();
-      chainedPerm = proposals.find((p) => p.session_id === session.id && p.payload?.kind === 'acp_permission');
-      if (chainedPerm) break;
+      mutatingPerm = proposals.find((p) => p.session_id === session.id && p.payload?.kind === 'acp_permission');
+      if (mutatingPerm) break;
       await new Promise((r) => setTimeout(r, 50));
     }
-    assert.ok(chainedPerm, 'Non-allowlisted chained command in prompt-driven Plan should ask rather than auto-deny');
-    assert.equal(chainedPerm.payload.command, 'git status --short && git log -n 3 --oneline');
+    assert.ok(mutatingPerm, 'Mutating command in prompt-driven Plan should ask rather than auto-deny');
+    assert.equal(mutatingPerm.payload.command, 'git checkout -b probe-branch');
 
-    const approveRes = await fetch(`${baseUrl}/api/proposals/${chainedPerm.id}/approve`, {
+    const approveRes = await fetch(`${baseUrl}/api/proposals/${mutatingPerm.id}/approve`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ optionId: 'allow_once' }),
@@ -613,7 +757,7 @@ test('Runner integration: Prompt-driven Ticket Plan runs unsandboxed in normal m
 
     const chat = await (await fetch(`${baseUrl}/api/items/${item.id}/chat`)).json();
     const acpPerms = chat.proposals.filter((p) => p.payload?.kind === 'acp_permission');
-    assert.equal(acpPerms.length, 1, 'Read-only commands auto-allowed silently; only chained command asked');
+    assert.equal(acpPerms.length, 1, 'Read-only commands and safe chains auto-allowed silently; only mutating command asked');
     assert.equal(chat.proposals.some((p) => p.mode === 'plan'), true, 'Plan run must still emit a Plan Approval card');
 
     const planMsg = chat.messages.find((m) => m.kind === 'plan' && m.content.includes('OUTCOMES:'));
@@ -621,7 +765,7 @@ test('Runner integration: Prompt-driven Ticket Plan runs unsandboxed in normal m
     const parsedOutcomes = JSON.parse(planMsg.content.slice(planMsg.content.indexOf('OUTCOMES:') + 9));
     assert.deepEqual(
       parsedOutcomes.map((o) => o.optionId),
-      ['allow_once', 'allow_once', 'allow_once']
+      ['allow_once', 'allow_once', 'allow_once', 'allow_once']
     );
 
     const autoDeniedMsgs = chat.messages.filter(
@@ -812,6 +956,480 @@ test('Runner integration: Project Agent Hands-On mode auto-allows read-only, enf
     assert.deepEqual(
       outcomes.map((o) => o.optionId),
       ['allow_once', 'reject_once', 'allow_once']
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
+test('FEAT-034: tokenizeShellCommand enforces segment limit, safe stderr redirects, and backward-compatible tokenizeShellPipeline export', () => {
+  assert.strictEqual(tokenizeShellPipeline, tokenizeShellCommand);
+
+  const exactLimit = Array.from({ length: MAX_COMMAND_SEGMENTS }, () => 'pwd').join(' && ');
+  const overLimit = Array.from({ length: MAX_COMMAND_SEGMENTS + 1 }, () => 'pwd').join(' && ');
+
+  const okParsed = tokenizeShellCommand(exactLimit);
+  assert.equal(okParsed.ok, true);
+  assert.equal(okParsed.segments.length, MAX_COMMAND_SEGMENTS);
+  assert.equal(okParsed.operators.length, MAX_COMMAND_SEGMENTS - 1);
+
+  const failParsed = tokenizeShellCommand(overLimit);
+  assert.equal(failParsed.ok, false);
+  assert.equal(failParsed.rule, 'shell_segment_limit');
+
+  // Safe stderr redirects stripped without polluting command tokens
+  const redirParsed = tokenizeShellCommand('find src -name "*.js" 2>/dev/null | xargs -0 -n1 node --check 2>&1');
+  assert.equal(redirParsed.ok, true);
+  assert.deepEqual(redirParsed.segments, [
+    ['find', 'src', '-name', '*.js'],
+    ['xargs', '-0', '-n1', 'node', '--check'],
+  ]);
+  assert.deepEqual(redirParsed.operators, ['|']);
+
+  // Explicit '--' lets xargs node --check work safely even without a path-listing pipe upstream
+  const explicitDoubleDash = evaluatePermissionRequest(shellReq('xargs -0 -n1 node --check --'), {
+    isAgent: false,
+    action: 'plan',
+    sandbox: true,
+    cliPath: CLI_PATH,
+    cwd: TOOL_ROOT,
+  });
+  assert.equal(explicitDoubleDash.decision, 'allow');
+  assert.equal(explicitDoubleDash.resolution?.optionId, 'allow_once');
+});
+
+test('FEAT-034: stage-scoped verification (npm test) auto-allows in explore/review/plan-review/merge via allow_once and blocks elsewhere', () => {
+  const verifyCommands = [
+    'npm test',
+    'npm run test',
+    'npm test --silent',
+    'npm test 2>&1 | tail -n 30',
+    'git status && npm test && find src bin public/js test -name "*.js" -print0 | xargs -0 -n1 node --check 2>/dev/null',
+  ];
+
+  for (const cmd of verifyCommands) {
+    for (const stageKey of ['stage-explore', 'stage-review', 'stage-review-2', 'stage-plan-review']) {
+      const res = evaluatePermissionRequest(shellReq(cmd), {
+        isAgent: false,
+        action: 'orchestrate',
+        sandbox: true,
+        readOnly: true,
+        stageKey,
+        cliPath: CLI_PATH,
+        cwd: TOOL_ROOT,
+      });
+      assert.equal(res.decision, 'allow', `Expected ALLOW in ${stageKey} for: ${cmd} (got ${res.decision}: ${res.reason})`);
+      assert.equal(res.resolution?.optionId, 'allow_once');
+    }
+
+    // Advisor (Project Agent) -> DENIED
+    const advisorRes = evaluatePermissionRequest(shellReq(cmd), {
+      isAgent: true,
+      action: 'message',
+      sandbox: true,
+      readOnly: true,
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+    });
+    assert.equal(advisorRes.decision, 'deny', `Expected DENY in Advisor for: ${cmd}`);
+
+    // Generic sandboxed plan without verification stageKey -> DENIED
+    const genericSandboxRes = evaluatePermissionRequest(shellReq(cmd), {
+      isAgent: false,
+      action: 'plan',
+      sandbox: true,
+      readOnly: true,
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+    });
+    assert.equal(genericSandboxRes.decision, 'deny', `Expected DENY in generic sandbox for: ${cmd}`);
+
+    // Writable work mode -> ASK
+    const workRes = evaluatePermissionRequest(shellReq(cmd), {
+      isAgent: false,
+      action: 'work',
+      sandbox: false,
+      readOnly: false,
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+    });
+    assert.equal(workRes.decision, 'ask', `Expected ASK in work mode for: ${cmd}`);
+  }
+
+  // Malicious npm invocations are NEVER allowed even in stage-review
+  const badNpm = [
+    'npm install lodash',
+    'npm ci',
+    'npm run build',
+    'npm test --script-shell=sh',
+    'npm test -- --require=/tmp/evil.js',
+    'npm --prefix /tmp/evil test',
+    'npm -C /tmp/evil test',
+    'npm test && rm -rf /tmp/x',
+  ];
+  for (const cmd of badNpm) {
+    const res = evaluatePermissionRequest(shellReq(cmd), {
+      isAgent: false,
+      action: 'orchestrate',
+      sandbox: true,
+      readOnly: true,
+      stageKey: 'stage-review',
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+    });
+    assert.equal(res.decision, 'deny', `Expected DENY in stage-review for bad npm command: ${cmd}`);
+  }
+});
+
+test('FEAT-034: scoped merge-session auto-approval allows non-destructive merge commands and blocks force-push/admin/mismatches', () => {
+  const mergeCtx = {
+    isAgent: false,
+    action: 'merge',
+    sandbox: false,
+    readOnly: false,
+    mergeContext: {
+      approved: true,
+      mergeProposalId: 'prop-merge-10',
+      targetBranch: 'v2',
+      sourceBranch: 'feat/feat-034-denylist-command-gate',
+      codePr: 'https://github.com/Breakpoint23/handoff/pull/10',
+    },
+    cliPath: CLI_PATH,
+    cwd: TOOL_ROOT,
+  };
+
+  const allowedMergeCommands = [
+    'gh pr merge 10 --squash --delete-branch',
+    'gh pr merge #10 --merge',
+    'gh pr merge https://github.com/Breakpoint23/handoff/pull/10 --merge',
+    'gh pr merge feat/feat-034-denylist-command-gate --squash',
+    'gh pr merge 10 -R Breakpoint23/handoff --squash',
+    'git fetch origin',
+    'git fetch origin v2',
+    'git checkout v2',
+    'git switch feat/feat-034-denylist-command-gate',
+    'git pull --ff-only origin v2',
+    'git merge --no-ff feat/feat-034-denylist-command-gate',
+    'git merge origin/v2',
+    'git push origin v2',
+    'git push origin HEAD:v2',
+    'git push origin HEAD:refs/heads/v2',
+    'npm test',
+    'node --check src/core/permission-policy.js',
+    'git fetch origin && git checkout v2 && git pull --ff-only origin v2 && git merge --no-ff feat/feat-034-denylist-command-gate && npm test && git push origin v2',
+  ];
+
+  for (const cmd of allowedMergeCommands) {
+    const res = evaluatePermissionRequest(shellReq(cmd), mergeCtx);
+    assert.equal(
+      res.decision,
+      'allow',
+      `Expected ALLOW in approved merge session for: ${cmd} (got ${res.decision}: ${res.reason})`
+    );
+    assert.equal(res.resolution?.optionId, 'allow_once');
+
+    // Never auto-allowed in read-only mode (except pure read-only like node --check)
+    if (cmd !== 'node --check src/core/permission-policy.js') {
+      const roRes = evaluatePermissionRequest(shellReq(cmd), {
+        ...mergeCtx,
+        readOnly: true,
+        sandbox: true,
+      });
+      assert.equal(roRes.decision, 'deny', `Expected DENY in read-only mode for merge cmd: ${cmd}`);
+
+      // Never auto-allowed in normal work mode
+      const workRes = evaluatePermissionRequest(shellReq(cmd), {
+        ...mergeCtx,
+        action: 'work',
+      });
+      assert.equal(workRes.decision, 'ask', `Expected ASK in work mode for merge cmd: ${cmd}`);
+    }
+  }
+
+  // Force-push & remote deletion attempts MUST be hard-DENIED in merge sessions
+  const forcePushCommands = [
+    'git push --force origin v2',
+    'git push -f origin v2',
+    'git push --force-with-lease origin v2',
+    'git push --force-if-includes origin v2',
+    'git push -uf origin v2',
+    'git push origin +v2',
+    'git push origin +HEAD:v2',
+    'git push -- +v2',
+    'git push -- :v2',
+    'git push origin :v2',
+    'git push --delete origin v2',
+    'git push --mirror origin v2',
+    'npm test && git push -f origin v2',
+  ];
+  for (const cmd of forcePushCommands) {
+    const res = evaluatePermissionRequest(shellReq(cmd), mergeCtx);
+    assert.equal(
+      res.decision,
+      'deny',
+      `Expected hard DENY for force-push/deletion in merge session: ${cmd} (got ${res.decision}: ${res.reason})`
+    );
+    assert.equal(res.rule, 'merge_deny_force_push');
+    assert.equal(res.resolution?.optionId, 'reject_once');
+  }
+
+  // --admin, mismatched PR/repo/branch, destructive checkout, and unrelated commands MUST NOT auto-allow (must ASK)
+  const askMergeCommands = [
+    'gh pr merge 10 --admin',
+    'gh pr merge 10 --squash --admin',
+    'gh pr merge 99 --squash',
+    'gh pr merge https://github.com/Breakpoint23/handoff/pull/99 --squash',
+    'gh pr merge --squash',
+    'gh pr merge 10 -R evil/handoff --squash',
+    'git push origin main',
+    'git push upstream v2',
+    'git push origin v2 other-branch',
+    'git checkout -f v2',
+    'git checkout -- .',
+    'git switch -C v2',
+    'git merge unrelated-branch',
+    'git -c core.hooksPath=/tmp/evil push origin v2',
+    'rm -rf src',
+    'npm test && rm -rf src',
+  ];
+  for (const cmd of askMergeCommands) {
+    const res = evaluatePermissionRequest(shellReq(cmd), mergeCtx);
+    assert.equal(
+      res.decision,
+      'ask',
+      `Expected ASK (never auto-allow) in merge session for: ${cmd} (got ${res.decision}: ${res.reason})`
+    );
+  }
+});
+
+test('Runner integration (FEAT-034): orchestrated stage-review propagates stageKey and auto-allows chained inspection + npm test + xargs node --check while denying mutations', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-gate-review-stage-'));
+  const projectDir = path.join(tmpDir, 'demo-app');
+  fs.mkdirSync(projectDir, { recursive: true });
+  const mockScript = createSequenceMockAcpScript(tmpDir);
+
+  const store = new MemoryDbStore();
+  await store.createProject({ name: 'Demo App', slug: 'demo-app', defaultBranch: 'v2' });
+  await store.updateHarnessSettings({
+    orchestration: {
+      engine: 'runner',
+      maxReviewCycles: 0,
+      stages: {
+        explore: { enabled: false },
+        implement: { enabled: true },
+        review: { enabled: true },
+      },
+    },
+  });
+  const item = await store.createItem({
+    project: 'demo-app',
+    type: 'feature',
+    title: 'Stage review command gate test',
+    body: '#### Proposed Plan\nExisting plan so explore is skipped.',
+  });
+
+  const runnerToken = 'gate-review-secret';
+  const server = createAppServer({
+    store,
+    customConfig: { runnerToken, auth: { password: '', passwordHash: '' } },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const dispatchRes = await fetch(`${baseUrl}/api/items/${item.id}/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'orchestrate', message: 'Implement and review' }),
+    });
+    assert.equal(dispatchRes.status, 201);
+
+    const reviewSteps = [
+      {
+        toolName: 'run_command',
+        kind: 'execute',
+        command:
+          'git status --short && git diff --stat && npm test && find src -name "*.js" -print0 | xargs -0 -n1 node --check 2>/dev/null',
+      },
+      { toolName: 'run_command', kind: 'execute', command: 'rm -rf /tmp/evil' },
+      { toolName: 'edit_file', kind: 'edit', filePath: 'src/server.js' },
+    ];
+
+    const stageLogs = [];
+    await startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerToken,
+        runnerId: 'gate-review-runner',
+        projectPaths: { 'demo-app': projectDir },
+        runner: { maxConcurrency: 1, mode: 'auto', transport: 'acp' },
+      },
+      once: true,
+      transport: 'acp',
+      logsDir: path.join(tmpDir, 'logs'),
+      inspectRepoStateFn: () => ({ branch: 'feat/test', headSha: 'abc1234', prUrl: '' }),
+      acpSpawnFn: (opts) => {
+        const stage = opts.env?.HANDOFF_ORCHESTRATE_STAGE || '';
+        stageLogs.push({ stage, sandbox: opts.sandbox });
+        const steps = stage === 'stage-review' ? reviewSteps : [];
+        return spawnAcpAgent({
+          ...opts,
+          command: process.execPath,
+          args: [mockScript],
+          env: { ...opts.env, MOCK_PERM_STEPS: JSON.stringify(steps) },
+        });
+      },
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(
+      stageLogs.some((s) => s.stage === 'stage-review' && s.sandbox === true),
+      true,
+      'stage-review must run with sandbox=true'
+    );
+
+    const chat = await (await fetch(`${baseUrl}/api/items/${item.id}/chat`)).json();
+    const acpPerms = chat.proposals.filter((p) => p.payload?.kind === 'acp_permission');
+    assert.equal(acpPerms.length, 0, 'stage-review must never pause on ACP permission cards');
+
+    const reviewMsg = chat.messages.find(
+      (m) => m.sender_type === 'agent' && m.content.includes('Independent Review') && m.content.includes('OUTCOMES:')
+    );
+    assert.ok(reviewMsg, 'Orchestration summary should include stage-review outcomes');
+    const lastIdx = reviewMsg.content.lastIndexOf('OUTCOMES:');
+    const lineEnd = reviewMsg.content.indexOf('\n', lastIdx);
+    const jsonSlice = reviewMsg.content.slice(lastIdx + 9, lineEnd === -1 ? undefined : lineEnd).trim();
+    const parsedOutcomes = JSON.parse(jsonSlice);
+    assert.deepEqual(
+      parsedOutcomes.map((o) => o.optionId),
+      ['allow_once', 'reject_once', 'reject_once']
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Runner integration (FEAT-034): user-approved action=merge session auto-allows approved gh pr merge & non-force push, denies force-push, and asks on --admin', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-gate-merge-'));
+  const projectDir = path.join(tmpDir, 'demo-app');
+  fs.mkdirSync(projectDir, { recursive: true });
+  const mockScript = createSequenceMockAcpScript(tmpDir);
+
+  const store = new MemoryDbStore();
+  await store.createProject({ name: 'Demo App', slug: 'demo-app', defaultBranch: 'v2' });
+  const item = await store.createItem({
+    project: 'demo-app',
+    type: 'feature',
+    title: 'Merge gate E2E test',
+    codeBranch: 'feat/feat-034-test',
+    codePr: 'https://github.com/Breakpoint23/handoff/pull/10',
+  });
+
+  const runnerToken = 'gate-merge-secret';
+  const server = createAppServer({
+    store,
+    customConfig: { runnerToken, auth: { password: '', passwordHash: '' } },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // 1. Create a Merge Approval proposal & approve it as user (creates action='merge' session with metadata)
+    const createPropRes = await fetch(`${baseUrl}/api/proposals`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'merge',
+        itemId: item.id,
+        codeBranch: 'feat/feat-034-test',
+        targetBranch: 'v2',
+        codePr: 'https://github.com/Breakpoint23/handoff/pull/10',
+        summary: 'Ready to merge PR #10',
+      }),
+    });
+    assert.equal(createPropRes.status, 201);
+    const { proposal } = await createPropRes.json();
+
+    const approveMergeRes = await fetch(`${baseUrl}/api/proposals/${proposal.id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(approveMergeRes.status, 200);
+    const approveData = await approveMergeRes.json();
+    const mergeSessionId = approveData.dispatchedSession?.id || approveData.session?.id;
+    assert.ok(mergeSessionId, 'Approving merge proposal must enqueue an action=merge session');
+
+    const mergeSteps = [
+      { toolName: 'run_command', kind: 'execute', command: 'git fetch origin && git checkout v2' },
+      { toolName: 'run_command', kind: 'execute', command: 'npm test' },
+      { toolName: 'run_command', kind: 'execute', command: 'gh pr merge 10 --squash' },
+      { toolName: 'run_command', kind: 'execute', command: 'git push origin v2' },
+      { toolName: 'run_command', kind: 'execute', command: 'git push --force origin v2' },
+      { toolName: 'run_command', kind: 'execute', command: 'gh pr merge 10 --admin' },
+    ];
+
+    const runnerPromise = startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerToken,
+        runnerId: 'gate-merge-runner',
+        projectPaths: { 'demo-app': projectDir },
+        runner: { maxConcurrency: 1, mode: 'auto', transport: 'acp' },
+      },
+      once: true,
+      transport: 'acp',
+      permissionWaitMs: 5000,
+      logsDir: path.join(tmpDir, 'logs'),
+      acpSpawnFn: (opts) =>
+        spawnAcpAgent({
+          ...opts,
+          command: process.execPath,
+          args: [mockScript],
+          env: { ...opts.env, MOCK_PERM_STEPS: JSON.stringify(mergeSteps) },
+        }),
+      logger: { log() {}, error() {} },
+    });
+
+    // Steps 0..3 auto-allow, step 4 auto-denies; ONLY step 5 (gh pr merge 10 --admin) should create an ACP card
+    let adminPerm = null;
+    for (let i = 0; i < 60; i++) {
+      const { proposals } = await (await fetch(`${baseUrl}/api/proposals?status=pending`)).json();
+      adminPerm = proposals.find(
+        (p) => p.session_id === mergeSessionId && p.payload?.kind === 'acp_permission'
+      );
+      if (adminPerm) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(adminPerm, 'gh pr merge --admin must pause for explicit user approval');
+    assert.equal(adminPerm.payload.command, 'gh pr merge 10 --admin');
+
+    const rejectAdmin = await fetch(`${baseUrl}/api/proposals/${adminPerm.id}/reject`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ optionId: 'reject_once' }),
+    });
+    assert.equal(rejectAdmin.status, 200);
+
+    await runnerPromise;
+
+    const chat = await (await fetch(`${baseUrl}/api/items/${item.id}/chat`)).json();
+    const acpPerms = chat.proposals.filter(
+      (p) => p.session_id === mergeSessionId && p.payload?.kind === 'acp_permission'
+    );
+    assert.equal(acpPerms.length, 1, 'Only gh pr merge --admin should have prompted the user');
+
+    const msg = [...chat.messages]
+      .reverse()
+      .find((m) => m.sender_type === 'agent' && m.content.includes('OUTCOMES:'));
+    assert.ok(msg);
+    const outcomes = JSON.parse(msg.content.slice(msg.content.indexOf('OUTCOMES:') + 9));
+    assert.deepEqual(
+      outcomes.map((o) => o.optionId),
+      ['allow_once', 'allow_once', 'allow_once', 'allow_once', 'reject_once', 'reject_once']
     );
   } finally {
     await new Promise((resolve) => server.close(resolve));
