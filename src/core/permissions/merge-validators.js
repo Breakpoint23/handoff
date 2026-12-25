@@ -38,6 +38,51 @@ export function parsePrIdentity(rawPr = '') {
   return null;
 }
 
+export const SAFE_GIT_PUSH_FLAGS = Object.freeze(
+  new Set([
+    '-u',
+    '--set-upstream',
+    '--porcelain',
+    '-v',
+    '--verbose',
+    '-q',
+    '--quiet',
+    '--progress',
+    '--no-progress',
+    '--atomic',
+  ])
+);
+
+export function isForbiddenGitPushFlag(arg = '') {
+  const lower = String(arg || '').toLowerCase();
+  return (
+    lower === '-f' ||
+    lower === '--force' ||
+    lower === '--force-with-lease' ||
+    lower.startsWith('--force-with-lease=') ||
+    lower === '--force-if-includes' ||
+    lower === '-d' ||
+    lower === '--delete' ||
+    lower === '--mirror' ||
+    lower === '--all' ||
+    lower === '--prune' ||
+    lower === '--tags' ||
+    lower === '--no-verify' ||
+    lower === '--exec' ||
+    lower.startsWith('--exec=') ||
+    lower === '--receive-pack' ||
+    lower.startsWith('--receive-pack=') ||
+    lower === '--repo' ||
+    lower.startsWith('--repo=') ||
+    (/^-[a-zA-Z]+$/.test(arg) && /[fd]/i.test(arg))
+  );
+}
+
+export function isForbiddenGitPushRefspec(pos = '') {
+  const s = String(pos || '');
+  return s.startsWith('+') || s.startsWith(':');
+}
+
 export function validateGitMergeSessionSubcommand(subcommand, subArgs, mergeContext) {
   const targetBranch = String(mergeContext?.targetBranch || '').trim();
   const sourceBranch = String(mergeContext?.sourceBranch || '').trim();
@@ -52,18 +97,6 @@ export function validateGitMergeSessionSubcommand(subcommand, subArgs, mergeCont
 
   // 1. git push — strictly non-force to origin <targetBranch>
   if (subcommand === 'push') {
-    const SAFE_PUSH_FLAGS = new Set([
-      '-u',
-      '--set-upstream',
-      '--porcelain',
-      '-v',
-      '--verbose',
-      '-q',
-      '--quiet',
-      '--progress',
-      '--no-progress',
-      '--atomic',
-    ]);
     const positionals = [];
     let afterDoubleDash = false;
 
@@ -73,28 +106,7 @@ export function validateGitMergeSessionSubcommand(subcommand, subArgs, mergeCont
         continue;
       }
       if (!afterDoubleDash && arg.startsWith('-')) {
-        const lower = arg.toLowerCase();
-        if (
-          lower === '-f' ||
-          lower === '--force' ||
-          lower === '--force-with-lease' ||
-          lower.startsWith('--force-with-lease=') ||
-          lower === '--force-if-includes' ||
-          lower === '-d' ||
-          lower === '--delete' ||
-          lower === '--mirror' ||
-          lower === '--all' ||
-          lower === '--prune' ||
-          lower === '--tags' ||
-          lower === '--no-verify' ||
-          lower === '--exec' ||
-          lower.startsWith('--exec=') ||
-          lower === '--receive-pack' ||
-          lower.startsWith('--receive-pack=') ||
-          lower === '--repo' ||
-          lower.startsWith('--repo=') ||
-          (/^-[a-zA-Z]+$/.test(arg) && /[fd]/i.test(arg))
-        ) {
+        if (isForbiddenGitPushFlag(arg)) {
           return {
             ok: false,
             category: 'merge_denied_force_push',
@@ -104,7 +116,7 @@ export function validateGitMergeSessionSubcommand(subcommand, subArgs, mergeCont
             subcommand: 'push',
           };
         }
-        if (!SAFE_PUSH_FLAGS.has(arg)) {
+        if (!SAFE_GIT_PUSH_FLAGS.has(arg)) {
           return {
             ok: false,
             category: 'mutating',
@@ -121,7 +133,7 @@ export function validateGitMergeSessionSubcommand(subcommand, subArgs, mergeCont
 
     // Check ALL positional args for '+' force prefix or ':' remote deletion prefix
     for (const pos of positionals) {
-      if (pos.startsWith('+') || pos.startsWith(':')) {
+      if (isForbiddenGitPushRefspec(pos)) {
         return {
           ok: false,
           category: 'merge_denied_force_push',

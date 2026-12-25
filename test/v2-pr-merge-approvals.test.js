@@ -1,14 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 import { DbStore } from '../src/core/db-store.js';
-import { buildRunnerPrompt } from '../src/core/runner.js';
+import { buildRunnerPrompt, startRunnerLoop } from '../src/core/runner.js';
 import { buildOrchestratorPrompt } from '../src/core/orchestrator.js';
 import { buildProjectAgentPrompt } from '../src/core/project-agent.js';
+import { verifyCompletedMerge } from '../src/core/git-delivery.js';
+import { createDefaultHarnessRegistry } from '../src/core/harnesses/index.js';
 import { MemoryDbStore, startTestServer } from './helpers/memory-db-store.js';
 import {
   isProposalLiveBlocker,
@@ -95,8 +99,8 @@ test('mode=merge proposal lifecycle: create records PR/branch & keeps in_progres
     const reqChanges = await reqChangesRes.json();
     assert.equal(reqChanges.proposal.status, 'rejected');
     assert.equal(reqChanges.proposal.payload.resolution.outcome, 'changes_requested');
-    assert.ok(reqChanges.followUp?.session, 'Request Changes should enqueue follow-up work session');
-    assert.equal(reqChanges.followUp.session.action, 'work');
+    assert.ok(reqChanges.followUp?.session, 'Request Changes should enqueue follow-up orchestrate session');
+    assert.equal(reqChanges.followUp.session.action, 'orchestrate');
     assert.equal(reqChanges.followUp.session.item_id, item1.id);
     assert.equal(reqChanges.followUp.session.metadata.delivery_policy, 'pr_approval');
     assert.equal(reqChanges.followUp.session.metadata.source_branch, 'feat/feat-001-pr-merge');
@@ -178,7 +182,12 @@ test('Delivery policy defaults to pr_approval and preserves branch_only across d
   });
 
   try {
-    await store.createProject({ name: 'Handoff', slug: 'handoff', default_branch: 'v2' });
+    await store.createProject({
+      name: 'Handoff',
+      slug: 'handoff',
+      default_branch: 'v2',
+      default_harness: 'claude',
+    });
     const item = await store.createItem({
       project: 'handoff',
       type: 'feature',
@@ -449,12 +458,12 @@ test('DbStore SQL contract handles mode=merge create, approve (batch target disp
   });
   assert.equal(rejected.proposal.status, 'rejected');
   assert.equal(rejected.proposal.payload.resolution.outcome, 'changes_requested');
-  assert.equal(rejected.followUp.session.action, 'work');
+  assert.equal(rejected.followUp.session.action, 'orchestrate');
   assert.equal(rejected.followUp.session.item_id, 'FEAT-030');
   assert.match(rejected.followUp.session.user_message, /Fix CSS alignment on mobile/);
 });
 
-test('Runner, Orchestrator, and Project Agent prompts honor default_branch and delivery_policy (pr_approval vs branch_only)', () => {
+test('Runner, Orchestrator, and Project Agent prompts honor default_branch, Quick Work local-only, delivery_policy, and deterministic merge auto-close', () => {
   const item = {
     id: 'FEAT-030',
     project: 'handoff',
@@ -468,30 +477,18 @@ test('Runner, Orchestrator, and Project Agent prompts honor default_branch and d
   };
   const project = { name: 'Handoff', slug: 'handoff', default_branch: 'v2' };
 
-  // 1. Work prompt default (pr_approval)
-  const workPrPrompt = buildRunnerPrompt({
+  // 1. Quick Work prompt is strictly local feature-branch commit only (never pushes/PRs/propose-merge)
+  const workPrompt = buildRunnerPrompt({
     item,
     project,
     session: { id: 's-1', action: 'work', metadata: { delivery_policy: 'pr_approval' } },
   });
-  assert.match(workPrPrompt, /Default branch: v2/);
-  assert.match(workPrPrompt, /Delivery policy: pr_approval/);
-  assert.match(workPrPrompt, /gh pr create --base v2/);
-  assert.match(workPrPrompt, /propose-merge FEAT-030/);
-  assert.match(workPrPrompt, /do NOT mark `done` yet/i);
+  assert.match(workPrompt, /Default branch: v2/);
+  assert.match(workPrompt, /LOCAL FEATURE-BRANCH COMMIT ONLY/i);
+  assert.match(workPrompt, /Do NOT run `git push`, do NOT open a Pull Request/i);
+  assert.doesNotMatch(workPrompt, /node .* propose-merge FEAT-030/);
 
-  // 2. Work prompt branch_only (intermediate batch run)
-  const workBranchOnly = buildRunnerPrompt({
-    item,
-    project,
-    session: { id: 's-2', action: 'work', metadata: { delivery_policy: 'branch_only' } },
-  });
-  assert.match(workBranchOnly, /Delivery policy: branch_only/);
-  assert.match(workBranchOnly, /do NOT open a PR yet/i);
-  assert.match(workBranchOnly, /propose-update FEAT-030 --status in_progress/);
-  assert.doesNotMatch(workBranchOnly, /propose-merge FEAT-030/);
-
-  // 3. Orchestrator prompt pr_approval vs branch_only
+  // 2. Orchestrator prompt pr_approval vs branch_only
   const orchPrPrompt = buildOrchestratorPrompt({
     item,
     project,
@@ -499,6 +496,7 @@ test('Runner, Orchestrator, and Project Agent prompts honor default_branch and d
   });
   assert.match(orchPrPrompt, /Default branch: v2/);
   assert.match(orchPrPrompt, /gh pr create --base v2/);
+  assert.match(orchPrPrompt, /PR\/Merge Readiness Check/);
   assert.match(orchPrPrompt, /propose-merge FEAT-030 --branch <your-branch> --target v2/);
 
   const orchBranchOnly = buildOrchestratorPrompt({
@@ -510,7 +508,7 @@ test('Runner, Orchestrator, and Project Agent prompts honor default_branch and d
   assert.match(orchBranchOnly, /propose-update FEAT-030 --status in_progress/);
   assert.doesNotMatch(orchBranchOnly, /propose-merge FEAT-030/);
 
-  // 4. Merge prompt includes default_branch, conflict/test verification, and all batch items
+  // 3. Merge prompt uses deterministic auto-close (no propose-update --status done) and lists all batch items
   const mergePrompt = buildRunnerPrompt({
     item,
     project,
@@ -526,10 +524,10 @@ test('Runner, Orchestrator, and Project Agent prompts honor default_branch and d
     },
   });
   assert.match(mergePrompt, /origin\/v2/);
-  assert.match(mergePrompt, /propose-update FEAT-029 --status done/);
-  assert.match(mergePrompt, /propose-update FEAT-030 --status done/);
+  assert.match(mergePrompt, /Do \*\*NOT\*\* call `propose-update --status done`/i);
+  assert.match(mergePrompt, /automatically mark all batch items \(FEAT-029, FEAT-030\) `done`/);
 
-  // 5. Project agent prompt documents --delivery-policy branch_only for intermediate batch tickets
+  // 4. Project agent prompt documents --delivery-policy branch_only for intermediate batch tickets
   const projAgentPrompt = buildProjectAgentPrompt({
     item: { id: 'AGENT-HANDOFF', project: 'handoff', type: 'agent', title: 'Handoff Agent' },
     project,
@@ -547,7 +545,12 @@ test('CLI handoff propose-merge and dispatch --delivery-policy work end-to-end a
   });
 
   try {
-    await store.createProject({ name: 'Handoff', slug: 'handoff', default_branch: 'v2' });
+    await store.createProject({
+      name: 'Handoff',
+      slug: 'handoff',
+      default_branch: 'v2',
+      default_harness: 'claude',
+    });
     const item = await store.createItem({
       project: 'handoff',
       type: 'feature',
@@ -712,4 +715,467 @@ test('Web UI approvals module renders mode=merge under Live Blockers with PR lin
     }),
     'changes requested'
   );
+});
+
+test('FEAT-040: verifyCompletedMerge validates clean merged git ancestry, squash-merged PRs, and rejects dirty/unmerged/unpushed repos', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-verify-merge-'));
+  const bareOrigin = path.join(tmpDir, 'origin.git');
+  const workRepo = path.join(tmpDir, 'work');
+
+  try {
+    execFileSync('git', ['init', '--bare', bareOrigin], { stdio: 'ignore' });
+    execFileSync('git', ['init', '-b', 'v2', workRepo], { stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: workRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: workRepo, stdio: 'ignore' });
+    execFileSync('git', ['remote', 'add', 'origin', bareOrigin], { cwd: workRepo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(workRepo, 'base.txt'), 'v1\n');
+    execFileSync('git', ['add', 'base.txt'], { cwd: workRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'base'], { cwd: workRepo, stdio: 'ignore' });
+    execFileSync('git', ['push', '-u', 'origin', 'v2'], { cwd: workRepo, stdio: 'ignore' });
+
+    // Create feature branch with unmerged commit
+    execFileSync('git', ['checkout', '-b', 'feat/feat-040-merge'], { cwd: workRepo, stdio: 'ignore' });
+    fs.writeFileSync(path.join(workRepo, 'feat.txt'), 'new\n');
+    execFileSync('git', ['add', 'feat.txt'], { cwd: workRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'feat commit'], { cwd: workRepo, stdio: 'ignore' });
+
+    // 1. Fails when feature branch is NOT merged into origin/v2
+    const unmerged = verifyCompletedMerge({
+      cwd: workRepo,
+      targetBranch: 'v2',
+      sourceBranch: 'feat/feat-040-merge',
+      ghAvailable: false,
+    });
+    assert.equal(unmerged.verified, false);
+    assert.ok(unmerged.failures.some((f) => /not an ancestor/i.test(f)));
+
+    // 2. Merge locally into v2 without pushing -> fails (unpushed target commits)
+    execFileSync('git', ['checkout', 'v2'], { cwd: workRepo, stdio: 'ignore' });
+    execFileSync('git', ['merge', '--no-ff', 'feat/feat-040-merge', '-m', 'Merge feat'], { cwd: workRepo, stdio: 'ignore' });
+    const unpushed = verifyCompletedMerge({
+      cwd: workRepo,
+      targetBranch: 'v2',
+      sourceBranch: 'feat/feat-040-merge',
+      ghAvailable: false,
+    });
+    assert.equal(unpushed.verified, false);
+    assert.ok(unpushed.failures.some((f) => /unpushed commit/i.test(f)));
+
+    // 3. Push v2 to origin -> verified via git_ancestry!
+    execFileSync('git', ['push', 'origin', 'v2'], { cwd: workRepo, stdio: 'ignore' });
+    const verifiedGit = verifyCompletedMerge({
+      cwd: workRepo,
+      targetBranch: 'v2',
+      sourceBranch: 'feat/feat-040-merge',
+      ghAvailable: false,
+    });
+    assert.equal(verifiedGit.verified, true);
+    assert.equal(verifiedGit.method, 'git_ancestry');
+    assert.ok(verifiedGit.mergeCommitSha.length >= 7);
+
+    // 4. Dirty working tree -> fails even after push!
+    fs.writeFileSync(path.join(workRepo, 'leftover.tmp'), 'dirty\n');
+    const dirty = verifyCompletedMerge({
+      cwd: workRepo,
+      targetBranch: 'v2',
+      sourceBranch: 'feat/feat-040-merge',
+      ghAvailable: false,
+    });
+    assert.equal(dirty.verified, false);
+    assert.ok(dirty.failures.some((f) => /dirty/i.test(f)));
+    fs.unlinkSync(path.join(workRepo, 'leftover.tmp'));
+
+    // 5. Squash-merged PR with deleted branch -> verified via gh_pr path!
+    execFileSync('git', ['branch', '-D', 'feat/feat-040-merge'], { cwd: workRepo, stdio: 'ignore' });
+    const verifiedPr = verifyCompletedMerge({
+      cwd: workRepo,
+      targetBranch: 'v2',
+      sourceBranch: 'feat/feat-040-merge',
+      codePr: 'https://github.com/Breakpoint23/handoff/pull/40',
+      ghAvailable: true,
+      execFn: (cmd, args, cwd) => {
+        if (cmd === 'gh') {
+          return {
+            ok: true,
+            stdout: JSON.stringify({
+              state: 'MERGED',
+              baseRefName: 'v2',
+              mergeCommit: { oid: 'deadbeef1234567890' },
+              url: 'https://github.com/Breakpoint23/handoff/pull/40',
+            }),
+            stderr: '',
+          };
+        }
+        try {
+          return {
+            ok: true,
+            stdout: execFileSync(cmd, args, {
+              cwd,
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'pipe'],
+            }).trim(),
+            stderr: '',
+          };
+        } catch (err) {
+          return { ok: false, stdout: '', stderr: err.message };
+        }
+      },
+    });
+    assert.equal(verifiedPr.verified, true);
+    assert.equal(verifiedPr.method, 'gh_pr');
+    assert.equal(verifiedPr.mergeCommitSha, 'deadbeef1234');
+
+    // 6. OPEN PR with deleted branch -> fails!
+    const openPr = verifyCompletedMerge({
+      cwd: workRepo,
+      targetBranch: 'v2',
+      sourceBranch: 'feat/feat-040-merge',
+      codePr: 'https://github.com/Breakpoint23/handoff/pull/40',
+      ghAvailable: true,
+      execFn: (cmd, args, cwd) => {
+        if (cmd === 'gh') {
+          return {
+            ok: true,
+            stdout: JSON.stringify({
+              state: 'OPEN',
+              baseRefName: 'v2',
+              url: 'https://github.com/Breakpoint23/handoff/pull/40',
+            }),
+            stderr: '',
+          };
+        }
+        try {
+          return {
+            ok: true,
+            stdout: execFileSync(cmd, args, {
+              cwd,
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'pipe'],
+            }).trim(),
+            stderr: '',
+          };
+        } catch (err) {
+          return { ok: false, stdout: '', stderr: err.message };
+        }
+      },
+    });
+    assert.equal(openPr.verified, false);
+    assert.ok(openPr.failures.some((f) => /not MERGED/i.test(f)));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FEAT-040: runner + server deterministic auto-close marks ticket & batch_items done on verified merge and escalates on failed verification', async () => {
+  const store = new MemoryDbStore();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-autoclose-e2e-'));
+  const repoDir = path.join(tmpRoot, 'handoff');
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken: 'tok-autoclose',
+    auth: { username: 'admin', password: '', passwordHash: '', sessionSecret: 'test-secret' },
+  });
+
+  try {
+    await store.createProject({
+      name: 'Handoff',
+      slug: 'handoff',
+      default_branch: 'v2',
+      default_harness: 'claude',
+    });
+    const itemA = await store.createItem({
+      project: 'handoff',
+      type: 'feature',
+      title: 'Batch Item 1',
+      status: 'in_progress',
+    });
+    const itemB = await store.createItem({
+      project: 'handoff',
+      type: 'feature',
+      title: 'Batch Item 2',
+      status: 'in_progress',
+    });
+
+    // Create and approve a batched Merge Approval Card -> dispatches action='merge' on itemB with batch_items=[itemA, itemB]
+    const mergePropRes = await fetch(`${baseUrl}/api/proposals`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'merge',
+        itemId: itemA.id,
+        codeBranch: 'feat/feat-040-batch',
+        targetBranch: 'v2',
+        codePr: 'https://github.com/Breakpoint23/handoff/pull/40',
+        batchItems: [itemA.id, itemB.id],
+        summary: 'Ready to merge batch',
+      }),
+    });
+    assert.equal(mergePropRes.status, 201);
+    const { proposal: mergeProp } = await mergePropRes.json();
+
+    const approveRes = await fetch(`${baseUrl}/api/proposals/${mergeProp.id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(approveRes.status, 200);
+
+    // Run runner with verified merge -> BOTH itemA and itemB auto-close to done with completion notes!
+    await startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerToken: 'tok-autoclose',
+        runnerId: 'runner-autoclose',
+        projectPaths: { handoff: repoDir },
+        runner: { maxConcurrency: 1, harness: 'claude' },
+      },
+      once: true,
+      logsDir: path.join(tmpRoot, 'logs-ok'),
+      detectHarnessesFn: async () => ({
+        defaultHarness: 'claude',
+        installedIds: ['claude'],
+        harnesses: createDefaultHarnessRegistry()
+          .getStaticCatalog()
+          .map((h) => ({ ...h, installed: true, authenticated: true })),
+      }),
+      detectGhFn: async () => ({ installed: true, authenticated: true, version: '2.50' }),
+      verifyMergeFn: () => ({
+        verified: true,
+        method: 'gh_pr',
+        mergeCommitSha: 'a1b2c3d',
+        prUrl: 'https://github.com/Breakpoint23/handoff/pull/40',
+        failures: [],
+        summary: 'Verified merge into v2 (a1b2c3d) via GitHub PR with clean working tree.',
+      }),
+      spawnFn: async () => ({
+        ok: true,
+        code: 0,
+        externalSessionId: 'merge-sess-1',
+        response: 'Merged PR #40 into v2 cleanly.',
+        numTurns: 1,
+        durationMs: 40,
+      }),
+      logger: { log() {}, error() {} },
+    });
+
+    const closedA = await store.getItem(itemA.id);
+    const closedB = await store.getItem(itemB.id);
+    assert.equal(closedA.status, 'done', 'Batch item 1 must auto-close to done');
+    assert.equal(closedB.status, 'done', 'Batch item 2 must auto-close to done');
+    assert.match(closedA.body, /Auto-closed after verified merge completion/);
+    assert.match(closedB.body, /Auto-closed after verified merge completion/);
+    assert.equal(closedA.code_pr, 'https://github.com/Breakpoint23/handoff/pull/40');
+    assert.equal(closedB.code_pr, 'https://github.com/Breakpoint23/handoff/pull/40');
+    // Zero extra propose-update approval cards created
+    assert.equal((await store.listProposals({ itemId: itemA.id, status: 'pending' })).length, 0);
+    assert.equal((await store.listProposals({ itemId: itemB.id, status: 'pending' })).length, 0);
+
+    // Case 2: Failed post-merge verification (dirty tree) -> keeps item in_progress and raises approval card!
+    const itemC = await store.createItem({
+      project: 'handoff',
+      type: 'feature',
+      title: 'Dirty Merge Ticket',
+      status: 'in_progress',
+    });
+    await store.enqueueSession({
+      itemId: itemC.id,
+      action: 'merge',
+      harness: 'claude',
+      metadata: {
+        source_branch: 'feat/dirty-merge',
+        target_branch: 'v2',
+        code_pr: 'https://github.com/Breakpoint23/handoff/pull/41',
+      },
+    });
+
+    await startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerToken: 'tok-autoclose',
+        runnerId: 'runner-autoclose-fail',
+        projectPaths: { handoff: repoDir },
+        runner: { maxConcurrency: 1, harness: 'claude' },
+      },
+      once: true,
+      logsDir: path.join(tmpRoot, 'logs-fail'),
+      detectHarnessesFn: async () => ({
+        defaultHarness: 'claude',
+        installedIds: ['claude'],
+        harnesses: createDefaultHarnessRegistry()
+          .getStaticCatalog()
+          .map((h) => ({ ...h, installed: true, authenticated: true })),
+      }),
+      detectGhFn: async () => ({ installed: true, authenticated: true, version: '2.50' }),
+      verifyMergeFn: () => ({
+        verified: false,
+        method: 'failed',
+        mergeCommitSha: '',
+        prUrl: 'https://github.com/Breakpoint23/handoff/pull/41',
+        failures: ['Working tree is dirty after merge (2 uncommitted items).'],
+        summary: 'Merge verification failed: Working tree is dirty after merge.',
+      }),
+      spawnFn: async () => ({
+        ok: true,
+        code: 0,
+        externalSessionId: 'merge-sess-2',
+        response: 'Attempted merge.',
+        numTurns: 1,
+        durationMs: 30,
+      }),
+      logger: { log() {}, error() {} },
+    });
+
+    const stillOpenC = await store.getItem(itemC.id);
+    assert.equal(stillOpenC.status, 'in_progress', 'Failed merge verification must NOT auto-close ticket');
+    const escProps = await store.listProposals({ itemId: itemC.id, status: 'pending' });
+    assert.equal(escProps.length, 1);
+    assert.equal(escProps[0].mode, 'approval');
+    assert.match(escProps[0].title, /Merge Verification Failed/);
+    assert.match(escProps[0].summary, /Working tree is dirty/);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('FEAT-040: DbStore SQL contract maintains parity with MemoryDbStore for autoCloseMergedItems', async () => {
+  const items = new Map([
+    [
+      'FEAT-040',
+      {
+        id: 'FEAT-040',
+        project_slug: 'handoff',
+        type: 'feature',
+        title: 'Primary',
+        status: 'in_progress',
+        priority: 'high',
+        labels: [],
+        body: 'Initial body',
+        code_branch: 'feat/feat-040',
+        code_pr: '',
+        chat_id: '',
+        chat_harness: '',
+        author: 'user',
+        created_at: new Date(),
+        updated_at: new Date(),
+      },
+    ],
+    [
+      'FEAT-041',
+      {
+        id: 'FEAT-041',
+        project_slug: 'handoff',
+        type: 'feature',
+        title: 'Batch Sibling',
+        status: 'in_progress',
+        priority: 'medium',
+        labels: [],
+        body: 'Sibling body',
+        code_branch: 'feat/feat-040',
+        code_pr: '',
+        chat_id: '',
+        chat_harness: '',
+        author: 'user',
+        created_at: new Date(),
+        updated_at: new Date(),
+      },
+    ],
+  ]);
+
+  const fakeClient = {
+    async query(sql, params = []) {
+      const norm = String(sql).replace(/\s+/g, ' ').trim();
+      if (norm === 'BEGIN' || norm === 'COMMIT' || norm === 'ROLLBACK') {
+        return { rows: [], rowCount: 0 };
+      }
+      if (norm.startsWith('SELECT * FROM agent_sessions WHERE id = $1')) {
+        return {
+          rows: [
+            {
+              id: 'sess-merge-sql',
+              item_id: 'FEAT-040',
+              action: 'merge',
+              metadata: {
+                source_branch: 'feat/feat-040',
+                target_branch: 'v2',
+                code_pr: 'https://github.com/Breakpoint23/handoff/pull/40',
+                batch_items: ['FEAT-040', 'FEAT-041'],
+              },
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (norm.startsWith('SELECT * FROM items WHERE LOWER(id) = LOWER($1)')) {
+        const hit = items.get(String(params[0]).toUpperCase());
+        return { rows: hit ? [hit] : [], rowCount: hit ? 1 : 0 };
+      }
+      if (norm.startsWith('SELECT i.*') && norm.includes('FROM items i')) {
+        const hit = items.get(String(params[0]).toUpperCase());
+        return {
+          rows: hit ? [{ ...hit, messages_count: 0, pending_proposals_count: 0 }] : [],
+          rowCount: hit ? 1 : 0,
+        };
+      }
+      if (norm.startsWith('UPDATE items SET project_slug = $2')) {
+        const hit = items.get(String(params[0]).toUpperCase());
+        if (hit) {
+          hit.status = params[4];
+          hit.body = params[7];
+          hit.code_branch = params[8];
+          hit.code_pr = params[9];
+          return { rows: [hit], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      }
+      if (norm.startsWith('UPDATE proposals SET status = \'rejected\'')) {
+        return { rows: [], rowCount: 0 };
+      }
+      if (norm.startsWith('INSERT INTO messages')) {
+        return {
+          rows: [
+            {
+              id: 'msg-' + params[0],
+              item_id: params[0],
+              session_id: params[1],
+              sender_type: params[2],
+              sender_name: params[3],
+              kind: params[4],
+              content: params[5],
+              metadata: JSON.parse(params[6] || '{}'),
+              created_at: new Date(),
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (norm.startsWith('UPDATE items SET updated_at = NOW()')) {
+        return { rows: [], rowCount: 1 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    release() {},
+  };
+
+  const db = new DbStore({ connect: async () => fakeClient, query: fakeClient.query });
+  const res = await db.autoCloseMergedItems({
+    sessionId: 'sess-merge-sql',
+    note: 'Merged feat/feat-040 into v2 (abc1234). Auto-closed after verified merge completion.',
+    codeBranch: 'feat/feat-040',
+    codePr: 'https://github.com/Breakpoint23/handoff/pull/40',
+    author: 'agent:claude',
+  });
+
+  assert.deepEqual(
+    res.closedItems.map((i) => `${i.id}:${i.status}`),
+    ['FEAT-040:done', 'FEAT-041:done']
+  );
+  assert.equal(res.messages.length, 2);
+  assert.match(items.get('FEAT-040').body, /Auto-closed after verified merge completion/);
+  assert.match(items.get('FEAT-041').body, /Auto-closed after verified merge completion/);
+
+  // Idempotent second call closes 0 items because both are already done
+  const res2 = await db.autoCloseMergedItems({ sessionId: 'sess-merge-sql', note: 'Duplicate call' });
+  assert.equal(res2.closedItems.length, 0);
 });

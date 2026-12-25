@@ -13,6 +13,7 @@ import {
   DENIED_SHELL_COMMANDS,
   isVerificationStage,
   parsePrIdentity,
+  isProtectedBranchName,
   validateSingleSegment,
   classifyShellCommand,
 } from './permissions/command-validators.js';
@@ -30,6 +31,7 @@ export {
   DENIED_SHELL_COMMANDS,
   isVerificationStage,
   parsePrIdentity,
+  isProtectedBranchName,
   validateSingleSegment,
   classifyShellCommand,
 };
@@ -126,6 +128,27 @@ function normalizeMergeContext(context, { action, isReadOnly, isAgent }) {
     targetBranch: String(raw.targetBranch ?? context.targetBranch ?? '').trim(),
     sourceBranch: String(raw.sourceBranch ?? context.sourceBranch ?? '').trim(),
     codePr: String(raw.codePr ?? context.codePr ?? '').trim(),
+  };
+}
+
+function normalizeDeliveryContext(context, { action, isReadOnly, isAgent, stageKey }) {
+  if (action !== 'orchestrate' || isReadOnly || isAgent || stageKey !== 'stage-deliver') {
+    return null;
+  }
+  if (!context.deliveryContext || context.deliveryContext === false) return null;
+  const raw = typeof context.deliveryContext === 'object' ? context.deliveryContext : {};
+  if (raw.approved === false || raw.enabled === false) return null;
+  const deliveryPolicy = String(raw.deliveryPolicy ?? context.deliveryPolicy ?? 'pr_approval')
+    .trim()
+    .toLowerCase();
+  return {
+    approved: true,
+    stageKey,
+    deliveryPolicy: deliveryPolicy === 'branch_only' ? 'branch_only' : 'pr_approval',
+    targetBranch: String(raw.targetBranch ?? context.targetBranch ?? '').trim(),
+    sourceBranch: String(raw.sourceBranch ?? context.sourceBranch ?? '').trim(),
+    codePr: String(raw.codePr ?? context.codePr ?? '').trim(),
+    repoOwnerSlug: String(raw.repoOwnerSlug ?? context.repoOwnerSlug ?? '').trim().toLowerCase(),
   };
 }
 
@@ -299,6 +322,12 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       : 'approval';
   const stageKey = String(context.stageKey || '').trim().toLowerCase();
   const mergeContext = normalizeMergeContext(context, { action, isReadOnly, isAgent });
+  const deliveryContext = normalizeDeliveryContext(context, {
+    action,
+    isReadOnly,
+    isAgent,
+    stageKey,
+  });
   const options = Array.isArray(reqInfo?.options) ? reqInfo.options : [];
 
   const classified = classifyToolRequest(reqInfo);
@@ -354,6 +383,7 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       cliPath: context.cliPath,
       cwd: context.cwd,
       mergeContext,
+      deliveryContext,
     });
 
     if (shell.category === 'read_only') {
@@ -414,6 +444,45 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       return {
         decision: 'deny',
         rule: shell.rule || 'merge_deny_force_push',
+        reason,
+        resolution: selectPermissionOption(options, 'deny', { reason }),
+      };
+    }
+
+    if (shell.category === 'delivery_allowed') {
+      if (deliveryContext?.approved) {
+        return allowOnceOrAsk(options, shell.rule, shell.reason);
+      }
+      if (isReadOnly) {
+        const reason = buildReadOnlyDenyReason({ isAgent, detail: shell.reason });
+        return {
+          decision: 'deny',
+          rule: shell.rule || 'readonly_deny_shell',
+          reason,
+          resolution: selectPermissionOption(options, 'deny', { reason }),
+        };
+      }
+      return {
+        decision: 'ask',
+        rule: 'writable_ask_delivery_command',
+        reason: shell.reason,
+      };
+    }
+
+    if (
+      shell.category === 'delivery_denied_force_push' ||
+      shell.category === 'delivery_denied_protected_branch'
+    ) {
+      const reason = isReadOnly
+        ? buildReadOnlyDenyReason({ isAgent, detail: shell.reason })
+        : `Blocked in orchestrate delivery stage: ${shell.reason}.`;
+      return {
+        decision: 'deny',
+        rule:
+          shell.rule ||
+          (shell.category === 'delivery_denied_force_push'
+            ? 'delivery_deny_force_push'
+            : 'delivery_deny_protected_branch'),
         reason,
         resolution: selectPermissionOption(options, 'deny', { reason }),
       };

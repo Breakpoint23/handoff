@@ -1,5 +1,4 @@
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import {
   DEFAULT_HARNESS_ID,
   normalizeHarnessId,
@@ -14,13 +13,22 @@ import {
   hasExistingPlan,
   normalizeOrchestrationConfig,
   parseReviewVerdict,
-  buildExploreStagePrompt,
+  buildOrchestratePlanStagePrompt,
   buildImplementStagePrompt,
   buildReviewStagePrompt,
   buildReviewFixStagePrompt,
+  buildDeliveryStagePrompt,
   buildPlanReviewStagePrompt,
   buildPlanRevisionStagePrompt,
 } from './orchestrator.js';
+import {
+  extractPrUrlFromText,
+  inspectGitAndPrState,
+  checkPrMergeReadiness,
+  verifyCompletedMerge,
+  parseRepoOwnerSlug,
+} from './git-delivery.js';
+import { isProtectedBranchName } from './permissions/delivery-validators.js';
 import { formatCompactNumber, formatDuration } from './stream-parser.js';
 import { classifyQuotaError } from './quota.js';
 import {
@@ -29,65 +37,13 @@ import {
   resolveOrchestratorSubagentModels,
 } from './model-policy.js';
 
-function runReadOnlyCommand(cmd, args, cwd, timeoutMs = 3000) {
-  if (!cwd) return '';
-  try {
-    return execFileSync(cmd, args, {
-      cwd,
-      encoding: 'utf8',
-      timeout: timeoutMs,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-  } catch {
-    return '';
-  }
-}
-
-export function extractPrUrlFromText(text = '') {
-  const matches = String(text || '').match(
-    /https?:\/\/[^\s)>"'`]+\/(?:pull|merge_requests|pull-requests)\/\d+/gi
-  );
-  if (!matches || matches.length === 0) return '';
-  return matches[matches.length - 1].replace(/[.,;]+$/, '');
-}
-
-/**
- * Collect final git branch, HEAD short SHA, and PR URL using read-only commands
- * and stage summaries. Never mutates git state and never throws.
- */
-export function inspectGitAndPrState({
-  cwd = '',
-  targetBranch = 'main',
-  item = null,
-  session = null,
-  implementSummary = '',
-  fixSummary = '',
-} = {}) {
-  const gitBranch = runReadOnlyCommand('git', ['rev-parse', '--abbrev-ref', 'HEAD'], cwd);
-  const branch =
-    (gitBranch && gitBranch !== 'HEAD' ? gitBranch : '') ||
-    String(session?.metadata?.source_branch || item?.code_branch || '').trim();
-  const headSha = runReadOnlyCommand('git', ['rev-parse', '--short', 'HEAD'], cwd);
-
-  let prUrl =
-    extractPrUrlFromText(fixSummary) ||
-    extractPrUrlFromText(implementSummary) ||
-    String(session?.metadata?.code_pr || item?.code_pr || '').trim();
-
-  if (!prUrl && cwd && branch && branch !== targetBranch) {
-    const ghUrl = runReadOnlyCommand(
-      'gh',
-      ['pr', 'view', branch, '--json', 'url', '-q', '.url'],
-      cwd,
-      4000
-    );
-    if (/^https?:\/\//i.test(ghUrl)) {
-      prUrl = ghUrl;
-    }
-  }
-
-  return { branch, headSha, prUrl };
-}
+export {
+  extractPrUrlFromText,
+  inspectGitAndPrState,
+  checkPrMergeReadiness,
+  verifyCompletedMerge,
+  parseRepoOwnerSlug,
+};
 
 function mergeUsage(acc, next) {
   if (!next || typeof next !== 'object') return acc;
@@ -143,13 +99,17 @@ function mergeStageLayer(base, raw) {
       raw.model !== undefined && String(raw.model).trim()
         ? String(raw.model).trim()
         : base.model,
-    ...(raw.force !== undefined ? { force: Boolean(raw.force) } : base.force !== undefined ? { force: base.force } : {}),
+    ...(raw.force !== undefined
+      ? { force: Boolean(raw.force) }
+      : base.force !== undefined
+        ? { force: base.force }
+        : {}),
   };
 }
 
 /**
  * Resolve concrete harnesses, models, transports, and commands for each orchestration stage
- * (Explore -> Implement -> Independent Review), gracefully falling back if a requested stage
+ * (Plan -> Implement -> Independent Review), gracefully falling back if a requested stage
  * harness is unavailable on this runner.
  */
 export function resolveOrchestrationPipeline({
@@ -195,7 +155,11 @@ export function resolveOrchestrationPipeline({
     return installedIds.includes(id);
   };
 
-  const resolveStageTarget = (stageName, stageSpec, { fallbackHarness, preferFastModel = false, explicitSessionModel = '' }) => {
+  const resolveStageTarget = (
+    stageName,
+    stageSpec,
+    { fallbackHarness, preferFastModel = false, explicitSessionModel = '' }
+  ) => {
     const requestedHarness = normalizeHarnessId(stageSpec?.harness || '') || fallbackHarness;
     let resolvedHarness = requestedHarness;
     let fallbackReason = '';
@@ -250,7 +214,8 @@ export function resolveOrchestrationPipeline({
     const resolvedStageEffort =
       stageName === 'implement'
         ? resolveEffectiveEffort({
-            explicitEffort: resolvedHarness === sessionHarness ? String(session?.reasoning_effort || '').trim() : '',
+            explicitEffort:
+              resolvedHarness === sessionHarness ? String(session?.reasoning_effort || '').trim() : '',
             stickyEffort: item?.chat_effort || '',
             stickyHarness: item?.chat_pref_harness || '',
             harness: resolvedHarness,
@@ -308,9 +273,18 @@ export function resolveOrchestrationPipeline({
     skippedReason: exploreSkippedForPlan ? 'Existing approved plan found in item history/chat' : '',
   };
 
-  const isPlanAction = session?.action === 'plan';
+  // Stage 1 Plan defaults to the Implementer's primary harness/model (matching standalone action=plan),
+  // while honoring stages.explore.enabled === false as an opt-out.
+  const plan = {
+    ...implement,
+    stage: 'plan',
+    enabled: Boolean(exploreRaw.enabled && !exploreSkippedForPlan),
+    skippedReason: explore.skippedReason,
+  };
+
+  const useSessionHarnessFallback = session?.action === 'plan' || session?.action === 'work';
   const review = resolveStageTarget('review', merged.stages.review, {
-    fallbackHarness: isPlanAction ? sessionHarness : implement.harness,
+    fallbackHarness: useSessionHarnessFallback ? sessionHarness : implement.harness,
     preferFastModel: true,
   });
 
@@ -318,6 +292,7 @@ export function resolveOrchestrationPipeline({
     engine: merged.engine,
     maxReviewCycles: merged.maxReviewCycles,
     stages: {
+      plan,
       explore,
       implement,
       review,
@@ -368,6 +343,7 @@ function createStageExecutor({
     stageResumeId = '',
     stageAddDir = '',
     stageAddDirs = [],
+    stageMeta = null,
     suppressQuotaPropagation = false,
     ignoreDeniedActions = false,
   }) => {
@@ -427,7 +403,12 @@ function createStageExecutor({
     const stagePermissionHandler =
       typeof onPermissionRequest === 'function'
         ? (reqInfo, opts) =>
-            onPermissionRequest(reqInfo, { ...(opts || {}), stageSandbox, stageKey })
+            onPermissionRequest(reqInfo, {
+              ...(opts || {}),
+              ...(stageMeta && typeof stageMeta === 'object' ? stageMeta : {}),
+              stageSandbox,
+              stageKey,
+            })
         : undefined;
 
     let rawRes;
@@ -465,7 +446,6 @@ function createStageExecutor({
                 ev.type === 'model_resolved' ||
                 ev.type === 'effort_resolved'
               ) {
-                // Only propagate coordinator conversation_id/model/effort from primary stages matching the session harness
                 if (primaryStageKeys.has(stageKey) && target.harness === sessionHarness) {
                   return ev;
                 }
@@ -564,6 +544,244 @@ function createStageExecutor({
   return { state, runStage };
 }
 
+/**
+ * Shared internal helper executing Stage 1 Plan -> Stage 1b/2 Independent Plan Reviewer
+ * (fresh read-only) -> optional 1-cycle Plan Revision (resuming Stage 1 Planner session).
+ * Reused by both standalone `runPlanWithReview` and unified `runCrossHarnessOrchestration`.
+ */
+async function executePlanAndReviewStages({
+  runStage,
+  plannerTarget,
+  reviewTarget,
+  planPrompt,
+  item,
+  project,
+  session,
+  stageMode = 'plan',
+  stageSandbox = true,
+  resumeChatId = '',
+  addDir = '',
+  addDirs = [],
+  isCancelled = () => false,
+  logger = console,
+  logPrefix = '[runner][plan-review]',
+}) {
+  let stage1Plan = '';
+  let finalPlanText = '';
+  let plannerExternalSessionId = '';
+  let lastExitCode = 0;
+  let lastError = '';
+  let lastStderr = '';
+  let planReviewOutput = '';
+  let planReviewVerdict = 'SKIPPED';
+  let reviewAttempted = false;
+  let revised = false;
+  let reviewSkippedReason = '';
+  let revisionSkippedReason = '';
+
+  const planRes = await runStage({
+    stageKey: 'stage-plan',
+    role: 'Planner',
+    target: plannerTarget,
+    prompt: planPrompt || session?.user_message || item?.body || '',
+    stageMode,
+    stageSandbox,
+    stageResumeId: resumeChatId,
+    stageAddDir: addDir,
+    stageAddDirs: addDirs,
+  });
+
+  stage1Plan = (planRes.response || '').trim();
+  finalPlanText = stage1Plan;
+  plannerExternalSessionId = planRes.externalSessionId || '';
+  lastExitCode = planRes.code;
+  lastError = planRes.error || '';
+  lastStderr = planRes.stderr || '';
+
+  if (
+    isCancelled() ||
+    planRes.stageQuota ||
+    !planRes.ok ||
+    !stage1Plan ||
+    (planRes.deniedActions && planRes.deniedActions.length > 0)
+  ) {
+    return {
+      ok: false,
+      planRes,
+      stage1Plan,
+      finalPlanText,
+      plannerExternalSessionId,
+      lastExitCode,
+      lastError,
+      lastStderr,
+      planReviewOutput,
+      planReviewVerdict,
+      reviewAttempted,
+      revised,
+      reviewSkippedReason,
+      revisionSkippedReason,
+    };
+  }
+
+  // Stage 1b / 2: Independent Plan Reviewer (fresh read-only session)
+  if (reviewTarget && reviewTarget.enabled !== false && !isCancelled()) {
+    reviewAttempted = true;
+    const reviewPrompt = buildPlanReviewStagePrompt({
+      item,
+      project,
+      session,
+      proposedPlan: stage1Plan,
+    });
+    const reviewRes = await runStage({
+      stageKey: 'stage-plan-review',
+      role: 'Independent Plan Reviewer',
+      target: reviewTarget,
+      prompt: reviewPrompt,
+      stageMode: 'plan',
+      stageSandbox: true,
+      stageResumeId: '',
+      suppressQuotaPropagation: true,
+      ignoreDeniedActions: true,
+    });
+
+    if (isCancelled()) {
+      return {
+        ok: false,
+        planRes,
+        stage1Plan,
+        finalPlanText,
+        plannerExternalSessionId,
+        lastExitCode,
+        lastError,
+        lastStderr,
+        planReviewOutput,
+        planReviewVerdict,
+        reviewAttempted,
+        revised,
+        reviewSkippedReason,
+        revisionSkippedReason,
+      };
+    }
+
+    const reviewerText = (reviewRes.response || '').trim();
+    if (reviewRes.stageQuota || !reviewRes.ok || !reviewerText) {
+      planReviewVerdict = 'SKIPPED';
+      reviewSkippedReason = String(
+        reviewRes.stageQuota?.message ||
+          reviewRes.error ||
+          (!reviewerText ? 'empty reviewer output' : `exit code ${reviewRes.code}`)
+      )
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 180);
+      logger.log(
+        `${logPrefix} Plan Reviewer unavailable for ${item.id} (${reviewSkippedReason}); falling back to Stage 1 plan.`
+      );
+      return {
+        ok: true,
+        planRes,
+        stage1Plan,
+        finalPlanText,
+        plannerExternalSessionId,
+        lastExitCode: 0,
+        lastError: '',
+        lastStderr: '',
+        planReviewOutput,
+        planReviewVerdict,
+        reviewAttempted,
+        revised,
+        reviewSkippedReason,
+        revisionSkippedReason,
+      };
+    }
+
+    planReviewOutput = reviewerText;
+    planReviewVerdict = parseReviewVerdict(planReviewOutput);
+
+    // Optional 1-cycle Plan Revision (resumes Stage 1 session)
+    if (planReviewVerdict === 'CHANGES_REQUESTED' && !isCancelled()) {
+      const revisionPrompt = buildPlanRevisionStagePrompt({
+        item,
+        project,
+        session,
+        proposedPlan: stage1Plan,
+        planReviewOutput,
+        resumeChatId: plannerExternalSessionId,
+      });
+      const revRes = await runStage({
+        stageKey: 'stage-plan-revise',
+        role: 'Plan Reviser',
+        target: plannerTarget,
+        prompt: revisionPrompt,
+        stageMode,
+        stageSandbox,
+        stageResumeId: plannerExternalSessionId,
+        stageAddDir: addDir,
+        stageAddDirs: addDirs,
+        suppressQuotaPropagation: true,
+        ignoreDeniedActions: true,
+      });
+
+      if (isCancelled()) {
+        return {
+          ok: false,
+          planRes,
+          stage1Plan,
+          finalPlanText,
+          plannerExternalSessionId,
+          lastExitCode,
+          lastError,
+          lastStderr,
+          planReviewOutput,
+          planReviewVerdict,
+          reviewAttempted,
+          revised,
+          reviewSkippedReason,
+          revisionSkippedReason,
+        };
+      }
+
+      const revisedText = (revRes.response || '').trim();
+      if (revRes.ok && !revRes.stageQuota && revisedText) {
+        finalPlanText = revisedText;
+        revised = true;
+        if (revRes.externalSessionId) {
+          plannerExternalSessionId = revRes.externalSessionId;
+        }
+      } else {
+        revisionSkippedReason = String(
+          revRes.stageQuota?.message ||
+            revRes.error ||
+            (!revisedText ? 'empty revision output' : `exit code ${revRes.code}`)
+        )
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 180);
+        logger.log(
+          `${logPrefix} Plan Revision failed for ${item.id} (${revisionSkippedReason}); delivering Stage 1 plan.`
+        );
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    planRes,
+    stage1Plan,
+    finalPlanText,
+    plannerExternalSessionId,
+    lastExitCode: 0,
+    lastError: '',
+    lastStderr: '',
+    planReviewOutput,
+    planReviewVerdict,
+    reviewAttempted,
+    revised,
+    reviewSkippedReason,
+    revisionSkippedReason,
+  };
+}
+
 function formatPlanReviewFooter({
   verdict,
   reviewerHarness,
@@ -594,8 +812,6 @@ function formatPlanReviewFooter({
  * Execute a ticket action=plan pipeline with an Independent Plan Reviewer:
  * Stage 1 (Planner) -> Stage 2 (Independent Plan Reviewer, fresh read-only)
  * -> Optional Stage 2b (Plan Revision, hard-capped at 1 cycle, resuming Stage 1 externalSessionId).
- *
- * Gracefully falls back to delivering the Stage 1 plan if the Plan Reviewer fails or hits quota.
  */
 export async function runPlanWithReview({
   pipeline = null,
@@ -650,26 +866,183 @@ export async function runPlanWithReview({
     logger,
   });
 
-  let stage1Plan = '';
-  let finalPlanText = '';
-  let plannerExternalSessionId = '';
+  const planRun = await executePlanAndReviewStages({
+    runStage,
+    plannerTarget: resolvedPlanner,
+    reviewTarget: resolvedReview,
+    planPrompt,
+    item,
+    project,
+    session,
+    stageMode: mode,
+    stageSandbox: sandbox,
+    resumeChatId,
+    addDir,
+    addDirs,
+    isCancelled,
+    logger,
+    logPrefix: '[runner][plan-review]',
+  });
+
+  const lastExternalSessionId =
+    resolvedPlanner?.harness === sessionHarness ? planRun.plannerExternalSessionId || '' : '';
+  const durationMs = Date.now() - startedAt;
+  const cancelledNow = Boolean(isCancelled());
+  const stage1Record = state.stageRecords.find((s) => s.stage === 'stage-plan') || null;
+  const overallOk =
+    !cancelledNow &&
+    !state.quotaAlert &&
+    stage1Record?.status === 'completed' &&
+    planRun.lastExitCode === 0 &&
+    Boolean(planRun.finalPlanText);
+
+  const reviewRecord = state.stageRecords.find((s) => s.stage === 'stage-plan-review') || null;
+  let response = '';
+  if (!cancelledNow && !state.quotaAlert && planRun.finalPlanText) {
+    if (planRun.reviewAttempted) {
+      const footer = formatPlanReviewFooter({
+        verdict: planRun.planReviewVerdict,
+        reviewerHarness: reviewRecord?.harness || resolvedReview?.harness || 'reviewer',
+        reviewerModel: reviewRecord?.model || resolvedReview?.model || '',
+        revised: planRun.revised,
+        reviewSkippedReason: planRun.reviewSkippedReason,
+        revisionSkippedReason: planRun.revisionSkippedReason,
+      });
+      response = `${planRun.finalPlanText}\n\n---\n\n${footer}`;
+    } else {
+      response = planRun.finalPlanText;
+    }
+  }
+
+  const plannerRecord =
+    [...state.stageRecords]
+      .reverse()
+      .find((s) => (s.stage === 'stage-plan' || s.stage === 'stage-plan-revise') && s.model) || null;
+
+  return {
+    ...normalizeTurnResult(
+      {
+        ok: overallOk,
+        code: overallOk ? 0 : planRun.lastExitCode || 1,
+        error: overallOk ? '' : planRun.lastError,
+        stderr: overallOk ? '' : planRun.lastStderr,
+        model: plannerRecord?.model || resolvedPlanner?.model || '',
+        reasoningEffort:
+          plannerRecord?.reasoningEffort || resolvedPlanner?.reasoningEffort || '',
+        externalSessionId: lastExternalSessionId,
+        conversationId: lastExternalSessionId,
+        response,
+        usage: state.totalUsage,
+        numTurns: state.totalTurns,
+        durationMs,
+        deniedActions: state.allDeniedActions,
+        logFile: path.join(logsDir, `${session.id}-stage-plan.log`),
+      },
+      sessionHarness
+    ),
+    quotaAlert: state.quotaAlert,
+    quotaHarness: state.quotaHarness || sessionHarness,
+    orchestrationMeta: {
+      engine: 'runner',
+      mode: 'plan_review',
+      reviewerVerdict: planRun.planReviewVerdict,
+      revised: planRun.revised,
+      ...(planRun.reviewSkippedReason ? { reviewSkippedReason: planRun.reviewSkippedReason } : {}),
+      ...(planRun.revisionSkippedReason
+        ? { revisionSkippedReason: planRun.revisionSkippedReason }
+        : {}),
+      stages: state.stageRecords,
+    },
+  };
+}
+
+/**
+ * Execute Quick Work (`ticket action=work`) with Independent Code Review:
+ * Stage 1 (Implement: local feature-branch commit only; never pushes/opens PR/raises Merge Card)
+ * -> Stage 2 (Independent Code Reviewer, fresh read-only; graceful quota/error fallback)
+ * -> Optional Stage 2b (Review Fix, hard-capped at 1 cycle, local commit only)
+ * -> Stop & hand back to user for manual git push / PR / merge.
+ */
+export async function runQuickWorkWithReview({
+  pipeline = null,
+  implementTarget = null,
+  reviewTarget = null,
+  implementPrompt = '',
+  maxReviewCycles = 1,
+  session,
+  item,
+  project,
+  cwd,
+  logsDir,
+  env = {},
+  cliPath,
+  mode = 'auto',
+  sandbox = false,
+  timeoutSeconds = 0,
+  resumeChatId = '',
+  addDir = '',
+  addDirs = [],
+  onSpawn,
+  onEvents,
+  onPermissionRequest,
+  onDiscoveredConfig,
+  inspectRepoStateFn = null,
+  isCancelled = () => false,
+  acpSpawnFn,
+  streamSpawnFn,
+  logger = console,
+}) {
+  const startedAt = Date.now();
+  const targetBranch =
+    String(session?.metadata?.target_branch || project?.default_branch || 'main').trim() || 'main';
+  const sessionHarness = normalizeHarnessId(
+    session?.harness || implementTarget?.harness,
+    DEFAULT_HARNESS_ID
+  );
+  const resolvedImplement = implementTarget || pipeline?.stages?.implement || null;
+  const resolvedReview = reviewTarget || pipeline?.stages?.review || null;
+  const rawMax = Number(maxReviewCycles ?? pipeline?.maxReviewCycles ?? 1);
+  // Quick Work is hard-capped at 1 blocking fix cycle (or 0 if explicitly disabled)
+  const effectiveMaxFixCycles = Number.isFinite(rawMax) ? Math.max(0, Math.min(1, Math.floor(rawMax))) : 1;
+
+  const { state, runStage } = createStageExecutor({
+    session,
+    cwd,
+    logsDir,
+    env,
+    timeoutSeconds,
+    sessionHarness,
+    primaryStageKeys: new Set(['stage-implement', 'stage-implement-fix-1']),
+    logPrefix: '[runner][quick-work]',
+    onSpawn,
+    onEvents,
+    onPermissionRequest,
+    onDiscoveredConfig,
+    isCancelled,
+    acpSpawnFn,
+    streamSpawnFn,
+    logger,
+  });
+
+  let implementSummary = '';
+  let implementExternalSessionId = '';
   let lastExternalSessionId = '';
   let lastExitCode = 0;
   let lastError = '';
   let lastStderr = '';
-  let planReviewOutput = '';
-  let planReviewVerdict = 'SKIPPED';
-  let reviewAttempted = false;
-  let revised = false;
+  let reviewOutput = '';
+  let reviewVerdict = 'SKIPPED';
   let reviewSkippedReason = '';
-  let revisionSkippedReason = '';
+  let fixSummary = '';
+  let fixCyclesCompleted = 0;
+  let stoppedForApproval = false;
 
-  // ---- Stage 1: Planner ----
-  const planRes = await runStage({
-    stageKey: 'stage-plan',
-    role: 'Planner',
-    target: resolvedPlanner,
-    prompt: planPrompt || session?.user_message || item?.body || '',
+  // ---- Stage 1: Implement (local feature-branch commit only) ----
+  const implRes = await runStage({
+    stageKey: 'stage-implement',
+    role: 'Implementer',
+    target: resolvedImplement,
+    prompt: implementPrompt || session?.user_message || item?.body || '',
     stageMode: mode,
     stageSandbox: sandbox,
     stageResumeId: resumeChatId,
@@ -677,38 +1050,41 @@ export async function runPlanWithReview({
     stageAddDirs: addDirs,
   });
 
-  stage1Plan = (planRes.response || '').trim();
-  finalPlanText = stage1Plan;
-  plannerExternalSessionId = planRes.externalSessionId || '';
-  if (resolvedPlanner?.harness === sessionHarness && plannerExternalSessionId) {
-    lastExternalSessionId = plannerExternalSessionId;
+  implementSummary = implRes.response || '';
+  implementExternalSessionId = implRes.externalSessionId || '';
+  if (resolvedImplement?.harness === sessionHarness && implementExternalSessionId) {
+    lastExternalSessionId = implementExternalSessionId;
   }
-  lastExitCode = planRes.code;
-  lastError = planRes.error || '';
-  lastStderr = planRes.stderr || '';
+  lastExitCode = implRes.code;
+  lastError = implRes.error || '';
+  lastStderr = implRes.stderr || '';
 
   if (
     isCancelled() ||
-    planRes.stageQuota ||
-    !planRes.ok ||
-    !stage1Plan ||
-    (planRes.deniedActions && planRes.deniedActions.length > 0)
+    implRes.stageQuota ||
+    !implRes.ok ||
+    (implRes.deniedActions && implRes.deniedActions.length > 0)
   ) {
-    return buildPlanResult();
+    return buildQuickWorkResult();
   }
 
-  // ---- Stage 2: Independent Plan Reviewer (fresh read-only session) ----
+  if (/(?:^|\n)NEEDS APPROVAL:/i.test(implementSummary)) {
+    stoppedForApproval = true;
+    return buildQuickWorkResult();
+  }
+
+  // ---- Stage 2: Independent Code Review (fresh read-only, graceful fallback) ----
   if (resolvedReview && resolvedReview.enabled !== false && !isCancelled()) {
-    reviewAttempted = true;
-    const reviewPrompt = buildPlanReviewStagePrompt({
+    const reviewPrompt = buildReviewStagePrompt({
       item,
       project,
       session,
-      proposedPlan: stage1Plan,
+      implementSummary,
+      targetBranch,
     });
     const reviewRes = await runStage({
-      stageKey: 'stage-plan-review',
-      role: 'Independent Plan Reviewer',
+      stageKey: 'stage-review',
+      role: 'Independent Code Reviewer',
       target: resolvedReview,
       prompt: reviewPrompt,
       stageMode: 'plan',
@@ -718,14 +1094,11 @@ export async function runPlanWithReview({
       ignoreDeniedActions: true,
     });
 
-    if (isCancelled()) {
-      return buildPlanResult();
-    }
+    if (isCancelled()) return buildQuickWorkResult();
 
     const reviewerText = (reviewRes.response || '').trim();
     if (reviewRes.stageQuota || !reviewRes.ok || !reviewerText) {
-      // Graceful fallback: deliver Stage 1 plan with a review-skipped note instead of discarding it
-      planReviewVerdict = 'SKIPPED';
+      reviewVerdict = 'SKIPPED';
       reviewSkippedReason = String(
         reviewRes.stageQuota?.message ||
           reviewRes.error ||
@@ -735,111 +1108,130 @@ export async function runPlanWithReview({
         .trim()
         .slice(0, 180);
       logger.log(
-        `[runner][plan-review] Stage 2 Plan Reviewer unavailable for ${item.id} (${reviewSkippedReason}); falling back to Stage 1 plan.`
+        `[runner][quick-work] Independent Code Reviewer unavailable for ${item.id} (${reviewSkippedReason}); handing back local commits.`
       );
-      return buildPlanResult();
+      return buildQuickWorkResult();
     }
 
-    planReviewOutput = reviewerText;
-    planReviewVerdict = parseReviewVerdict(planReviewOutput);
+    reviewOutput = reviewerText;
+    reviewVerdict = parseReviewVerdict(reviewOutput);
 
-    // ---- Stage 2b: Optional Plan Revision (hard-capped at 1 cycle, resumes Stage 1 session) ----
-    if (planReviewVerdict === 'CHANGES_REQUESTED' && !isCancelled()) {
-      const revisionPrompt = buildPlanRevisionStagePrompt({
+    // ---- Stage 2b: Optional 1-Cycle Local Blocking Fix ----
+    if (reviewVerdict === 'CHANGES_REQUESTED' && effectiveMaxFixCycles >= 1 && !isCancelled()) {
+      const fixPrompt = buildReviewFixStagePrompt({
         item,
         project,
         session,
-        proposedPlan: stage1Plan,
-        planReviewOutput,
-        resumeChatId: plannerExternalSessionId,
+        reviewOutput,
+        cliPath,
+        harnessId: resolvedImplement?.harness || sessionHarness,
+        resumeChatId: implementExternalSessionId,
+        localOnly: true,
       });
-      const revRes = await runStage({
-        stageKey: 'stage-plan-revise',
-        role: 'Plan Reviser',
-        target: resolvedPlanner,
-        prompt: revisionPrompt,
+      const fixRes = await runStage({
+        stageKey: 'stage-implement-fix-1',
+        role: 'Review Fixer',
+        target: resolvedImplement,
+        prompt: fixPrompt,
         stageMode: mode,
         stageSandbox: sandbox,
-        stageResumeId: plannerExternalSessionId,
+        stageResumeId: implementExternalSessionId,
         stageAddDir: addDir,
         stageAddDirs: addDirs,
-        suppressQuotaPropagation: true,
-        ignoreDeniedActions: true,
       });
 
-      if (isCancelled()) {
-        return buildPlanResult();
+      fixSummary = fixRes.response || '';
+      if (fixRes.externalSessionId) {
+        implementExternalSessionId = fixRes.externalSessionId;
+        if (resolvedImplement?.harness === sessionHarness) {
+          lastExternalSessionId = fixRes.externalSessionId;
+        }
+      }
+      lastExitCode = fixRes.code;
+      lastError = fixRes.error || '';
+      lastStderr = fixRes.stderr || '';
+
+      if (
+        isCancelled() ||
+        fixRes.stageQuota ||
+        !fixRes.ok ||
+        (fixRes.deniedActions && fixRes.deniedActions.length > 0)
+      ) {
+        return buildQuickWorkResult();
       }
 
-      const revisedText = (revRes.response || '').trim();
-      if (revRes.ok && !revRes.stageQuota && revisedText) {
-        finalPlanText = revisedText;
-        revised = true;
-        if (resolvedPlanner?.harness === sessionHarness && revRes.externalSessionId) {
-          lastExternalSessionId = revRes.externalSessionId;
-        }
-      } else {
-        revisionSkippedReason = String(
-          revRes.stageQuota?.message ||
-            revRes.error ||
-            (!revisedText ? 'empty revision output' : `exit code ${revRes.code}`)
-        )
-          .replace(/\s+/g, ' ')
-          .trim()
-          .slice(0, 180);
-        logger.log(
-          `[runner][plan-review] Stage 2b Plan Revision failed for ${item.id} (${revisionSkippedReason}); delivering Stage 1 plan.`
-        );
+      if (/(?:^|\n)NEEDS APPROVAL:/i.test(fixSummary)) {
+        stoppedForApproval = true;
+        return buildQuickWorkResult();
       }
+
+      fixCyclesCompleted = 1;
     }
   }
 
-  return buildPlanResult();
+  return buildQuickWorkResult();
 
-  function buildPlanResult() {
+  function buildQuickWorkResult() {
     const durationMs = Date.now() - startedAt;
     const cancelledNow = Boolean(isCancelled());
-    const stage1Record = state.stageRecords.find((s) => s.stage === 'stage-plan') || null;
-    const overallOk =
-      !cancelledNow &&
-      !state.quotaAlert &&
-      stage1Record?.status === 'completed' &&
-      lastExitCode === 0 &&
-      Boolean(finalPlanText);
+    const failedPrimary = state.stageRecords.find(
+      (s) => s.status === 'failed' && s.stage !== 'stage-review'
+    );
+    const overallOk = !cancelledNow && !state.quotaAlert && !failedPrimary && lastExitCode === 0;
 
-    const reviewRecord = state.stageRecords.find((s) => s.stage === 'stage-plan-review') || null;
     let response = '';
-    if (!cancelledNow && !state.quotaAlert && finalPlanText) {
-      if (reviewAttempted) {
-        const footer = formatPlanReviewFooter({
-          verdict: planReviewVerdict,
-          reviewerHarness: reviewRecord?.harness || resolvedReview?.harness || 'reviewer',
-          reviewerModel: reviewRecord?.model || resolvedReview?.model || '',
-          revised,
-          reviewSkippedReason,
-          revisionSkippedReason,
-        });
-        response = `${finalPlanText}\n\n---\n\n${footer}`;
-      } else {
-        response = finalPlanText;
+    if (stoppedForApproval) {
+      response = fixSummary || implementSummary;
+    } else if (!cancelledNow && !state.quotaAlert && overallOk) {
+      const repoInfo =
+        typeof inspectRepoStateFn === 'function'
+          ? null
+          : inspectGitAndPrState({ cwd, targetBranch, item, session, implementSummary, fixSummary });
+      const lines = ['### Quick Work Summary (Local Commit — Manual Delivery)', ''];
+      for (const s of state.stageRecords) {
+        const modelTag = s.model ? ` / \`${s.model}\`` : '';
+        const durTag = s.durationMs ? ` · ${formatDuration(s.durationMs)}` : '';
+        const tokTag = s.tokens ? ` · ${formatCompactNumber(s.tokens)} tok` : '';
+        lines.push(`- **${s.role}** (\`${s.harness}\`${modelTag}): **${s.status}**${durTag}${tokTag}`);
       }
+      const verdictSuffix = reviewSkippedReason ? ` (${reviewSkippedReason})` : '';
+      lines.push(`- **Reviewer Verdict:** \`${reviewVerdict}\`${verdictSuffix}`);
+      if (repoInfo?.branch) {
+        lines.push(
+          `- **Local Branch:** \`${repoInfo.branch}\`${repoInfo.headSha ? ` (\`${repoInfo.headSha}\`)` : ''}`
+        );
+      }
+      if (implementSummary) {
+        lines.push('', '#### Implementation', implementSummary.trim());
+      }
+      if (reviewOutput) {
+        lines.push('', '#### Independent Code Review', reviewOutput.trim());
+      }
+      if (fixSummary) {
+        lines.push('', '#### Review Fixes', fixSummary.trim());
+      }
+      lines.push(
+        '',
+        '#### Manual Delivery Next Steps',
+        'Quick Work committed locally and did **not** push, open a PR, or submit a Merge Approval Card. Inspect your local commits, then run `git push`, open a PR, and merge when ready.'
+      );
+      response = lines.join('\n');
     }
 
-    const plannerRecord =
+    const implRecord =
       [...state.stageRecords]
         .reverse()
-        .find((s) => (s.stage === 'stage-plan' || s.stage === 'stage-plan-revise') && s.model) ||
-      null;
-
+        .find((s) => s.stage.startsWith('stage-implement') && s.model) || null;
     return {
       ...normalizeTurnResult(
         {
           ok: overallOk,
           code: overallOk ? 0 : lastExitCode || 1,
-          error: overallOk ? '' : lastError,
-          stderr: overallOk ? '' : lastStderr,
-          model: plannerRecord?.model || resolvedPlanner?.model || '',
-          reasoningEffort: plannerRecord?.reasoningEffort || resolvedPlanner?.reasoningEffort || '',
+          error: lastError,
+          stderr: lastStderr,
+          model: implRecord?.model || resolvedImplement?.model || '',
+          reasoningEffort:
+            implRecord?.reasoningEffort || resolvedImplement?.reasoningEffort || '',
           externalSessionId: lastExternalSessionId,
           conversationId: lastExternalSessionId,
           response,
@@ -847,7 +1239,7 @@ export async function runPlanWithReview({
           numTurns: state.totalTurns,
           durationMs,
           deniedActions: state.allDeniedActions,
-          logFile: path.join(logsDir, `${session.id}-stage-plan.log`),
+          logFile: path.join(logsDir, `${session.id}-stage-implement.log`),
         },
         sessionHarness
       ),
@@ -855,11 +1247,11 @@ export async function runPlanWithReview({
       quotaHarness: state.quotaHarness || sessionHarness,
       orchestrationMeta: {
         engine: 'runner',
-        mode: 'plan_review',
-        reviewerVerdict: planReviewVerdict,
-        revised,
+        mode: 'quick_work',
+        reviewerVerdict: reviewVerdict,
+        reviewCycles: fixCyclesCompleted,
         ...(reviewSkippedReason ? { reviewSkippedReason } : {}),
-        ...(revisionSkippedReason ? { revisionSkippedReason } : {}),
+        mergeProposalSubmitted: false,
         stages: state.stageRecords,
       },
     };
@@ -867,12 +1259,14 @@ export async function runPlanWithReview({
 }
 
 /**
- * Execute a runner-driven multi-stage cross-harness orchestration pipeline:
- * Stage 1 (Explore, read-only) -> Stage 2 (Implement) -> Stage 3 (Independent Review, read-only)
- * -> Optional Stage 3b (Review Fix Cycle, bounded loop up to maxReviewCycles, default 1, supports 2).
- *
- * When review.enabled is true and deliveryPolicy is pr_approval, submits the Merge Approval card
- * deterministically via onSubmitMergeProposal after Stage 3 / Stage 3b completes.
+ * Execute the unified runner-driven multi-stage orchestration pipeline:
+ * Stage 1 (Plan + Stage 1b Independent Plan Reviewer + optional 1-cycle Plan Revision;
+ *   skipped automatically when `hasExistingPlan()` is true)
+ * -> Stage 2 (Implement: local feature-branch commit only)
+ * -> Stage 3 (Independent Code Review, fresh read-only)
+ * -> Optional Stage 3b (Review Fix Cycle, bounded loop up to maxReviewCycles, local commits)
+ * -> Stage 4 (Delivery: scoped non-force feature-branch push + PR create/edit or branch_only checkpoint)
+ * -> Deterministic PR/Merge Readiness Check -> Merge Approval Card (on `pr_approval` only).
  */
 export async function runCrossHarnessOrchestration({
   pipeline,
@@ -889,12 +1283,14 @@ export async function runCrossHarnessOrchestration({
   resumeChatId = '',
   addDir = '',
   addDirs = [],
+  ghAvailable = true,
   onSpawn,
   onEvents,
   onPermissionRequest,
   onDiscoveredConfig,
   onSubmitMergeProposal = null,
   inspectRepoStateFn = null,
+  checkReadinessFn = null,
   isCancelled = () => false,
   acpSpawnFn,
   streamSpawnFn,
@@ -917,7 +1313,12 @@ export async function runCrossHarnessOrchestration({
     env,
     timeoutSeconds,
     sessionHarness,
-    primaryStageKeys: new Set(['stage-implement']),
+    primaryStageKeys: new Set([
+      'stage-implement',
+      'stage-implement-fix-1',
+      'stage-implement-fix-2',
+      'stage-deliver',
+    ]),
     logPrefix: '[runner][orchestrate]',
     onSpawn,
     onEvents,
@@ -933,69 +1334,98 @@ export async function runCrossHarnessOrchestration({
   let lastExitCode = 0;
   let lastError = '';
   let lastStderr = '';
+  let planBrief = '';
+  let planReviewVerdict = 'SKIPPED';
+  let planRevised = false;
   let implementSummary = '';
   let implementExternalSessionId = '';
   let reviewOutput = '';
   let reviewVerdict = 'SKIPPED';
-  let exploreBrief = '';
   let fixSummary = '';
   let fixCyclesCompleted = 0;
+  let deliverySummary = '';
   let stoppedForApproval = false;
+  let readinessFailureMessage = '';
+  let readinessCheck = null;
   let mergeProposalSubmitted = false;
   let mergeProposalId = '';
 
-  // ---- Stage 1: Explore (read-only, skipped if plan already exists or disabled) ----
   const { explore, implement, review } = pipeline.stages;
-  if (explore.enabled && !isCancelled()) {
-    const explorePrompt = buildExploreStagePrompt({ item, project, session, recentMessages });
-    const exploreRes = await runStage({
-      stageKey: 'stage-explore',
-      role: 'Codebase Explorer',
-      target: explore,
-      prompt: explorePrompt,
+  const planStageSpec = pipeline.stages.plan || {
+    ...implement,
+    stage: 'plan',
+    enabled: Boolean(explore?.enabled),
+    skippedReason: explore?.skippedReason || '',
+  };
+
+  // ---- Stage 1: Plan + Independent Plan Reviewer (skipped if approved plan exists or opted out) ----
+  const planExists = hasExistingPlan(item?.body, recentMessages);
+  const shouldRunPlanStage = Boolean(planStageSpec.enabled && !planExists);
+
+  if (shouldRunPlanStage && !isCancelled()) {
+    const planPrompt = buildOrchestratePlanStagePrompt({
+      item,
+      project,
+      session,
+      recentMessages,
+    });
+    const planRun = await executePlanAndReviewStages({
+      runStage,
+      plannerTarget: planStageSpec.adapter ? planStageSpec : implement,
+      reviewTarget: review,
+      planPrompt,
+      item,
+      project,
+      session,
       stageMode: 'plan',
       stageSandbox: true,
+      resumeChatId: '',
+      isCancelled,
+      logger,
+      logPrefix: '[runner][orchestrate]',
     });
 
-    if (exploreRes.stageQuota || isCancelled()) {
-      lastExitCode = exploreRes.code;
-      lastError = exploreRes.error || exploreRes.stageQuota?.message || '';
-      lastStderr = exploreRes.stderr || '';
+    planReviewVerdict = planRun.planReviewVerdict;
+    planRevised = planRun.revised;
+
+    if (!planRun.ok || isCancelled() || state.quotaAlert) {
+      lastExitCode = planRun.lastExitCode || 1;
+      lastError = planRun.lastError || state.quotaAlert?.message || '';
+      lastStderr = planRun.lastStderr || '';
       return buildFinalResult();
     }
 
-    if (exploreRes.ok && exploreRes.response) {
-      exploreBrief = exploreRes.response;
-    }
-  } else if (explore.skippedReason) {
+    planBrief = planRun.finalPlanText;
+  } else if (planStageSpec.skippedReason || planExists) {
     state.stageRecords.push({
-      stage: 'stage-explore',
-      role: 'Codebase Explorer',
-      harness: explore.harness,
-      model: explore.model || '',
-      transport: explore.transport,
+      stage: 'stage-plan',
+      role: 'Planner',
+      harness: planStageSpec.harness || implement.harness,
+      model: planStageSpec.model || implement.model || '',
+      transport: planStageSpec.transport || implement.transport,
       status: 'skipped',
       durationMs: 0,
       tokens: 0,
       externalSessionId: '',
-      skippedReason: explore.skippedReason,
+      skippedReason: planStageSpec.skippedReason || 'Existing approved plan found in item history/chat',
     });
   }
 
   if (isCancelled()) return buildFinalResult();
 
-  // ---- Stage 2: Implement ----
+  // ---- Stage 2: Implement (local feature-branch commit only) ----
   const canResumeImplement = Boolean(resumeChatId && implement.harness === sessionHarness);
   const implementPrompt = buildImplementStagePrompt({
     item,
     project,
     session,
     recentMessages,
-    exploreBrief,
+    planBrief,
     cliPath,
     harnessId: implement.harness,
     resumeChatId: canResumeImplement ? resumeChatId : '',
     hasReviewStage: Boolean(review.enabled),
+    hasDeliveryStage: true,
   });
   const implRes = await runStage({
     stageKey: 'stage-implement',
@@ -1032,7 +1462,7 @@ export async function runCrossHarnessOrchestration({
     return buildFinalResult();
   }
 
-  // ---- Stage 3: Independent Code Review + Bounded Stage 3b Fix Loop ----
+  // ---- Stage 3: Independent Code Review + Bounded Stage 3b Local Fix Loop ----
   const rawMaxCycles = Number(pipeline.maxReviewCycles ?? 1);
   const maxCycles = Number.isFinite(rawMaxCycles)
     ? Math.max(0, Math.min(2, Math.floor(rawMaxCycles)))
@@ -1080,7 +1510,7 @@ export async function runCrossHarnessOrchestration({
         break;
       }
 
-      // ---- Stage 3b: Review Fix Cycle ----
+      // ---- Stage 3b: Local Review Fix Cycle ----
       const fixPrompt = buildReviewFixStagePrompt({
         item,
         project,
@@ -1089,6 +1519,7 @@ export async function runCrossHarnessOrchestration({
         cliPath,
         harnessId: implement.harness,
         resumeChatId: implementExternalSessionId,
+        localOnly: true,
       });
       const fixRes = await runStage({
         stageKey: `stage-implement-fix-${cycle}`,
@@ -1129,47 +1560,201 @@ export async function runCrossHarnessOrchestration({
 
       fixCyclesCompleted = cycle;
     }
+  }
 
-    // ---- Post-Review Merge Approval Gate (deterministic runner submission) ----
-    const reviewApprovedOrFixed =
-      reviewVerdict === 'APPROVE' ||
-      reviewVerdict === 'UNKNOWN' ||
-      (reviewVerdict === 'CHANGES_REQUESTED' && fixCyclesCompleted > 0);
-    const shouldSubmitMergeProposal =
-      typeof onSubmitMergeProposal === 'function' &&
-      deliveryPolicy === 'pr_approval' &&
-      !stoppedForApproval &&
-      !isCancelled() &&
-      !state.quotaAlert &&
-      lastExitCode === 0 &&
-      reviewApprovedOrFixed;
+  // ---- Stage 4: Delivery (Push Feature Branch & Open/Update PR, AFTER Review Completes) ----
+  const reviewApprovedOrFixed =
+    !review.enabled ||
+    reviewVerdict === 'APPROVE' ||
+    reviewVerdict === 'UNKNOWN' ||
+    (reviewVerdict === 'CHANGES_REQUESTED' && fixCyclesCompleted > 0);
 
-    if (shouldSubmitMergeProposal) {
-      const repoState =
-        typeof inspectRepoStateFn === 'function'
-          ? await inspectRepoStateFn({
-              cwd,
-              targetBranch,
-              item,
-              session,
-              implementSummary,
-              fixSummary,
-            })
-          : inspectGitAndPrState({
-              cwd,
-              targetBranch,
-              item,
-              session,
-              implementSummary,
-              fixSummary,
-            });
+  const shouldDeliver =
+    !stoppedForApproval &&
+    !isCancelled() &&
+    !state.quotaAlert &&
+    lastExitCode === 0 &&
+    reviewApprovedOrFixed;
+
+  if (shouldDeliver) {
+    // Resolve checked-out feature branch right before stage-deliver (critical on fresh ticket runs
+    // where item.code_branch / session.metadata.source_branch start empty).
+    const preDeliverRepoState =
+      typeof inspectRepoStateFn === 'function'
+        ? await inspectRepoStateFn({
+            cwd,
+            targetBranch,
+            item,
+            session,
+            implementSummary,
+            fixSummary,
+          })
+        : inspectGitAndPrState({
+            cwd,
+            targetBranch,
+            item,
+            session,
+            implementSummary,
+            fixSummary,
+          });
+
+    const rawPreBranch = String(
+      preDeliverRepoState?.branch || session?.metadata?.source_branch || item?.code_branch || ''
+    ).trim();
+    const deliveryBranch =
+      rawPreBranch && !isProtectedBranchName(rawPreBranch, targetBranch) ? rawPreBranch : '';
+    const deliveryPr = String(
+      preDeliverRepoState?.prUrl || session?.metadata?.code_pr || item?.code_pr || ''
+    ).trim();
+
+    const deliveryPrompt = buildDeliveryStagePrompt({
+      item,
+      project,
+      session,
+      sourceBranch: deliveryBranch,
+      codePr: deliveryPr,
+      reviewVerdict,
+      fixCyclesCompleted,
+      cliPath,
+      harnessId: implement.harness,
+      resumeChatId: implementExternalSessionId,
+    });
+
+    const deliverRes = await runStage({
+      stageKey: 'stage-deliver',
+      role: 'Delivery',
+      target: implement,
+      prompt: deliveryPrompt,
+      stageMode: mode,
+      stageSandbox: false,
+      stageResumeId: implementExternalSessionId,
+      stageAddDir: addDir,
+      stageAddDirs: addDirs,
+      stageMeta: {
+        deliveryBranch,
+        deliveryPr,
+      },
+    });
+
+    deliverySummary = deliverRes.response || '';
+    if (deliverRes.externalSessionId) {
+      implementExternalSessionId = deliverRes.externalSessionId;
+      if (implement.harness === sessionHarness) {
+        lastExternalSessionId = deliverRes.externalSessionId;
+      }
+    }
+    lastExitCode = deliverRes.code;
+    lastError = deliverRes.error || '';
+    lastStderr = deliverRes.stderr || '';
+
+    if (
+      isCancelled() ||
+      deliverRes.stageQuota ||
+      !deliverRes.ok ||
+      (deliverRes.deniedActions && deliverRes.deniedActions.length > 0)
+    ) {
+      return buildFinalResult();
+    }
+
+    if (/(?:^|\n)NEEDS APPROVAL:/i.test(deliverySummary)) {
+      stoppedForApproval = true;
+      return buildFinalResult();
+    }
+
+    // ---- Deterministic PR/Merge Readiness Check & Merge Approval Card (`pr_approval` only) ----
+    if (deliveryPolicy === 'pr_approval' && typeof onSubmitMergeProposal === 'function') {
+      const detectedPrFromText =
+        extractPrUrlFromText(deliverySummary) ||
+        extractPrUrlFromText(fixSummary) ||
+        extractPrUrlFromText(implementSummary) ||
+        deliveryPr;
+
+      if (typeof checkReadinessFn === 'function') {
+        readinessCheck = await checkReadinessFn({
+          cwd,
+          targetBranch,
+          sourceBranch: deliveryBranch,
+          prUrl: detectedPrFromText,
+          reviewerVerdict: reviewVerdict,
+          reviewEnabled: Boolean(review.enabled),
+          fixCyclesCompleted,
+          ghAvailable,
+          implementSummary,
+          fixSummary,
+          deliverySummary,
+        });
+      } else if (typeof inspectRepoStateFn === 'function') {
+        const postRepo = await inspectRepoStateFn({
+          cwd,
+          targetBranch,
+          item,
+          session,
+          implementSummary,
+          fixSummary,
+          deliverySummary,
+        });
+        const finalBranch = String(postRepo?.branch || deliveryBranch || '').trim();
+        const finalHeadSha = String(postRepo?.headSha || '').trim();
+        const finalPrUrl = String(postRepo?.prUrl || detectedPrFromText || '').trim();
+        const failures = [];
+        if (postRepo?.dirty === true) failures.push('Working tree is not clean.');
+        if (!finalBranch || isProtectedBranchName(finalBranch, targetBranch)) {
+          failures.push(`Invalid or protected branch "${finalBranch || '(none)'}".`);
+        }
+        if (postRepo?.remoteSynced === false) {
+          failures.push(`Branch "${finalBranch}" HEAD does not match origin/${finalBranch}.`);
+        }
+        if (postRepo?.prState && String(postRepo.prState).toUpperCase() !== 'OPEN') {
+          failures.push(`Pull Request is ${postRepo.prState}, expected OPEN.`);
+        }
+        if (
+          postRepo?.mergeable &&
+          String(postRepo.mergeable).toUpperCase() === 'CONFLICTING'
+        ) {
+          failures.push('Pull Request has merge conflicts.');
+        }
+        readinessCheck = {
+          ready: failures.length === 0,
+          failures,
+          branch: finalBranch,
+          headSha: finalHeadSha,
+          prUrl: finalPrUrl,
+          summary:
+            failures.length === 0
+              ? `Readiness OK: ${finalBranch}${finalHeadSha ? `@${finalHeadSha}` : ''}`
+              : `Readiness FAILED: ${failures.join(' ')}`,
+        };
+      } else {
+        readinessCheck = await checkPrMergeReadiness({
+          cwd,
+          targetBranch,
+          sourceBranch: deliveryBranch,
+          prUrl: detectedPrFromText,
+          reviewerVerdict: reviewVerdict,
+          reviewEnabled: Boolean(review.enabled),
+          fixCyclesCompleted,
+          ghAvailable,
+        });
+      }
+
+      if (!readinessCheck?.ready) {
+        const reasonList = Array.isArray(readinessCheck?.failures) && readinessCheck.failures.length
+          ? readinessCheck.failures.join(' ')
+          : readinessCheck?.summary || 'Unknown readiness failure.';
+        stoppedForApproval = true;
+        readinessFailureMessage = `NEEDS APPROVAL: PR/Merge Readiness Check failed before Merge Approval Card submission — ${reasonList}`;
+        logger.log(
+          `[runner][orchestrate] Blocked Merge Approval Card for ${item.id}: ${reasonList}`
+        );
+        return buildFinalResult();
+      }
 
       const finalBranch = String(
-        repoState?.branch || session?.metadata?.source_branch || item?.code_branch || ''
+        readinessCheck.branch || deliveryBranch || session?.metadata?.source_branch || item?.code_branch || ''
       ).trim();
-      const finalHeadSha = String(repoState?.headSha || '').trim();
+      const finalHeadSha = String(readinessCheck.headSha || '').trim();
       const finalPrUrl = String(
-        repoState?.prUrl || session?.metadata?.code_pr || item?.code_pr || ''
+        readinessCheck.prUrl || detectedPrFromText || session?.metadata?.code_pr || item?.code_pr || ''
       ).trim();
       const verdictLabel =
         reviewVerdict === 'APPROVE' && fixCyclesCompleted > 0
@@ -1187,7 +1772,7 @@ export async function runCrossHarnessOrchestration({
         codePr: finalPrUrl || undefined,
         headSha: finalHeadSha || undefined,
         batchItems: batchItems.length > 0 ? batchItems : undefined,
-        verification: `Reviewer Verdict: ${verdictLabel}`,
+        verification: `Reviewer Verdict: ${verdictLabel}${readinessCheck.summary ? `; ${readinessCheck.summary}` : ''}`,
         reviewerVerdict: reviewVerdict,
         chatId: lastExternalSessionId || undefined,
         summary: `Orchestrated run completed on branch ${finalBranch || '(current)'}${finalHeadSha ? ` (${finalHeadSha})` : ''} targeting ${targetBranch}.${finalPrUrl ? ` PR: ${finalPrUrl}.` : ''} Reviewer Verdict: ${verdictLabel}.`,
@@ -1212,13 +1797,18 @@ export async function runCrossHarnessOrchestration({
     const durationMs = Date.now() - startedAt;
     const cancelledNow = Boolean(isCancelled());
     const failedStage = state.stageRecords.find(
-      (s) => s.status === 'failed' && s.stage !== 'stage-explore'
+      (s) =>
+        s.status === 'failed' &&
+        s.stage !== 'stage-plan-review' &&
+        s.stage !== 'stage-plan-revise'
     );
     const overallOk = !cancelledNow && !state.quotaAlert && !failedStage && lastExitCode === 0;
 
     let response = '';
-    if (stoppedForApproval) {
-      response = fixSummary || implementSummary;
+    if (readinessFailureMessage) {
+      response = readinessFailureMessage;
+    } else if (stoppedForApproval) {
+      response = deliverySummary || fixSummary || implementSummary;
     } else if (!cancelledNow && !state.quotaAlert) {
       const lines = ['### Cross-Harness Orchestration Summary', ''];
       for (const s of state.stageRecords) {
@@ -1228,8 +1818,14 @@ export async function runCrossHarnessOrchestration({
         const extra = s.skippedReason ? ` (${s.skippedReason})` : '';
         lines.push(`- **${s.role}** (\`${s.harness}\`${modelTag}): **${s.status}**${durTag}${tokTag}${extra}`);
       }
+      if (planReviewVerdict !== 'SKIPPED') {
+        lines.push(`- **Plan Review Verdict:** \`${planReviewVerdict}\`${planRevised ? ' (revised)' : ''}`);
+      }
       if (reviewVerdict !== 'SKIPPED') {
         lines.push(`- **Reviewer Verdict:** \`${reviewVerdict}\``);
+      }
+      if (readinessCheck?.summary) {
+        lines.push(`- **Readiness Check:** ${readinessCheck.summary}`);
       }
       if (implementSummary) {
         lines.push('', '#### Implementation', implementSummary.trim());
@@ -1240,11 +1836,16 @@ export async function runCrossHarnessOrchestration({
       if (fixSummary) {
         lines.push('', '#### Review Fixes', fixSummary.trim());
       }
+      if (deliverySummary) {
+        lines.push('', '#### Delivery', deliverySummary.trim());
+      }
       response = lines.join('\n');
     }
 
     const implStageRecord =
-      [...state.stageRecords].reverse().find((s) => s.stage.startsWith('stage-implement') && s.model) ||
+      [...state.stageRecords]
+        .reverse()
+        .find((s) => (s.stage.startsWith('stage-implement') || s.stage === 'stage-deliver') && s.model) ||
       null;
     return {
       ...normalizeTurnResult(
@@ -1270,8 +1871,11 @@ export async function runCrossHarnessOrchestration({
       quotaHarness: state.quotaHarness || sessionHarness,
       orchestrationMeta: {
         engine: 'runner',
+        planReviewVerdict,
+        planRevised,
         reviewerVerdict: reviewVerdict,
         reviewCycles: fixCyclesCompleted,
+        ...(readinessCheck ? { readinessCheck } : {}),
         mergeProposalSubmitted,
         ...(mergeProposalId ? { mergeProposalId } : {}),
         stages: state.stageRecords,

@@ -1222,7 +1222,7 @@ export function createAppServer({
             overrideMessage: body.overrideMessage ?? body.override_message,
             continueAgent,
             followUpAction:
-              body.followUpAction ?? body.follow_up_action ?? (body.startWork ? 'work' : ''),
+              body.followUpAction ?? body.follow_up_action ?? (body.startWork ? 'orchestrate' : ''),
             harness: body.harness !== undefined ? String(body.harness || '') : undefined,
             model: body.model !== undefined ? String(body.model || '') : undefined,
             effort:
@@ -1245,7 +1245,7 @@ export function createAppServer({
           } else if (body.startWork && result.item && !result.dispatchedSession) {
             followUp = await store.enqueueSession({
               itemId: result.item.id,
-              action: body.followUpAction || 'work',
+              action: body.followUpAction || body.follow_up_action || 'orchestrate',
               message: body.note || 'Plan approved! Proceed with implementation.',
               harness: body.harness || '',
               model: body.model || '',
@@ -2042,6 +2042,37 @@ export function createAppServer({
             hub.emitGlobal('proposal_updated', { proposal });
           }
 
+          // Deterministic auto-close for verified action=merge completion (single ticket + batch_items)
+          let autoClosedItems = [];
+          if (
+            session.action === 'merge' &&
+            session.status === 'completed' &&
+            body.autoClose?.verified === true &&
+            typeof store.autoCloseMergedItems === 'function'
+          ) {
+            const closeRes = await store.autoCloseMergedItems({
+              sessionId: session.id,
+              note: body.autoClose.note || '',
+              codeBranch: body.autoClose.sourceBranch || '',
+              codePr: body.autoClose.codePr || '',
+              author: body.autoClose.author || `agent:${harnessLabel}`,
+              verification: completeMeta.merge_verification || null,
+            });
+            autoClosedItems = closeRes.closedItems || [];
+            for (const msg of closeRes.messages || []) {
+              if (msg?.item_id) hub.emitItem(msg.item_id, 'message', { message: msg });
+            }
+            for (const sp of closeRes.supersededProposals || []) {
+              if (sp?.item_id) hub.emitItem(sp.item_id, 'proposal_update', { proposal: sp });
+              hub.emitGlobal('proposal_updated', { proposal: sp });
+            }
+            for (const closed of autoClosedItems) {
+              if (closed?.id && closed.id !== session.item_id) {
+                hub.emitGlobal('item_updated', { item: closed });
+              }
+            }
+          }
+
           const item = await store.getItem(session.item_id);
           notifyPermissionWaiters(null, session.id);
           for (const pid of session.cancelledProposalIds || []) {
@@ -2055,7 +2086,7 @@ export function createAppServer({
           hub.emitItem(session.item_id, 'session_update', { session });
           hub.emitGlobal('item_updated', { item });
           hub.emitGlobal('runner_updated', { sessionId: session.id });
-          return sendJson(res, 200, { ok: true, session, proposal });
+          return sendJson(res, 200, { ok: true, session, proposal, autoClosedItems });
         }
 
         // ---- Config & Agent Prompt ----

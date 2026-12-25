@@ -112,7 +112,7 @@ test('Orchestrator & Runner prompts adapt to action and existing plans', () => {
     session: { id: 'sess-1', action: 'orchestrate', user_message: 'Build it' },
     recentMessages: [],
   });
-  assert.match(orchFresh, /Codebase Explorer/);
+  assert.match(orchFresh, /Independent Plan Reviewer/);
   assert.match(orchFresh, /Independent Code Reviewer/);
 
   const orchWithPlan = buildOrchestratorPrompt({
@@ -121,7 +121,7 @@ test('Orchestrator & Runner prompts adapt to action and existing plans', () => {
     session: { id: 'sess-2', action: 'orchestrate', user_message: 'Build it' },
     recentMessages: [{ kind: 'plan', content: '#### Proposed Plan\n1. Do X' }],
   });
-  assert.match(orchWithPlan, /SKIP REDUNDANT EXPLORATION/);
+  assert.match(orchWithPlan, /SKIP REDUNDANT PLANNING/);
 
   const planPrompt = buildRunnerPrompt({
     item,
