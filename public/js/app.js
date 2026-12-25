@@ -520,12 +520,12 @@ function renderDrawerHeaderSummary(item = state.activeItem) {
     return;
   }
   const isAgent = isAgentChannel(item);
+  const proj = getProjectMap().get(item.project);
   let activeRunsCount = 0;
   let openItemsCount = 0;
   let projectName = '';
   if (isAgent) {
     const isWs = item.project === 'general';
-    const proj = getProjectMap().get(item.project);
     projectName = proj?.name || item.project;
     const scopeItems = isWs ? state.items : state.items.filter((i) => i.project === item.project);
     openItemsCount = scopeItems.filter((i) => i.status !== 'done' && i.status !== 'wont_fix').length;
@@ -540,6 +540,7 @@ function renderDrawerHeaderSummary(item = state.activeItem) {
     activeRunsCount,
     openItemsCount,
     projectName,
+    defaultBranch: proj?.default_branch || '',
     sessions: state.activeChat?.sessions || [],
     escapeHtml,
   });

@@ -369,10 +369,19 @@ export function renderDrawerHeaderSummaryHtml({
   activeRunsCount = 0,
   openItemsCount = 0,
   projectName = '',
+  defaultBranch = '',
   sessions = [],
   escapeHtml = defaultEscapeHtml,
 } = {}) {
   if (!item) return '';
+
+  const cleanBase = String(defaultBranch || '').trim();
+  const showNonMainBase =
+    Boolean(cleanBase && cleanBase.toLowerCase() !== 'main') &&
+    String(item.project || '').trim().toLowerCase() !== 'general';
+  const baseBranchChip = showNonMainBase
+    ? `<span class="drawer-summary-chip drawer-summary-base-branch is-non-main mono" title="${escapeHtml(`Base branch: ${cleanBase} (non-main)`)}">base: ${escapeHtml(cleanBase)}</span>`
+    : '';
 
   const telemetry = summarizeChatSessionsTelemetry(sessions, item);
   const telemetryChips = [];
@@ -402,6 +411,7 @@ export function renderDrawerHeaderSummaryHtml({
     const runsPrefix = runsNum > 0 ? '● ' : '';
     return [
       `<span class="drawer-summary-chip drawer-summary-scope">${escapeHtml(scopeLabel)}</span>`,
+      ...(baseBranchChip ? [baseBranchChip] : []),
       `<span class="drawer-summary-chip">${escapeHtml(`${openNum} open`)}</span>`,
       `<span class="${runsClass}">${escapeHtml(`${runsPrefix}${runsText}`)}</span>`,
       ...telemetryChips,
@@ -427,6 +437,10 @@ export function renderDrawerHeaderSummaryHtml({
     parts.push(
       `<span class="drawer-summary-chip drawer-summary-branch mono" title="${escapeHtml(`Branch: ${branch}`)}">⎇ ${escapeHtml(branch)}</span>`
     );
+  }
+
+  if (baseBranchChip) {
+    parts.push(baseBranchChip);
   }
 
   const prUrl = String(item.code_pr || '').trim();

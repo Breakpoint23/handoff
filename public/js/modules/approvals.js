@@ -77,16 +77,23 @@ export function formatPrLinkLabel(prUrl) {
   return 'Open PR';
 }
 
+export function isNonMainBaseBranch(branch) {
+  const clean = String(branch || '').trim();
+  return Boolean(clean && clean.toLowerCase() !== 'main');
+}
+
 export function renderMergeProposalMetaHtml(prop) {
   if (!prop || prop.mode !== 'merge') return '';
   const payload = prop.payload || {};
   const branch = String(payload.code_branch || payload.branch || '').trim();
   const target = String(payload.target_branch || payload.target || 'main').trim() || 'main';
+  const nonMainTarget = isNonMainBaseBranch(target);
   const safePrUrl = sanitizeExternalUrl(payload.code_pr || payload.pr || '');
   const batchItems = Array.isArray(payload.batch_items) ? payload.batch_items.filter(Boolean) : [];
   const verification = String(payload.verification || '').trim();
 
-  const branchPill = `<span class="merge-branch-pill"><code>${escapeHtml(branch || 'feature-branch')}</code> <span class="merge-arrow" aria-hidden="true">→</span> <code>${escapeHtml(target)}</code></span>`;
+  const branchPillClass = nonMainTarget ? 'merge-branch-pill is-non-main-target' : 'merge-branch-pill';
+  const branchPill = `<span class="${branchPillClass}"><code>${escapeHtml(branch || 'feature-branch')}</code> <span class="merge-arrow" aria-hidden="true">→</span> <code>${escapeHtml(target)}</code></span>`;
   const prLink = safePrUrl
     ? `<a class="merge-pr-link" href="${escapeHtml(safePrUrl)}" target="_blank" rel="noopener noreferrer">↗ ${escapeHtml(formatPrLinkLabel(safePrUrl))}</a>`
     : '';
@@ -94,6 +101,9 @@ export function renderMergeProposalMetaHtml(prop) {
     batchItems.length > 1
       ? `<span class="merge-batch-pill" title="Tickets closed after merge">Batch: ${escapeHtml(batchItems.join(', '))}</span>`
       : '';
+  const baseBranchCalloutHtml = nonMainTarget
+    ? `<div class="merge-base-callout is-non-main" role="note"><span class="merge-base-callout-icon" aria-hidden="true">⚠</span><span>Base branch: <code>${escapeHtml(target)}</code> — targeting non-main branch</span></div>`
+    : '';
   const verificationHtml = verification
     ? `<div class="merge-verification-note">✓ ${escapeHtml(verification)}</div>`
     : '';
@@ -101,6 +111,7 @@ export function renderMergeProposalMetaHtml(prop) {
   return `
     <div class="merge-proposal-meta">
       <div class="merge-proposal-pills">${branchPill}${prLink}${batchPill}</div>
+      ${baseBranchCalloutHtml}
       ${verificationHtml}
     </div>
   `;
