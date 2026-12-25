@@ -15,6 +15,7 @@ import { verifyCompletedMerge } from '../src/core/git-delivery.js';
 import { createDefaultHarnessRegistry } from '../src/core/harnesses/index.js';
 import { MemoryDbStore, startTestServer } from './helpers/memory-db-store.js';
 import {
+  isNonMainBaseBranch,
   isProposalLiveBlocker,
   partitionProposals,
   renderMergeProposalMetaHtml,
@@ -23,6 +24,7 @@ import {
   formatPrLinkLabel,
   sanitizeExternalUrl,
 } from '../public/js/modules/approvals.js';
+import { renderDrawerHeaderSummaryHtml } from '../public/js/modules/chat-workbench.js';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -666,15 +668,98 @@ test('Web UI approvals module renders mode=merge under Live Blockers with PR lin
     ['prop-merge-closed']
   );
 
-  // Meta HTML: branch -> target pill, PR link, batch items, verification
+  // Meta HTML: branch -> target pill, non-main callout, PR link, batch items, verification
   const metaHtml = renderMergeProposalMetaHtml(mergeProp);
   assert.ok(metaHtml.includes('feat/feat-030-pr-merge-approvals'));
   assert.ok(metaHtml.includes('v2'));
+  assert.ok(metaHtml.includes('merge-branch-pill is-non-main-target'));
+  assert.ok(metaHtml.includes('merge-base-callout is-non-main'));
+  assert.ok(metaHtml.includes('Base branch: <code>v2</code> — targeting non-main branch'));
   assert.ok(metaHtml.includes('https://github.com/Breakpoint23/handoff/pull/108'));
   assert.ok(metaHtml.includes('PR #108'));
   assert.ok(metaHtml.includes('Batch: FEAT-029, FEAT-030'));
   assert.ok(metaHtml.includes('npm test (all green)'));
   assert.ok(!/\son[a-z]+\s*=/i.test(metaHtml));
+
+  // Non-main helper & main/omitted target_branch must NOT show the non-main callout
+  assert.equal(isNonMainBaseBranch('v2'), true);
+  assert.equal(isNonMainBaseBranch('release/2.0'), true);
+  assert.equal(isNonMainBaseBranch('main'), false);
+  assert.equal(isNonMainBaseBranch('MAIN'), false);
+  assert.equal(isNonMainBaseBranch(''), false);
+
+  const mainMetaHtml = renderMergeProposalMetaHtml({
+    ...mergeProp,
+    payload: { ...mergeProp.payload, target_branch: 'main' },
+  });
+  assert.ok(!mainMetaHtml.includes('merge-base-callout'));
+  assert.ok(!mainMetaHtml.includes('is-non-main-target'));
+
+  const omittedTargetMetaHtml = renderMergeProposalMetaHtml({
+    ...mergeProp,
+    payload: { code_branch: 'feat/default-main' },
+  });
+  assert.ok(!omittedTargetMetaHtml.includes('merge-base-callout'));
+  assert.ok(!omittedTargetMetaHtml.includes('is-non-main-target'));
+
+  // XSS in target_branch must be escaped with zero inline handlers on any HTML tag
+  const xssTargetMetaHtml = renderMergeProposalMetaHtml({
+    ...mergeProp,
+    payload: { ...mergeProp.payload, target_branch: 'v2<img src=x onerror=alert(1)>' },
+  });
+  assert.ok(xssTargetMetaHtml.includes('merge-base-callout is-non-main'));
+  assert.ok(!xssTargetMetaHtml.includes('<img'));
+  assert.ok(xssTargetMetaHtml.includes('&lt;img'));
+  assert.ok(!/<[^>]*\son[a-z]+\s*=/i.test(xssTargetMetaHtml));
+
+  // Drawer header summary chip for non-main defaultBranch (ticket & project agent)
+  const v2TicketSummary = renderDrawerHeaderSummaryHtml({
+    item: { id: 'BUG-006', project: 'handoff', status: 'in_progress', priority: 'high' },
+    isAgent: false,
+    defaultBranch: 'v2',
+  });
+  assert.ok(v2TicketSummary.includes('drawer-summary-base-branch is-non-main'));
+  assert.ok(v2TicketSummary.includes('base: v2'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(v2TicketSummary));
+
+  const mainTicketSummary = renderDrawerHeaderSummaryHtml({
+    item: { id: 'BUG-007', project: 'other', status: 'todo', priority: 'medium' },
+    isAgent: false,
+    defaultBranch: 'main',
+  });
+  assert.ok(!mainTicketSummary.includes('drawer-summary-base-branch'));
+
+  const emptyTicketSummary = renderDrawerHeaderSummaryHtml({
+    item: { id: 'BUG-008', project: 'other', status: 'todo' },
+    isAgent: false,
+    defaultBranch: '',
+  });
+  assert.ok(!emptyTicketSummary.includes('drawer-summary-base-branch'));
+
+  const v2AgentSummary = renderDrawerHeaderSummaryHtml({
+    item: { id: 'AGENT-HANDOFF', project: 'handoff' },
+    isAgent: true,
+    projectName: 'Handoff',
+    defaultBranch: 'v2',
+  });
+  assert.ok(v2AgentSummary.includes('drawer-summary-base-branch is-non-main'));
+  assert.ok(v2AgentSummary.includes('base: v2'));
+
+  const generalAgentSummary = renderDrawerHeaderSummaryHtml({
+    item: { id: 'AGENT-WORKSPACE', project: 'general' },
+    isAgent: true,
+    defaultBranch: 'v2',
+  });
+  assert.ok(!generalAgentSummary.includes('drawer-summary-base-branch'));
+
+  const xssDrawerSummary = renderDrawerHeaderSummaryHtml({
+    item: { id: 'BUG-009', project: 'handoff', status: 'todo' },
+    isAgent: false,
+    defaultBranch: 'v2"><script>alert(1)</script>',
+  });
+  assert.ok(!xssDrawerSummary.includes('<script>'));
+  assert.ok(xssDrawerSummary.includes('&lt;script&gt;'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(xssDrawerSummary));
 
   // Unsafe javascript: PR URL must never become a link
   assert.equal(sanitizeExternalUrl('javascript:alert(1)'), '');

@@ -2065,7 +2065,7 @@ export class DbStore {
       const session = mapSessionRow(updRes.rows[0]);
       const itemRes = await client.query('SELECT * FROM items WHERE id = $1', [session.item_id]);
       const projRes = await client.query('SELECT * FROM projects WHERE slug = $1', [
-        session.project_slug,
+        session.project,
       ]);
 
       const recentMsgs = await client.query(
@@ -2106,7 +2106,7 @@ export class DbStore {
         action: session.action,
         isAgent: item?.type === ITEM_AGENT_TYPE,
         project,
-        projectSlug: session.project_slug || item?.project || '',
+        projectSlug: session.project || item?.project || '',
         modelSettings,
         harnessSettings,
       });
@@ -2125,7 +2125,7 @@ export class DbStore {
         action: session.action,
         isAgent: item?.type === ITEM_AGENT_TYPE,
         project,
-        projectSlug: session.project_slug || item?.project || '',
+        projectSlug: session.project || item?.project || '',
         modelSettings,
         harnessSettings,
       });

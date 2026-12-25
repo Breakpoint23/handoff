@@ -1126,6 +1126,15 @@ kbd {
   flex-shrink: 1;
   min-width: 0;
 }
+.drawer-summary-chip.drawer-summary-base-branch.is-non-main {
+  background: var(--warn-soft);
+  color: var(--warn);
+  border-color: rgba(245, 158, 11, 0.45);
+}
+[data-theme="light"] .drawer-summary-chip.drawer-summary-base-branch.is-non-main {
+  color: #b45309;
+  border-color: rgba(217, 119, 6, 0.45);
+}
 .drawer-summary-pr {
   color: var(--accent);
   border-color: rgba(99, 102, 241, 0.35);
@@ -5114,6 +5123,47 @@ body.terminal-resizing .drawer-workbench {
   font-family: var(--font-mono, monospace);
   font-size: 11px;
   color: var(--text);
+}
+.merge-branch-pill.is-non-main-target {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: var(--warn-soft);
+}
+.merge-base-callout.is-non-main {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  border-left: 3px solid var(--warn);
+  background: var(--warn-soft);
+  color: #fde68a;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+.merge-base-callout-icon {
+  color: var(--warn);
+  font-size: 13px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.merge-base-callout.is-non-main code {
+  font-family: var(--mono, monospace);
+  font-size: 11.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(245, 158, 11, 0.22);
+  color: #fef3c7;
+}
+[data-theme="light"] .merge-base-callout.is-non-main {
+  color: #92400e;
+  border-color: rgba(217, 119, 6, 0.45);
+}
+[data-theme="light"] .merge-base-callout.is-non-main code {
+  background: rgba(217, 119, 6, 0.16);
+  color: #78350f;
 }
 .merge-arrow {
   color: #10b981;
