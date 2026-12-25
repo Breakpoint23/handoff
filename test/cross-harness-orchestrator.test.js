@@ -439,16 +439,53 @@ test('Runner integration: ticket plan routes through runPlanWithReview when revi
     assert.match(props1[0].payload.append_note, /#### Proposed Plan\n\n### Final Plan/);
     assert.match(props1[0].payload.append_note, /Plan Review \(`CHANGES_REQUESTED` → Revised\)/);
 
-    // 2. Project Agent Advisor chat (item.type === 'agent') with action='plan' must NEVER run Plan Reviewer
+    // 2. Project Agent Advisor chat (action='message') stays single-turn with zero extra overhead,
+    //    while Project Agent Research & Plan (action='plan') runs Stage 1 -> Stage 2 -> Stage 2b with plan_scope='agent'
     const agentItem = await store.ensureProjectAgent('handoff');
-    const dispAgent = await fetch(`${baseUrl}/api/items/${agentItem.id}/dispatch`, {
+    const dispAdvisor = await fetch(`${baseUrl}/api/items/${agentItem.id}/messages`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'plan', message: 'Advise on backlog' }),
+      body: JSON.stringify({ action: 'message', content: 'Advise on backlog', sandbox: true }),
     });
-    assert.equal(dispAgent.status, 201);
+    assert.equal(dispAdvisor.status, 201);
 
-    const callsAgent = [];
+    const callsAdvisor = [];
+    await startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerToken: 'tok-plan-rev',
+        runnerId: 'runner-plan-agent-advisor',
+        projectPaths: { handoff: repoDir },
+        runner: { maxConcurrency: 1, harness: 'claude' },
+      },
+      once: true,
+      logsDir: path.join(tmpRoot, 'logs-agent-advisor'),
+      detectHarnessesFn: mockDetect,
+      detectGhFn: async () => ({ installed: false, authenticated: false, version: '' }),
+      spawnFn: async (opts) => {
+        callsAdvisor.push(`${opts.env?.HANDOFF_ORCHESTRATE_STAGE || 'single-turn'}:${opts.harness}`);
+        return { ok: true, code: 0, externalSessionId: 'agent-chat-1', response: 'Advisor advice only.', numTurns: 1, durationMs: 30 };
+      },
+      logger: { log() {}, error() {} },
+    });
+    assert.deepEqual(callsAdvisor, ['single-turn:claude']);
+    assert.equal(
+      (await store.listProposals({ itemId: agentItem.id, status: 'pending' })).length,
+      0,
+      'Advisor action=message must not create a plan proposal'
+    );
+
+    const dispAgentPlan = await fetch(`${baseUrl}/api/items/${agentItem.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'plan', content: 'Research auth architecture and propose tickets' }),
+    });
+    assert.equal(dispAgentPlan.status, 201);
+    const { session: agentPlanSess } = await dispAgentPlan.json();
+    assert.equal(agentPlanSess.sandbox, true, 'Agent action=plan must be strictly sandboxed');
+
+    const callsAgentPlan = [];
+    const agentPlanStageArgs = [];
     await startRunnerLoop({
       config: {
         serverUrl: baseUrl,
@@ -462,12 +499,69 @@ test('Runner integration: ticket plan routes through runPlanWithReview when revi
       detectHarnessesFn: mockDetect,
       detectGhFn: async () => ({ installed: false, authenticated: false, version: '' }),
       spawnFn: async (opts) => {
-        callsAgent.push(`${opts.env?.HANDOFF_ORCHESTRATE_STAGE || 'single-turn'}:${opts.harness}`);
-        return { ok: true, code: 0, externalSessionId: 'agent-chat-1', response: 'Advisor advice only.', numTurns: 1, durationMs: 30 };
+        const stage = opts.env?.HANDOFF_ORCHESTRATE_STAGE || 'single-turn';
+        const args = Array.isArray(opts.args) ? opts.args : [];
+        const joinedArgs = args.join(' ');
+        callsAgentPlan.push(`${stage}:${opts.harness}`);
+        agentPlanStageArgs.push({ stage, harness: opts.harness, args, joinedArgs });
+        if (stage === 'stage-plan') {
+          assert.match(joinedArgs, /RESEARCH & PLAN \(STRICTLY READ-ONLY/);
+          assert.match(joinedArgs, /Proposed Ticket Breakdown/);
+          assert.match(joinedArgs, /--permission-mode plan/);
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'agent-plan-1',
+            response: '### Research & Plan\n- Draft options\n### Proposed Ticket Breakdown\n1. Ticket A',
+            numTurns: 1,
+            durationMs: 40,
+          };
+        }
+        if (stage === 'stage-plan-review') {
+          assert.match(joinedArgs, /Objective Agent Research & Plan Review Rubric/);
+          assert.match(joinedArgs, /read-only/);
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'agent-rev-1',
+            response: 'VERDICT: CHANGES_REQUESTED\n- Add dependency order between Ticket A and Ticket B.',
+            numTurns: 1,
+            durationMs: 30,
+          };
+        }
+        if (stage === 'stage-plan-revise') {
+          assert.match(joinedArgs, /--resume agent-plan-1/);
+          assert.match(joinedArgs, /--permission-mode plan/);
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'agent-plan-1',
+            response: '### Finalized Research & Plan\n### Proposed Ticket Breakdown\n1. Ticket A (branch_only)\n2. Ticket B (depends on #1, pr_approval)',
+            numTurns: 1,
+            durationMs: 35,
+          };
+        }
+        throw new Error(`Unexpected agent plan stage ${stage}`);
       },
       logger: { log() {}, error() {} },
     });
-    assert.deepEqual(callsAgent, ['single-turn:claude']);
+    assert.deepEqual(callsAgentPlan, [
+      'stage-plan:claude',
+      'stage-plan-review:codex',
+      'stage-plan-revise:claude',
+    ]);
+    assert.equal(agentPlanStageArgs.length, 3);
+    const completedAgentPlan = await store.getSession(agentPlanSess.id);
+    assert.equal(completedAgentPlan.status, 'completed');
+    assert.equal(completedAgentPlan.metadata.orchestration.planScope, 'agent');
+    assert.equal(completedAgentPlan.metadata.orchestration.revised, true);
+    const agentPlanProps = await store.listProposals({ itemId: agentItem.id, status: 'pending' });
+    assert.equal(agentPlanProps.length, 1);
+    assert.equal(agentPlanProps[0].mode, 'plan');
+    assert.equal(agentPlanProps[0].payload.plan_scope, 'agent');
+    assert.match(agentPlanProps[0].title, /Research & Plan for Handoff/);
+    assert.match(agentPlanProps[0].payload.append_note, /Finalized Research & Plan/);
+    assert.match(agentPlanProps[0].payload.append_note, /Plan Review \(`CHANGES_REQUESTED` → Revised\)/);
 
     // 3. Ticket action=plan with stages.review.enabled=false -> single-turn adapter.runTurn
     await store.updateHarnessSettings({
@@ -1879,6 +1973,169 @@ test('BUG-005: runPlanWithReview retries empty stage-plan without externalSessio
     assert.deepEqual(callsB, ['stage-plan', 'stage-plan-retry']);
     assert.ok(resB.error && resB.error.trim().length > 0);
     assert.match(resB.error, /stage-plan-retry.*empty output/i);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runPlanWithReview(planScope=agent): forwards Workspace addDirs to Stage 1 & Stage 2 Reviewer, enforces read-only, and falls back gracefully to SKIPPED on reviewer quota error', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-agent-plan-review-'));
+  const repoA = path.join(tmpDir, 'alpha');
+  const repoB = path.join(tmpDir, 'beta');
+  fs.mkdirSync(repoA, { recursive: true });
+  fs.mkdirSync(repoB, { recursive: true });
+
+  const wsItem = {
+    id: 'AGENT-WORKSPACE',
+    project: 'general',
+    type: 'agent',
+    title: 'Workspace Agent',
+    status: 'in_progress',
+    priority: 'medium',
+    body: '',
+  };
+  const wsProject = { slug: 'general', name: 'General', default_branch: 'main' };
+
+  try {
+    // 1. Cross-repo addDirs forwarded to both Stage 1 Deep Researcher & Planner and Stage 2 Independent Plan Reviewer,
+    //    and reviewer quota error falls back cleanly to SKIPPED delivering Stage 1 Research & Plan
+    const captured = [];
+    const targetsQuota = makeBaseTargets({
+      plannerHandler: async (opts) => {
+        captured.push({
+          stage: opts.env.HANDOFF_ORCHESTRATE_STAGE,
+          mode: opts.mode,
+          sandbox: opts.sandbox,
+          addDirs: [...(opts.addDirs || [])],
+          prompt: opts.prompt,
+        });
+        return {
+          ok: true,
+          code: 0,
+          externalSessionId: 'ws-plan-1',
+          response: '### Cross-Repo Research\n- Alpha + Beta shared contract\n### Proposed Ticket Breakdown\n1. Alpha API',
+          durationMs: 40,
+        };
+      },
+      reviewHandler: async (opts) => {
+        captured.push({
+          stage: opts.env.HANDOFF_ORCHESTRATE_STAGE,
+          mode: opts.mode,
+          sandbox: opts.sandbox,
+          addDirs: [...(opts.addDirs || [])],
+          prompt: opts.prompt,
+        });
+        return {
+          ok: false,
+          code: 1,
+          error: '429 Too Many Requests: quota exceeded',
+          stderr: 'rate limit exceeded',
+          response: '',
+          durationMs: 10,
+        };
+      },
+    });
+
+    const resSkipped = await runPlanWithReview({
+      plannerTarget: targetsQuota.plannerTarget,
+      reviewTarget: targetsQuota.reviewTarget,
+      planPrompt: 'Research cross-repo API contract between alpha and beta',
+      planScope: 'agent',
+      session: { id: 's-ws-plan-skip', harness: 'claude', action: 'plan' },
+      item: wsItem,
+      project: wsProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      mode: 'auto',
+      sandbox: false,
+      addDirs: [repoA, repoB],
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(resSkipped.ok, true);
+    assert.equal(resSkipped.quotaAlert, null, 'Reviewer quota failure must not fail the session');
+    assert.equal(resSkipped.orchestrationMeta.planScope, 'agent');
+    assert.equal(resSkipped.orchestrationMeta.reviewerVerdict, 'SKIPPED');
+    assert.equal(resSkipped.orchestrationMeta.revised, false);
+    assert.match(resSkipped.response, /Cross-Repo Research/);
+    assert.match(resSkipped.response, /Plan Review \(`SKIPPED`\)/);
+    assert.equal(captured.length, 2);
+    assert.equal(captured[0].stage, 'stage-plan');
+    assert.equal(captured[0].mode, 'plan');
+    assert.equal(captured[0].sandbox, true);
+    assert.deepEqual(captured[0].addDirs, [repoA, repoB]);
+    assert.equal(captured[1].stage, 'stage-plan-review');
+    assert.equal(captured[1].mode, 'plan');
+    assert.equal(captured[1].sandbox, true);
+    assert.deepEqual(
+      captured[1].addDirs,
+      [repoA, repoB],
+      'Independent Plan Reviewer must receive mapped workspace addDirs for cross-repo verification'
+    );
+    assert.match(captured[1].prompt, /Objective Agent Research & Plan Review Rubric/);
+    assert.match(captured[1].prompt, /do NOT.*propose-create/i);
+
+    // 2. Stage 2 CHANGES_REQUESTED triggers at most 1 Stage 2b revision cycle resuming Stage 1 session
+    let reviseCount = 0;
+    const targetsRev = makeBaseTargets({
+      plannerHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        assert.equal(opts.mode, 'plan');
+        assert.equal(opts.sandbox, true);
+        if (st === 'stage-plan') {
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'ws-plan-2',
+            response: '### Draft Plan\n1. Ticket 1',
+            durationMs: 30,
+          };
+        }
+        if (st === 'stage-plan-revise') {
+          reviseCount++;
+          assert.equal(opts.resumeSessionId, 'ws-plan-2');
+          assert.deepEqual(opts.addDirs, [repoA, repoB]);
+          assert.match(opts.prompt, /Agent Plan Card/);
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'ws-plan-2',
+            response: '### Revised Cross-Repo Plan\n1. Ticket 1 (branch_only)\n2. Ticket 2 (pr_approval)',
+            durationMs: 35,
+          };
+        }
+        throw new Error(`Unexpected stage ${st}`);
+      },
+      reviewHandler: async () => ({
+        ok: true,
+        code: 0,
+        response: 'VERDICT: CHANGES_REQUESTED\n- Split into 2 ordered tickets.',
+        durationMs: 20,
+      }),
+    });
+
+    const resRev = await runPlanWithReview({
+      plannerTarget: targetsRev.plannerTarget,
+      reviewTarget: targetsRev.reviewTarget,
+      planPrompt: 'Plan cross-repo rollout',
+      planScope: 'agent',
+      session: { id: 's-ws-plan-rev', harness: 'claude', action: 'plan' },
+      item: wsItem,
+      project: wsProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      addDirs: [repoA, repoB],
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(resRev.ok, true);
+    assert.equal(reviseCount, 1, 'Plan revision must be hard-capped at 1 cycle');
+    assert.equal(resRev.orchestrationMeta.planScope, 'agent');
+    assert.equal(resRev.orchestrationMeta.reviewerVerdict, 'CHANGES_REQUESTED');
+    assert.equal(resRev.orchestrationMeta.revised, true);
+    assert.equal(resRev.orchestrationMeta.stages[0].role, 'Deep Researcher & Planner');
+    assert.match(resRev.response, /Revised Cross-Repo Plan/);
+    assert.match(resRev.response, /Plan Review \(`CHANGES_REQUESTED` → Revised\)/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

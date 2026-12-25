@@ -70,6 +70,13 @@ export const AGENT_CHAT_MODES = [
     description: 'Silent read-only inspection, triage & dispatch (runs concurrently)',
   },
   {
+    action: 'plan',
+    icon: '🔬',
+    label: 'Research & Plan',
+    short: 'Research & Plan',
+    description: 'Deep read-only research, independent plan review & ticket breakdown',
+  },
+  {
     action: 'work',
     icon: '🛠',
     label: 'Hands-On',
@@ -155,6 +162,11 @@ export function getChatInputPlaceholder({
 } = {}) {
   const normalized = normalizeChatAction(action, isAgent);
   if (isAgent) {
+    if (normalized === 'plan') {
+      return isWorkspaceAgent
+        ? 'Ask Workspace Agent (Research & Plan) for deep read-only cross-repo research, reviewed plan & ticket breakdown…'
+        : 'Ask Project Agent (Research & Plan) for deep read-only research, reviewed plan & ticket breakdown…';
+    }
     if (normalized === 'work') {
       return isWorkspaceAgent
         ? 'Ask Workspace Agent (Hands-On) to run repo commands or coordinate changes (ACP approvals active)…'

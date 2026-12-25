@@ -1477,9 +1477,10 @@ export async function startRunnerLoop({
     const useCrossHarnessOrchestrator =
       session.action === 'orchestrate' && !isAgent;
     const isTicketPlan = isPlan && !isAgent;
+    const isAgentPlan = isPlan && isAgent;
     const isTicketWork = session.action === 'work' && !isAgent;
     const orchestrationPipeline =
-      useCrossHarnessOrchestrator || isTicketPlan || isTicketWork
+      useCrossHarnessOrchestrator || isTicketPlan || isAgentPlan || isTicketWork
         ? resolveOrchestrationPipeline({
             session,
             item,
@@ -1546,7 +1547,7 @@ export async function startRunnerLoop({
             streamSpawnFn: effectiveSpawnFn,
             logger,
           });
-        } else if (isTicketPlan && orchestrationPipeline?.stages?.review?.enabled) {
+        } else if ((isTicketPlan || isAgentPlan) && orchestrationPipeline?.stages?.review?.enabled) {
           runRes = await runPlanWithReview({
             plannerTarget: {
               stage: 'plan',
@@ -1562,14 +1563,15 @@ export async function startRunnerLoop({
             },
             reviewTarget: orchestrationPipeline.stages.review,
             planPrompt: prompt,
+            planScope: isAgentPlan ? 'agent' : 'ticket',
             session,
             item,
             project,
             cwd,
             logsDir,
             env: runEnv,
-            mode: sessionMode,
-            sandbox: sessionSandbox,
+            mode: isAgentPlan ? 'plan' : sessionMode,
+            sandbox: isAgentPlan ? true : sessionSandbox,
             timeoutSeconds: effectiveTimeout,
             resumeChatId,
             addDir: sessionAddDir,
@@ -1714,7 +1716,7 @@ export async function startRunnerLoop({
     }
 
     let responseText = runRes.response || '';
-    let messageKind = isPlan && !isAgent ? 'plan' : 'text';
+    let messageKind = isPlan ? 'plan' : 'text';
     if (!hasRealResponse) {
       if (wasCancelled) {
         responseText = 'Run stopped by user.';
@@ -1830,14 +1832,21 @@ export async function startRunnerLoop({
       }
     }
 
-    if (isPlan && !isAgent && runRes.ok && hasRealResponse && deniedList.length === 0 && !wasCancelled) {
+    if (isPlan && runRes.ok && hasRealResponse && deniedList.length === 0 && !wasCancelled) {
+      const planTitle = isAgentPlan
+        ? isWorkspaceAgent
+          ? 'Workspace Research & Plan'
+          : `Research & Plan for ${project?.name || item.project}`
+        : `Proposed Plan for ${item.id}`;
+      const planHeading = isAgentPlan ? '#### Research & Plan' : '#### Proposed Plan';
       createProposal = {
         mode: 'plan',
-        title: `Proposed Plan for ${item.id}`,
+        title: planTitle,
         summary: responseText.slice(0, 800),
         author: agentAuthorTag,
         payload: {
-          append_note: `#### Proposed Plan\n\n${responseText}`,
+          ...(isAgentPlan ? { plan_scope: 'agent' } : {}),
+          append_note: `${planHeading}\n\n${responseText}`,
           chat_id: resolvedExternalSessionId || undefined,
         },
         postChatMessage: true,

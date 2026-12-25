@@ -272,7 +272,10 @@ export function selectPermissionOption(
   };
 }
 
-function buildReadOnlyDenyReason({ isAgent, detail }) {
+function buildReadOnlyDenyReason({ isAgent, isAgentPlan = false, detail }) {
+  if (isAgentPlan) {
+    return `Blocked in Research & Plan (read-only) mode: ${detail}. Wait for Independent Plan Review to finish, then approve Create Tickets from Plan or switch to Advisor/Hands-On mode.`;
+  }
   if (isAgent) {
     return `Blocked in Advisor (read-only) mode: ${detail}. Switch to Hands-On mode or dispatch a dedicated ticket to make repository changes.`;
   }
@@ -312,10 +315,11 @@ function allowOnceOrAsk(options, rule, reason) {
 export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
   const isAgent = Boolean(context.isAgent);
   const action = String(context.action || 'message').trim().toLowerCase();
+  const isAgentPlan = isAgent && action === 'plan';
   const isReadOnly =
     context.readOnly !== undefined
       ? Boolean(context.readOnly)
-      : Boolean(context.sandbox) || (isAgent && action === 'plan');
+      : Boolean(context.sandbox) || isAgentPlan;
   const dispatchPolicy =
     String(context.dispatchPolicy || 'approval').trim().toLowerCase() === 'direct'
       ? 'direct'
@@ -345,6 +349,7 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       const targetSuffix = reqInfo.filePath ? ` on ${reqInfo.filePath}` : '';
       const reason = buildReadOnlyDenyReason({
         isAgent,
+        isAgentPlan,
         detail: `file edit (${label}${targetSuffix}) is disabled`,
       });
       const resolution = selectPermissionOption(options, 'deny', { reason });
@@ -363,6 +368,7 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       if (isReadOnly) {
         const reason = buildReadOnlyDenyReason({
           isAgent,
+          isAgentPlan,
           detail: 'empty or uninspectable shell command cannot be verified as read-only',
         });
         return {
@@ -398,6 +404,7 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       if (isReadOnly) {
         const reason = buildReadOnlyDenyReason({
           isAgent,
+          isAgentPlan,
           detail: `${shell.reason} is only auto-allowed in plan/explore/review verification stages`,
         });
         return {
@@ -489,6 +496,15 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
     }
 
     if (shell.category === 'handoff_triage') {
+      if (isAgentPlan) {
+        const reason = `Blocked in Research & Plan (read-only) mode: do not call \`handoff ${shell.subcommand}\` during Research & Plan stages. Output your Proposed Ticket Breakdown in Markdown first so Independent Plan Review can verify it before ticket creation.`;
+        return {
+          decision: 'deny',
+          rule: 'agent_plan_deny_handoff_triage',
+          reason,
+          resolution: selectPermissionOption(options, 'deny', { reason }),
+        };
+      }
       if (isAgent) {
         const reason = `Allowed Project Agent Handoff triage command (handoff ${shell.subcommand})`;
         return allowOnceOrAsk(options, 'agent_handoff_triage', reason);
@@ -511,6 +527,16 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
     }
 
     if (shell.category === 'handoff_dispatch') {
+      if (isAgentPlan) {
+        const reason =
+          'Blocked in Research & Plan (read-only) mode: direct `handoff dispatch` is disabled during Research & Plan stages. Output your Proposed Ticket Breakdown in Markdown first.';
+        return {
+          decision: 'deny',
+          rule: 'agent_plan_deny_handoff_dispatch',
+          reason,
+          resolution: selectPermissionOption(options, 'deny', { reason }),
+        };
+      }
       if (isAgent) {
         if (dispatchPolicy === 'direct') {
           const reason = 'Allowed Project Agent direct dispatch (Dispatch Policy = Direct Dispatch)';
@@ -548,6 +574,7 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
     if (isReadOnly) {
       const reason = buildReadOnlyDenyReason({
         isAgent,
+        isAgentPlan,
         detail: shell.reason,
       });
       return {

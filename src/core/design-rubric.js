@@ -13,6 +13,7 @@ export const DESIGN_RUBRIC_STAGES = Object.freeze([
   'review',
   'review_fix',
   'plan_review',
+  'agent_plan_review',
   'plan_revision',
   'project_agent',
 ]);
@@ -63,6 +64,14 @@ Evaluate the proposed plan read-only against the 6-point design rubric, proporti
   - Missed codebase reuse, broken state invariants, or missing schema/store parity steps.
   - Material algorithmic/I/O risks (O(n^2), N+1, hot-path blocking), unsafe custom crypto/parsers, or repo \`AGENTS.md\` dependency/modularity violations.
   - Over-engineering violating YAGNI when a simpler optimal option exists, missing failure modes/test plan, or unverified Tier 2/3 perf claims needing a non-mutating empirical probe.
+- **Non-blocking (\`APPROVE\`)** — do NOT block for wording tweaks, speculative future-proofing, or tiny-input micro-optimizations.`,
+
+  agent_plan_review: `### Objective Agent Research & Plan Review Rubric
+Evaluate the cross-repo research plan and Proposed Ticket Breakdown read-only against the 6-point design rubric:
+- **Blocking (\`CHANGES_REQUESTED\`)** — request revisions ONLY for concrete architecture or planning defects:
+  - Unverified cross-repo impacts, missed codebase reuse, broken state/schema invariants, or repo \`AGENTS.md\` violations.
+  - Overlapping or misordered ticket boundaries, missing dependencies, wrong \`branch_only\` vs \`pr_approval\` delivery ordering, or unverified Tier 2/3 perf claims needing a non-mutating empirical probe.
+  - Over-engineering violating YAGNI when a simpler optimal design or fewer tickets exist, or missing failure modes/verification steps.
 - **Non-blocking (\`APPROVE\`)** — do NOT block for wording tweaks, speculative future-proofing, or tiny-input micro-optimizations.`,
 
   plan_revision: `### Plan Revision Guardrails

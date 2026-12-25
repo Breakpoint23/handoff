@@ -1788,3 +1788,98 @@ test('Runner integration (FEAT-040): stage-deliver auto-allows live feature-bran
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Agent Research & Plan (isAgent + action=plan) blocks handoff_triage and handoff_dispatch while preserving Advisor triage/dispatch permissions', () => {
+  const agentPlanCtx = {
+    isAgent: true,
+    action: 'plan',
+    sandbox: true,
+    dispatchPolicy: 'direct',
+    cliPath: CLI_PATH,
+    cwd: TOOL_ROOT,
+  };
+
+  // 1. Read-only tools & inspection commands remain auto-allowed in Agent Research & Plan
+  assert.equal(
+    evaluatePermissionRequest({ toolName: 'read_file', kind: 'read', options: STD_OPTIONS }, agentPlanCtx).decision,
+    'allow'
+  );
+  assert.equal(
+    evaluatePermissionRequest(shellReq(`node ${CLI_PATH} list --json`), agentPlanCtx).decision,
+    'allow'
+  );
+  assert.equal(
+    evaluatePermissionRequest(shellReq(`node ${CLI_PATH} show FEAT-039`), agentPlanCtx).decision,
+    'allow'
+  );
+  assert.equal(
+    evaluatePermissionRequest(shellReq(`node ${CLI_PATH} status`), agentPlanCtx).decision,
+    'allow'
+  );
+  assert.equal(
+    evaluatePermissionRequest(shellReq('git log -n 5 --oneline'), agentPlanCtx).decision,
+    'allow'
+  );
+
+  // 2. File edits and mutating shell commands are cleanly auto-denied
+  const editDenied = evaluatePermissionRequest(fileReq('edit_file'), agentPlanCtx);
+  assert.equal(editDenied.decision, 'deny');
+  assert.equal(editDenied.rule, 'readonly_deny_file_edit');
+  assert.match(editDenied.reason, /Research & Plan/i);
+
+  const mutShellDenied = evaluatePermissionRequest(shellReq('git checkout -b feat/x'), agentPlanCtx);
+  assert.equal(mutShellDenied.decision, 'deny');
+
+  // 3. Premature handoff_triage commands (propose-create, propose-update, propose-dispatch) are strictly DENIED
+  for (const cmd of [
+    `node ${CLI_PATH} propose-create --project handoff --type feature --title 'Premature' --author agent:project`,
+    `node ${CLI_PATH} propose-update FEAT-039 --status in_progress --author agent:project`,
+    `node ${CLI_PATH} propose-dispatch FEAT-039 --action orchestrate --author agent:project`,
+  ]) {
+    const res = evaluatePermissionRequest(shellReq(cmd), agentPlanCtx);
+    assert.equal(res.decision, 'deny', `Expected deny for ${cmd}`);
+    assert.equal(res.rule, 'agent_plan_deny_handoff_triage');
+    assert.equal(res.resolution?.optionId, 'reject_once');
+    assert.match(res.reason, /Research & Plan/i);
+  }
+
+  // 4. Direct handoff dispatch is DENIED in Agent Research & Plan even when dispatchPolicy='direct'
+  const directDenied = evaluatePermissionRequest(
+    shellReq(`node ${CLI_PATH} dispatch FEAT-039 --action orchestrate --message 'Premature'`),
+    agentPlanCtx
+  );
+  assert.equal(directDenied.decision, 'deny');
+  assert.equal(directDenied.rule, 'agent_plan_deny_handoff_dispatch');
+  assert.equal(directDenied.resolution?.optionId, 'reject_once');
+
+  // 5. Verification commands remain denied for Agent Research & Plan (BUG-005 parity)
+  const verifyDenied = evaluatePermissionRequest(shellReq('npm test'), {
+    ...agentPlanCtx,
+    stageKey: 'stage-plan',
+  });
+  assert.equal(verifyDenied.decision, 'deny');
+  assert.equal(verifyDenied.rule, 'readonly_deny_verify');
+
+  // 6. Advisor (action='message') retains full triage & policy-governed dispatch permissions
+  const advisorCtx = {
+    isAgent: true,
+    action: 'message',
+    sandbox: true,
+    dispatchPolicy: 'direct',
+    cliPath: CLI_PATH,
+    cwd: TOOL_ROOT,
+  };
+  const advisorTriage = evaluatePermissionRequest(
+    shellReq(`node ${CLI_PATH} propose-create --project handoff --type feature --title 'Approved Ticket' --author agent:project`),
+    advisorCtx
+  );
+  assert.equal(advisorTriage.decision, 'allow');
+  assert.equal(advisorTriage.rule, 'agent_handoff_triage');
+
+  const advisorDirect = evaluatePermissionRequest(
+    shellReq(`node ${CLI_PATH} dispatch FEAT-039 --action orchestrate --message 'Go'`),
+    advisorCtx
+  );
+  assert.equal(advisorDirect.decision, 'allow');
+  assert.equal(advisorDirect.rule, 'agent_direct_dispatch');
+});

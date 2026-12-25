@@ -561,12 +561,22 @@ function createStageExecutor({
   return { state, runStage };
 }
 
-function buildEmptyPlanRetryPrompt({ item, originalPrompt = '', resuming = false }) {
+function buildEmptyPlanRetryPrompt({
+  item,
+  originalPrompt = '',
+  resuming = false,
+  planScope = 'ticket',
+}) {
   const itemId = item?.id || 'this item';
+  const isAgentPlan = planScope === 'agent';
   const sections = [
-    `Your previous Stage 1 planning turn for ${itemId} ended with an empty response (for example, after a blocked or denied tool call or an interrupted parallel tool execution).`,
-    'Do NOT run blocked, mutating, or non-read-only commands.',
-    `Immediately output the complete, file-exact Markdown implementation plan for ${itemId} using your already-inspected context (and strictly read-only file reads only if still needed).`,
+    `Your previous Stage 1 ${isAgentPlan ? 'Research & Plan' : 'planning'} turn for ${itemId} ended with an empty response (for example, after a blocked or denied tool call or an interrupted parallel tool execution).`,
+    isAgentPlan
+      ? 'Do NOT run blocked, mutating, or Handoff triage/dispatch CLI commands (propose-create, propose-update, propose-dispatch, dispatch).'
+      : 'Do NOT run blocked, mutating, or non-read-only commands.',
+    isAgentPlan
+      ? `Immediately output the complete Markdown Research & Plan and Proposed Ticket Breakdown for ${itemId} using your already-inspected context (and strictly read-only file reads only if still needed).`
+      : `Immediately output the complete, file-exact Markdown implementation plan for ${itemId} using your already-inspected context (and strictly read-only file reads only if still needed).`,
   ];
   if (!resuming && originalPrompt && String(originalPrompt).trim()) {
     sections.push('', '---', '', 'Original planning task:', String(originalPrompt).trim());
@@ -584,6 +594,7 @@ async function executePlanAndReviewStages({
   plannerTarget,
   reviewTarget,
   planPrompt,
+  planScope = '',
   item,
   project,
   session,
@@ -596,6 +607,14 @@ async function executePlanAndReviewStages({
   logger = console,
   logPrefix = '[runner][plan-review]',
 }) {
+  const effectivePlanScope =
+    planScope === 'agent' || (planScope !== 'ticket' && item?.type === 'agent')
+      ? 'agent'
+      : 'ticket';
+  const isAgentPlan = effectivePlanScope === 'agent';
+  const effectiveStageMode = isAgentPlan ? 'plan' : stageMode;
+  const effectiveStageSandbox = isAgentPlan ? true : stageSandbox;
+
   let stage1Plan = '';
   let finalPlanText = '';
   let plannerExternalSessionId = '';
@@ -612,11 +631,11 @@ async function executePlanAndReviewStages({
   const effectivePlanPrompt = planPrompt || session?.user_message || item?.body || '';
   const planRes = await runStage({
     stageKey: 'stage-plan',
-    role: 'Planner',
+    role: isAgentPlan ? 'Deep Researcher & Planner' : 'Planner',
     target: plannerTarget,
     prompt: effectivePlanPrompt,
-    stageMode,
-    stageSandbox,
+    stageMode: effectiveStageMode,
+    stageSandbox: effectiveStageSandbox,
     stageResumeId: resumeChatId,
     stageAddDir: addDir,
     stageAddDirs: addDirs,
@@ -643,15 +662,16 @@ async function executePlanAndReviewStages({
     );
     const retryRes = await runStage({
       stageKey: 'stage-plan-retry',
-      role: 'Planner (Retry)',
+      role: isAgentPlan ? 'Deep Researcher & Planner (Retry)' : 'Planner (Retry)',
       target: plannerTarget,
       prompt: buildEmptyPlanRetryPrompt({
         item,
         originalPrompt: effectivePlanPrompt,
         resuming: Boolean(retryResumeId),
+        planScope: effectivePlanScope,
       }),
-      stageMode,
-      stageSandbox,
+      stageMode: effectiveStageMode,
+      stageSandbox: effectiveStageSandbox,
       stageResumeId: retryResumeId,
       stageAddDir: addDir,
       stageAddDirs: addDirs,
@@ -717,6 +737,7 @@ async function executePlanAndReviewStages({
       project,
       session,
       proposedPlan: stage1Plan,
+      planScope: effectivePlanScope,
     });
     const reviewRes = await runStage({
       stageKey: 'stage-plan-review',
@@ -726,6 +747,8 @@ async function executePlanAndReviewStages({
       stageMode: 'plan',
       stageSandbox: true,
       stageResumeId: '',
+      stageAddDir: addDir,
+      stageAddDirs: addDirs,
       suppressQuotaPropagation: true,
       ignoreDeniedActions: true,
     });
@@ -793,14 +816,15 @@ async function executePlanAndReviewStages({
         proposedPlan: stage1Plan,
         planReviewOutput,
         resumeChatId: plannerExternalSessionId,
+        planScope: effectivePlanScope,
       });
       const revRes = await runStage({
         stageKey: 'stage-plan-revise',
         role: 'Plan Reviser',
         target: plannerTarget,
         prompt: revisionPrompt,
-        stageMode,
-        stageSandbox,
+        stageMode: effectiveStageMode,
+        stageSandbox: effectiveStageSandbox,
         stageResumeId: plannerExternalSessionId,
         stageAddDir: addDir,
         stageAddDirs: addDirs,
@@ -895,8 +919,8 @@ function formatPlanReviewFooter({
 }
 
 /**
- * Execute a ticket action=plan pipeline with an Independent Plan Reviewer:
- * Stage 1 (Planner) -> Stage 2 (Independent Plan Reviewer, fresh read-only)
+ * Execute a ticket or Workspace/Project Agent action=plan pipeline with an Independent Plan Reviewer:
+ * Stage 1 (Planner / Deep Researcher & Planner) -> Stage 2 (Independent Plan Reviewer, fresh read-only)
  * -> Optional Stage 2b (Plan Revision, hard-capped at 1 cycle, resuming Stage 1 externalSessionId).
  */
 export async function runPlanWithReview({
@@ -904,6 +928,7 @@ export async function runPlanWithReview({
   plannerTarget = null,
   reviewTarget = null,
   planPrompt = '',
+  planScope = '',
   session,
   item,
   project,
@@ -926,6 +951,13 @@ export async function runPlanWithReview({
   logger = console,
 }) {
   const startedAt = Date.now();
+  const effectivePlanScope =
+    planScope === 'agent' || (planScope !== 'ticket' && item?.type === 'agent')
+      ? 'agent'
+      : 'ticket';
+  const isAgentPlan = effectivePlanScope === 'agent';
+  const effectiveMode = isAgentPlan ? 'plan' : mode;
+  const effectiveSandbox = isAgentPlan ? true : sandbox;
   const sessionHarness = normalizeHarnessId(
     session?.harness || plannerTarget?.harness,
     DEFAULT_HARNESS_ID
@@ -941,7 +973,7 @@ export async function runPlanWithReview({
     timeoutSeconds,
     sessionHarness,
     primaryStageKeys: new Set(['stage-plan', 'stage-plan-retry', 'stage-plan-revise']),
-    logPrefix: '[runner][plan-review]',
+    logPrefix: isAgentPlan ? '[runner][agent-plan-review]' : '[runner][plan-review]',
     onSpawn,
     onEvents,
     onPermissionRequest,
@@ -957,17 +989,18 @@ export async function runPlanWithReview({
     plannerTarget: resolvedPlanner,
     reviewTarget: resolvedReview,
     planPrompt,
+    planScope: effectivePlanScope,
     item,
     project,
     session,
-    stageMode: mode,
-    stageSandbox: sandbox,
+    stageMode: effectiveMode,
+    stageSandbox: effectiveSandbox,
     resumeChatId,
     addDir,
     addDirs,
     isCancelled,
     logger,
-    logPrefix: '[runner][plan-review]',
+    logPrefix: isAgentPlan ? '[runner][agent-plan-review]' : '[runner][plan-review]',
   });
 
   const lastExternalSessionId =
@@ -1040,6 +1073,7 @@ export async function runPlanWithReview({
     orchestrationMeta: {
       engine: 'runner',
       mode: 'plan_review',
+      planScope: effectivePlanScope,
       reviewerVerdict: planRun.planReviewVerdict,
       revised: planRun.revised,
       ...(planRun.reviewSkippedReason ? { reviewSkippedReason: planRun.reviewSkippedReason } : {}),

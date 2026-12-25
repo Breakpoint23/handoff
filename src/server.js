@@ -1214,6 +1214,7 @@ export function createAppServer({
                 : undefined;
           const startWork = Boolean(body.startWork ?? body.start_work);
           const runPipeline = Boolean(body.runPipeline ?? body.run_pipeline);
+          const createTickets = Boolean(body.createTickets ?? body.create_tickets);
           const rawFollowUpAction = body.followUpAction ?? body.follow_up_action ?? '';
           const rawDeliveryPolicy = body.deliveryPolicy ?? body.delivery_policy ?? '';
           const result = await store.approveProposal(approveMatch[1], {
@@ -1225,6 +1226,7 @@ export function createAppServer({
             continueAgent,
             startWork,
             runPipeline,
+            createTickets,
             followUpAction: rawFollowUpAction,
             deliveryPolicy: rawDeliveryPolicy,
             harness: body.harness !== undefined ? String(body.harness || '') : undefined,
@@ -1240,6 +1242,11 @@ export function createAppServer({
           });
           notifyPermissionWaiters(result.proposal.id, result.proposal.session_id);
           let followUp = result.followUp || null;
+          const isAgentPlanProp =
+            result.proposal?.mode === 'plan' &&
+            (result.proposal?.payload?.plan_scope === 'agent' ||
+              result.item?.type === 'agent' ||
+              result.sourceItem?.type === 'agent');
           if (followUp && followUp.item && followUp.session) {
             if (followUp.message) {
               hub.emitItem(followUp.item.id, 'message', { message: followUp.message });
@@ -1250,7 +1257,8 @@ export function createAppServer({
             continueAgent !== false &&
             (startWork || runPipeline) &&
             result.item &&
-            !result.dispatchedSession
+            !result.dispatchedSession &&
+            !isAgentPlanProp
           ) {
             followUp = await store.enqueueSession({
               itemId: result.item.id,

@@ -1970,9 +1970,11 @@ function bindProposalActionButtons(container) {
         const toastMsg =
           kind === 'create'
             ? 'Ticket created'
-            : kind === 'plan'
-              ? 'Plan saved to ticket'
-              : 'Changes applied';
+            : kind === 'agent_plan'
+              ? 'Research plan saved'
+              : kind === 'plan'
+                ? 'Plan saved to ticket'
+                : 'Changes applied';
         showToast(toastMsg, 'success');
         await refreshData();
         if (state.activeItemId) await loadItemChat(state.activeItemId);
@@ -2101,6 +2103,27 @@ function bindProposalActionButtons(container) {
           .filter(Boolean)
           .join(' · ');
         showToast(`Dispatched ${targetId} (${metaTag})`, 'success');
+        await refreshData();
+        if (state.activeItemId) await loadItemChat(state.activeItemId);
+      } catch (err) {
+        setGroupDisabled(btn, false);
+        showToast(err.message, 'error');
+      }
+    });
+  });
+  container.querySelectorAll('[data-approve-create-tickets]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const propId = btn.dataset.approveCreateTickets;
+      setGroupDisabled(btn, true);
+      try {
+        const opts = { createTickets: true };
+        if (state.activeItemId) {
+          opts.harness = state.chatHarness || '';
+          opts.model = state.chatModel || '';
+          opts.effort = state.chatEffort || '';
+        }
+        await api.approveProposal(propId, opts);
+        showToast('Plan approved — Advisor creating ticket proposals!', 'success');
         await refreshData();
         if (state.activeItemId) await loadItemChat(state.activeItemId);
       } catch (err) {
@@ -3133,11 +3156,12 @@ async function handleQuotaFailover({ harness, model = '', retry = false } = {}) 
 
   try {
     const sentItemId = state.activeItemId;
+    const normalizedAgentAction = normalizeChatAction(retryAction, true);
     const payload = isAgent
       ? {
-          action: retryAction === 'work' ? 'work' : 'message',
+          action: normalizedAgentAction,
           content: retryContent,
-          sandbox: retryAction !== 'work',
+          sandbox: normalizedAgentAction !== 'work',
           harness,
           model: state.chatModel,
           effort: state.chatEffort || '',
@@ -4584,11 +4608,12 @@ function bindEvents() {
       const shouldPersistPrefs = Boolean(
         selectedModel || selectedEffort || state.activeItem?.chat_model || state.activeItem?.chat_effort
       );
+      const normalizedAgentAction = normalizeChatAction(state.chatAction, true);
       const payload = isAgent
         ? {
-            action: state.chatAction === 'work' ? 'work' : 'message',
+            action: normalizedAgentAction,
             content: text,
-            sandbox: state.chatAction !== 'work',
+            sandbox: normalizedAgentAction !== 'work',
             harness: selectedHarness,
             model: selectedModel,
             effort: selectedEffort,

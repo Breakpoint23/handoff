@@ -25,6 +25,15 @@ export function isAcpPermissionProposal(prop) {
   return prop?.payload?.kind === 'acp_permission';
 }
 
+export function isAgentPlanProposal(prop) {
+  if (!prop || prop.mode !== 'plan') return false;
+  const payload = prop.payload || {};
+  const scope = String(payload.plan_scope ?? payload.planScope ?? '').trim().toLowerCase();
+  if (scope === 'agent') return true;
+  if (scope === 'ticket') return false;
+  return /^AGENT-/i.test(String(prop.item_id || '').trim());
+}
+
 export function formatAcpOptionLabel(opt) {
   const rawName = String(opt?.name || '').trim();
   const kind = String(opt?.kind || '').toLowerCase();
@@ -324,6 +333,9 @@ export function renderProposalActionButtonsHtml(
   }
 
   if (prop.mode === 'plan') {
+    if (isAgentPlanProposal(prop)) {
+      return `<button type="button" class="btn btn-primary ${sizeClass}" data-approve-create-tickets="${propId}">Create Tickets from Plan</button><button type="button" class="btn btn-ghost ${sizeClass}" data-approve="${propId}" data-approve-kind="agent_plan">Save Plan Only</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-dismiss="${propId}">Dismiss</button>${openBtn}`;
+    }
     return `<button type="button" class="btn btn-primary ${sizeClass}" data-approve-pipeline="${propId}">Approve &amp; Run Pipeline</button><button type="button" class="btn btn-ghost ${sizeClass}" data-approve="${propId}" data-approve-kind="plan">Save Plan Only</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-dismiss="${propId}">Dismiss</button>${openBtn}`;
   }
 
@@ -369,6 +381,9 @@ export function formatProposalStatusLabel(prop, msg = null) {
   }
   if (resolution?.optionName) {
     return `${status} · ${resolution.optionName}`;
+  }
+  if (resolution?.outcome === 'tickets_requested') {
+    return 'approved · creating tickets';
   }
   if (resolution?.outcome === 'pipeline_dispatched') {
     return 'approved · pipeline dispatched';
