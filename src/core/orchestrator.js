@@ -6,6 +6,7 @@ import {
   normalizeBatchItems,
 } from './markdown.js';
 import { normalizeHarnessId } from './harnesses/base.js';
+import { getDesignRubric } from './design-rubric.js';
 
 export const DEFAULT_ORCHESTRATION_CONFIG = {
   engine: 'runner',
@@ -136,7 +137,9 @@ An approved plan already exists in the item history/chat. Do NOT burn tokens spa
     : `### Stage 1 — Lightweight Codebase Exploration (Cheap \`${researchModel}\` Sub-Agent)
 Before editing code, spawn ONE read-only \`research\` sub-agent via \`invoke_subagent\`:
 - \`TypeName: "research"\`, \`Model: "${researchModel}"\`, \`Role: "Codebase Explorer"\`
-- Ask it to locate the exact files, symbols, existing patterns, and test commands relevant to ${item.id} and return a concise brief (under 25 lines).`;
+- Ask it to locate the exact files, symbols, existing patterns, and test commands relevant to ${item.id} and return a concise brief (under 25 lines).
+
+${getDesignRubric('explore')}`;
 
   const stage4Instructions =
     deliveryPolicy === 'branch_only'
@@ -178,12 +181,18 @@ ${stage1Instructions}
    - Only fan out parallel \`self\` sub-agents (\`invoke_subagent\` with \`Workspace: "branch"\` or \`run_workflow\`) if the work genuinely splits into independent modules, then integrate their results cleanly on your feature branch.
 3. Run the repository's relevant tests, typechecks, and build checks and confirm they pass.
 
+${getDesignRubric('implement')}
+
 ### Stage 3 — Independent Code Review (Fresh \`${reviewModel}\` Reviewer Sub-Agent)
 Before committing and reporting completion, spawn ONE independent read-only reviewer via \`invoke_subagent\`:
 - \`TypeName: "research"\`, \`Model: "${reviewModel}"\`, \`Role: "Independent Code Reviewer"\`
-- Instruct it to inspect \`git diff\` and changed files against ${item.id}'s acceptance criteria, checking for bugs, edge cases, regressions, security issues, and missing tests.
+- Instruct it to inspect \`git diff\` and changed files against ${item.id}'s acceptance criteria and the Objective Two-Bucket Review Rubric below.
 - Require it to return either **\`APPROVE\`** or **\`CHANGES_REQUESTED\`** with a concise bulleted list of concrete findings.
-- If **\`CHANGES_REQUESTED\`** identifies real bugs or regressions, fix them and re-run verification tests (maximum **1 review-fix cycle** to protect quota).
+- If **\`CHANGES_REQUESTED\`** identifies real bugs or regressions, run Stage 3b below (maximum **1 review-fix cycle** to protect quota) and re-run verification tests.
+
+${getDesignRubric('review')}
+
+${getDesignRubric('review_fix')}
 
 ${stage4Instructions}
 
@@ -269,7 +278,9 @@ Inspect the repository to prepare a concise technical brief for the Implementer 
 1. Exact file paths and key symbols relevant to ${item.id}.
 2. Existing conventions, architecture patterns, and DB/store parity requirements.
 3. Exact verification/test/lint commands to run after implementation.
-4. Any edge cases or gotchas the Implementer must watch for.`;
+4. Any edge cases or gotchas the Implementer must watch for.
+
+${getDesignRubric('explore')}`;
 }
 
 /**
@@ -342,6 +353,8 @@ ${item.body || '(no description)'}${historyBlock}${exploreSection}
 3. Run the repository's tests, syntax checks, and builds and confirm they pass.
 ${deliverySteps}${reviewNotice}
 
+${getDesignRubric('implement')}
+
 ### Mid-Run Blocker / Approval Rule
 If you hit an ambiguity, destructive action, or design choice requiring user approval before continuing:
 - STOP cleanly without guessing and begin a line with \`NEEDS APPROVAL:\` explaining the exact question, trade-offs, and recommended option.
@@ -381,13 +394,12 @@ ${item.body || '(no description)'}${implSnippet}
 
 ### Review Instructions
 1. Inspect the actual workspace changes using read-only commands (e.g. \`git status\`, \`git diff\`, \`git diff ${baseBranch}...HEAD\`, \`git log -n 5 --oneline\`) and read changed files as needed.
-2. Verify against ${item.id}'s acceptance criteria, checking for:
-   - Logic bugs, edge cases, and regressions
-   - Security issues (injection, unsafe eval, auth/path traversal, secret leaks)
-   - Missing tests or schema/store parity gaps
+2. Verify against ${item.id}'s acceptance criteria and the Objective Two-Bucket Review Rubric below.
 3. Start your final response with a single explicit verdict line:
    \`VERDICT: APPROVE\` or \`VERDICT: CHANGES_REQUESTED\`
-4. Follow with a concise bulleted list of concrete findings (file + line + issue). Only request changes for real bugs, regressions, security issues, or missing required behavior — not minor style nits.`;
+4. Follow with a concise bulleted list of concrete findings (file + line + issue).
+
+${getDesignRubric('review')}`;
 }
 
 /**
@@ -417,10 +429,12 @@ ${String(reviewOutput || '(no review output)').slice(0, 3500)}
 ---
 
 ### Fix Instructions
-1. Address every real bug, regression, security issue, or missing test identified above.
+1. Address every verified blocking bug, regression, security issue, complexity/I/O defect, or missing test identified above.
 2. Re-run the repository's tests and verification checks and confirm everything passes.
 3. Commit your fixes to the feature branch and push to \`origin\` (NEVER force-push \`${ctx.targetBranch}\` or \`main\`).
 4. If you already submitted a Handoff proposal, you may leave a concise update note via:
    node ${cliRef} propose-update ${item.id} --status in_progress${ctx.sourceBranch ? ` --branch ${ctx.sourceBranch}` : ''}${chatIdFlag} --append-note 'Addressed independent code review findings in commit <sha>. Verification: <tests passed>.' --author ${authorTag}
-5. Summarize the exact fixes and test results in your final response.`;
+5. Summarize the exact fixes, any declined false positives with evidence, and test results in your final response.
+
+${getDesignRubric('review_fix')}`;
 }

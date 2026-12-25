@@ -1,0 +1,168 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { TOOL_ROOT } from '../src/core/config.js';
+import {
+  DESIGN_RUBRIC_STAGES,
+  DESIGN_RUBRIC_BLOCKS,
+  hasDesignRubricStage,
+  getDesignRubric,
+} from '../src/core/design-rubric.js';
+import { createDefaultHarnessRegistry } from '../src/core/harnesses/index.js';
+import { syncHarnessSkills } from '../src/core/harnesses/skill-sync.js';
+
+const EXPECTED_STAGES = [
+  'plan',
+  'explore',
+  'implement',
+  'review',
+  'review_fix',
+  'plan_review',
+  'plan_revision',
+  'project_agent',
+];
+
+function estimateTokens(text) {
+  // Approximate BPE token count conservatively (~4 chars/token)
+  return Math.ceil(String(text || '').length / 4);
+}
+
+test('design-rubric exports all 8 concise, sandbox-safe stage blocks', () => {
+  assert.deepEqual([...DESIGN_RUBRIC_STAGES], EXPECTED_STAGES);
+
+  for (const stage of EXPECTED_STAGES) {
+    assert.equal(hasDesignRubricStage(stage), true);
+    assert.equal(hasDesignRubricStage(` ${stage.toUpperCase()} `), true);
+
+    const block = getDesignRubric(stage);
+    assert.equal(block, DESIGN_RUBRIC_BLOCKS[stage]);
+    assert.ok(block.length > 100, `${stage} rubric should not be empty`);
+
+    // Concise token budget (~150-250 tokens; project_agent compact cue even smaller)
+    const approxTokens = estimateTokens(block);
+    const maxTokens = stage === 'project_agent' ? 160 : 270;
+    const minTokens = stage === 'project_agent' ? 75 : 120;
+    assert.ok(
+      approxTokens >= minTokens && approxTokens <= maxTokens,
+      `${stage} rubric approx tokens (${approxTokens}) should be within [${minTokens}, ${maxTokens}]`
+    );
+
+    // Sandbox safety: zero host filesystem paths or external SKILL.md read dependencies
+    assert.doesNotMatch(block, /\/home\/|skills\/solution-design|SKILL\.md/i);
+  }
+
+  // Safe fallback on unknown or empty stage keys
+  assert.equal(hasDesignRubricStage('unknown_stage'), false);
+  assert.equal(hasDesignRubricStage(''), false);
+  assert.equal(hasDesignRubricStage(null), false);
+  assert.equal(getDesignRubric('unknown_stage'), '');
+  assert.equal(getDesignRubric(''), '');
+  assert.equal(getDesignRubric(undefined), '');
+});
+
+test('plan and plan_revision rubrics include complexity tiers, 6-point lens, and non-mutating empirical probe guardrails', () => {
+  const plan = getDesignRubric('plan');
+  assert.match(plan, /Tier 1/i);
+  assert.match(plan, /Tier 2/i);
+  assert.match(plan, /Tier 3/i);
+  assert.match(plan, /reuse/i);
+  assert.match(plan, /invariants/i);
+  assert.match(plan, /O\(n\^2\)|N\+1/i);
+  assert.match(plan, /AGENTS\.md/);
+  assert.match(plan, /YAGNI/i);
+  assert.match(plan, /Failure modes/i);
+  // Empirical probe guardrails
+  assert.match(plan, /non-mutating/i);
+  assert.match(plan, /synthetic data/i);
+  assert.match(plan, /git status/i);
+  assert.match(plan, /never mutate/i);
+  assert.match(plan, /never install/i);
+  assert.match(plan, /options table/i);
+  // Must not trigger NEEDS APPROVAL marker in plan prompts
+  assert.equal(plan.includes('NEEDS APPROVAL:'), false);
+
+  const planRev = getDesignRubric('plan_revision');
+  assert.match(planRev, /non-mutating/i);
+  assert.match(planRev, /git status/i);
+  assert.match(planRev, /options table/i);
+  assert.match(planRev, /false-positive/i);
+});
+
+test('review, plan_review, and review_fix rubrics enforce two-bucket objectivity and false-positive pushback', () => {
+  const review = getDesignRubric('review');
+  assert.match(review, /Blocking.*CHANGES_REQUESTED/i);
+  assert.match(review, /Non-blocking.*APPROVE/i);
+  assert.match(review, /O\(n\^2\)/);
+  assert.match(review, /N\+1/);
+  assert.match(review, /hand-rolled crypto/i);
+  assert.match(review, /God-file bloat/i);
+  assert.match(review, /parity/i);
+  assert.match(review, /micro-optimizations/i);
+  assert.match(review, /style nits/i);
+
+  const planReview = getDesignRubric('plan_review');
+  assert.match(planReview, /Blocking.*CHANGES_REQUESTED/i);
+  assert.match(planReview, /Non-blocking.*APPROVE/i);
+  assert.match(planReview, /empirical probe/i);
+
+  const reviewFix = getDesignRubric('review_fix');
+  assert.match(reviewFix, /False-positive pushback/i);
+  assert.match(reviewFix, /file\/line evidence/i);
+  assert.match(reviewFix, /AGENTS\.md/);
+});
+
+test('standalone skills/solution-design/SKILL.md exists and is NOT globally synced by skill-sync.js', async () => {
+  const skillPath = path.join(TOOL_ROOT, 'skills', 'solution-design', 'SKILL.md');
+  assert.equal(fs.existsSync(skillPath), true, 'skills/solution-design/SKILL.md must exist');
+
+  const content = fs.readFileSync(skillPath, 'utf8');
+  assert.match(content, /^---\s*\nname:\s*solution-design\b/);
+  assert.match(content, /Tier 1/i);
+  assert.match(content, /Tier 2/i);
+  assert.match(content, /Tier 3/i);
+  assert.match(content, /Codebase Reuse First/i);
+  assert.match(content, /Data Structures & State Invariants/i);
+  assert.match(content, /Algorithms, Complexity & I\/O/i);
+  assert.match(content, /AGENTS\.md/);
+  assert.match(content, /YAGNI/i);
+  assert.match(content, /Failure Modes & Testability/i);
+  assert.match(content, /Empirical Plan Probes/i);
+  assert.match(content, /CHANGES_REQUESTED/);
+  assert.match(content, /APPROVE/);
+
+  // Verify syncHarnessSkills does NOT bleed solution-design into ~/.gemini, ~/.claude, ~/.codex, or ~/.config/opencode
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-skill-isolation-'));
+  try {
+    const registry = createDefaultHarnessRegistry();
+    const res = await syncHarnessSkills({
+      registry,
+      homeDir: tmpHome,
+      includeAll: true,
+      execFn: async () => ({ ok: false, code: 127, stdout: '', stderr: '' }),
+    });
+    assert.ok(res.installed.length > 0);
+    for (const entry of res.installed) {
+      assert.doesNotMatch(entry.path, /solution-design/i);
+    }
+
+    const walk = (dir) => {
+      const found = [];
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) found.push(...walk(full));
+        else found.push(full);
+      }
+      return found;
+    };
+    const allSyncedFiles = walk(tmpHome);
+    assert.equal(
+      allSyncedFiles.some((p) => p.includes('solution-design')),
+      false,
+      'solution-design must never be globally synced into harness home directories'
+    );
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
