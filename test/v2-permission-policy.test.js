@@ -529,6 +529,9 @@ test('Runner integration: Prompt-driven Ticket Plan runs unsandboxed in normal m
 
   const store = new MemoryDbStore();
   await store.createProject({ name: 'Demo App', slug: 'demo-app' });
+  await store.updateHarnessSettings({
+    orchestration: { stages: { review: { enabled: false } } },
+  });
   const item = await store.createItem({
     project: 'demo-app',
     type: 'feature',

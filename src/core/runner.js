@@ -17,6 +17,7 @@ import { getDesignRubric } from './design-rubric.js';
 import {
   resolveOrchestrationPipeline,
   runCrossHarnessOrchestration,
+  runPlanWithReview,
 } from './cross-harness-orchestrator.js';
 import {
   buildProjectAgentPrompt,
@@ -397,6 +398,7 @@ export async function startRunnerLoop({
   onRestartFn = null,
   completeRetryOptions = {},
   forceDrainTimeoutMs = 5000,
+  inspectRepoStateFn = null,
   fetchImpl = fetch,
   logger = console,
 }) {
@@ -1333,12 +1335,14 @@ export async function startRunnerLoop({
       }
     };
 
-    const handlePermissionRequest = async (reqInfo, { signal } = {}) => {
+    const handlePermissionRequest = async (reqInfo, { signal, stageSandbox = false } = {}) => {
+      const effectiveStageSandbox = Boolean(stageSandbox || sessionSandbox);
+      const effectiveStageReadOnly = Boolean(stageSandbox || isReadOnlySession);
       const policyDecision = evaluatePermissionRequest(reqInfo, {
         isAgent,
         action: session.action,
-        sandbox: sessionSandbox,
-        readOnly: isReadOnlySession,
+        sandbox: effectiveStageSandbox,
+        readOnly: effectiveStageReadOnly,
         dispatchPolicy,
         cliPath,
         cwd,
@@ -1434,31 +1438,47 @@ export async function startRunnerLoop({
 
     const useCrossHarnessOrchestrator =
       session.action === 'orchestrate' && !isAgent;
-    const orchestrationPipeline = useCrossHarnessOrchestrator
-      ? resolveOrchestrationPipeline({
-          session,
-          item,
-          project,
-          recentMessages,
-          config: liveCfg,
-          harnessSettings,
-          modelSettings,
-          registry,
-          harnessDetectionCache,
-          harnessOverrides,
-          configuredDefaultHarness,
-          effectiveTransport,
-          effectiveModel,
-          agentCommand,
-          allowUninstalled: Boolean(spawnFn || acpSpawnFn !== spawnAcpAgent),
-        })
-      : null;
+    const isTicketPlan = isPlan && !isAgent;
+    const orchestrationPipeline =
+      useCrossHarnessOrchestrator || isTicketPlan
+        ? resolveOrchestrationPipeline({
+            session,
+            item,
+            project,
+            recentMessages,
+            config: liveCfg,
+            harnessSettings,
+            modelSettings,
+            registry,
+            harnessDetectionCache,
+            harnessOverrides,
+            configuredDefaultHarness,
+            effectiveTransport,
+            effectiveModel,
+            agentCommand,
+            allowUninstalled: Boolean(spawnFn || acpSpawnFn !== spawnAcpAgent),
+          })
+        : null;
+
+    const submitMergeProposal = async (proposalBody) =>
+      requestWithRetry(
+        () =>
+          client.request('/api/proposals', {
+            method: 'POST',
+            body: proposalBody,
+          }),
+        completeRetryOptions
+      );
 
     let runRes;
     let wasCancelled = false;
     try {
       try {
-        if (orchestrationPipeline && orchestrationPipeline.engine === 'runner') {
+        if (
+          useCrossHarnessOrchestrator &&
+          orchestrationPipeline &&
+          orchestrationPipeline.engine === 'runner'
+        ) {
           runRes = await runCrossHarnessOrchestration({
             pipeline: orchestrationPipeline,
             session,
@@ -1470,6 +1490,45 @@ export async function startRunnerLoop({
             env: runEnv,
             cliPath,
             mode: sessionMode,
+            timeoutSeconds: effectiveTimeout,
+            resumeChatId,
+            addDir: sessionAddDir,
+            addDirs: sessionAddDirs,
+            onSpawn: handleSpawn,
+            onEvents: handleEvents,
+            onPermissionRequest: handlePermissionRequest,
+            onDiscoveredConfig: handleDiscoveredConfig,
+            onSubmitMergeProposal: submitMergeProposal,
+            inspectRepoStateFn,
+            isCancelled: () => Boolean(activeChildren.get(session.id)?.cancelled),
+            acpSpawnFn,
+            streamSpawnFn: effectiveSpawnFn,
+            logger,
+          });
+        } else if (isTicketPlan && orchestrationPipeline?.stages?.review?.enabled) {
+          runRes = await runPlanWithReview({
+            plannerTarget: {
+              stage: 'plan',
+              enabled: true,
+              harness: sessionHarness,
+              requestedHarness: sessionHarness,
+              model: sessionModel,
+              reasoningEffort: sessionEffort,
+              transport: sessionTransport,
+              command: sessionCommand,
+              adapter,
+              fallbackReason: '',
+            },
+            reviewTarget: orchestrationPipeline.stages.review,
+            planPrompt: prompt,
+            session,
+            item,
+            project,
+            cwd,
+            logsDir,
+            env: runEnv,
+            mode: sessionMode,
+            sandbox: sessionSandbox,
             timeoutSeconds: effectiveTimeout,
             resumeChatId,
             addDir: sessionAddDir,
