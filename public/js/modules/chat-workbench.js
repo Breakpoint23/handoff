@@ -14,28 +14,35 @@ export const STATUS_LABELS = {
   wont_fix: "Won't Fix",
 };
 
+export const DEFAULT_TICKET_CHAT_ACTION = 'orchestrate';
+export const DEFAULT_AGENT_CHAT_ACTION = 'message';
+
+export function getDefaultChatAction(isAgent = false) {
+  return isAgent ? DEFAULT_AGENT_CHAT_ACTION : DEFAULT_TICKET_CHAT_ACTION;
+}
+
 export const TICKET_CHAT_MODES = [
+  {
+    action: 'orchestrate',
+    icon: '⚡',
+    label: 'Run Pipeline',
+    short: 'Run Pipeline',
+    description: 'Plan → Implement → Code Review → PR & Merge Gate (default)',
+    accentClass: 'chat-mode-option-orchestrate',
+  },
   {
     action: 'plan',
     icon: '📋',
-    label: 'Plan',
-    short: 'Plan',
-    description: 'Explore freely & output a detailed plan before editing',
+    label: 'Plan First',
+    short: 'Plan First',
+    description: 'Explore & propose a reviewed plan before running the pipeline',
   },
   {
     action: 'work',
     icon: '▶',
-    label: 'Work',
-    short: 'Work',
-    description: 'Implement on a feature branch & open PR',
-  },
-  {
-    action: 'orchestrate',
-    icon: '⚡',
-    label: 'Orchestrate',
-    short: 'Orchestrate',
-    description: 'Explore, implement & independent review',
-    accentClass: 'chat-mode-option-orchestrate',
+    label: 'Quick Work',
+    short: 'Quick Work',
+    description: 'Implement + Independent Code Review on local branch (manual push/PR)',
   },
   {
     action: 'message',
@@ -72,10 +79,11 @@ export const AGENT_CHAT_MODES = [
 ];
 
 const TICKET_CHAT_PLACEHOLDERS = {
+  orchestrate:
+    'Run Pipeline (default): Plan → Implement → Independent Code Review → PR & Merge Gate…',
+  plan: 'Plan First: investigate the codebase and propose a detailed plan before editing code…',
+  work: 'Quick Work: implement + Independent Code Review on a local branch (manual push/PR)…',
   message: 'Chat with the agent or send a follow-up (resumes linked conversation)…',
-  plan: 'Ask the agent to investigate the codebase and propose a plan before editing code…',
-  work: 'Implement on a feature branch and open a PR / Merge Approval card…',
-  orchestrate: 'Multi-agent pipeline: Explore → Implement → Independent Reviewer (flash)…',
   merge: 'Manual merge fallback: verify tests, merge branch into default branch, and push…',
 };
 
@@ -131,7 +139,7 @@ export function normalizeChatAction(action, isAgent = false) {
   const modes = getComposerModes(isAgent);
   const candidate = String(action || '').trim();
   const found = modes.find((m) => m.action === candidate);
-  return found ? found.action : 'message';
+  return found ? found.action : getDefaultChatAction(isAgent);
 }
 
 export function getComposerModeMeta(action, isAgent = false) {
@@ -141,7 +149,7 @@ export function getComposerModeMeta(action, isAgent = false) {
 }
 
 export function getChatInputPlaceholder({
-  action = 'message',
+  action,
   isAgent = false,
   isWorkspaceAgent = false,
 } = {}) {
@@ -156,12 +164,12 @@ export function getChatInputPlaceholder({
       ? 'Ask Workspace Agent (Advisor) about repo status, triage ideas, or dispatch tickets…'
       : 'Ask Project Agent (Advisor) about this repo, branches, backlog, or dispatch tickets…';
   }
-  return TICKET_CHAT_PLACEHOLDERS[normalized] || TICKET_CHAT_PLACEHOLDERS.message;
+  return TICKET_CHAT_PLACEHOLDERS[normalized] || TICKET_CHAT_PLACEHOLDERS.orchestrate;
 }
 
 export function renderModePopoverOptionsHtml({
   isAgent = false,
-  activeAction = 'message',
+  activeAction,
   escapeHtml = defaultEscapeHtml,
 } = {}) {
   const modes = getComposerModes(isAgent);

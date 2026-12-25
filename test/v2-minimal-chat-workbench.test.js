@@ -6,6 +6,9 @@ import { fileURLToPath } from 'node:url';
 
 import {
   INSPECTOR_STORAGE_KEY,
+  DEFAULT_TICKET_CHAT_ACTION,
+  DEFAULT_AGENT_CHAT_ACTION,
+  getDefaultChatAction,
   readInspectorOpenPreference,
   writeInspectorOpenPreference,
   resolveInitialInspectorOpen,
@@ -72,10 +75,15 @@ test('Inspector persistence defaults to collapsed full-width chat and handles st
 });
 
 test('Composer mode helpers unify ticket and agent modes cleanly without inline handlers', () => {
+  assert.equal(DEFAULT_TICKET_CHAT_ACTION, 'orchestrate');
+  assert.equal(DEFAULT_AGENT_CHAT_ACTION, 'message');
+  assert.equal(getDefaultChatAction(false), 'orchestrate');
+  assert.equal(getDefaultChatAction(true), 'message');
+
   const ticketModes = getComposerModes(false);
   assert.deepEqual(
     ticketModes.map((m) => m.action),
-    ['plan', 'work', 'orchestrate', 'message', 'merge']
+    ['orchestrate', 'plan', 'work', 'message', 'merge']
   );
 
   const agentModes = getComposerModes(true);
@@ -86,16 +94,19 @@ test('Composer mode helpers unify ticket and agent modes cleanly without inline 
   assert.equal(getComposerModeMeta('message', true).label, 'Advisor');
   assert.equal(getComposerModeMeta('work', true).label, 'Hands-On');
 
-  // Agent channels clamp ticket-only actions back to Advisor ('message')
+  // Agent channels clamp ticket-only actions back to Advisor ('message'); tickets default to Run Pipeline ('orchestrate')
   assert.equal(normalizeChatAction('orchestrate', true), 'message');
   assert.equal(normalizeChatAction('orchestrate', false), 'orchestrate');
-  assert.equal(normalizeChatAction('unknown', false), 'message');
+  assert.equal(normalizeChatAction('unknown', false), 'orchestrate');
+  assert.equal(normalizeChatAction('', false), 'orchestrate');
+  assert.equal(normalizeChatAction('', true), 'message');
 
   const ticketHtml = renderModePopoverOptionsHtml({ isAgent: false, activeAction: 'orchestrate' });
   assert.ok(ticketHtml.includes('data-chat-action="orchestrate"'));
   assert.ok(ticketHtml.includes('aria-checked="true"'));
-  assert.ok(ticketHtml.includes('>Plan<'));
-  assert.ok(ticketHtml.includes('>Work<'));
+  assert.ok(ticketHtml.includes('>Run Pipeline<'));
+  assert.ok(ticketHtml.includes('>Plan First<'));
+  assert.ok(ticketHtml.includes('>Quick Work<'));
   assert.ok(ticketHtml.includes('>Chat<'));
   assert.ok(ticketHtml.includes('Manual fallback'));
   assert.ok(ticketHtml.includes('Merge (Manual)'));
@@ -104,13 +115,16 @@ test('Composer mode helpers unify ticket and agent modes cleanly without inline 
   const agentHtml = renderModePopoverOptionsHtml({ isAgent: true, activeAction: 'work' });
   assert.ok(agentHtml.includes('Advisor'));
   assert.ok(agentHtml.includes('Hands-On'));
-  assert.ok(!agentHtml.includes('Orchestrate'));
+  assert.ok(!agentHtml.includes('Run Pipeline'));
   assert.ok(!agentHtml.includes('Manual fallback'));
   assert.ok(!/\son[a-z]+\s*=/i.test(agentHtml));
 
   assert.ok(getChatInputPlaceholder({ action: 'work', isAgent: true, isWorkspaceAgent: true }).includes('Workspace Agent (Hands-On)'));
   assert.ok(getChatInputPlaceholder({ action: 'message', isAgent: true, isWorkspaceAgent: false }).includes('Project Agent (Advisor)'));
-  assert.ok(getChatInputPlaceholder({ action: 'plan', isAgent: false }).includes('propose a plan'));
+  assert.ok(getChatInputPlaceholder({ action: 'orchestrate', isAgent: false }).includes('Run Pipeline'));
+  assert.ok(getChatInputPlaceholder({ action: 'plan', isAgent: false }).includes('Plan First'));
+  assert.ok(getChatInputPlaceholder({ action: 'work', isAgent: false }).includes('Quick Work'));
+  assert.ok(getChatInputPlaceholder({ action: 'work', isAgent: false }).includes('Independent Code Review'));
 });
 
 test('Harness & model pill formatter produces compact labels and switching hints', () => {
@@ -263,6 +277,8 @@ test('public/index.html enforces strict CSP and minimalist Phase 1 drawer/compos
   assert.equal(html.includes('id="chatActionGroup"'), false);
   assert.equal(html.includes('id="chatHarnessBar"'), false);
   assert.equal(html.includes('id="drawerMobileTabs"'), false);
+
+  assert.ok(html.includes('>Run Pipeline<'), 'Initial ticket mode pill should default to Run Pipeline');
 
   // New minimalist workbench elements present
   for (const id of [

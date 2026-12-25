@@ -41,18 +41,20 @@ export function formatAcpOptionLabel(opt) {
 }
 
 export function formatDispatchActionName(action) {
-  const key = String(action || 'plan').toLowerCase();
-  if (key === 'work') return 'Work';
-  if (key === 'orchestrate') return 'Orchestrate';
-  if (key === 'merge') return 'Merge';
-  if (key === 'message') return 'Message';
-  return 'Plan';
+  const key = String(action || 'orchestrate').toLowerCase();
+  if (key === 'orchestrate') return 'Run Pipeline';
+  if (key === 'plan') return 'Plan First';
+  if (key === 'work') return 'Quick Work';
+  if (key === 'merge') return 'Merge (Manual)';
+  if (key === 'message') return 'Chat';
+  return 'Run Pipeline';
 }
 
 export function getDispatchButtonLabel(action, targetId = '') {
   const actLabel = formatDispatchActionName(action);
   const cleanTarget = String(targetId || '').trim();
-  return cleanTarget ? `Run ${actLabel} on ${cleanTarget}` : `Run ${actLabel}`;
+  const prefix = /^Run\s+/i.test(actLabel) ? actLabel : `Run ${actLabel}`;
+  return cleanTarget ? `${prefix} on ${cleanTarget}` : prefix;
 }
 
 export function isProposalLiveBlocker(prop) {
@@ -255,25 +257,33 @@ export function renderProposalActionButtonsHtml(
 
   if (prop.mode === 'dispatch') {
     const targetId = String(payload.target_item_id || '').trim();
-    const reqAction = payload.action || 'plan';
+    const reqAction = payload.action || 'orchestrate';
     const reqHarness = String(payload.harness || '').trim();
     const reqModel = String(payload.model || '').trim();
     const reqEffort = String(payload.effort || payload.reasoning_effort || '').trim();
-    const actions = [
-      { value: 'plan', label: '📋 Plan' },
-      { value: 'work', label: '▶ Work' },
-      { value: 'orchestrate', label: '⚡ Orchestrate' },
-      { value: 'merge', label: '✓ Merge' },
-      { value: 'message', label: '✉ Message' },
+    const primaryActions = [
+      { value: 'orchestrate', label: '⚡ Run Pipeline' },
+      { value: 'plan', label: '📋 Plan First' },
+      { value: 'work', label: '▶ Quick Work' },
+      { value: 'message', label: '✉ Chat' },
     ];
+    const fallbackActions = [{ value: 'merge', label: '✓ Merge (Manual)' }];
     const selectHtml = `
       <select class="select-sm dispatch-override-select" data-dispatch-override="${propId}" data-dispatch-target="${escapeHtml(targetId)}" aria-label="Override dispatch action" title="Override dispatch action before running">
-        ${actions
+        ${primaryActions
           .map(
             (a) =>
               `<option value="${a.value}" ${a.value === reqAction ? 'selected' : ''}>${a.label}</option>`
           )
           .join('')}
+        <optgroup label="Manual fallback">
+          ${fallbackActions
+            .map(
+              (a) =>
+                `<option value="${a.value}" ${a.value === reqAction ? 'selected' : ''}>${a.label}</option>`
+            )
+            .join('')}
+        </optgroup>
       </select>
     `;
     const harnessSelectHtml = `
@@ -303,7 +313,7 @@ export function renderProposalActionButtonsHtml(
   }
 
   if (prop.mode === 'plan') {
-    return `<button type="button" class="btn btn-primary ${sizeClass}" data-approve-work="${propId}">Start Work</button><button type="button" class="btn btn-ghost ${sizeClass}" data-approve="${propId}" data-approve-kind="plan">Save Plan Only</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-dismiss="${propId}">Dismiss</button>${openBtn}`;
+    return `<button type="button" class="btn btn-primary ${sizeClass}" data-approve-pipeline="${propId}">Approve &amp; Run Pipeline</button><button type="button" class="btn btn-ghost ${sizeClass}" data-approve="${propId}" data-approve-kind="plan">Save Plan Only</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-dismiss="${propId}">Dismiss</button>${openBtn}`;
   }
 
   if (prop.mode === 'merge') {
@@ -348,6 +358,15 @@ export function formatProposalStatusLabel(prop, msg = null) {
   }
   if (resolution?.optionName) {
     return `${status} · ${resolution.optionName}`;
+  }
+  if (resolution?.outcome === 'pipeline_dispatched') {
+    return 'approved · pipeline dispatched';
+  }
+  if (resolution?.outcome === 'work_dispatched') {
+    return 'approved · work dispatched';
+  }
+  if (resolution?.plan_only) {
+    return 'approved · plan saved';
   }
   if (resolution?.continued) {
     return `${status} · continued`;

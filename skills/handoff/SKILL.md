@@ -16,6 +16,22 @@ Handoff v2 stores items, live chats, multi-harness runs, sub-agent stages, and p
 node {{CLI_PATH}} <command> [options]
 ```
 
+## Unified 4-Mode Ticket Workflow & Dispatch Defaults
+Tickets use four primary modes (plus a secondary manual merge fallback):
+- **`orchestrate` (Run Pipeline — default):** Plan (skipped automatically if an approved plan already exists) → Implement → Independent Code Review → Push/PR → PR/Merge Readiness Check → Merge Approval Gate.
+- **`plan` (Plan First):** Investigate and propose a reviewed plan card before editing; approving the plan card dispatches `orchestrate` (`delivery_policy=pr_approval`).
+- **`work` (Quick Work):** Implement + Independent Code Review on a local branch with manual push/PR (use only when local-only work without PR automation is requested).
+- **`message` (Chat):** Conversational follow-up in the linked ticket thread.
+- **`merge` (Merge (Manual), secondary fallback):** Manual merge fallback — normally driven by approving a Merge Approval card.
+
+Default to `--action orchestrate` (Run Pipeline) or `--action plan` (Plan First) when dispatching tickets:
+- Propose a dispatch card (default):
+  `node {{CLI_PATH}} propose-dispatch <ID> --action orchestrate --message '<concise rationale & instructions>' --author {{AUTHOR_TAG}}`
+- Propose upfront design review:
+  `node {{CLI_PATH}} propose-dispatch <ID> --action plan --message '<scope & design questions>' --author {{AUTHOR_TAG}}`
+- Direct dispatch (when explicitly enabled/requested):
+  `node {{CLI_PATH}} dispatch <ID> --action orchestrate --delivery-policy pr_approval --message '<clear instructions>'`
+
 ## Standard Workflow
 1. List projects:
    `node {{CLI_PATH}} projects --json`
