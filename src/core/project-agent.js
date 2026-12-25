@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { TOOL_ROOT } from './config.js';
+import { getDesignRubric } from './design-rubric.js';
 
 function runGitReadOnly(cwd, args, timeoutMs = 3000) {
   try {
@@ -313,6 +314,8 @@ You act as a persistent tech lead and coordinator for this repository and its Ha
   return `${roleHeader}
 
 ${modeInstructions}
+
+${getDesignRubric('project_agent')}
 
 ---
 

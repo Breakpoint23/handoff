@@ -13,6 +13,7 @@ import {
   normalizeBatchItems,
 } from './markdown.js';
 import { buildOrchestratorPrompt } from './orchestrator.js';
+import { getDesignRubric } from './design-rubric.js';
 import {
   resolveOrchestrationPipeline,
   runCrossHarnessOrchestration,
@@ -200,7 +201,9 @@ The user wants a clear, detailed implementation plan and options for approval be
    - What you found in the codebase (citing exact file paths)
    - 2-3 concrete options with pros/cons and your recommendation
    - A concise, file-exact step-by-step implementation plan
-   - Any open questions needing the user's approval before starting work (include them directly inside your plan instead of submitting a separate approval card).`;
+   - Any open questions needing the user's approval before starting work (include them directly inside your plan instead of submitting a separate approval card).
+
+${getDesignRubric('plan')}`;
   } else if (action === 'merge') {
     const mergeBranchLabel = sourceBranch || 'check git branch / chat history';
     const itemsToClose = batchItems.length > 0 ? batchItems : [item.id];
@@ -228,7 +231,9 @@ Implement the bug fix or feature described in this Handoff item as part of a mul
 2. Run relevant tests/checks to verify your changes.
 3. Commit your work and push the branch to \`origin\` (do NOT open a PR yet and do NOT force-push \`${targetBranch}\` or \`main\`).
 4. Keep ${item.id} in \`in_progress\` (do NOT mark \`done\` until the final batch PR is merged) and report the checkpoint back to Handoff (use single quotes around --append-note, avoid backticks/shell expansions):
-   node ${cliRef} propose-update ${item.id} --status in_progress --branch <your-branch>${chatIdFlag ? ` ${chatIdFlag}` : ''} --append-note 'Batch checkpoint in commit <sha> on branch <branch>. Verified with <tests>. Ready for next ticket in batch.' --author ${authorTag}`;
+   node ${cliRef} propose-update ${item.id} --status in_progress --branch <your-branch>${chatIdFlag ? ` ${chatIdFlag}` : ''} --append-note 'Batch checkpoint in commit <sha> on branch <branch>. Verified with <tests>. Ready for next ticket in batch.' --author ${authorTag}
+
+${getDesignRubric('implement')}`;
   } else {
     const batchFlag = batchItems.length > 0 ? ` --batch-items ${batchItems.join(',')}` : '';
     actionInstructions = `Action requested: START WORK (APPROVED TO IMPLEMENT — PR & MERGE APPROVAL)
@@ -238,7 +243,9 @@ Implement the bug fix or feature described in this Handoff item (following any a
 3. Commit your work and push the feature/fix branch to \`origin\` (do NOT force-push \`${targetBranch}\` or \`main\`).
 4. When \`gh\` is authenticated, open or update a Pull Request targeting \`${targetBranch}\` via \`gh pr create --base ${targetBranch} --head <your-branch> --title '<title>' --body '<summary & verification>'\` (if a PR already exists for this branch, reuse its URL; if \`gh\` is not authenticated, omit \`--pr\`).
 5. Keep ${item.id} in \`in_progress\` (do NOT mark \`done\` yet — it will be marked \`done\` only after merge approval succeeds) and submit a Merge Approval card to Handoff (use single quotes around text flags, avoid backticks/shell expansions):
-   node ${cliRef} propose-merge ${item.id} --branch <your-branch> --target ${targetBranch} --pr <pr-url>${batchFlag}${chatIdFlag ? ` ${chatIdFlag}` : ''} --verification '<tests & checks passed>' --summary 'Implemented in commit <sha> on branch <branch>. Verified with <tests>.' --author ${authorTag}`;
+   node ${cliRef} propose-merge ${item.id} --branch <your-branch> --target ${targetBranch} --pr <pr-url>${batchFlag}${chatIdFlag ? ` ${chatIdFlag}` : ''} --verification '<tests & checks passed>' --summary 'Implemented in commit <sha> on branch <branch>. Verified with <tests>.' --author ${authorTag}
+
+${getDesignRubric('implement')}`;
   }
 
   // Include recent chat context if starting a fresh conversation without --resume (or after switching harnesses)
