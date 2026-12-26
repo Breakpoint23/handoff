@@ -75,14 +75,11 @@ import {
 } from './terminal.js';
 import {
   isAcpPermissionProposal,
-  isProposalLiveBlocker,
   getDispatchButtonLabel,
   partitionProposals,
   classifyInboxItemAttention,
   renderMergeProposalMetaHtml,
   renderProposalActionButtonsHtml,
-  formatProposalStatusLabel,
-  getProposalCardStatusClass,
   renderApprovalsSectionsHtml,
 } from './modules/approvals.js';
 import {
@@ -104,6 +101,18 @@ import {
   getOnboardingState,
   renderOnboardingViewHtml,
 } from './modules/onboarding.js';
+import {
+  renderCompactApprovalCardHtml,
+  orderPendingProposals,
+  renderPendingApprovalsStripHtml,
+  renderApprovalDetailModalHtml,
+  createApprovalModalState,
+  getApprovalRenderKey,
+  openApprovalModalState,
+  stepApprovalQueue,
+  syncApprovalModalAfterUpdate,
+  shouldHandleApprovalModalKeydown,
+} from './modules/chat-approvals-ui.js';
 
 const ONBOARDING_DISMISSED_KEY = 'handoff.onboarding.dismissed';
 
@@ -259,6 +268,7 @@ const state = {
   inspectorOpen: false,
   runnersPanel: createRunnersPanelState(),
   chatActivityExpandState: createActivityExpandState(),
+  approvalModal: createApprovalModalState(),
 };
 
 let globalStream = null;
@@ -1963,10 +1973,12 @@ function bindProposalActionButtons(container) {
   });
   container.querySelectorAll('[data-approve]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      const propId = btn.dataset.approve;
+      const note = readApprovalNote(propId);
       setGroupDisabled(btn, true);
       const kind = btn.dataset.approveKind || 'update';
       try {
-        await api.approveProposal(btn.dataset.approve);
+        await api.approveProposal(propId, note ? { note } : undefined);
         const toastMsg =
           kind === 'create'
             ? 'Ticket created'
@@ -2082,12 +2094,14 @@ function bindProposalActionButtons(container) {
   container.querySelectorAll('[data-approve-dispatch]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const propId = btn.dataset.approveDispatch;
+      const note = readApprovalNote(propId);
       const selectEl = container.querySelector(`[data-dispatch-override="${CSS.escape(propId)}"]`);
       const harnessEl = container.querySelector(`[data-dispatch-harness="${CSS.escape(propId)}"]`);
       const modelEl = container.querySelector(`[data-dispatch-model="${CSS.escape(propId)}"]`);
       const effortEl = container.querySelector(`[data-dispatch-effort="${CSS.escape(propId)}"]`);
       const overrideAction = selectEl ? selectEl.value : '';
       const approveOpts = { overrideAction };
+      if (note) approveOpts.note = note;
       if (harnessEl) approveOpts.harness = harnessEl.value || '';
       if (modelEl) approveOpts.model = modelEl.value || '';
       if (effortEl) approveOpts.effort = effortEl.value || '';
@@ -2114,9 +2128,11 @@ function bindProposalActionButtons(container) {
   container.querySelectorAll('[data-approve-create-tickets]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const propId = btn.dataset.approveCreateTickets;
+      const note = readApprovalNote(propId);
       setGroupDisabled(btn, true);
       try {
         const opts = { createTickets: true };
+        if (note) opts.note = note;
         if (state.activeItemId) {
           opts.harness = state.chatHarness || '';
           opts.model = state.chatModel || '';
@@ -2135,6 +2151,7 @@ function bindProposalActionButtons(container) {
   container.querySelectorAll('[data-approve-pipeline], [data-approve-work]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const propId = btn.dataset.approvePipeline || btn.dataset.approveWork;
+      const note = readApprovalNote(propId);
       setGroupDisabled(btn, true);
       try {
         const opts = {
@@ -2143,6 +2160,7 @@ function bindProposalActionButtons(container) {
           followUpAction: 'orchestrate',
           deliveryPolicy: 'pr_approval',
         };
+        if (note) opts.note = note;
         if (state.activeItemId) {
           opts.harness = state.chatHarness || '';
           opts.model = state.chatModel || '';
@@ -2194,9 +2212,11 @@ function bindProposalActionButtons(container) {
   });
   container.querySelectorAll('[data-dismiss]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      const propId = btn.dataset.dismiss;
+      const note = readApprovalNote(propId) || 'Dismissed';
       setGroupDisabled(btn, true);
       try {
-        await api.rejectProposal(btn.dataset.dismiss, { dismiss: true, note: 'Dismissed' });
+        await api.rejectProposal(propId, { dismiss: true, note });
         showToast('Proposal dismissed', 'info');
         await refreshData();
         if (state.activeItemId) await loadItemChat(state.activeItemId);
@@ -2297,76 +2317,188 @@ function mergeFetchedMessages(existing, fetched) {
   return Array.from(map.values()).sort((a, b) => a.id - b.id);
 }
 
-function renderApprovalCardHtml(prop, msg = null) {
-  const propId = prop?.id || msg?.metadata?.proposal_id || '';
-  const status = prop?.status || msg?.metadata?.status || 'pending';
-  const mode = prop?.mode || msg?.metadata?.mode || 'update';
+function findProposalActiveSession(prop, msg = null) {
   const payload = prop?.payload || msg?.metadata?.payload || {};
-  const isAcpPerm = payload.kind === 'acp_permission';
-  const isDispatch = mode === 'dispatch';
-  const isMerge = mode === 'merge';
-  const isBlocker = isProposalLiveBlocker({ mode, payload });
   const resolution = payload.resolution || msg?.metadata?.resolution || null;
-  const statusLabel = formatProposalStatusLabel(prop, msg);
-  const statusClass = getProposalCardStatusClass(prop, msg);
-  const effectiveProp = prop || { id: propId, mode, payload };
-  const title = prop?.title || msg?.metadata?.title || 'Proposal';
-  const content = msg?.content || prop?.summary || payload?.description || title;
-  const mergeMetaHtml = isMerge ? renderMergeProposalMetaHtml(effectiveProp) : '';
+  if (!resolution?.dispatched_session_id) return null;
+  return findActiveSessionById(resolution.dispatched_session_id);
+}
 
-  let postActionHtml = '';
-  if (
-    (status === 'approved' || resolution?.outcome === 'changes_requested') &&
-    resolution?.target_item_id
-  ) {
-    const liveSess = findActiveSessionById(resolution.dispatched_session_id);
-    postActionHtml = `
-      <div class="chat-approval-actions">
-        <button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(resolution.target_item_id)}">Open ${escapeHtml(resolution.target_item_id)}</button>
-        ${
-          liveSess
-            ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(liveSess.id)}">■ Stop Run</button>`
-            : ''
-        }
-      </div>
-    `;
-  } else if (status === 'approved' && resolution?.created_item_id) {
-    postActionHtml = `
-      <div class="chat-approval-actions">
-        <button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(resolution.created_item_id)}">Open ${escapeHtml(resolution.created_item_id)}</button>
-      </div>
-    `;
-  } else if (status === 'approved' && resolution?.continued && resolution?.dispatched_session_id) {
-    const liveSess = findActiveSessionById(resolution.dispatched_session_id);
-    if (liveSess) {
-      postActionHtml = `
-        <div class="chat-approval-actions">
-          <button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(liveSess.id)}">■ Stop Run</button>
-        </div>
-      `;
-    }
+function renderApprovalCardHtml(prop, msg = null) {
+  const activeSession = findProposalActiveSession(prop, msg);
+  return renderCompactApprovalCardHtml(prop, msg, {
+    harnessesCatalog: state.harnesses,
+    activeSession,
+    formatRelative,
+  });
+}
+
+function getActiveChatPendingProposals() {
+  return orderPendingProposals(state.activeChat.proposals, getProposalPartitionContext());
+}
+
+function renderChatPendingStrip() {
+  const stripEl = $('chatPendingApprovalsStrip');
+  if (!stripEl) return;
+  const html = renderPendingApprovalsStripHtml(
+    state.activeChat.proposals,
+    getProposalPartitionContext()
+  );
+  if (!html) {
+    stripEl.innerHTML = '';
+    stripEl.classList.add('hidden');
+    return;
+  }
+  stripEl.innerHTML = html;
+  stripEl.classList.remove('hidden');
+}
+
+function resolveModalProposalAndMessage(modalState) {
+  const proposals = state.activeChat.proposals || [];
+  const messages = state.activeChat.messages || [];
+  let prop = modalState.activeProposalId
+    ? proposals.find((p) => p.id === modalState.activeProposalId) || null
+    : null;
+  let msg = modalState.activeMessageId
+    ? messages.find((m) => String(m.id) === String(modalState.activeMessageId)) || null
+    : null;
+
+  if (!prop && msg?.metadata?.proposal_id) {
+    prop = proposals.find((p) => p.id === msg.metadata.proposal_id) || null;
+  }
+  if (!msg && prop?.id) {
+    msg =
+      messages.find(
+        (m) => m.kind === 'approval_request' && m.metadata?.proposal_id === prop.id
+      ) || null;
+  }
+  return { prop, msg };
+}
+
+function closeApprovalDetailModal() {
+  state.approvalModal = createApprovalModalState();
+  const backdrop = $('approvalDetailModal');
+  if (backdrop) {
+    backdrop.classList.add('hidden');
+    backdrop.setAttribute('aria-hidden', 'true');
+  }
+}
+
+function renderApprovalDetailModal({ queueNavOnly = false } = {}) {
+  const backdrop = $('approvalDetailModal');
+  if (!backdrop) return;
+  if (!state.approvalModal.open) {
+    backdrop.classList.add('hidden');
+    backdrop.setAttribute('aria-hidden', 'true');
+    return;
   }
 
-  return `
-    <div class="chat-approval-card ${escapeHtml(statusClass)} ${isAcpPerm ? 'is-acp-permission' : ''} ${isBlocker ? 'is-live-blocker' : ''} ${isMerge ? 'is-merge-proposal' : ''} ${isDispatch ? 'is-dispatch-proposal' : ''}">
-      <div class="chat-msg-header">
-        <span class="chat-sender">${isAcpPerm ? '🔐' : isMerge ? '🔀' : isDispatch ? '🚀' : isBlocker ? '✋' : '✦'} ${escapeHtml(title)}</span>
-        <span class="chat-action-tag">${escapeHtml(statusLabel)}</span>
-      </div>
-      ${mergeMetaHtml}
-      <div class="chat-msg-body md-preview">${renderMarkdown(content || '')}</div>
-      ${
-        status === 'pending' && propId
-          ? `<div class="chat-approval-actions">
-              ${renderProposalActionButtons(effectiveProp, {
-                sizeClass: 'btn-xs',
-                showNoteInput: (mode === 'approval' || mode === 'merge') && !isAcpPerm,
-              })}
-            </div>`
-          : postActionHtml
-      }
-    </div>
-  `;
+  const { prop, msg } = resolveModalProposalAndMessage(state.approvalModal);
+  if (!prop && !msg) {
+    closeApprovalDetailModal();
+    return;
+  }
+
+  const activeSession = findProposalActiveSession(prop, msg);
+  const { headerHtml, queueNavHtml, bodyHtml, footerHtml } = renderApprovalDetailModalHtml({
+    prop,
+    msg,
+    queueIndex: state.approvalModal.index,
+    queueTotal: state.approvalModal.queueIds.length,
+    queueMode: state.approvalModal.queueMode,
+    harnessesCatalog: state.harnesses,
+    activeSession,
+    formatRelative,
+    renderMarkdown,
+  });
+
+  const queueNavEl = $('approvalDetailQueueNav');
+  if (queueNavEl) {
+    queueNavEl.innerHTML = queueNavHtml;
+    queueNavEl.classList.toggle('hidden', !queueNavHtml);
+  }
+
+  backdrop.classList.remove('hidden');
+  backdrop.setAttribute('aria-hidden', 'false');
+
+  if (queueNavOnly) return;
+
+  const headerEl = $('approvalDetailHeader');
+  const bodyEl = $('approvalDetailBody');
+  const footerEl = $('approvalDetailFooter');
+  if (headerEl) headerEl.innerHTML = headerHtml;
+  if (bodyEl) {
+    bodyEl.innerHTML = bodyHtml;
+    bodyEl.scrollTop = 0;
+  }
+  if (footerEl) {
+    footerEl.innerHTML = footerHtml;
+    bindProposalActionButtons(footerEl);
+  }
+  state.approvalModal.activeRenderKey = getApprovalRenderKey(prop, msg, activeSession);
+}
+
+function openApprovalDetailModal({ proposalId = '', messageId = '', queueMode = false } = {}) {
+  const pendingIds = getActiveChatPendingProposals().map((p) => p.id);
+  const next = openApprovalModalState(state.approvalModal, {
+    proposalId,
+    messageId,
+    pendingIds,
+    queueMode,
+  });
+  if (!next.open) {
+    if (queueMode) showToast('No pending approvals to review', 'info');
+    return;
+  }
+  state.approvalModal = next;
+  renderApprovalDetailModal({ queueNavOnly: false });
+}
+
+function syncOpenApprovalModal() {
+  if (!state.approvalModal.open) return;
+  const prevProposalId = state.approvalModal.activeProposalId;
+  const prevRenderKey = state.approvalModal.activeRenderKey;
+  const { state: nextState, shouldClose, advanced } = syncApprovalModalAfterUpdate(
+    state.approvalModal,
+    state.activeChat.proposals,
+    getProposalPartitionContext()
+  );
+
+  if (shouldClose) {
+    closeApprovalDetailModal();
+    showToast('All pending approvals reviewed', 'success');
+    return;
+  }
+
+  state.approvalModal = nextState;
+  const { prop, msg } = resolveModalProposalAndMessage(state.approvalModal);
+  const activeSession = findProposalActiveSession(prop, msg);
+  const nextRenderKey = getApprovalRenderKey(prop, msg, activeSession);
+  const activeChanged =
+    advanced ||
+    state.approvalModal.activeProposalId !== prevProposalId ||
+    nextRenderKey !== prevRenderKey;
+
+  renderApprovalDetailModal({ queueNavOnly: !activeChanged });
+}
+
+function jumpToApprovalCard(propId) {
+  if (!propId) return;
+  const timeline = $('chatTimeline');
+  const escaped = CSS.escape(propId);
+  const card =
+    timeline?.querySelector(`[data-approval-card="${escaped}"]`) ||
+    timeline?.querySelector(`[data-proposal-id="${escaped}"]`);
+  if (!card) {
+    openApprovalDetailModal({ proposalId: propId, queueMode: false });
+    return;
+  }
+  state.chatAutoScroll = false;
+  card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  card.classList.remove('is-jump-highlight');
+  void card.offsetWidth;
+  card.classList.add('is-jump-highlight');
+  setTimeout(() => card.classList.remove('is-jump-highlight'), 1600);
 }
 
 async function loadEarlierMessages() {
@@ -2468,6 +2600,9 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
   } else {
     subBar.classList.add('hidden');
   }
+
+  // Pinned pending-approvals strip (hidden when pending count is 0)
+  renderChatPendingStrip();
 
   // Timeline messages
   const timeline = $('chatTimeline');
@@ -3398,6 +3533,7 @@ async function loadItemChat(itemId, { forceScroll = false } = {}) {
   populateDrawerFields(data.item);
   syncChatHarnessPicker({ resetSelection: shouldInitSelection });
   renderChatPane({ forceScroll });
+  syncOpenApprovalModal();
 }
 
 function disconnectItemStream() {
@@ -3408,6 +3544,7 @@ function disconnectItemStream() {
 }
 
 async function openItemDrawer(itemId, initialPane = 'chat') {
+  closeApprovalDetailModal();
   disconnectItemStream();
   const cached =
     state.items.find((i) => i.id === itemId) || state.agents.find((a) => a.id === itemId);
@@ -3540,6 +3677,9 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
       }
       upsertChatMessage(data.message);
       renderChatPane();
+      if (data.message.kind === 'approval_request') {
+        syncOpenApprovalModal();
+      }
     },
     session_update: (data) => {
       if (state.activeItemId !== itemId || !data.session) return;
@@ -3570,6 +3710,7 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
       if (idx >= 0) state.activeChat.proposals[idx] = data.proposal;
       else state.activeChat.proposals.unshift(data.proposal);
       renderChatPane();
+      syncOpenApprovalModal();
     },
     quota_alert: (data) => {
       if (state.activeItemId !== itemId) return;
@@ -3591,6 +3732,7 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
 }
 
 function closeItemDrawer() {
+  closeApprovalDetailModal();
   disconnectItemStream();
   state.activeItemId = null;
   state.activeItem = null;
@@ -4580,6 +4722,64 @@ function bindEvents() {
     $('btnChatScrollBottom').classList.add('hidden');
   });
 
+  // Delegated listeners for compact in-chat approval cards, pending strip & detail modal (bound once)
+  $('chatPane')?.addEventListener('click', (e) => {
+    const reviewAllBtn = e.target.closest('[data-review-all-approvals]');
+    if (reviewAllBtn) {
+      openApprovalDetailModal({ queueMode: true });
+      return;
+    }
+    const jumpBtn = e.target.closest('[data-jump-approval]');
+    if (jumpBtn) {
+      jumpToApprovalCard(jumpBtn.dataset.jumpApproval);
+      return;
+    }
+    const detailBtn = e.target.closest('[data-open-approval-detail]');
+    if (detailBtn) {
+      openApprovalDetailModal({
+        proposalId: detailBtn.dataset.openApprovalDetail || '',
+        messageId: detailBtn.dataset.approvalMsgId || '',
+        queueMode: false,
+      });
+    }
+  });
+
+  $('approvalDetailModal')?.addEventListener('click', (e) => {
+    if (e.target === $('approvalDetailModal') || e.target.closest('[data-close-approval-detail]')) {
+      closeApprovalDetailModal();
+      return;
+    }
+    const stepBtn = e.target.closest('[data-approval-queue-step]');
+    if (stepBtn && !stepBtn.disabled) {
+      const delta = Number(stepBtn.dataset.approvalQueueStep || 0);
+      const next = stepApprovalQueue(state.approvalModal, delta);
+      if (next !== state.approvalModal) {
+        state.approvalModal = next;
+        renderApprovalDetailModal({ queueNavOnly: false });
+      }
+      return;
+    }
+    const openItemBtn = e.target.closest('#approvalDetailBody [data-open-item]');
+    if (openItemBtn) {
+      openItemDrawer(openItemBtn.dataset.openItem, 'chat');
+    }
+  });
+
+  if ($('approvalDetailBody')) {
+    bindMarkdownEvents($('approvalDetailBody'), {
+      onOpenItem: (targetItemId) => openItemDrawer(targetItemId, 'chat'),
+      onCopy: (ok, info) =>
+        showToast(
+          ok
+            ? info?.kind === 'file'
+              ? 'File path copied'
+              : 'Code copied'
+            : 'Unable to copy',
+          ok ? 'info' : 'error'
+        ),
+    });
+  }
+
   const sendChatMessage = async () => {
     if (!state.activeItemId) return;
     const isAgent = isAgentChannel(state.activeItem);
@@ -4739,6 +4939,28 @@ function bindEvents() {
 
   // Keyboard shortcuts
   document.addEventListener('keydown', (e) => {
+    const approvalModalAction = shouldHandleApprovalModalKeydown(
+      e,
+      state.approvalModal,
+      document.activeElement
+    );
+    if (approvalModalAction === 'close') {
+      e.preventDefault();
+      closeApprovalDetailModal();
+      return;
+    }
+    if (approvalModalAction === 'prev' || approvalModalAction === 'next') {
+      e.preventDefault();
+      const next = stepApprovalQueue(
+        state.approvalModal,
+        approvalModalAction === 'next' ? 1 : -1
+      );
+      if (next !== state.approvalModal) {
+        state.approvalModal = next;
+        renderApprovalDetailModal({ queueNavOnly: false });
+      }
+      return;
+    }
     if (isTerminalToggleShortcut(e)) {
       const loginVisible = $('loginScreen') && !$('loginScreen').classList.contains('hidden');
       if (!loginVisible && !isAnyModalOpen()) {

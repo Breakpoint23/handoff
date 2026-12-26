@@ -1,0 +1,663 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import {
+  getApprovalModeMeta,
+  buildCompactApprovalMetaPillsHtml,
+  renderCompactApprovalCardHtml,
+  orderPendingProposals,
+  renderPendingApprovalsStripHtml,
+  renderProposalDiffTableHtml,
+  renderAcpPermissionDetailHtml,
+  renderDispatchDetailHtml,
+  renderApprovalDetailModalHtml,
+  createApprovalModalState,
+  getApprovalRenderKey,
+  openApprovalModalState,
+  stepApprovalQueue,
+  syncApprovalModalAfterUpdate,
+  shouldHandleApprovalModalKeydown,
+} from '../public/js/modules/chat-approvals-ui.js';
+import { renderMarkdown } from '../public/js/markdown-preview.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
+
+const SAMPLE_HARNESSES = {
+  defaultHarness: 'agy',
+  harnesses: [
+    {
+      id: 'agy',
+      name: 'Antigravity',
+      installed: true,
+      models: [{ id: 'pro', name: 'Pro' }],
+      supportedEfforts: ['low', 'medium', 'high'],
+    },
+    {
+      id: 'codex',
+      name: 'Codex',
+      installed: true,
+      models: [{ id: 'gpt-5', name: 'GPT-5' }],
+      supportedEfforts: ['medium', 'high'],
+    },
+  ],
+};
+
+function makeProposal(overrides = {}) {
+  return {
+    id: 'prop-1',
+    item_id: 'FEAT-042',
+    mode: 'update',
+    title: 'Update FEAT-042 status and summary',
+    summary: 'Marks FEAT-042 in progress and updates description.',
+    author: 'agent:agy',
+    status: 'pending',
+    payload: { status: 'in_progress', priority: 'high' },
+    itemDiffs: [
+      {
+        changes: [
+          { field: 'status', before: 'todo', after: 'in_progress' },
+          { field: 'priority', before: 'medium', after: 'high' },
+        ],
+      },
+    ],
+    created_at: '2026-12-25T18:00:00.000Z',
+    resolved_at: null,
+    decision_note: '',
+    ...overrides,
+  };
+}
+
+test('Compact inline cards render crisp 2-line pending layout with DOM anchors and Details button', () => {
+  const prop = makeProposal({
+    id: 'prop-update-1',
+    mode: 'update',
+    title: 'Move FEAT-042 to in_progress',
+    summary: '**Important**: starting implementation on `v2` branch.',
+  });
+  const msg = { id: 101, kind: 'approval_request', content: prop.summary, created_at: prop.created_at };
+  const html = renderCompactApprovalCardHtml(prop, msg, {
+    harnessesCatalog: SAMPLE_HARNESSES,
+    formatRelative: () => '2m ago',
+  });
+
+  assert.ok(html.includes('chat-approval-card'));
+  assert.ok(html.includes('is-compact'));
+  assert.ok(!html.includes('is-resolved-bar'));
+  assert.ok(html.includes('data-approval-card="prop-update-1"'));
+  assert.ok(html.includes('data-proposal-id="prop-update-1"'));
+  assert.ok(html.includes('data-approval-msg-id="101"'));
+  assert.ok(html.includes('chat-approval-compact-line1'));
+  assert.ok(html.includes('chat-approval-compact-line2'));
+  assert.ok(html.includes('status → in_progress'));
+  assert.ok(html.includes('Important: starting implementation on v2 branch.'));
+  assert.ok(html.includes('data-approve="prop-update-1"'));
+  assert.ok(html.includes('data-dismiss="prop-update-1"'));
+  assert.ok(html.includes('data-open-approval-detail="prop-update-1"'));
+  assert.ok(html.includes('>Details<'));
+  // Inline compact cards omit inline note input (kept inside detail modal)
+  assert.ok(!html.includes('data-approval-note='));
+  assert.ok(!/\son[a-z]+\s*=/i.test(html));
+});
+
+test('Compact inline cards auto-collapse resolved states (approved, rejected, dismissed, superseded) to 1-line quiet bars', () => {
+  const cases = [
+    {
+      name: 'approved',
+      prop: makeProposal({
+        id: 'prop-app',
+        status: 'approved',
+        payload: { resolution: { created_item_id: 'FEAT-099' } },
+      }),
+      expectStatusClass: 'status-approved',
+      expectOpen: 'data-open-item="FEAT-099"',
+    },
+    {
+      name: 'rejected',
+      prop: makeProposal({
+        id: 'prop-rej',
+        status: 'rejected',
+        payload: {},
+      }),
+      expectStatusClass: 'status-rejected',
+      expectOpen: 'data-open-item="FEAT-042"',
+    },
+    {
+      name: 'dismissed',
+      prop: makeProposal({
+        id: 'prop-dis',
+        status: 'rejected',
+        payload: { resolution: { outcome: 'dismissed' } },
+      }),
+      expectStatusClass: 'status-dismissed',
+      expectOpen: 'data-open-item="FEAT-042"',
+    },
+    {
+      name: 'superseded',
+      prop: makeProposal({
+        id: 'prop-sup',
+        status: 'rejected',
+        payload: { resolution: { outcome: 'superseded', reason: 'newer plan' } },
+      }),
+      expectStatusClass: 'status-superseded',
+      expectOpen: 'data-open-item="FEAT-042"',
+    },
+  ];
+
+  for (const tc of cases) {
+    const html = renderCompactApprovalCardHtml(tc.prop, null, {
+      activeSession: tc.name === 'approved' ? { id: 'sess-live-1', status: 'running' } : null,
+      formatRelative: () => '5m ago',
+    });
+    assert.ok(html.includes('is-resolved-bar'), `${tc.name} should render as 1-line resolved bar`);
+    assert.ok(!html.includes('is-compact'), `${tc.name} should not use pending compact class`);
+    assert.ok(html.includes(tc.expectStatusClass), `${tc.name} should include ${tc.expectStatusClass}`);
+    assert.ok(html.includes(`data-approval-card="${tc.prop.id}"`));
+    assert.ok(html.includes(tc.expectOpen), `${tc.name} should include Open link`);
+    assert.ok(html.includes(`data-open-approval-detail="${tc.prop.id}"`));
+    assert.ok(html.includes('>Details<'));
+    assert.ok(!html.includes('data-approve='), `${tc.name} should not show pending approve actions`);
+    if (tc.name === 'approved') {
+      assert.ok(html.includes('data-cancel-session="sess-live-1"'));
+    }
+  }
+});
+
+test('Preserves FEAT-039 Agent Plan Card actions and FEAT-041 Ticket Plan Card actions in compact card and detail modal', () => {
+  const agentPlan = makeProposal({
+    id: 'prop-agent-plan',
+    item_id: 'AGENT-HANDOFF',
+    mode: 'plan',
+    title: 'Research & Architecture Plan',
+    summary: '## Proposed Split\n- Ticket A\n- Ticket B',
+    payload: { plan_scope: 'agent', plan: '## Proposed Split\n- Ticket A\n- Ticket B' },
+  });
+
+  const agentCardHtml = renderCompactApprovalCardHtml(agentPlan);
+  assert.ok(agentCardHtml.includes('Agent Plan'));
+  assert.ok(agentCardHtml.includes('data-approve-create-tickets="prop-agent-plan"'));
+  assert.ok(agentCardHtml.includes('Create Tickets from Plan'));
+  assert.ok(agentCardHtml.includes('data-approve-kind="agent_plan"'));
+  assert.ok(agentCardHtml.includes('Save Plan Only'));
+  assert.ok(agentCardHtml.includes('data-dismiss="prop-agent-plan"'));
+
+  const agentModal = renderApprovalDetailModalHtml({ prop: agentPlan, renderMarkdown });
+  assert.ok(agentModal.headerHtml.includes('Agent Plan'));
+  assert.ok(agentModal.bodyHtml.includes('Agent Research &amp; Plan'));
+  assert.ok(agentModal.footerHtml.includes('Create Tickets from Plan'));
+  assert.ok(agentModal.footerHtml.includes('Save Plan Only'));
+  assert.ok(agentModal.footerHtml.includes('Dismiss'));
+
+  const ticketPlan = makeProposal({
+    id: 'prop-ticket-plan',
+    item_id: 'FEAT-042',
+    mode: 'plan',
+    title: 'FEAT-042 Implementation Plan',
+    summary: '1. Extract helper module\n2. Add modal',
+    payload: { plan_scope: 'ticket' },
+  });
+
+  const ticketCardHtml = renderCompactApprovalCardHtml(ticketPlan);
+  assert.ok(ticketCardHtml.includes('Ticket Plan'));
+  assert.ok(ticketCardHtml.includes('data-approve-pipeline="prop-ticket-plan"'));
+  assert.ok(ticketCardHtml.includes('Approve &amp; Run Pipeline'));
+  assert.ok(ticketCardHtml.includes('data-approve-kind="plan"'));
+  assert.ok(ticketCardHtml.includes('Save Plan Only'));
+  assert.ok(ticketCardHtml.includes('data-dismiss="prop-ticket-plan"'));
+
+  const ticketModal = renderApprovalDetailModalHtml({ prop: ticketPlan, renderMarkdown });
+  assert.ok(ticketModal.headerHtml.includes('Ticket Plan'));
+  assert.ok(ticketModal.bodyHtml.includes('Ticket Implementation Plan'));
+  assert.ok(ticketModal.footerHtml.includes('Approve &amp; Run Pipeline'));
+  assert.ok(ticketModal.footerHtml.includes('Save Plan Only'));
+  assert.ok(ticketModal.footerHtml.includes('Dismiss'));
+});
+
+test('BUG-006 non-main base branch callout and PR/branch pills render on compact merge card and detail modal', () => {
+  const mergeProp = makeProposal({
+    id: 'prop-merge-v2',
+    mode: 'merge',
+    title: 'Merge PR #22 into v2',
+    summary: 'All tests passed (320/320).',
+    payload: {
+      code_branch: 'feat/feat-042-chat-approvals-ui',
+      target_branch: 'v2',
+      code_pr: 'https://github.com/Breakpoint23/handoff/pull/22',
+      verification: 'npm test passed',
+    },
+  });
+
+  const compactHtml = renderCompactApprovalCardHtml(mergeProp);
+  assert.ok(compactHtml.includes('merge-branch-pill is-non-main-target'));
+  assert.ok(compactHtml.includes('feat/feat-042-chat-approvals-ui'));
+  assert.ok(compactHtml.includes('<code>v2</code>'));
+  assert.ok(compactHtml.includes('PR #22'));
+  assert.ok(compactHtml.includes('data-approve-merge="prop-merge-v2"'));
+  assert.ok(compactHtml.includes('data-request-changes="prop-merge-v2"'));
+
+  const modal = renderApprovalDetailModalHtml({ prop: mergeProp, renderMarkdown });
+  assert.ok(modal.bodyHtml.includes('merge-base-callout is-non-main'));
+  assert.ok(modal.bodyHtml.includes('targeting non-main branch'));
+  assert.ok(modal.bodyHtml.includes('PR #22'));
+  assert.ok(modal.bodyHtml.includes('npm test passed'));
+  assert.ok(modal.footerHtml.includes('data-approval-note="prop-merge-v2"'));
+  assert.ok(modal.footerHtml.includes('data-approve-merge="prop-merge-v2"'));
+  assert.ok(modal.footerHtml.includes('data-request-changes="prop-merge-v2"'));
+});
+
+test('Pinned pending-approvals strip hides at 0 and orders blockers ahead of suggestions when N > 0', () => {
+  assert.equal(renderPendingApprovalsStripHtml([]), '');
+  assert.equal(
+    renderPendingApprovalsStripHtml([makeProposal({ id: 'p-done', status: 'approved' })]),
+    ''
+  );
+
+  const pSuggest = makeProposal({
+    id: 'p-suggest',
+    mode: 'update',
+    title: 'Update priority',
+    created_at: '2026-12-25T18:10:00.000Z',
+  });
+  const pMerge = makeProposal({
+    id: 'p-merge',
+    mode: 'merge',
+    title: 'Merge PR #19',
+    payload: { code_branch: 'feat/a', target_branch: 'v2' },
+    created_at: '2026-12-25T18:05:00.000Z',
+  });
+  const pAcp = makeProposal({
+    id: 'p-acp',
+    mode: 'approval',
+    title: 'Permission: run_command',
+    payload: { kind: 'acp_permission', toolName: 'run_command', command: 'npm test' },
+    created_at: '2026-12-25T18:01:00.000Z',
+  });
+
+  const ordered = orderPendingProposals([pSuggest, pMerge, pAcp]);
+  assert.deepEqual(
+    ordered.map((p) => p.id),
+    ['p-acp', 'p-merge', 'p-suggest'],
+    'ACP permissions should appear first, followed by merge/approval blockers, then suggestions'
+  );
+
+  const stripHtml = renderPendingApprovalsStripHtml([pSuggest, pMerge, pAcp]);
+  assert.ok(stripHtml.includes('3 pending approvals'));
+  assert.ok(stripHtml.includes('has-blockers'));
+  assert.ok(stripHtml.includes('data-open-approval-detail="p-acp"'));
+  assert.ok(stripHtml.includes('data-jump-approval="p-acp"'));
+  assert.ok(stripHtml.includes('data-review-all-approvals="true"'));
+  assert.ok(stripHtml.includes('Review All (3)'));
+  assert.ok(stripHtml.indexOf('p-acp') < stripHtml.indexOf('p-merge'));
+  assert.ok(stripHtml.indexOf('p-merge') < stripHtml.indexOf('p-suggest'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(stripHtml));
+});
+
+test('Detail modal renders all 7 proposal modes (create, update, plan, merge, dispatch, approval, acp_permission)', () => {
+  // 1. create
+  const createProp = makeProposal({
+    id: 'p-create',
+    item_id: null,
+    mode: 'create',
+    title: 'Add dark mode toggle',
+    summary: 'Creates a new feature ticket.',
+    payload: { type: 'feature', priority: 'high', project: 'handoff', title: 'Add dark mode toggle', body: '## Goal\nToggle theme' },
+    itemDiffs: [
+      {
+        changes: [
+          { field: 'type', before: null, after: 'feature' },
+          { field: 'priority', before: null, after: 'high' },
+          { field: 'body', before: null, after: '## Goal\nToggle theme' },
+        ],
+      },
+    ],
+  });
+  const createModal = renderApprovalDetailModalHtml({ prop: createProp, renderMarkdown });
+  assert.ok(createModal.headerHtml.includes('New Ticket'));
+  assert.ok(createModal.bodyHtml.includes('approval-diff-table'));
+  assert.ok(createModal.bodyHtml.includes('<h2>Goal</h2>'));
+  assert.ok(createModal.footerHtml.includes('Create Ticket'));
+  assert.ok(createModal.footerHtml.includes('data-approval-note="p-create"'));
+
+  // 2. update with before -> after diff table
+  const updateProp = makeProposal({
+    id: 'p-update',
+    mode: 'update',
+    title: 'Escalate priority',
+    summary: 'Priority bump to critical.',
+    itemDiffs: [
+      {
+        changes: [
+          { field: 'priority', before: 'medium', after: 'critical' },
+          { field: 'labels', before: ['ui'], after: ['ui', 'urgent'] },
+        ],
+      },
+    ],
+  });
+  const diffHtml = renderProposalDiffTableHtml(updateProp, { renderMarkdown });
+  assert.ok(diffHtml.includes('approval-diff-table'));
+  assert.ok(diffHtml.includes('medium'));
+  assert.ok(diffHtml.includes('critical'));
+  assert.ok(diffHtml.includes('ui, urgent'));
+  const updateModal = renderApprovalDetailModalHtml({ prop: updateProp, renderMarkdown });
+  assert.ok(updateModal.bodyHtml.includes('Proposed Field Changes'));
+  assert.ok(updateModal.footerHtml.includes('Apply Changes'));
+
+  // 3. dispatch
+  const dispatchProp = makeProposal({
+    id: 'p-dispatch',
+    mode: 'dispatch',
+    title: 'Run pipeline on FEAT-042',
+    summary: 'Dispatch FEAT-042 to implementer.',
+    payload: {
+      target_item_id: 'FEAT-042',
+      action: 'orchestrate',
+      harness: 'agy',
+      model: 'pro',
+      effort: 'high',
+      instructions: 'Implement **FEAT-042** cleanly.',
+    },
+  });
+  const dispatchDetail = renderDispatchDetailHtml(dispatchProp, { renderMarkdown });
+  assert.ok(dispatchDetail.includes('data-open-item="FEAT-042"'));
+  assert.ok(dispatchDetail.includes('Run Pipeline'));
+  assert.ok(dispatchDetail.includes('<code>agy</code>'));
+  assert.ok(dispatchDetail.includes('<code>pro</code>'));
+  assert.ok(dispatchDetail.includes('<code>high</code>'));
+  assert.ok(dispatchDetail.includes('<strong>'));
+  assert.ok(dispatchDetail.includes('data-md-open-item="FEAT-042"'));
+  const dispatchModal = renderApprovalDetailModalHtml({
+    prop: dispatchProp,
+    harnessesCatalog: SAMPLE_HARNESSES,
+    renderMarkdown,
+  });
+  assert.ok(dispatchModal.bodyHtml.includes('Dispatch Payload'));
+  assert.ok(dispatchModal.footerHtml.includes('data-approve-dispatch="p-dispatch"'));
+
+  // 4. non-ACP approval
+  const approvalProp = makeProposal({
+    id: 'p-approval',
+    mode: 'approval',
+    title: 'Confirm database migration',
+    summary: 'NEEDS APPROVAL: Should we add index on proposals(status)?',
+    payload: { status: 'in_progress', append_note: 'Awaiting user decision' },
+  });
+  const approvalModal = renderApprovalDetailModalHtml({ prop: approvalProp, renderMarkdown });
+  assert.ok(approvalModal.headerHtml.includes('Approval'));
+  assert.ok(approvalModal.bodyHtml.includes('Should we add index'));
+  assert.ok(approvalModal.footerHtml.includes('data-approve-continue="p-approval"'));
+  assert.ok(approvalModal.footerHtml.includes('data-approve-note-only="p-approval"'));
+  assert.ok(approvalModal.footerHtml.includes('data-reject="p-approval"'));
+  assert.ok(approvalModal.footerHtml.includes('data-approval-note="p-approval"'));
+
+  // 5. acp_permission
+  const acpProp = makeProposal({
+    id: 'p-acp',
+    mode: 'approval',
+    title: 'Permission: run_command',
+    summary: 'Run npm test in workspace',
+    payload: {
+      kind: 'acp_permission',
+      toolName: 'run_command',
+      toolKind: 'execute',
+      command: 'npm test -- --grep approvals',
+      filePath: '/home/dev/github/handoff/test/v2-chat-approvals-ui.test.js',
+      description: 'Execute unit tests for approvals UI',
+      rawInput: { cwd: '/home/dev/github/handoff', timeoutMs: 30000 },
+      options: [
+        { optionId: 'opt-once', kind: 'allow_once', name: 'Allow Once' },
+        { optionId: 'opt-always', kind: 'allow_always', name: 'Allow Always' },
+        { optionId: 'opt-deny', kind: 'reject_once', name: 'Deny' },
+      ],
+    },
+  });
+  const acpDetail = renderAcpPermissionDetailHtml(acpProp);
+  assert.ok(acpDetail.includes('Tool: run_command'));
+  assert.ok(acpDetail.includes('Kind: execute'));
+  assert.ok(acpDetail.includes('npm test -- --grep approvals'));
+  assert.ok(acpDetail.includes('/home/dev/github/handoff/test/v2-chat-approvals-ui.test.js'));
+  assert.ok(acpDetail.includes('timeoutMs'));
+  assert.ok(acpDetail.includes('Allow Once'));
+  assert.ok(acpDetail.includes('Allow Always'));
+  assert.ok(acpDetail.includes('Deny'));
+
+  const acpModal = renderApprovalDetailModalHtml({ prop: acpProp, renderMarkdown });
+  assert.ok(acpModal.headerHtml.includes('Permission'));
+  assert.ok(acpModal.bodyHtml.includes('approval-acp-detail'));
+  assert.ok(acpModal.footerHtml.includes('data-perm-approve="p-acp"'));
+  assert.ok(acpModal.footerHtml.includes('data-perm-reject="p-acp"'));
+  assert.ok(!acpModal.footerHtml.includes('data-approval-note='));
+  assert.ok(acpModal.footerHtml.includes('data-close-approval-detail="true"'));
+  assert.ok(!acpModal.footerHtml.includes('data-close-modal='));
+});
+
+test('Queue navigation, auto-advance, auto-close, and render fingerprint stability', () => {
+  const p1 = makeProposal({ id: 'p-1', mode: 'approval', title: 'Blocker 1', created_at: '2026-12-25T18:01:00.000Z' });
+  const p2 = makeProposal({ id: 'p-2', mode: 'update', title: 'Update 2', created_at: '2026-12-25T18:02:00.000Z' });
+  const p3 = makeProposal({ id: 'p-3', mode: 'create', title: 'Create 3', created_at: '2026-12-25T18:03:00.000Z' });
+
+  let modalState = createApprovalModalState();
+  assert.equal(modalState.open, false);
+
+  // Open queue mode ("Review All")
+  modalState = openApprovalModalState(modalState, {
+    pendingIds: ['p-1', 'p-3', 'p-2'],
+    queueMode: true,
+  });
+  assert.equal(modalState.open, true);
+  assert.equal(modalState.queueMode, true);
+  assert.equal(modalState.activeProposalId, 'p-1');
+  assert.equal(modalState.index, 0);
+
+  // Render queue nav (1 of 3)
+  const nav1 = renderApprovalDetailModalHtml({
+    prop: p1,
+    queueIndex: modalState.index,
+    queueTotal: modalState.queueIds.length,
+    queueMode: modalState.queueMode,
+  });
+  assert.ok(nav1.queueNavHtml.includes('1 of 3'));
+  assert.ok(nav1.queueNavHtml.includes('data-approval-queue-step="-1"'));
+  assert.ok(nav1.queueNavHtml.includes('data-approval-queue-step="1"'));
+
+  // Step forward -> p-3, clamp at bounds
+  modalState = stepApprovalQueue(modalState, 1);
+  assert.equal(modalState.activeProposalId, 'p-3');
+  assert.equal(modalState.index, 1);
+
+  modalState = stepApprovalQueue(modalState, 1);
+  assert.equal(modalState.activeProposalId, 'p-2');
+  assert.equal(modalState.index, 2);
+
+  // Out-of-bounds step returns same state
+  const sameState = stepApprovalQueue(modalState, 1);
+  assert.equal(sameState, modalState);
+
+  // Step back -> p-3
+  modalState = stepApprovalQueue(modalState, -1);
+  assert.equal(modalState.activeProposalId, 'p-3');
+  assert.equal(modalState.index, 1);
+
+  // Render key stays identical when another proposal changes (so draft note & scroll are preserved)
+  const keyBefore = getApprovalRenderKey(p3, null, null);
+  const syncOtherResolved = syncApprovalModalAfterUpdate(
+    modalState,
+    [{ ...p1, status: 'approved' }, p2, p3]
+  );
+  assert.equal(syncOtherResolved.shouldClose, false);
+  assert.equal(syncOtherResolved.advanced, false);
+  assert.equal(syncOtherResolved.state.activeProposalId, 'p-3');
+  assert.deepEqual(syncOtherResolved.state.queueIds, ['p-3', 'p-2']);
+  assert.equal(syncOtherResolved.state.index, 0);
+  const keyAfter = getApprovalRenderKey(p3, null, null);
+  assert.equal(keyBefore, keyAfter, 'Render key must not change when only queue length/index changes');
+
+  // Resolving active proposal in queue mode auto-advances to next pending proposal
+  const syncAdvance = syncApprovalModalAfterUpdate(
+    syncOtherResolved.state,
+    [{ ...p1, status: 'approved' }, p2, { ...p3, status: 'approved' }]
+  );
+  assert.equal(syncAdvance.shouldClose, false);
+  assert.equal(syncAdvance.advanced, true);
+  assert.equal(syncAdvance.state.activeProposalId, 'p-2');
+  assert.equal(syncAdvance.state.index, 0);
+
+  // Resolving final pending proposal in queue mode signals auto-close
+  const syncClose = syncApprovalModalAfterUpdate(
+    syncAdvance.state,
+    [
+      { ...p1, status: 'approved' },
+      { ...p2, status: 'approved' },
+      { ...p3, status: 'approved' },
+    ]
+  );
+  assert.equal(syncClose.shouldClose, true);
+  assert.equal(syncClose.state.open, false);
+
+  // Single-card mode preserves resolved card instead of closing
+  let singleState = openApprovalModalState(createApprovalModalState(), {
+    proposalId: 'p-2',
+    pendingIds: ['p-2'],
+    queueMode: false,
+  });
+  const syncSingle = syncApprovalModalAfterUpdate(singleState, [{ ...p2, status: 'approved' }]);
+  assert.equal(syncSingle.shouldClose, false);
+  assert.equal(syncSingle.state.open, true);
+  assert.equal(syncSingle.state.activeProposalId, 'p-2');
+  assert.deepEqual(syncSingle.state.queueIds, []);
+
+  // Render key changes when active proposal status changes
+  assert.notEqual(
+    getApprovalRenderKey(p2, null, null),
+    getApprovalRenderKey({ ...p2, status: 'approved' }, null, null)
+  );
+});
+
+test('Safe keyboard handler supports Esc close and ArrowLeft/ArrowRight only when not focused in inputs', () => {
+  const closed = createApprovalModalState();
+  assert.equal(shouldHandleApprovalModalKeydown({ key: 'Escape' }, closed), null);
+
+  const openMulti = openApprovalModalState(closed, {
+    pendingIds: ['p-1', 'p-2'],
+    queueMode: true,
+  });
+
+  assert.equal(shouldHandleApprovalModalKeydown({ key: 'Escape' }, openMulti), 'close');
+  // Esc closes even if focus is inside an input
+  assert.equal(
+    shouldHandleApprovalModalKeydown({ key: 'Escape', target: { tagName: 'INPUT' } }, openMulti),
+    'close'
+  );
+  assert.equal(shouldHandleApprovalModalKeydown({ key: 'ArrowRight' }, openMulti), 'next');
+  assert.equal(shouldHandleApprovalModalKeydown({ key: 'ArrowLeft' }, openMulti), 'prev');
+
+  // Modifier keys disable Arrow navigation
+  assert.equal(
+    shouldHandleApprovalModalKeydown({ key: 'ArrowRight', metaKey: true }, openMulti),
+    null
+  );
+  assert.equal(
+    shouldHandleApprovalModalKeydown({ key: 'ArrowLeft', ctrlKey: true }, openMulti),
+    null
+  );
+
+  // Editable target or activeElement blocks ArrowLeft/ArrowRight
+  assert.equal(
+    shouldHandleApprovalModalKeydown({ key: 'ArrowLeft', target: { tagName: 'INPUT' } }, openMulti),
+    null
+  );
+  assert.equal(
+    shouldHandleApprovalModalKeydown({ key: 'ArrowRight', target: { tagName: 'TEXTAREA' } }, openMulti),
+    null
+  );
+  assert.equal(
+    shouldHandleApprovalModalKeydown(
+      { key: 'ArrowRight', target: { tagName: 'DIV' } },
+      openMulti,
+      { tagName: 'SELECT' }
+    ),
+    null
+  );
+  assert.equal(
+    shouldHandleApprovalModalKeydown(
+      { key: 'ArrowLeft', target: { tagName: 'DIV', isContentEditable: true } },
+      openMulti
+    ),
+    null
+  );
+
+  // Single item queue ignores Arrow keys
+  const openSingle = openApprovalModalState(closed, {
+    pendingIds: ['p-1'],
+    queueMode: true,
+  });
+  assert.equal(shouldHandleApprovalModalKeydown({ key: 'ArrowRight' }, openSingle), null);
+});
+
+test('XSS escaping and unsafe URL blocking across compact cards, pending strip, and detail modal', () => {
+  const malicious = makeProposal({
+    id: 'prop-"xss',
+    item_id: 'FEAT-<1>',
+    mode: 'merge',
+    title: '<img src=x onerror=alert(1)> Evil Title',
+    summary: '<script>alert(1)</script> summary',
+    author: '<b>bad</b>',
+    payload: {
+      code_branch: 'feat/<script>',
+      target_branch: 'v2"onload=x',
+      code_pr: 'javascript:alert(1)',
+      verification: '<svg onload=alert(1)>',
+    },
+  });
+
+  const compact = renderCompactApprovalCardHtml(malicious);
+  const strip = renderPendingApprovalsStripHtml([malicious]);
+  const modal = renderApprovalDetailModalHtml({ prop: malicious, renderMarkdown });
+  const combined = [compact, strip, modal.headerHtml, modal.queueNavHtml, modal.bodyHtml, modal.footerHtml].join('\n');
+
+  assert.ok(!combined.includes('<script>'));
+  assert.ok(!combined.includes('<img '));
+  assert.ok(!combined.includes('<svg '));
+  assert.ok(combined.includes('&lt;img '));
+  assert.ok(combined.includes('&lt;script&gt;'));
+  assert.ok(combined.includes('prop-&quot;xss'));
+  assert.ok(combined.includes('v2&quot;onload=x'));
+  assert.ok(!combined.includes('javascript:alert'));
+  // Strip quoted attribute values and verify no real HTML tag carries an inline on*= attribute
+  const withoutQuotedAttrVals = combined.replace(/"[^"]*"/g, '""');
+  assert.ok(!/<[a-z][^>]*\son[a-z]+\s*=/i.test(withoutQuotedAttrVals));
+
+  // Verify meta pills & mode meta handle missing/null cleanly
+  assert.equal(buildCompactApprovalMetaPillsHtml(null), '');
+  assert.equal(getApprovalModeMeta(null).key, 'update');
+});
+
+test('Strict CSP compliance: zero inline event handlers in chat-approvals-ui.js, index.html, and no data-close-modal on approvalDetailModal', () => {
+  const indexHtml = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8');
+  const helperSrc = fs.readFileSync(path.join(ROOT, 'public/js/modules/chat-approvals-ui.js'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(ROOT, 'public/js/app.js'), 'utf8');
+
+  // Required DOM mount points in public/index.html
+  for (const id of [
+    'chatPendingApprovalsStrip',
+    'approvalDetailModal',
+    'approvalDetailHeader',
+    'approvalDetailQueueNav',
+    'approvalDetailBody',
+    'approvalDetailFooter',
+    'btnCloseApprovalDetail',
+  ]) {
+    assert.ok(indexHtml.includes(`id="${id}"`), `Expected id="${id}" in public/index.html`);
+  }
+
+  // Dedicated close attribute prevents duplicate/desynced generic closeModal listener
+  assert.ok(indexHtml.includes('data-close-approval-detail="true"'));
+  assert.ok(!indexHtml.includes('data-close-modal="approvalDetailModal"'));
+
+  // Zero inline on* event handlers across HTML & JS
+  assert.ok(!/\son[a-z]+\s*=/i.test(indexHtml), 'public/index.html must not contain inline on* handlers');
+  assert.ok(!/\son[a-z]+\s*=/i.test(helperSrc), 'chat-approvals-ui.js must not contain inline on* handlers');
+  assert.ok(!/onclick\s*=|onchange\s*=|onsubmit\s*=|onerror\s*=/i.test(appSrc), 'app.js must not emit inline handlers');
+});
