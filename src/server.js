@@ -1278,8 +1278,33 @@ export function createAppServer({
 
         if (method === 'POST' && pathname === '/api/proposals/dismiss-stale') {
           const body = await readJsonBody(req);
+          const rawProposalIds =
+            body.proposalIds !== undefined
+              ? body.proposalIds
+              : body.proposal_ids !== undefined
+                ? body.proposal_ids
+                : undefined;
+          let proposalIds = null;
+          if (rawProposalIds !== undefined && rawProposalIds !== null) {
+            if (!Array.isArray(rawProposalIds)) {
+              return sendJson(res, 400, {
+                error: 'proposalIds must be an array of proposal ID strings',
+              });
+            }
+            const normalizedIds = [];
+            for (const rawId of rawProposalIds) {
+              if (typeof rawId !== 'string' || !rawId.trim()) {
+                return sendJson(res, 400, {
+                  error: 'proposalIds must contain only non-empty strings',
+                });
+              }
+              normalizedIds.push(rawId.trim());
+            }
+            proposalIds = normalizedIds;
+          }
           const result = await store.dismissStaleProposals({
             itemId: body.itemId || body.item_id || null,
+            proposalIds,
             staleHours: body.staleHours ?? body.stale_hours ?? 24,
             author: authState.username || 'user',
           });

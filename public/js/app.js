@@ -140,6 +140,16 @@ import {
   syncApprovalModalAfterUpdate,
   shouldHandleApprovalModalKeydown,
 } from './modules/chat-approvals-ui.js';
+import {
+  isScopedView,
+  filterProposalsByProject,
+  computeProjectApprovalCounts,
+  shouldShowGeneralProject,
+  readSidebarCollapsedPreference,
+  writeSidebarCollapsedPreference,
+  summarizeActiveFilters,
+  resolveNextTabIndex,
+} from './modules/workspace-nav.js';
 
 const ONBOARDING_DISMISSED_KEY = 'handoff.onboarding.dismissed';
 
@@ -241,6 +251,7 @@ const state = {
   inboxFilter: 'all', // all | attention | chats | open
   mobileBoardStatus: 'todo',
   mobileFiltersOpen: false,
+  sidebarCollapsed: readSidebarCollapsedPreference(),
   chatAutoScroll: true,
   config: {},
   projects: [],
@@ -520,10 +531,44 @@ function findActiveSessionById(sessionId) {
   return [...active, ...queued].find((s) => s.id === sessionId) || null;
 }
 
-function getAttentionCount() {
-  const itemCount = state.items.filter((i) => isItemWaitingApproval(i) || isItemLiveSession(i)).length;
-  const agentCount = state.agents.filter((a) => isItemWaitingApproval(a) || isItemLiveSession(a)).length;
+function getAttentionCount(scope = 'all') {
+  const filterScope = scope && scope !== 'all' ? scope : null;
+  const itemCount = state.items.filter(
+    (i) =>
+      (!filterScope || i.project === filterScope) &&
+      (isItemWaitingApproval(i) || isItemLiveSession(i))
+  ).length;
+  const agentCount = state.agents.filter(
+    (a) =>
+      (!filterScope || a.project === filterScope) &&
+      (isItemWaitingApproval(a) || isItemLiveSession(a))
+  ).length;
   return itemCount + agentCount;
+}
+
+function applySidebarCollapsedState() {
+  const collapsed = Boolean(state.sidebarCollapsed);
+  $('appShell')?.classList.toggle('sidebar-collapsed', collapsed);
+  const toggleBtn = $('btnToggleSidebar');
+  if (toggleBtn) {
+    toggleBtn.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
+    const label = collapsed ? 'Expand sidebar' : 'Collapse sidebar';
+    toggleBtn.title = label;
+    toggleBtn.setAttribute('aria-label', label);
+  }
+}
+
+async function openAgentSkillModal() {
+  $('sidebar')?.classList.remove('open');
+  $('sidebarBackdrop')?.classList.add('hidden');
+  closeModal('projectSheetModal');
+  openModal('agentModal');
+  try {
+    const { prompt } = await api.getAgentPrompt();
+    $('agentPromptText').textContent = prompt;
+  } catch (err) {
+    $('agentPromptText').textContent = err.message;
+  }
 }
 
 function formatStatusLabel(status) {
@@ -764,21 +809,56 @@ function getFilteredItems() {
 // ---- Render Sidebar & Topbar ----
 
 function renderSidebar() {
+  applySidebarCollapsedState();
   const projectList = $('projectList');
   const openCount = (slug) =>
     state.items.filter(
       (i) => (slug === 'all' || i.project === slug) && i.status !== 'done' && i.status !== 'wont_fix'
     ).length;
 
+  const proposalCtx = getProposalPartitionContext();
+  const approvalCounts = computeProjectApprovalCounts(
+    state.proposals,
+    proposalCtx.itemMap,
+    proposalCtx
+  );
+
+  // Update boxed All Projects global scope card above divider
+  const allOpenCount = openCount('all');
+  const globalScopeCard = $('sidebarGlobalScope');
+  if (globalScopeCard) {
+    globalScopeCard.classList.toggle('active', state.project === 'all');
+  }
+  const globalScopeCount = $('globalScopeCount');
+  if (globalScopeCount) globalScopeCount.textContent = String(allOpenCount);
+  const globalBlockerDot = $('globalScopeBlockerDot');
+  if (globalBlockerDot) {
+    const allBlockers = approvalCounts.all.blockers;
+    globalBlockerDot.classList.toggle('hidden', allBlockers <= 0);
+    globalBlockerDot.title =
+      allBlockers > 0
+        ? `${allBlockers} live blocker${allBlockers === 1 ? '' : 's'} across projects`
+        : '';
+  }
+
   const allHtml = `
     <button class="project-item ${state.project === 'all' ? 'active' : ''}" data-project="all">
       <span class="project-dot" style="background: var(--accent)"></span>
       <span class="project-name">All Projects</span>
-      <span class="project-count">${openCount('all')}</span>
+      <span class="project-count">${allOpenCount}</span>
     </button>
   `;
 
-  const projectsHtml = state.projects
+  const visibleProjects = state.projects.filter((p) => {
+    if (p.slug !== 'general') return true;
+    return shouldShowGeneralProject({
+      openCount: openCount('general'),
+      pendingApprovals: approvalCounts.byProject.general?.total || 0,
+      isActive: state.project === 'general',
+    });
+  });
+
+  const projectsHtml = visibleProjects
     .map((p) => {
       const ag = getAgentForProject(p.slug);
       const agBusy = ag && (isItemWaitingApproval(ag) || isItemLiveSession(ag));
@@ -789,15 +869,28 @@ function renderSidebar() {
           : vps.state === 'failed'
             ? `<span class="project-vps-indicator is-failed" title="${escapeHtml(`Provision failed: ${vps.error}`)}">⚠</span>`
             : '';
+      const projApprovals = approvalCounts.byProject[p.slug] || { total: 0, blockers: 0, stale: 0 };
+      const blockerDotHtml =
+        projApprovals.blockers > 0
+          ? `<span class="scope-blocker-dot" title="${escapeHtml(
+              `${projApprovals.blockers} live blocker${projApprovals.blockers === 1 ? '' : 's'}`
+            )}" aria-hidden="true"></span>`
+          : '';
       const tipParts = [p.description || p.name];
       if (p.slug !== 'general') {
         tipParts.push(vps.path ? `${vps.label}: ${vps.path}` : vps.label);
       }
+      if (projApprovals.total > 0) {
+        tipParts.push(
+          `${projApprovals.total} pending approval${projApprovals.total === 1 ? '' : 's'}`
+        );
+      }
       return `
-      <div class="project-item ${state.project === p.slug ? 'active' : ''}" data-project="${escapeHtml(p.slug)}" role="button" tabindex="0">
+      <div class="project-item ${state.project === p.slug ? 'active' : ''}" data-project="${escapeHtml(p.slug)}" role="button" tabindex="0" title="${escapeHtml(tipParts.join(' · '))}">
         <span class="project-dot" style="background: ${sanitizeHexColor(p.color)}"></span>
-        <span class="project-name" title="${escapeHtml(tipParts.join(' · '))}">${escapeHtml(p.name)}</span>
+        <span class="project-name">${escapeHtml(p.name)}</span>
         ${vpsBadge}
+        ${blockerDotHtml}
         <span class="project-count">${openCount(p.slug)}</span>
         <button type="button" class="project-agent-btn ${agBusy ? 'is-busy' : ''}" data-open-project-agent="${escapeHtml(p.slug)}" title="Chat with ${escapeHtml(p.slug === 'general' ? 'Workspace' : p.name)} Agent">✦</button>
         <button type="button" class="project-edit-btn" data-edit-project="${escapeHtml(p.slug)}" title="Edit project">✎</button>
@@ -806,7 +899,7 @@ function renderSidebar() {
     })
     .join('');
 
-  projectList.innerHTML = allHtml + projectsHtml;
+  projectList.innerHTML = projectsHtml;
   const mobileProjectList = $('mobileProjectList');
   if (mobileProjectList) mobileProjectList.innerHTML = allHtml + projectsHtml;
 
@@ -819,31 +912,24 @@ function renderSidebar() {
     wsBadge.classList.toggle('hidden', !wsWaiting && !wsLive);
   }
 
-  const attentionCount = getAttentionCount();
-  const inboxBadge = $('inboxBadge');
-  if (inboxBadge) {
-    inboxBadge.textContent = String(attentionCount);
-    inboxBadge.classList.toggle('hidden', attentionCount <= 0);
-  }
-
-  const proposalCtx = getProposalPartitionContext();
-  const { liveBlockers } = partitionProposals(state.proposals, proposalCtx);
-  const propBadge = $('proposalsBadge');
-  propBadge.textContent = String(state.proposalsCount);
-  propBadge.classList.toggle('hidden', state.proposalsCount <= 0);
-  propBadge.classList.toggle('badge-warn', liveBlockers.length > 0);
-  propBadge.classList.toggle('badge-accent', liveBlockers.length === 0);
-
+  const attentionCount = getAttentionCount('all');
   const activeCount = state.runners?.active?.length || 0;
   const runBadge = $('runnerActiveBadge');
-  runBadge.textContent = String(activeCount);
-  runBadge.classList.toggle('hidden', activeCount <= 0);
+  if (runBadge) {
+    runBadge.textContent = String(activeCount);
+    runBadge.classList.toggle('hidden', activeCount <= 0);
+  }
 
   const quotaAlerts = getQuotaHealthBadgeCount(state.quota);
   const quotaBadge = $('quotaAlertBadge');
   if (quotaBadge) {
     quotaBadge.textContent = String(quotaAlerts);
     quotaBadge.classList.toggle('hidden', quotaAlerts <= 0);
+  }
+  const quotaStatusText = $('quotaStatusText');
+  if (quotaStatusText) {
+    const overall = formatQuotaStatusMeta(state.quota?.overallStatus || 'unknown');
+    quotaStatusText.textContent = state.quota ? overall.label : '—';
   }
 
   // Sync mobile bottom nav badges & active states
@@ -854,9 +940,9 @@ function renderSidebar() {
   }
   const mobilePropBadge = $('mobileProposalsBadge');
   if (mobilePropBadge) {
-    mobilePropBadge.textContent = String(state.proposalsCount);
-    mobilePropBadge.classList.toggle('hidden', state.proposalsCount <= 0);
-    mobilePropBadge.classList.toggle('is-blocker', liveBlockers.length > 0);
+    mobilePropBadge.textContent = String(approvalCounts.all.total);
+    mobilePropBadge.classList.toggle('hidden', approvalCounts.all.total <= 0);
+    mobilePropBadge.classList.toggle('is-blocker', approvalCounts.all.blockers > 0);
   }
   const mobileRunBadge = $('mobileRunnerBadge');
   if (mobileRunBadge) {
@@ -864,7 +950,7 @@ function renderSidebar() {
     mobileRunBadge.classList.toggle('hidden', activeCount <= 0);
   }
 
-  document.querySelectorAll('.nav-item').forEach((btn) => {
+  document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.view === state.view);
   });
   document.querySelectorAll('.bottom-nav-item[data-view]').forEach((btn) => {
@@ -882,29 +968,29 @@ function renderSidebar() {
   const txt = $('runnerStatusText');
   const mDot = $('mobileRunnerStatusDot');
   const mTxt = $('mobileRunnerStatusText');
-  dot.className = 'dot';
+  if (dot) dot.className = 'dot';
   if (mDot) mDot.className = 'dot';
   if (restartingCount > 0 && online === 0) {
-    dot.classList.add('warn');
+    dot?.classList.add('warn');
     if (mDot) mDot.classList.add('warn');
-    const label = `${restartingCount} runner${restartingCount === 1 ? '' : 's'} restarting…`;
-    txt.textContent = label;
-    if (mTxt) mTxt.textContent = label;
+    const mobileLabel = `${restartingCount} runner${restartingCount === 1 ? '' : 's'} restarting…`;
+    if (txt) txt.textContent = 'Restarting…';
+    if (mTxt) mTxt.textContent = mobileLabel;
   } else if (online > 0) {
     if (restartingCount > 0) {
-      dot.classList.add('warn');
+      dot?.classList.add('warn');
       if (mDot) mDot.classList.add('warn');
     }
-    const label =
+    const mobileLabel =
       restartingCount > 0
         ? `${online} online · restarting…`
         : `${online} runner${online === 1 ? '' : 's'} online`;
-    txt.textContent = label;
-    if (mTxt) mTxt.textContent = label;
+    if (txt) txt.textContent = restartingCount > 0 ? `${online} online · …` : `${online} online`;
+    if (mTxt) mTxt.textContent = mobileLabel;
   } else {
-    dot.classList.add('offline');
+    dot?.classList.add('offline');
     if (mDot) mDot.classList.add('offline');
-    txt.textContent = 'No runners online';
+    if (txt) txt.textContent = 'Offline';
     if (mTxt) mTxt.textContent = 'No runners online';
   }
 
@@ -917,24 +1003,90 @@ function renderTopbar() {
   const projMap = getProjectMap();
   const titleEl = $('pageTitle');
   const countEl = $('itemCountPill');
+  const scoped = isScopedView(state.view);
   const showFilters = state.view === 'inbox' || state.view === 'board' || state.view === 'list';
+  if (!showFilters && state.mobileFiltersOpen) {
+    state.mobileFiltersOpen = false;
+  }
 
-  $('searchWrap').classList.toggle('hidden', !showFilters);
-  $('filterType').classList.toggle('hidden', !showFilters);
-  $('filterPriority').classList.toggle('hidden', !showFilters);
-  $('btnMobileFilters').classList.toggle('hidden', !showFilters);
-  $('topbarFilters').classList.toggle('hidden', !showFilters);
-  $('topbarFilters').classList.toggle('mobile-open', showFilters && state.mobileFiltersOpen);
-  $('btnMobileFilters').setAttribute('aria-expanded', showFilters && state.mobileFiltersOpen ? 'true' : 'false');
+  const viewTabs = $('viewTabs');
+  if (viewTabs) {
+    viewTabs.classList.toggle('hidden', !scoped);
+    viewTabs.querySelectorAll('[role="tab"]').forEach((tab) => {
+      const isActive = tab.dataset.view === state.view;
+      tab.classList.toggle('active', isActive);
+      tab.setAttribute('aria-selected', isActive ? 'true' : 'false');
+      tab.setAttribute('tabindex', isActive ? '0' : '-1');
+    });
+  }
 
-  const hasActiveFilters = Boolean(state.q || state.type !== 'all' || state.priority !== 'all');
-  $('mobileFilterActiveDot').classList.toggle('hidden', !hasActiveFilters);
+  const proposalCtx = getProposalPartitionContext();
+  const approvalCounts = computeProjectApprovalCounts(
+    state.proposals,
+    proposalCtx.itemMap,
+    proposalCtx
+  );
+  const scopedApprovals =
+    state.project === 'all'
+      ? approvalCounts.all
+      : approvalCounts.byProject[state.project] || { total: 0, blockers: 0, stale: 0 };
+
+  const scopedAttention = getAttentionCount(state.project);
+  const inboxBadge = $('inboxBadge');
+  if (inboxBadge) {
+    inboxBadge.textContent = String(scopedAttention);
+    inboxBadge.classList.toggle('hidden', scopedAttention <= 0);
+  }
+
+  const propBadge = $('proposalsBadge');
+  if (propBadge) {
+    propBadge.textContent = String(scopedApprovals.total);
+    propBadge.classList.toggle('hidden', scopedApprovals.total <= 0);
+    propBadge.classList.toggle('badge-warn', scopedApprovals.blockers > 0);
+    propBadge.classList.toggle('badge-accent', scopedApprovals.blockers === 0);
+  }
+
+  const filterSummary = summarizeActiveFilters({
+    q: state.q,
+    type: state.type,
+    priority: state.priority,
+  });
+  $('topbarFilterAnchor')?.classList.toggle('hidden', !showFilters);
+  $('searchWrap')?.classList.toggle('hidden', !showFilters);
+  $('filterType')?.classList.toggle('hidden', !showFilters);
+  $('filterPriority')?.classList.toggle('hidden', !showFilters);
+  $('btnMobileFilters')?.classList.toggle('hidden', !showFilters);
+  $('btnMobileFilters')?.classList.toggle('has-active-filters', showFilters && filterSummary.hasActive);
+  $('topbarFilters')?.classList.toggle('hidden', !showFilters);
+  $('topbarFilters')?.classList.toggle('mobile-open', showFilters && state.mobileFiltersOpen);
+  $('topbarFilters')?.classList.toggle('is-open', showFilters && state.mobileFiltersOpen);
+  $('btnMobileFilters')?.setAttribute(
+    'aria-expanded',
+    showFilters && state.mobileFiltersOpen ? 'true' : 'false'
+  );
+  $('mobileFilterActiveDot')?.classList.toggle('hidden', !filterSummary.hasActive);
+  const filterBtnLabel = $('filterBtnLabel');
+  if (filterBtnLabel) {
+    filterBtnLabel.textContent = filterSummary.hasActive
+      ? `Filters (${filterSummary.activeCount})`
+      : 'Filters';
+  }
+  if ($('btnMobileFilters')) {
+    $('btnMobileFilters').title = filterSummary.hasActive
+      ? `Search & filters: ${filterSummary.summary}`
+      : 'Search & filters (/)';
+  }
+  $('btnClearFilters')?.classList.toggle('hidden', !filterSummary.hasActive);
 
   const activeProj = state.project === 'all' ? null : projMap.get(state.project);
+  const scopeColor = activeProj ? sanitizeHexColor(activeProj.color) : 'var(--accent)';
   $('mobileProjectLabel').textContent = activeProj ? activeProj.name : 'All Projects';
-  $('mobileProjectDot').style.background = activeProj ? sanitizeHexColor(activeProj.color) : 'var(--accent)';
-  $('btnMobileProjectSheet').classList.toggle('hidden', !showFilters);
-  titleEl.classList.toggle('mobile-hide-title', showFilters);
+  $('mobileProjectDot').style.background = scopeColor;
+  $('btnMobileProjectSheet').classList.toggle('hidden', !scoped);
+  $('topbarScopeDot')?.classList.toggle('hidden', !scoped);
+  if ($('topbarScopeDot')) $('topbarScopeDot').style.background = scopeColor;
+  $('topbarScopeIndicator')?.classList.toggle('mobile-hide-title', scoped);
+  titleEl.classList.toggle('mobile-hide-title', scoped);
 
   const topbarAgent = getAgentForProject(state.project);
   const topbarAgentLabel = $('topbarAgentLabel');
@@ -950,8 +1102,8 @@ function renderTopbar() {
   }
 
   if (state.view === 'proposals') {
-    titleEl.textContent = 'Pending Agent Approvals';
-    countEl.textContent = `${state.proposalsCount} pending`;
+    titleEl.textContent = activeProj ? activeProj.name : 'All Projects';
+    countEl.textContent = `${scopedApprovals.total} pending`;
   } else if (state.view === 'runners') {
     titleEl.textContent = 'Host Runners, Live Sessions & Telemetry';
     const online = state.runners?.onlineRunners || 0;
@@ -961,7 +1113,7 @@ function renderTopbar() {
     const overall = formatQuotaStatusMeta(state.quota?.overallStatus || 'unknown');
     countEl.textContent = `${overall.icon} ${overall.label}`;
   } else if (state.view === 'inbox') {
-    titleEl.textContent = activeProj ? `${activeProj.name} · Inbox` : 'Agent Inbox';
+    titleEl.textContent = activeProj ? activeProj.name : 'All Projects';
     const items = getFilteredItems();
     countEl.textContent = `${items.length} ${items.length === 1 ? 'thread' : 'threads'}`;
   } else {
@@ -1362,7 +1514,36 @@ function renderListView() {
 }
 
 function renderProposalsView() {
-  if (!state.proposals.length) {
+  const partitionCtx = getProposalPartitionContext();
+  const scopedProposals = filterProposalsByProject(
+    state.proposals,
+    state.project,
+    partitionCtx.itemMap
+  );
+
+  if (!scopedProposals.length) {
+    const totalPendingAll = state.proposals.length;
+    if (state.project !== 'all' && totalPendingAll > 0) {
+      const activeProj = getProjectMap().get(state.project);
+      const projLabel = activeProj ? activeProj.name : state.project;
+      $('mainContent').innerHTML = `
+        <div class="empty-state">
+          <h3>No pending approvals in ${escapeHtml(projLabel)}</h3>
+          <p class="muted">You're caught up in this project, while ${totalPendingAll} pending approval${totalPendingAll === 1 ? '' : 's'} remain across other projects.</p>
+          <button type="button" class="btn btn-primary btn-sm scoped-empty-cta" data-switch-scope="all">
+            View ${totalPendingAll} pending across All Projects
+          </button>
+        </div>
+      `;
+      $('mainContent')
+        .querySelector('[data-switch-scope="all"]')
+        ?.addEventListener('click', () => {
+          state.project = 'all';
+          renderMain();
+        });
+      return;
+    }
+
     $('mainContent').innerHTML = `
       <div class="empty-state">
         <h3>All caught up</h3>
@@ -1373,8 +1554,8 @@ function renderProposalsView() {
   }
 
   const { liveBlockers, suggestedChanges, staleProposals } = partitionProposals(
-    state.proposals,
-    getProposalPartitionContext()
+    scopedProposals,
+    partitionCtx
   );
 
   const renderCardHtml = (p, { isBlocker = false, isStale = false } = {}) => {
@@ -1427,7 +1608,9 @@ function renderProposalsView() {
     staleProposals,
     renderCardHtml,
   });
-  bindProposalActionButtons($('mainContent'));
+  bindProposalActionButtons($('mainContent'), {
+    staleProposalIds: state.project !== 'all' ? staleProposals.map((p) => p.id) : null,
+  });
   hydrateVisualPreviews($('mainContent')).catch(() => {});
 }
 
@@ -2014,7 +2197,7 @@ function attachCardListeners() {
   });
 }
 
-function bindProposalActionButtons(container) {
+function bindProposalActionButtons(container, { staleProposalIds = null } = {}) {
   const setGroupDisabled = (btn, disabled) => {
     const group = btn.closest('.chat-approval-actions, .inbox-card-actions, .proposal-actions');
     group?.querySelectorAll('button, select, input').forEach((el) => {
@@ -2314,7 +2497,10 @@ function bindProposalActionButtons(container) {
     btn.addEventListener('click', async () => {
       btn.disabled = true;
       try {
-        const res = await api.dismissStaleProposals();
+        const dismissPayload = Array.isArray(staleProposalIds)
+          ? { proposalIds: staleProposalIds }
+          : {};
+        const res = await api.dismissStaleProposals(dismissPayload);
         const cnt = Number(res?.dismissedCount || 0);
         showToast(
           cnt > 0 ? `Dismissed ${cnt} stale proposal${cnt === 1 ? '' : 's'}` : 'No stale proposals to dismiss',
@@ -4246,13 +4432,13 @@ async function refreshRunners({ includeQuota = true } = {}) {
       if (state.activeItemId) renderComposerQuotaBanner();
     }
     renderSidebar();
+    renderTopbar();
     terminalController?.syncRunners();
     if (state.activeItem && isAgentChannel(state.activeItem)) {
       renderDrawerHeaderSummary(state.activeItem);
       renderAgentOverviewPane(state.activeItem);
     }
     if (state.view === 'runners') {
-      renderTopbar();
       renderRunnersView();
     } else if (state.view === 'usage' && includeQuota) {
       refreshQuotaAndUsage().catch(() => {});
@@ -4564,8 +4750,16 @@ function bindEvents() {
     $('mainContent').scrollTop = 0;
   };
 
-  // Navigation (desktop sidebar + mobile bottom bar)
-  $('btnWorkspaceAgent')?.addEventListener('click', () => {
+  // Navigation (desktop sidebar + topbar tabs + mobile bottom bar)
+  applySidebarCollapsedState();
+  $('btnToggleSidebar')?.addEventListener('click', () => {
+    state.sidebarCollapsed = !state.sidebarCollapsed;
+    writeSidebarCollapsedPreference(state.sidebarCollapsed);
+    applySidebarCollapsedState();
+  });
+
+  $('btnWorkspaceAgent')?.addEventListener('click', (e) => {
+    e.stopPropagation();
     $('sidebar').classList.remove('open');
     $('sidebarBackdrop').classList.add('hidden');
     openProjectAgent('general');
@@ -4580,11 +4774,24 @@ function bindEvents() {
   document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
     btn.addEventListener('click', () => switchView(btn.dataset.view));
   });
+  $('viewTabs')?.addEventListener('keydown', (e) => {
+    const tabs = Array.from(document.querySelectorAll('#viewTabs [role="tab"]'));
+    const activeTab = e.target.closest('[role="tab"]');
+    if (!activeTab || tabs.length === 0) return;
+    const nextIndex = resolveNextTabIndex(tabs.indexOf(activeTab), e.key, tabs.length);
+    if (nextIndex < 0) return;
+    e.preventDefault();
+    const nextTab = tabs[nextIndex];
+    if (nextTab?.dataset?.view) {
+      switchView(nextTab.dataset.view);
+      nextTab.focus();
+    }
+  });
   document.querySelectorAll('.bottom-nav-item[data-view]').forEach((btn) => {
     btn.addEventListener('click', () => switchView(btn.dataset.view));
   });
 
-  // Project list clicks (shared for sidebar & mobile project sheet)
+  // Project list clicks (shared for sidebar, global scope card & mobile project sheet)
   const handleProjectListClick = (e) => {
     const agentBtn = e.target.closest('[data-open-project-agent]');
     if (agentBtn) {
@@ -4605,7 +4812,7 @@ function bindEvents() {
     const item = e.target.closest('[data-project]');
     if (item) {
       state.project = item.dataset.project;
-      if (state.view !== 'inbox' && state.view !== 'board' && state.view !== 'list') {
+      if (!isScopedView(state.view)) {
         state.view = isMobileViewport() ? 'inbox' : 'board';
       }
       $('sidebar').classList.remove('open');
@@ -4622,6 +4829,8 @@ function bindEvents() {
     e.preventDefault();
     item.click();
   };
+  $('sidebarGlobalScope')?.addEventListener('click', handleProjectListClick);
+  $('sidebarGlobalScope')?.addEventListener('keydown', handleProjectListKeydown);
   $('projectList').addEventListener('click', handleProjectListClick);
   $('projectList').addEventListener('keydown', handleProjectListKeydown);
   $('mobileProjectList').addEventListener('click', handleProjectListClick);
@@ -4635,8 +4844,6 @@ function bindEvents() {
   });
   $('btnSheetUsageView')?.addEventListener('click', () => switchView('usage'));
   $('btnSheetListView').addEventListener('click', () => switchView('list'));
-  $('runnerStatusPill')?.addEventListener('click', () => switchView('runners'));
-  if ($('runnerStatusPill')) $('runnerStatusPill').style.cursor = 'pointer';
   $('mobileRunnerStatusPill')?.addEventListener('click', () => switchView('runners'));
   if ($('mobileRunnerStatusPill')) $('mobileRunnerStatusPill').style.cursor = 'pointer';
 
@@ -4705,8 +4912,7 @@ function bindEvents() {
   });
 
   $('btnSheetAgentPrompt').addEventListener('click', () => {
-    closeModal('projectSheetModal');
-    $('btnAgentPrompt').click();
+    openAgentSkillModal();
   });
   $('btnSheetModelSettings')?.addEventListener('click', () => {
     closeModal('projectSheetModal');
@@ -4737,10 +4943,26 @@ function bindEvents() {
     openProjectModal(null);
   });
 
-  $('btnMobileFilters').addEventListener('click', () => {
+  $('btnMobileFilters').addEventListener('click', (e) => {
+    e.stopPropagation();
     state.mobileFiltersOpen = !state.mobileFiltersOpen;
     renderTopbar();
-    if (state.mobileFiltersOpen) $('searchInput').focus();
+    if (state.mobileFiltersOpen) $('searchInput')?.focus();
+  });
+  $('btnClearFilters')?.addEventListener('click', () => {
+    state.q = '';
+    state.type = 'all';
+    state.priority = 'all';
+    if ($('searchInput')) $('searchInput').value = '';
+    if ($('filterType')) $('filterType').value = 'all';
+    if ($('filterPriority')) $('filterPriority').value = 'all';
+    renderMain();
+  });
+  document.addEventListener('click', (e) => {
+    if (!state.mobileFiltersOpen) return;
+    if (e.target.closest('#topbarFilterAnchor')) return;
+    state.mobileFiltersOpen = false;
+    renderTopbar();
   });
 
   // Filters
@@ -4792,14 +5014,8 @@ function bindEvents() {
       .then(() => showToast('Refreshed'))
       .catch((err) => showToast(err.message || 'Refresh failed', 'error'))
   );
-  $('btnAgentPrompt').addEventListener('click', async () => {
-    openModal('agentModal');
-    try {
-      const { prompt } = await api.getAgentPrompt();
-      $('agentPromptText').textContent = prompt;
-    } catch (err) {
-      $('agentPromptText').textContent = err.message;
-    }
+  $('btnAgentPrompt').addEventListener('click', () => {
+    openAgentSkillModal();
   });
   $('btnCopyPrompt').addEventListener('click', async () => {
     await navigator.clipboard.writeText($('agentPromptText').textContent);
@@ -5397,6 +5613,13 @@ function bindEvents() {
         closeComposerPopovers();
         return;
       }
+      if (state.mobileFiltersOpen) {
+        const wasInsideFilters = Boolean(document.activeElement?.closest?.('#topbarFilterAnchor'));
+        state.mobileFiltersOpen = false;
+        renderTopbar();
+        if (wasInsideFilters) $('btnMobileFilters')?.focus();
+        return;
+      }
       closeItemDrawer();
       ['itemModal', 'projectModal', 'agentModal', 'pairRunnerModal', 'settingsModal', 'modelSettingsModal', 'projectSheetModal'].forEach(
         closeModal
@@ -5427,12 +5650,14 @@ function bindEvents() {
       e.preventDefault();
       openCreateItemModal();
     } else if (e.key === '/') {
+      const showFilters = state.view === 'inbox' || state.view === 'board' || state.view === 'list';
+      if (!showFilters) return;
       e.preventDefault();
-      if (isMobileViewport() && !state.mobileFiltersOpen) {
+      if (!state.mobileFiltersOpen) {
         state.mobileFiltersOpen = true;
         renderTopbar();
       }
-      $('searchInput').focus();
+      $('searchInput')?.focus();
     }
   });
 }
