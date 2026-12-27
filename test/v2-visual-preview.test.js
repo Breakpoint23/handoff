@@ -554,3 +554,86 @@ test('renderMarkdown emits CSP-safe visual preview containers for flow-diff, mer
   // Strictly CSP-compliant: zero inline event handlers
   assert.ok(!/\son[a-z]+\s*=/i.test(html));
 });
+
+test('visual-preview resolves light and dark polarity across all curated themes (FEAT-055)', async () => {
+  const spec = parseFlowDiffSpec({
+    nodes: [{ id: 'a', label: 'Service', kind: 'process', status: 'unchanged' }],
+  });
+  assert.equal(spec.ok, true);
+
+  // Light curated palettes -> light flow-diff classDefs & light ui-preview srcdoc
+  for (const lightTheme of ['light', 'sage-linen', 'gruvbox-light']) {
+    const compiled = compileFlowDiffToMermaid(spec.spec, { mode: 'diff', theme: lightTheme });
+    assert.ok(
+      compiled.code.includes('fill:#ffffff'),
+      `Expected light classDef for ${lightTheme}`
+    );
+
+    const built = buildUiPreviewSrcdoc('<div>Hi</div>', { theme: lightTheme });
+    assert.equal(built.ok, true);
+    assert.ok(
+      built.srcdoc.includes('data-theme="light"'),
+      `Expected data-theme="light" srcdoc for ${lightTheme}`
+    );
+  }
+
+  // Dark curated palettes -> dark flow-diff classDefs & dark ui-preview srcdoc
+  for (const darkTheme of ['dark', 'nordic-frost', 'gruvbox-dark']) {
+    const compiled = compileFlowDiffToMermaid(spec.spec, { mode: 'diff', theme: darkTheme });
+    assert.ok(
+      compiled.code.includes('fill:#181c28'),
+      `Expected dark classDef for ${darkTheme}`
+    );
+
+    const built = buildUiPreviewSrcdoc('<div>Hi</div>', { theme: darkTheme });
+    assert.equal(built.ok, true);
+    assert.ok(
+      built.srcdoc.includes('data-theme="dark"'),
+      `Expected data-theme="dark" srcdoc for ${darkTheme}`
+    );
+  }
+
+  // Omitted theme falls back to document.documentElement.dataset.themeMode / dataset.theme
+  const prevDoc = globalThis.document;
+  try {
+    globalThis.document = { documentElement: { dataset: { theme: 'sage-linen', themeMode: 'light' } } };
+    assert.ok(buildUiPreviewSrcdoc('<div>Auto</div>', { theme: '' }).srcdoc.includes('data-theme="light"'));
+    globalThis.document = { documentElement: { dataset: { theme: 'gruvbox-light' } } };
+    assert.ok(buildUiPreviewSrcdoc('<div>Auto</div>', { theme: '' }).srcdoc.includes('data-theme="light"'));
+    globalThis.document = { documentElement: { dataset: { theme: 'nordic-frost', themeMode: 'dark' } } };
+    assert.ok(buildUiPreviewSrcdoc('<div>Auto</div>', { theme: '' }).srcdoc.includes('data-theme="dark"'));
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document;
+    else globalThis.document = prevDoc;
+  }
+
+  // rethemeVisualPreviews maps curated light palettes to Mermaid 'default' and dark palettes to 'dark'
+  const initThemes = [];
+  const fakeLoader = async () => ({
+    initialize(cfg) {
+      initThemes.push(cfg.theme);
+    },
+    async render(id) {
+      return { svg: `<svg id="${id}"></svg>` };
+    },
+  });
+
+  const block = makeVisualBlock({ kind: 'mermaid', code: 'graph LR\n  A --> B' });
+  const root = makeFakeRoot([block]);
+
+  const sageRes = await rethemeVisualPreviews('sage-linen', [root], { mermaidLoader: fakeLoader });
+  assert.equal(sageRes.theme, 'light');
+  assert.equal(initThemes[initThemes.length - 1], 'default');
+
+  const gruvLightRes = await rethemeVisualPreviews('gruvbox-light', [root], { mermaidLoader: fakeLoader });
+  assert.equal(gruvLightRes.theme, 'light');
+  assert.equal(initThemes[initThemes.length - 1], 'default');
+
+  const nordicRes = await rethemeVisualPreviews('nordic-frost', [root], { mermaidLoader: fakeLoader });
+  assert.equal(nordicRes.theme, 'dark');
+  assert.equal(initThemes[initThemes.length - 1], 'dark');
+
+  const gruvDarkRes = await rethemeVisualPreviews('gruvbox-dark', [root], { mermaidLoader: fakeLoader });
+  assert.equal(gruvDarkRes.theme, 'dark');
+  assert.equal(initThemes[initThemes.length - 1], 'dark');
+});

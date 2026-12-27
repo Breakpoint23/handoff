@@ -154,6 +154,13 @@ import {
   groupInboxItemsByProject,
 } from './modules/workspace-nav.js';
 import { createSidebarMenuController } from './modules/sidebar-menu.js';
+import {
+  THEME_STORAGE_KEY,
+  resolveTheme,
+  getNextToggleThemeId,
+  renderThemePickerHtml,
+  syncThemePickerSelection,
+} from './modules/themes.js';
 
 const ONBOARDING_DISMISSED_KEY = 'handoff.onboarding.dismissed';
 
@@ -558,21 +565,51 @@ function closeMobileSidebar() {
   $('sidebarBackdrop')?.classList.add('hidden');
 }
 
+function syncThemePickers(activeId) {
+  for (const mountId of ['sidebarThemePicker', 'mobileThemePicker']) {
+    const mount = $(mountId);
+    if (!mount) continue;
+    if (!mount.querySelector('[data-theme-id]')) {
+      mount.innerHTML = renderThemePickerHtml(activeId);
+    } else {
+      syncThemePickerSelection(mount, activeId);
+    }
+  }
+}
+
 function syncThemeIndicators(themeId = document.documentElement.dataset.theme || 'dark') {
-  const label = formatThemeDisplayLabel(themeId);
+  const theme = resolveTheme(themeId);
+  const label = formatThemeDisplayLabel(theme.id);
   const sidebarThemeValue = $('sidebarThemeValue');
   if (sidebarThemeValue) sidebarThemeValue.textContent = label;
   const mobileThemeValue = $('mobileThemeValue');
   if (mobileThemeValue) mobileThemeValue.textContent = label;
+  syncThemePickers(theme.id);
+}
+
+function applyTheme(themeId, { persist = true, syncSubsystems = true } = {}) {
+  const theme = resolveTheme(themeId);
+  document.documentElement.dataset.theme = theme.id;
+  document.documentElement.dataset.themeMode = theme.polarity;
+  const themeColorMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeColorMeta) themeColorMeta.setAttribute('content', theme.swatch.bg);
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme.id);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  syncThemeIndicators(theme.id);
+  if (syncSubsystems) {
+    terminalController?.syncTheme();
+    rethemeVisualPreviews(theme.id).catch(() => {});
+  }
+  return theme;
 }
 
 function toggleTheme() {
-  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-  document.documentElement.dataset.theme = next;
-  localStorage.setItem('handoff_theme', next);
-  syncThemeIndicators(next);
-  terminalController?.syncTheme();
-  rethemeVisualPreviews(next).catch(() => {});
+  applyTheme(getNextToggleThemeId(document.documentElement.dataset.theme));
 }
 
 async function performLogout() {
@@ -5337,9 +5374,32 @@ function bindEvents() {
     setChatTraceMode(btn.dataset.chatTraceMode);
   });
 
-  // Theme toggle (sidebar disclosure popover + mobile bottom sheet)
+  // Theme toggle & inline swatch radiogroup (sidebar disclosure popover + mobile bottom sheet)
   $('btnTheme')?.addEventListener('click', () => toggleTheme());
   $('btnSheetTheme')?.addEventListener('click', () => toggleTheme());
+  for (const slotId of ['sidebarThemeSlot', 'mobileThemeSlot']) {
+    const slot = $(slotId);
+    if (!slot) continue;
+    slot.addEventListener('click', (e) => {
+      const swatchBtn = e.target?.closest?.('[data-theme-id]');
+      if (!swatchBtn) return;
+      applyTheme(swatchBtn.dataset.themeId);
+    });
+    slot.addEventListener('keydown', (e) => {
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      const swatchBtn = e.target?.closest?.('[data-theme-id]');
+      if (!swatchBtn) return;
+      const buttons = Array.from(slot.querySelectorAll('[data-theme-id]'));
+      const currentIdx = buttons.indexOf(swatchBtn);
+      if (currentIdx < 0 || buttons.length === 0) return;
+      e.preventDefault();
+      const delta = e.key === 'ArrowRight' ? 1 : -1;
+      const nextBtn = buttons[(currentIdx + delta + buttons.length) % buttons.length];
+      if (!nextBtn) return;
+      applyTheme(nextBtn.dataset.themeId);
+      nextBtn.focus();
+    });
+  }
 
   // Buttons
   $('btnNewItem').addEventListener('click', openCreateItemModal);
@@ -6027,7 +6087,7 @@ async function bootWorkspace() {
 
 async function main() {
   const savedTheme = localStorage.getItem('handoff_theme');
-  if (savedTheme) document.documentElement.dataset.theme = savedTheme;
+  applyTheme(savedTheme || document.documentElement.dataset.theme || 'dark', { persist: false, syncSubsystems: false });
   syncThemeIndicators(document.documentElement.dataset.theme);
 
   setUnauthorizedHandler(() => {

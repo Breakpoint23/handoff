@@ -5,6 +5,8 @@
  * - Sandboxed `ui-preview` / `html-preview` static HTML+CSS mockup renderer (sandbox="", strict inner CSP, 32 KB cap)
  */
 
+import { getThemePolarity } from './themes.js';
+
 export const VISUAL_PREVIEW_MAX_UI_BYTES = 32_768;
 
 export const UI_PREVIEW_CSP =
@@ -43,9 +45,14 @@ function escapeHtml(str) {
 }
 
 function normalizeTheme(theme) {
-  if (theme === 'light' || theme === 'dark') return theme;
-  if (typeof document !== 'undefined' && document.documentElement?.dataset?.theme === 'light') {
-    return 'light';
+  if (typeof theme === 'string' && theme.trim()) {
+    return getThemePolarity(theme);
+  }
+  if (typeof document !== 'undefined') {
+    const mode = document.documentElement?.dataset?.themeMode;
+    if (mode === 'light' || mode === 'dark') return mode;
+    const active = document.documentElement?.dataset?.theme;
+    if (active) return getThemePolarity(active);
   }
   return 'dark';
 }
