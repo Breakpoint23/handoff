@@ -19,6 +19,11 @@ import {
   renderModePopoverOptionsHtml,
   formatShortModelName,
   formatHarnessModelPill,
+  getActiveSubagents,
+  renderLiveSubagentsBarHtml,
+  renderSubagentHistoryHtml,
+  renderInspectorTelemetrySummaryHtml,
+  renderChatMessageMetaHtml,
   renderDrawerHeaderSummaryHtml,
   shouldHandleInspectorShortcut,
 } from '../public/js/modules/chat-workbench.js';
@@ -166,36 +171,83 @@ test('Harness & model pill formatter produces compact labels and switching hints
   assert.ok(fastPill.title.includes('switching from agy'));
 });
 
-test('Drawer header 1-line summary renders ticket chips, agent active-runs pill, and escapes XSS', () => {
+function hasInlineEventHandler(html) {
+  const tags = String(html || '').match(/<[^>]*>/g) || [];
+  return tags.some((tag) => /\son[a-z]+\s*=/i.test(tag.replace(/"[^"]*"/g, '""')));
+}
+
+test('Drawer header minimal summary renders borderless identity/status, quiet live dot, PR link, and omits loud chips', () => {
+  const sessions = [
+    {
+      id: 'coord-1',
+      action: 'work',
+      status: 'running',
+      harness: 'agy',
+      model: 'google/gemini-3-pro',
+      reasoning_effort: 'xhigh',
+      usage: { total_tokens: 14000, thinking_tokens: 3000 },
+    },
+  ];
   const ticketHtml = renderDrawerHeaderSummaryHtml({
     item: {
-      id: 'FEAT-025',
+      id: 'FEAT-045',
+      project: 'handoff',
       status: 'in_progress',
       priority: 'high',
-      code_branch: 'feat/feat-025-minimal-chat',
+      code_branch: 'feat/feat-045-minimal-drawer-header',
       code_pr: 'https://github.com/acme/handoff/pull/42',
+      chat_model: 'gemini-3-pro',
+      chat_effort: 'xhigh',
     },
     isAgent: false,
+    defaultBranch: 'v2',
+    sessions,
   });
+  assert.ok(ticketHtml.includes('drawer-summary-item'));
+  assert.ok(!ticketHtml.includes('drawer-summary-chip'));
   assert.ok(ticketHtml.includes('In Progress'));
-  assert.ok(ticketHtml.includes('high'));
-  assert.ok(ticketHtml.includes('feat/feat-025-minimal-chat'));
+  assert.ok(ticketHtml.includes('drawer-live-dot status-running'));
+  assert.ok(ticketHtml.includes('Running'));
+  assert.ok(ticketHtml.includes('title="agy · google/gemini-3-pro · xhigh"'));
+  assert.ok(ticketHtml.includes('drawer-summary-base-branch is-non-main'));
+  assert.ok(ticketHtml.includes('base: v2'));
   assert.ok(ticketHtml.includes('PR ↗'));
+  // Secondary metadata removed from top bar (lives in collapsible Details Inspector)
+  assert.ok(!ticketHtml.includes('drawer-summary-priority'));
+  assert.ok(!ticketHtml.includes('feat/feat-045-minimal-drawer-header'));
+  assert.ok(!ticketHtml.includes('14.0k tok'));
+  assert.ok(!ticketHtml.includes('📌'));
   assert.ok(!/\son[a-z]+\s*=/i.test(ticketHtml));
 
-  // Blocks unsafe javascript: PR links and escapes branch names
+  // Idle ticket omits live dot
+  const idleTicketHtml = renderDrawerHeaderSummaryHtml({
+    item: { id: 'FEAT-046', project: 'handoff', status: 'todo', priority: 'low' },
+    isAgent: false,
+    sessions: [{ id: 'coord-done', status: 'completed', harness: 'agy', usage: { total_tokens: 5000 } }],
+  });
+  assert.ok(idleTicketHtml.includes('Todo'));
+  assert.ok(!idleTicketHtml.includes('drawer-live-dot'));
+  assert.ok(!idleTicketHtml.includes('5.0k tok'));
+
+  // Blocks unsafe javascript: PR links and escapes interpolated attributes
   const xssTicketHtml = renderDrawerHeaderSummaryHtml({
     item: {
       id: 'BUG-1',
+      project: 'handoff',
       status: 'todo',
       priority: 'critical',
-      code_branch: 'feat/<script>alert(1)</script>',
       code_pr: 'javascript:alert(1)',
     },
     isAgent: false,
+    defaultBranch: 'v2"><script>alert(1)</script>',
+    sessions: [{ id: 'c1', status: 'waiting_approval', harness: 'agy', model: '<img src=x onerror=alert(1)>' }],
   });
   assert.ok(!xssTicketHtml.includes('<script>'));
+  assert.ok(!xssTicketHtml.includes('<img '));
+  assert.ok(xssTicketHtml.includes('&lt;img'));
   assert.ok(!xssTicketHtml.includes('javascript:'));
+  assert.ok(xssTicketHtml.includes('Approval'));
+  assert.equal(hasInlineEventHandler(xssTicketHtml), false);
 
   const agentActiveHtml = renderDrawerHeaderSummaryHtml({
     item: { id: 'AGENT-HANDOFF', project: 'handoff' },
@@ -203,21 +255,217 @@ test('Drawer header 1-line summary renders ticket chips, agent active-runs pill,
     activeRunsCount: 2,
     openItemsCount: 7,
     projectName: 'Handoff',
+    defaultBranch: 'v2',
   });
   assert.ok(agentActiveHtml.includes('Handoff'));
+  assert.ok(agentActiveHtml.includes('base: v2'));
   assert.ok(agentActiveHtml.includes('7 open'));
-  assert.ok(agentActiveHtml.includes('● 2 active runs'));
+  assert.ok(agentActiveHtml.includes('2 active runs'));
   assert.ok(agentActiveHtml.includes('drawer-summary-runs is-active'));
+  assert.ok(agentActiveHtml.includes('drawer-live-dot'));
 
+  // Agent running its own session shows quiet live dot even when activeRunsCount === 0
+  const agentOwnRunHtml = renderDrawerHeaderSummaryHtml({
+    item: { id: 'AGENT-WORKSPACE', project: 'general' },
+    isAgent: true,
+    activeRunsCount: 0,
+    openItemsCount: 4,
+    sessions: [{ id: 'ws-1', status: 'queued', harness: 'codex', model: 'gpt-5.4' }],
+  });
+  assert.ok(agentOwnRunHtml.includes('drawer-summary-runs is-active'));
+  assert.ok(agentOwnRunHtml.includes('drawer-live-dot status-queued'));
+  assert.ok(agentOwnRunHtml.includes('Queued'));
+  assert.ok(agentOwnRunHtml.includes('codex · gpt-5.4'));
+
+  // Idle agent omits "0 active runs" and live dot
   const wsIdleHtml = renderDrawerHeaderSummaryHtml({
     item: { id: 'AGENT-WORKSPACE', project: 'general' },
     isAgent: true,
     activeRunsCount: 0,
     openItemsCount: 3,
+    sessions: [{ id: 'ws-old', status: 'completed', harness: 'agy', usage: { total_tokens: 9000 } }],
   });
   assert.ok(wsIdleHtml.includes('Workspace'));
-  assert.ok(wsIdleHtml.includes('0 active runs'));
+  assert.ok(wsIdleHtml.includes('3 open'));
+  assert.ok(!wsIdleHtml.includes('0 active runs'));
   assert.ok(!wsIdleHtml.includes('is-active'));
+  assert.ok(!wsIdleHtml.includes('drawer-live-dot'));
+  assert.ok(!wsIdleHtml.includes('9.0k tok'));
+});
+
+test('Live-only subagents strip hides when idle, guards against orphaned past runs, and renders compact active stages', () => {
+  // Empty or completed-only subagents stay hidden (empty HTML)
+  assert.deepEqual(getActiveSubagents([]), []);
+  assert.equal(renderLiveSubagentsBarHtml([]), '');
+
+  const historicalOnly = [
+    { id: 'c1', status: 'completed' },
+    { id: 's1', parent_session_id: 'c1', role: 'Planner', status: 'completed', model: 'gemini-3-pro' },
+    { id: 's2', parent_session_id: 'c1', role: 'Reviewer', status: 'failed', model: 'codex' },
+  ];
+  assert.deepEqual(getActiveSubagents(historicalOnly), []);
+  assert.equal(renderLiveSubagentsBarHtml(historicalOnly), '');
+
+  // Stale-subagent guard: orphaned 'running' subagent under a completed coordinator must NOT leak
+  const orphanedPastRun = [
+    { id: 'c-old', status: 'completed' },
+    { id: 's-orphan', parent_session_id: 'c-old', role: 'Stale Implementer', status: 'running' },
+  ];
+  assert.deepEqual(getActiveSubagents(orphanedPastRun), []);
+  assert.equal(renderLiveSubagentsBarHtml(orphanedPastRun), '');
+
+  // Active coordinator: only active subagents belonging to the active coordinator render
+  const mixedRuns = [
+    { id: 'c-live', status: 'running', harness: 'agy' },
+    { id: 'c-old', status: 'completed', harness: 'agy' },
+    { id: 's-done', parent_session_id: 'c-live', role: 'Planner', status: 'completed', model: 'google/gemini-3-pro' },
+    {
+      id: 's-active',
+      parent_session_id: 'c-live',
+      role: 'Implementer',
+      status: 'running',
+      model: 'google/gemini-3-pro',
+      metadata: { summary: 'Editing chat workbench' },
+    },
+    { id: 's-stale', parent_session_id: 'c-old', role: 'Old Reviewer', status: 'running' },
+  ];
+  const active = getActiveSubagents(mixedRuns, { activeParentId: 'c-live' });
+  assert.deepEqual(
+    active.map((s) => s.id),
+    ['s-active']
+  );
+
+  const liveHtml = renderLiveSubagentsBarHtml(mixedRuns, { activeParentId: 'c-live' });
+  assert.ok(liveHtml.includes('Active stage'));
+  assert.ok(liveHtml.includes('Implementer'));
+  assert.ok(liveHtml.includes('gemini-3-pro'));
+  assert.ok(liveHtml.includes('Editing chat workbench'));
+  assert.ok(!liveHtml.includes('Planner'));
+  assert.ok(!liveHtml.includes('Old Reviewer'));
+  assert.ok(!/<[^>]*\son[a-z]+\s*=/i.test(liveHtml));
+
+  // XSS escaping in role/model/summary
+  const xssLiveHtml = renderLiveSubagentsBarHtml([
+    {
+      id: 's-xss',
+      parent_session_id: 'c-live',
+      role: '<script>alert(1)</script>',
+      status: 'queued',
+      model: '"><img src=x onerror=alert(1)>',
+      metadata: { summary: '<b>bad</b>' },
+    },
+  ]);
+  assert.ok(!xssLiveHtml.includes('<script>'));
+  assert.ok(!xssLiveHtml.includes('<img '));
+  assert.ok(xssLiveHtml.includes('&quot;&gt;&lt;img'));
+  assert.equal(hasInlineEventHandler(xssLiveHtml), false);
+});
+
+test('Inspector telemetry summary and subagent history render full secondary metadata with XSS safety', () => {
+  assert.equal(renderInspectorTelemetrySummaryHtml([], null), '');
+  assert.equal(renderSubagentHistoryHtml([]), '');
+
+  const sessions = [
+    {
+      id: 'c1',
+      status: 'completed',
+      harness: 'agy',
+      model: 'google/gemini-3-pro',
+      reasoning_effort: 'high',
+      usage: { input_tokens: 8000, output_tokens: 2000, thinking_tokens: 1500, total_tokens: 11500 },
+    },
+    {
+      id: 's1',
+      parent_session_id: 'c1',
+      role: 'Code Reviewer',
+      status: 'completed',
+      harness: 'codex',
+      model: 'openai/gpt-5.4',
+      reasoning_effort: 'medium',
+      duration_ms: 5400,
+      usage: { total_tokens: 3200, input_tokens: 2400, output_tokens: 800 },
+      metadata: { summary: 'Verified header chrome and CSP' },
+      finished_at: '2026-12-27T05:00:00Z',
+    },
+  ];
+
+  const telemetryHtml = renderInspectorTelemetrySummaryHtml(sessions, {
+    chat_model: 'google/gemini-3-pro',
+    chat_effort: 'high',
+  });
+  assert.ok(telemetryHtml.includes('Sticky: agy · gemini-3-pro · high'));
+  assert.ok(telemetryHtml.includes('1 run'));
+  assert.ok(telemetryHtml.includes('11.5k tok'));
+  assert.ok(telemetryHtml.includes('Think: 1.5k'));
+  assert.ok(!/<[^>]*\son[a-z]+\s*=/i.test(telemetryHtml));
+
+  const subHistoryHtml = renderSubagentHistoryHtml(sessions);
+  assert.ok(subHistoryHtml.includes('Code Reviewer'));
+  assert.ok(subHistoryHtml.includes('codex · gpt-5.4'));
+  assert.ok(subHistoryHtml.includes('class="effort-pill">medium</span>'));
+  assert.ok(subHistoryHtml.includes('3.2k tok'));
+  assert.ok(subHistoryHtml.includes('5.4s'));
+  assert.ok(subHistoryHtml.includes('Verified header chrome and CSP'));
+  assert.ok(!/<[^>]*\son[a-z]+\s*=/i.test(subHistoryHtml));
+
+  const xssSubHtml = renderSubagentHistoryHtml([
+    {
+      id: 's-xss',
+      parent_session_id: 'c1',
+      role: '<script>evil()</script>',
+      status: 'failed',
+      model: '"><img src=x onerror=alert(1)>',
+      metadata: { summary: '<svg onload=alert(1)>' },
+    },
+  ]);
+  assert.ok(!xssSubHtml.includes('<script>'));
+  assert.ok(!xssSubHtml.includes('<img '));
+  assert.ok(!xssSubHtml.includes('<svg '));
+  assert.ok(xssSubHtml.includes('&quot;&gt;&lt;img'));
+  assert.equal(hasInlineEventHandler(xssSubHtml), false);
+});
+
+test('Per-message metadata helper produces compact hover-only inline spans with full tooltips and XSS escaping', () => {
+  const empty = renderChatMessageMetaHtml({ metadata: {} });
+  assert.deepEqual(empty, { headerTagHtml: '', headerStatsHtml: '', tooltipText: '' });
+
+  const meta = renderChatMessageMetaHtml(
+    {
+      metadata: {
+        action: 'work',
+        harness: 'agy',
+        model: 'google/gemini-3-pro',
+        effort: 'xhigh',
+        duration_ms: 4200,
+        num_turns: 3,
+        usage: { input_tokens: 9000, output_tokens: 2000, thinking_tokens: 3000, total_tokens: 14000 },
+      },
+    },
+    {
+      actionLabel: (a) => (a === 'work' ? 'Quick Work' : a),
+    }
+  );
+  assert.ok(meta.headerTagHtml.includes('class="chat-action-tag"'));
+  assert.ok(meta.headerTagHtml.includes('Quick Work · gemini-3-pro · xhigh'));
+  assert.ok(meta.headerStatsHtml.includes('class="chat-stats-foot"'));
+  assert.ok(meta.headerStatsHtml.includes('14.0k tok · 4.2s · 3 turns'));
+  assert.ok(meta.tooltipText.includes('Quick Work'));
+  assert.ok(meta.tooltipText.includes('agy'));
+  assert.ok(meta.tooltipText.includes('google/gemini-3-pro'));
+  assert.ok(meta.tooltipText.includes('effort:xhigh'));
+  assert.ok(meta.tooltipText.includes('Think: 3.0k'));
+  assert.ok(!/<[^>]*\son[a-z]+\s*=/i.test(meta.headerTagHtml + meta.headerStatsHtml));
+
+  const xssMeta = renderChatMessageMetaHtml({
+    metadata: {
+      action: '<script>x</script>',
+      model: '"><img src=x onerror=alert(1)>',
+    },
+  });
+  assert.ok(!xssMeta.headerTagHtml.includes('<script>'));
+  assert.ok(!xssMeta.headerTagHtml.includes('<img '));
+  assert.ok(xssMeta.headerTagHtml.includes('&quot;&gt;&lt;img'));
+  assert.equal(hasInlineEventHandler(xssMeta.headerTagHtml), false);
 });
 
 test('Inspector keyboard shortcut I respects drawer/modal state and typing targets', () => {
@@ -289,20 +537,28 @@ test('public/index.html enforces strict CSP and minimalist Phase 1 drawer/compos
   // Strict CSP: zero inline on* event handlers
   assert.equal(/\son[a-z]+\s*=/i.test(html), false, 'index.html must not contain inline on* handlers');
 
-  // Legacy split & stacked composer rows removed
+  // Legacy split, stacked composer rows, and permanent subagents header removed
   assert.equal(html.includes('workbench-split'), false);
   assert.equal(html.includes('id="agentComposerControls"'), false);
   assert.equal(html.includes('id="chatActionGroup"'), false);
   assert.equal(html.includes('id="chatHarnessBar"'), false);
   assert.equal(html.includes('id="drawerMobileTabs"'), false);
+  assert.equal(html.includes('id="chatSubagentsCount"'), false);
+  assert.equal(html.includes('⚡ Sub-Agents'), false);
 
   assert.ok(html.includes('>Run Pipeline<'), 'Initial ticket mode pill should default to Run Pipeline');
 
-  // New minimalist workbench elements present
+  // New minimalist workbench and inspector elements present
   for (const id of [
     'drawerHeaderSummary',
     'btnToggleInspector',
     'drawerInspector',
+    'chatSubagentsBar',
+    'chatSubagentsList',
+    'drawerTelemetrySummary',
+    'drawerSubagentsHistorySection',
+    'drawerSubagentsHistoryCount',
+    'drawerSubagentsHistoryList',
     'chatModePopover',
     'chatHarnessPopover',
     'btnChatModePill',
@@ -314,5 +570,18 @@ test('public/index.html enforces strict CSP and minimalist Phase 1 drawer/compos
     'chatQuotaBanner',
   ]) {
     assert.ok(html.includes(`id="${id}"`), `Expected element id="${id}" in public/index.html`);
+  }
+
+  // Hover-only borderless chat message metadata is scoped strictly to .chat-msg-header (preserving approval card .chat-action-tag pills)
+  const css = fs.readFileSync(path.join(ROOT, 'public/styles.css'), 'utf8');
+  assert.ok(css.includes('.chat-msg-header .chat-action-tag'));
+  assert.ok(css.includes('.chat-msg-header .chat-stats-foot'));
+  assert.ok(css.includes('.drawer-summary-item'));
+  assert.ok(css.includes('.drawer-live-dot'));
+
+  // Strict CSP across touched workbench JS files
+  for (const rel of ['public/js/modules/chat-workbench.js', 'public/js/app.js']) {
+    const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.equal(/\son(?:click|change|input|submit|keydown|keyup|error|load)\s*=/i.test(src), false, `Inline handler found in ${rel}`);
   }
 });
