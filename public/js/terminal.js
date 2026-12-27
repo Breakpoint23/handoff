@@ -50,6 +50,8 @@ import {
   detectActiveProjectAgents,
   renderTerminalBusyBannerHtml,
   renderTerminalAuditHtml,
+  getXtermThemeForId,
+  getXtermSearchDecorations,
 } from './modules/terminal-ui.js';
 
 export {
@@ -84,46 +86,24 @@ export {
   sanitizeExternalHttpUrl,
   openSafeTerminalLink,
   chunkTerminalPaste,
+  getXtermThemeForId,
+  getXtermSearchDecorations,
 };
 
+function resolveDocThemeId(doc = typeof document !== 'undefined' ? document : null) {
+  return (
+    doc?.documentElement?.dataset?.theme ||
+    doc?.documentElement?.dataset?.themeMode ||
+    'dark'
+  );
+}
+
 function getXtermTheme(doc = typeof document !== 'undefined' ? document : null) {
-  const isLight = doc?.documentElement?.dataset?.theme === 'light';
-  if (isLight) {
-    return {
-      background: '#f8fafc',
-      foreground: '#0f172a',
-      cursor: '#4f46e5',
-      selectionBackground: 'rgba(99, 102, 241, 0.25)',
-    };
-  }
-  return {
-    background: '#0b0e14',
-    foreground: '#e5e7eb',
-    cursor: '#818cf8',
-    selectionBackground: 'rgba(99, 102, 241, 0.35)',
-  };
+  return getXtermThemeForId(resolveDocThemeId(doc));
 }
 
 function getSearchDecorations(doc = typeof document !== 'undefined' ? document : null) {
-  const isLight = doc?.documentElement?.dataset?.theme === 'light';
-  if (isLight) {
-    return {
-      matchBackground: '#fde68a',
-      matchBorder: '#d97706',
-      matchOverviewRuler: '#f59e0b',
-      activeMatchBackground: '#fb923c',
-      activeMatchBorder: '#c2410c',
-      activeMatchColorOverviewRuler: '#ea580c',
-    };
-  }
-  return {
-    matchBackground: '#4b3f19',
-    matchBorder: '#d97706',
-    matchOverviewRuler: '#f59e0b',
-    activeMatchBackground: '#9a3412',
-    activeMatchBorder: '#fb923c',
-    activeMatchColorOverviewRuler: '#f97316',
-  };
+  return getXtermSearchDecorations(resolveDocThemeId(doc));
 }
 
 let xtermModulesPromise = null;

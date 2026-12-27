@@ -48,7 +48,7 @@ export function createSidebarMenuController({
       typeof popoverEl.getBoundingClientRect === 'function'
         ? popoverEl.getBoundingClientRect()
         : {};
-    const menuWidth = popoverRect.width || popoverEl.offsetWidth || 236;
+    const menuWidth = popoverRect.width || popoverEl.offsetWidth || 264;
     const menuHeight = popoverRect.height || popoverEl.offsetHeight || 260;
     const viewportWidth =
       windowRef?.innerWidth || documentRef?.documentElement?.clientWidth || 1024;

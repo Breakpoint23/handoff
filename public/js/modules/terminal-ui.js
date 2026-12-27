@@ -5,6 +5,8 @@
  * Strictly CSP-compliant: zero inline event handlers, zero external CDNs.
  */
 
+import { resolveTheme, getThemePolarity } from './themes.js';
+
 export const MOBILE_TERMINAL_KEYS = Object.freeze([
   { id: 'ctrl_c', label: 'Ctrl+C', title: 'Send SIGINT (Ctrl+C)', seq: '\x03' },
   { id: 'tab', label: 'Tab', title: 'Autocomplete / Tab', seq: '\t' },
@@ -67,6 +69,31 @@ export const TERMINAL_RIGHT_DOCK_MIN_VIEWPORT = 1024;
 export const MIN_TERMINAL_RIGHT_WIDTH = 340;
 export const MIN_TERMINAL_FONT_SIZE = 10;
 export const MAX_TERMINAL_FONT_SIZE = 22;
+
+export function getXtermThemeForId(themeId) {
+  return { ...resolveTheme(themeId).xterm };
+}
+
+export function getXtermSearchDecorations(themeId) {
+  if (getThemePolarity(themeId) === 'light') {
+    return {
+      matchBackground: '#fde68a',
+      matchBorder: '#d97706',
+      matchOverviewRuler: '#f59e0b',
+      activeMatchBackground: '#fb923c',
+      activeMatchBorder: '#c2410c',
+      activeMatchColorOverviewRuler: '#ea580c',
+    };
+  }
+  return {
+    matchBackground: '#4b3f19',
+    matchBorder: '#d97706',
+    matchOverviewRuler: '#f59e0b',
+    activeMatchBackground: '#9a3412',
+    activeMatchBorder: '#fb923c',
+    activeMatchColorOverviewRuler: '#f97316',
+  };
+}
 
 function getDefaultStorage() {
   try {
