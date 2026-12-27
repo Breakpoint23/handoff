@@ -49,6 +49,10 @@ import {
   formatUsageBreakdownTitle,
   summarizeChatSessionsTelemetry,
   renderSessionHistoryHtml,
+  renderLiveSubagentsBarHtml,
+  renderSubagentHistoryHtml,
+  renderInspectorTelemetrySummaryHtml,
+  renderChatMessageMetaHtml,
   renderDrawerHeaderSummaryHtml,
   shouldHandleInspectorShortcut,
 } from './modules/chat-workbench.js';
@@ -559,6 +563,10 @@ function renderDrawerHeaderSummary(item = state.activeItem) {
 function renderDrawerSessionHistory() {
   const listEl = $('drawerSessionHistoryList');
   const summaryEl = $('drawerSessionHistorySummary');
+  const telemetryEl = $('drawerTelemetrySummary');
+  const subSectionEl = $('drawerSubagentsHistorySection');
+  const subCountEl = $('drawerSubagentsHistoryCount');
+  const subListEl = $('drawerSubagentsHistoryList');
   if (!listEl) return;
   const sessions = state.activeChat?.sessions || [];
   const telemetry = summarizeChatSessionsTelemetry(sessions, state.activeItem);
@@ -569,11 +577,36 @@ function renderDrawerSessionHistory() {
     summaryEl.textContent = parts.join(' · ');
     summaryEl.title = formatUsageBreakdownTitle(telemetry.usage);
   }
+  if (telemetryEl) {
+    const telemetryHtml = renderInspectorTelemetrySummaryHtml(sessions, state.activeItem, {
+      includeUsage: !summaryEl,
+      escapeHtml,
+    });
+    telemetryEl.innerHTML = telemetryHtml;
+    telemetryEl.classList.toggle('hidden', !telemetryHtml);
+  }
   listEl.innerHTML = renderSessionHistoryHtml(sessions, {
     escapeHtml,
     formatRelative,
     formatDuration,
   });
+  if (subSectionEl && subListEl) {
+    const subagentsCount = sessions.filter((s) => s && s.parent_session_id).length;
+    const subHistoryHtml = renderSubagentHistoryHtml(sessions, {
+      escapeHtml,
+      formatRelative,
+      formatDuration,
+    });
+    if (subHistoryHtml) {
+      subListEl.innerHTML = subHistoryHtml;
+      if (subCountEl) subCountEl.textContent = `${subagentsCount}`;
+      subSectionEl.classList.remove('hidden');
+    } else {
+      subListEl.innerHTML = '';
+      if (subCountEl) subCountEl.textContent = '';
+      subSectionEl.classList.add('hidden');
+    }
+  }
 }
 
 function setChatHarnessPopoverOpen(open) {
@@ -2539,31 +2572,15 @@ async function loadEarlierMessages() {
 function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
   const { messages, sessions, proposals, hasMoreMessages, loadingEarlier } = state.activeChat;
   const isAgent = isAgentChannel(state.activeItem);
-  const subagents = sessions.filter((s) => s.parent_session_id);
   const activeCoord = sessions.find(
     (s) => !s.parent_session_id && (s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval')
   );
 
-  // Live session badge in drawer header + Stop button
+  // Quiet live status now renders in drawer header summary; keep legacy pill hidden
   const pill = $('drawerSessionPill');
   const stopBtn = $('btnStopSession');
+  pill?.classList.add('hidden');
   if (activeCoord) {
-    const activeHarnessTag = activeCoord.harness ? ` · ${activeCoord.harness}` : '';
-    const activeModelTag = activeCoord.model ? ` · ${formatShortModelName(activeCoord.model)}` : '';
-    const activeEffortTag = activeCoord.reasoning_effort ? ` · ${activeCoord.reasoning_effort}` : '';
-    const activeRuntimeTag = `${activeHarnessTag}${activeModelTag}${activeEffortTag}`;
-    pill.textContent =
-      activeCoord.status === 'running'
-        ? `● Running · ${actionLabel(activeCoord.action, { isAgent })}${activeRuntimeTag}`
-        : activeCoord.status === 'queued'
-          ? `⏳ Queued · ${actionLabel(activeCoord.action, { isAgent })}${activeRuntimeTag}`
-          : `✋ Waiting approval${activeRuntimeTag}`;
-    const pillTitleParts = [`Harness: ${activeCoord.harness || 'agy'}`];
-    if (activeCoord.model) pillTitleParts.push(`Resolved model: ${activeCoord.model}`);
-    if (activeCoord.reasoning_effort) pillTitleParts.push(`Effort: ${activeCoord.reasoning_effort}`);
-    pill.title = pillTitleParts.join(' · ');
-    pill.className = `session-live-pill ${activeCoord.status === 'queued' ? 'queued' : activeCoord.status === 'waiting_approval' ? 'waiting' : ''}`;
-    pill.classList.remove('hidden');
     stopBtn.classList.toggle(
       'hidden',
       activeCoord.status !== 'running' &&
@@ -2576,29 +2593,24 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
       : 'Stop active agent run';
     stopBtn.dataset.sessionId = activeCoord.id;
   } else {
-    pill.classList.add('hidden');
     stopBtn.classList.add('hidden');
   }
 
-  // Sub-Agents Roster Bar
+  // Compact live-only Sub-Agents / Stage strip (0px hidden whenever idle)
   const subBar = $('chatSubagentsBar');
-  if (subagents.length > 0) {
-    subBar.classList.remove('hidden');
-    $('chatSubagentsCount').textContent = `${subagents.length} spawned`;
-    $('chatSubagentsList').innerHTML = subagents
-      .map(
-        (s) => `
-      <span class="subagent-chip ${escapeHtml(s.status)}" title="${escapeHtml(s.metadata?.summary || s.role)}">
-        <span class="dot-sm"></span>
-        <strong>${escapeHtml(s.role)}</strong>
-        ${s.model ? `<span class="muted">${escapeHtml(s.model)}</span>` : ''}
-        <span class="muted">${escapeHtml(s.status)}</span>
-      </span>
-    `
-      )
-      .join('');
-  } else {
-    subBar.classList.add('hidden');
+  const subList = $('chatSubagentsList');
+  if (subBar && subList) {
+    const liveSubHtml = renderLiveSubagentsBarHtml(sessions, {
+      activeParentId: activeCoord?.id || null,
+      escapeHtml,
+    });
+    if (liveSubHtml) {
+      subList.innerHTML = liveSubHtml;
+      subBar.classList.remove('hidden');
+    } else {
+      subList.innerHTML = '';
+      subBar.classList.add('hidden');
+    }
   }
 
   // Pinned pending-approvals strip (hidden when pending count is 0)
@@ -2700,14 +2712,13 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
           });
         }
 
-        const tagParts = [];
-        if (m.metadata?.action) tagParts.push(actionLabel(m.metadata.action, { isAgent }));
-        if (m.metadata?.harness) tagParts.push(m.metadata.harness);
-        if (m.metadata?.model) tagParts.push(m.metadata.model);
-        if (m.metadata?.effort) tagParts.push(`effort:${m.metadata.effort}`);
-        const actionTag = tagParts.length
-          ? `<span class="chat-action-tag">${escapeHtml(tagParts.join(' · '))}</span>`
-          : '';
+        const { headerTagHtml, headerStatsHtml, tooltipText } = renderChatMessageMetaHtml(m, {
+          isAgent,
+          actionLabel,
+          formatCompact,
+          formatDuration,
+          escapeHtml,
+        });
 
         const directDispatchRes = m.metadata?.direct_dispatch ? m.metadata?.resolution : null;
         let directDispatchActionsHtml = '';
@@ -2725,28 +2736,20 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
           `;
         }
 
-        const usage = m.metadata?.usage;
-        const statsParts = [];
-        if (usage?.total_tokens) {
-          const thinkPart = usage.thinking_tokens ? ` (${formatCompact(usage.thinking_tokens)} think)` : '';
-          statsParts.push(`${formatCompact(usage.total_tokens)} tokens${thinkPart}`);
-        }
-        if (m.metadata?.duration_ms) statsParts.push(formatDuration(m.metadata.duration_ms));
-        if (m.metadata?.num_turns) statsParts.push(`${m.metadata.num_turns} turns`);
-        const usageBreakdown = formatUsageBreakdownTitle(usage);
-        const statsHtml = statsParts.length
-          ? `<div class="chat-stats-foot"${usageBreakdown ? ` title="${escapeHtml(usageBreakdown)}"` : ''}>${escapeHtml(statsParts.join(' · '))}</div>`
-          : '';
-
         return `
           <div class="chat-msg sender-${escapeHtml(m.sender_type)}">
             <div class="chat-msg-header">
-              <div><span class="chat-sender">${escapeHtml(m.sender_name || m.sender_type)}</span> ${actionTag}</div>
-              <span>${formatRelative(m.created_at)}</span>
+              <div class="chat-msg-header-left">
+                <span class="chat-sender">${escapeHtml(m.sender_name || m.sender_type)}</span>
+                ${headerTagHtml}
+              </div>
+              <div class="chat-msg-header-right">
+                ${headerStatsHtml}
+                <span class="chat-msg-time"${tooltipText ? ` title="${escapeHtml(tooltipText)}"` : ''}>${formatRelative(m.created_at)}</span>
+              </div>
             </div>
             <div class="chat-msg-body md-preview">${renderMarkdown(m.content || '')}</div>
             ${directDispatchActionsHtml}
-            ${statsHtml}
           </div>
         `;
       })
@@ -2894,6 +2897,17 @@ function renderAgentOverviewPane(item) {
           .join('')
       : '<div class="muted small">No other item sessions running right now.</div>';
 
+  const agentSessions = state.activeChat?.sessions || [];
+  const agentTelemetryHtml = renderInspectorTelemetrySummaryHtml(agentSessions, item, {
+    escapeHtml,
+  });
+  const agentSubCount = agentSessions.filter((s) => s && s.parent_session_id).length;
+  const agentSubHtml = renderSubagentHistoryHtml(agentSessions, {
+    escapeHtml,
+    formatRelative,
+    formatDuration,
+  });
+
   pane.innerHTML = `
     <div class="agent-ov-header">
       <div class="agent-ov-title">✦ ${escapeHtml(item.title)}</div>
@@ -2939,8 +2953,9 @@ function renderAgentOverviewPane(item) {
 
     <div class="agent-ov-section">
       <div class="agent-ov-label">Session History &amp; Token Usage</div>
+      ${agentTelemetryHtml ? `<div class="drawer-telemetry-summary muted small">${agentTelemetryHtml}</div>` : ''}
       <div class="session-history-list">
-        ${renderSessionHistoryHtml(state.activeChat?.sessions || [], {
+        ${renderSessionHistoryHtml(agentSessions, {
           escapeHtml,
           formatRelative,
           formatDuration,
@@ -2948,6 +2963,17 @@ function renderAgentOverviewPane(item) {
         })}
       </div>
     </div>
+
+    ${
+      agentSubHtml
+        ? `
+          <div class="agent-ov-section">
+            <div class="agent-ov-label">Sub-Agents &amp; Stages (${agentSubCount})</div>
+            <div class="session-history-list">${agentSubHtml}</div>
+          </div>
+        `
+        : ''
+    }
 
     <div class="agent-ov-section agent-ov-footer-tools">
       <div class="agent-ov-label">Conversation Context</div>
@@ -3083,6 +3109,11 @@ async function persistActiveChatPreferences({ reset = false } = {}) {
       const agentIdx = state.agents.findIndex((a) => a.id === res.item.id);
       if (agentIdx >= 0) state.agents[agentIdx] = res.item;
       renderDrawerHeaderSummary(res.item);
+      if (isAgentChannel(res.item)) {
+        renderAgentOverviewPane(res.item);
+      } else {
+        renderDrawerSessionHistory();
+      }
     }
   } catch {
     // Non-fatal: selection will still be sent & persisted with the next message
@@ -3474,6 +3505,7 @@ function populateDrawerFields(item) {
   $('drawerBodyPreview').innerHTML = renderMarkdown(item.body || '');
   $('drawerUpdatedMeta').textContent = `Updated ${formatRelative(item.updated_at)}`;
   setChatAction(state.chatAction);
+  renderDrawerSessionHistory();
   syncChatHarnessPicker({ resetSelection: state.chatSelectionInitializedFor !== item.id });
 }
 
@@ -3573,6 +3605,9 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
   });
   setInspectorOpen(initialInspectorOpen, { persist: false });
   closeComposerPopovers();
+  $('chatSubagentsBar')?.classList.add('hidden');
+  const subList = $('chatSubagentsList');
+  if (subList) subList.innerHTML = '';
   $('btnChatScrollBottom')?.classList.add('hidden');
   $('drawerBody').classList.remove('hidden');
   $('drawerBodyPreview').classList.add('hidden');
@@ -3918,6 +3953,7 @@ async function refreshData() {
       const fresh = state.items.find((i) => i.id === state.activeItem.id) || state.activeItem;
       state.activeItem = fresh;
       renderDrawerHeaderSummary(fresh);
+      renderDrawerSessionHistory();
     }
   }
 }

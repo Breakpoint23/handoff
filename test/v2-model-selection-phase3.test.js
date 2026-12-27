@@ -48,6 +48,7 @@ import {
   formatHarnessModelPill,
   formatUsageBreakdownTitle,
   renderDrawerHeaderSummaryHtml,
+  renderInspectorTelemetrySummaryHtml,
   renderSessionHistoryHtml,
 } from '../public/js/modules/chat-workbench.js';
 import { MemoryDbStore, startTestServer } from './helpers/memory-db-store.js';
@@ -950,18 +951,25 @@ test('Phase 3 Web UI renders sticky pills, reasoning effort controls, model/effo
       finished_at: '2026-12-16T13:00:00Z',
     },
   ];
+  const headerItem = {
+    id: 'FEAT-007',
+    status: 'in_progress',
+    priority: 'low',
+    chat_model: 'gemini-3-pro',
+    chat_effort: 'xhigh',
+  };
   const headerHtml = renderDrawerHeaderSummaryHtml({
-    item: {
-      id: 'FEAT-007',
-      status: 'in_progress',
-      priority: 'low',
-      chat_model: 'gemini-3-pro',
-      chat_effort: 'xhigh',
-    },
+    item: headerItem,
     sessions,
   });
-  assert.ok(headerHtml.includes('📌 gemini-3-pro · xhigh'));
-  assert.ok(headerHtml.includes('⚡ 14.0k tok'));
+  assert.ok(headerHtml.includes('In Progress'));
+  assert.ok(!headerHtml.includes('gemini-3-pro'));
+  assert.ok(!headerHtml.includes('14.0k tok'));
+
+  const inspectorTelemetryHtml = renderInspectorTelemetrySummaryHtml(sessions, headerItem);
+  assert.ok(inspectorTelemetryHtml.includes('agy · gemini-3-pro · xhigh'));
+  assert.ok(inspectorTelemetryHtml.includes('14.0k tok'));
+  assert.ok(inspectorTelemetryHtml.includes('Think: 3.0k'));
   assert.ok(formatUsageBreakdownTitle(sessions[0].usage).includes('Think: 3.0k'));
 
   const historyHtml = renderSessionHistoryHtml(sessions);

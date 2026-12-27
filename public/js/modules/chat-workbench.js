@@ -375,6 +375,255 @@ function sanitizeClassToken(val, fallback) {
   return clean || fallback;
 }
 
+const ACTIVE_SESSION_STATUSES = new Set(['running', 'queued', 'waiting_approval']);
+
+function formatLiveSessionLabel(status) {
+  if (status === 'queued') return 'Queued';
+  if (status === 'waiting_approval') return 'Approval';
+  return 'Running';
+}
+
+function formatLiveSessionTooltip(session) {
+  if (!session) return '';
+  const parts = [];
+  const harness = String(session.harness || 'agy').trim() || 'agy';
+  parts.push(harness);
+  if (session.model) parts.push(String(session.model).trim());
+  if (session.reasoning_effort) parts.push(String(session.reasoning_effort).trim());
+  return parts.join(' · ');
+}
+
+export function getActiveSubagents(sessions = [], { activeParentId = null } = {}) {
+  const list = Array.isArray(sessions) ? sessions.filter(Boolean) : [];
+  const coords = list.filter((s) => !s.parent_session_id);
+  const resolvedParentId =
+    activeParentId ||
+    coords.find((s) => ACTIVE_SESSION_STATUSES.has(String(s.status || '').trim()))?.id ||
+    null;
+
+  // Guard against orphaned subagents from past/crashed runs when coordinator rows exist but none are active
+  if (coords.length > 0 && !resolvedParentId) {
+    return [];
+  }
+
+  return list.filter((s) => {
+    if (!s.parent_session_id) return false;
+    const status = String(s.status || '').trim();
+    if (!ACTIVE_SESSION_STATUSES.has(status)) return false;
+    if (resolvedParentId && s.parent_session_id !== resolvedParentId) return false;
+    return true;
+  });
+}
+
+export function renderLiveSubagentsBarHtml(
+  sessions = [],
+  { activeParentId = null, escapeHtml = defaultEscapeHtml } = {}
+) {
+  const active = getActiveSubagents(sessions, { activeParentId });
+  if (active.length === 0) return '';
+
+  const primaryStatus = active.some((s) => s.status === 'waiting_approval')
+    ? 'waiting_approval'
+    : active.some((s) => s.status === 'running')
+      ? 'running'
+      : 'queued';
+  const statusKey = sanitizeClassToken(primaryStatus, 'running');
+
+  const itemsHtml = active
+    .map((s) => {
+      const role = String(s.role || 'Sub-agent').trim() || 'Sub-agent';
+      const sStatus = sanitizeClassToken(s.status, 'running');
+      const shortModel = s.model ? formatShortModelName(s.model) : '';
+      const summary = String(s.metadata?.summary || '').trim();
+      const titleParts = [role];
+      if (s.model) titleParts.push(String(s.model).trim());
+      if (s.status) titleParts.push(String(s.status).trim());
+      if (summary) titleParts.push(summary);
+      return `<span class="chat-subagents-live-item status-${sStatus}" title="${escapeHtml(titleParts.join(' · '))}"><span class="chat-subagents-live-role">${escapeHtml(role)}</span>${
+        shortModel ? `<span class="chat-subagents-live-model">${escapeHtml(shortModel)}</span>` : ''
+      }</span>`;
+    })
+    .join('<span class="chat-subagents-live-sep" aria-hidden="true">·</span>');
+
+  const label = active.length === 1 ? 'Active stage' : `${active.length} active stages`;
+  return `<span class="drawer-live-dot status-${statusKey}" aria-hidden="true"></span><span class="chat-subagents-live-label">${escapeHtml(label)}</span><span class="chat-subagents-live-items">${itemsHtml}</span>`;
+}
+
+export function renderSubagentHistoryHtml(
+  sessions = [],
+  {
+    escapeHtml = defaultEscapeHtml,
+    formatRelative = (ts) => String(ts || ''),
+    formatDuration = (ms) => (ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`),
+    limit = 20,
+  } = {}
+) {
+  const subagents = (Array.isArray(sessions) ? sessions : [])
+    .filter((s) => s && s.parent_session_id)
+    .slice(0, Math.max(1, Number(limit) || 20));
+
+  if (subagents.length === 0) return '';
+
+  return subagents
+    .map((s) => {
+      const statusKey = sanitizeClassToken(s.status, 'completed');
+      const role = String(s.role || 'sub-agent').trim() || 'sub-agent';
+      const harness = String(s.harness || '').trim();
+      const model = String(s.model || '').trim();
+      const effort = String(s.reasoning_effort || '').trim();
+      const modelShort = model ? formatShortModelName(model) : '';
+      const runtimeParts = [];
+      if (harness) runtimeParts.push(harness);
+      if (modelShort) runtimeParts.push(modelShort);
+      const runtimeLabel = runtimeParts.join(' · ');
+      const runtimeTitle = [harness, model, effort ? `effort=${effort}` : ''].filter(Boolean).join(' · ');
+
+      const usage = s.usage || {};
+      const totalTok = Number(usage.total_tokens || 0);
+      const usageTitle = formatUsageBreakdownTitle(usage);
+      const durText = Number(s.duration_ms || 0) > 0 ? formatDuration(s.duration_ms) : '';
+      const timeText = formatRelative(s.finished_at || s.started_at || s.created_at || '');
+      const summary = String(s.metadata?.summary || '').trim();
+
+      const metaParts = [];
+      if (totalTok > 0) metaParts.push(`${formatCompactTokens(totalTok)} tok`);
+      if (durText) metaParts.push(durText);
+      if (timeText) metaParts.push(timeText);
+
+      return `
+        <div class="session-history-row subagent-history-row status-${statusKey}">
+          <div class="session-history-top">
+            <span class="session-history-status-dot status-${statusKey}" aria-hidden="true"></span>
+            <span class="subagent-history-role">${escapeHtml(role)}</span>
+            ${
+              runtimeLabel || effort
+                ? `<span class="model-effort-badge" title="${escapeHtml(runtimeTitle)}">${escapeHtml(runtimeLabel)}${
+                    effort ? ` <span class="effort-pill">${escapeHtml(effort)}</span>` : ''
+                  }</span>`
+                : ''
+            }
+            <span class="muted small session-history-status">${escapeHtml(s.status || '')}</span>
+          </div>
+          ${summary ? `<div class="subagent-history-summary muted small" title="${escapeHtml(summary)}">${escapeHtml(summary)}</div>` : ''}
+          ${
+            metaParts.length > 0
+              ? `<div class="session-history-meta muted small"${usageTitle ? ` title="${escapeHtml(usageTitle)}"` : ''}>${escapeHtml(metaParts.join(' · '))}</div>`
+              : ''
+          }
+        </div>
+      `;
+    })
+    .join('');
+}
+
+export function renderInspectorTelemetrySummaryHtml(
+  sessions = [],
+  item = null,
+  { includeUsage = true, escapeHtml = defaultEscapeHtml } = {}
+) {
+  const telemetry = summarizeChatSessionsTelemetry(sessions, item);
+  const parts = [];
+
+  if (telemetry.model || telemetry.effort) {
+    const harnessLabel = telemetry.harness || 'agy';
+    const modelLabel = telemetry.model ? formatShortModelName(telemetry.model) : 'auto';
+    const effortPart = telemetry.effort ? ` · ${telemetry.effort}` : '';
+    const pinPrefix = telemetry.isSticky ? 'Sticky: ' : 'Model: ';
+    const title = `${telemetry.isSticky ? 'Sticky preference' : 'Resolved model'}: ${harnessLabel} · ${telemetry.model || 'auto'}${telemetry.effort ? ` · effort=${telemetry.effort}` : ''}`;
+    parts.push(
+      `<span class="inspector-telemetry-item inspector-telemetry-model${telemetry.isSticky ? ' is-sticky' : ''}" title="${escapeHtml(title)}">${escapeHtml(`${pinPrefix}${harnessLabel} · ${modelLabel}${effortPart}`)}</span>`
+    );
+  }
+
+  if (includeUsage && telemetry.runsCount > 0) {
+    parts.push(
+      `<span class="inspector-telemetry-item">${escapeHtml(`${telemetry.runsCount} run${telemetry.runsCount === 1 ? '' : 's'}`)}</span>`
+    );
+  }
+
+  if (includeUsage && telemetry.usage.total_tokens > 0) {
+    const breakdownTitle = formatUsageBreakdownTitle(telemetry.usage);
+    const title = `${breakdownTitle}${telemetry.runsCount > 0 ? ` (${telemetry.runsCount} run${telemetry.runsCount === 1 ? '' : 's'})` : ''}`;
+    parts.push(
+      `<span class="inspector-telemetry-item inspector-telemetry-tokens" title="${escapeHtml(title)}">${escapeHtml(`${formatCompactTokens(telemetry.usage.total_tokens)} tok`)}</span>`
+    );
+  }
+
+  return parts.join('<span class="inspector-telemetry-sep" aria-hidden="true">·</span>');
+}
+
+export function renderChatMessageMetaHtml(
+  message = null,
+  {
+    isAgent = false,
+    actionLabel = (action) => String(action || ''),
+    formatCompact = formatCompactTokens,
+    formatDuration = (ms) => (ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`),
+    escapeHtml = defaultEscapeHtml,
+  } = {}
+) {
+  const meta = message?.metadata || {};
+  const tagShortParts = [];
+  const tagFullParts = [];
+
+  if (meta.action) {
+    const label = actionLabel(meta.action, { isAgent });
+    if (label) {
+      tagShortParts.push(label);
+      tagFullParts.push(label);
+    }
+  }
+  if (meta.harness) {
+    tagFullParts.push(String(meta.harness).trim());
+    if (!meta.model) {
+      tagShortParts.push(String(meta.harness).trim());
+    }
+  }
+  if (meta.model) {
+    const rawModel = String(meta.model).trim();
+    tagFullParts.push(rawModel);
+    tagShortParts.push(formatShortModelName(rawModel));
+  }
+  if (meta.effort) {
+    const effort = String(meta.effort).trim();
+    tagFullParts.push(`effort:${effort}`);
+    tagShortParts.push(effort);
+  }
+
+  const usage = meta.usage || null;
+  const statsParts = [];
+  const statsTooltipParts = [];
+  if (usage?.total_tokens) {
+    statsParts.push(`${formatCompact(usage.total_tokens)} tok`);
+  }
+  const usageBreakdown = formatUsageBreakdownTitle(usage);
+  if (usageBreakdown) {
+    statsTooltipParts.push(usageBreakdown);
+  }
+  if (meta.duration_ms) {
+    const dur = formatDuration(meta.duration_ms);
+    statsParts.push(dur);
+    statsTooltipParts.push(dur);
+  }
+  if (meta.num_turns) {
+    const turns = `${meta.num_turns} turns`;
+    statsParts.push(turns);
+    statsTooltipParts.push(turns);
+  }
+
+  const tooltipText = [...tagFullParts, ...statsTooltipParts].filter(Boolean).join(' · ');
+  const titleAttr = tooltipText ? ` title="${escapeHtml(tooltipText)}"` : '';
+
+  const headerTagHtml = tagShortParts.length
+    ? `<span class="chat-action-tag"${titleAttr}>${escapeHtml(tagShortParts.join(' · '))}</span>`
+    : '';
+  const headerStatsHtml = statsParts.length
+    ? `<span class="chat-stats-foot"${titleAttr}>${escapeHtml(statsParts.join(' · '))}</span>`
+    : '';
+
+  return { headerTagHtml, headerStatsHtml, tooltipText };
+}
+
 export function renderDrawerHeaderSummaryHtml({
   item = null,
   isAgent = false,
@@ -387,31 +636,21 @@ export function renderDrawerHeaderSummaryHtml({
 } = {}) {
   if (!item) return '';
 
+  const sessionList = Array.isArray(sessions) ? sessions : [];
+  const activeCoord = sessionList.find(
+    (s) => s && !s.parent_session_id && ACTIVE_SESSION_STATUSES.has(String(s.status || '').trim())
+  );
+  const liveStatusKey = activeCoord ? sanitizeClassToken(activeCoord.status, 'running') : '';
+  const liveLabel = activeCoord ? formatLiveSessionLabel(activeCoord.status) : '';
+  const liveTitle = activeCoord ? formatLiveSessionTooltip(activeCoord) : '';
+
   const cleanBase = String(defaultBranch || '').trim();
   const showNonMainBase =
     Boolean(cleanBase && cleanBase.toLowerCase() !== 'main') &&
     String(item.project || '').trim().toLowerCase() !== 'general';
-  const baseBranchChip = showNonMainBase
-    ? `<span class="drawer-summary-chip drawer-summary-base-branch is-non-main mono" title="${escapeHtml(`Base branch: ${cleanBase} (non-main)`)}">base: ${escapeHtml(cleanBase)}</span>`
+  const baseBranchItem = showNonMainBase
+    ? `<span class="drawer-summary-item drawer-summary-base-branch is-non-main mono" title="${escapeHtml(`Base branch: ${cleanBase} (non-main)`)}">base: ${escapeHtml(cleanBase)}</span>`
     : '';
-
-  const telemetry = summarizeChatSessionsTelemetry(sessions, item);
-  const telemetryChips = [];
-  if (telemetry.model || telemetry.effort) {
-    const modelLabel = telemetry.model ? formatShortModelName(telemetry.model) : 'auto';
-    const effortPart = telemetry.effort ? ` · ${telemetry.effort}` : '';
-    const pinPrefix = telemetry.isSticky ? '📌 ' : '◈ ';
-    const chipTitle = `${telemetry.isSticky ? 'Sticky preference' : 'Resolved model'}: ${telemetry.harness || 'agy'} · ${telemetry.model || 'auto'}${telemetry.effort ? ` · effort=${telemetry.effort}` : ''}`;
-    telemetryChips.push(
-      `<span class="drawer-summary-chip drawer-summary-model ${telemetry.isSticky ? 'is-sticky' : ''}" title="${escapeHtml(chipTitle)}">${escapeHtml(`${pinPrefix}${modelLabel}${effortPart}`)}</span>`
-    );
-  }
-  if (telemetry.usage.total_tokens > 0) {
-    const breakdownTitle = formatUsageBreakdownTitle(telemetry.usage);
-    telemetryChips.push(
-      `<span class="drawer-summary-chip drawer-summary-tokens" title="${escapeHtml(`${breakdownTitle} (${telemetry.runsCount} run${telemetry.runsCount === 1 ? '' : 's'})`)}">⚡ ${escapeHtml(formatCompactTokens(telemetry.usage.total_tokens))} tok</span>`
-    );
-  }
 
   if (isAgent) {
     const isWs = item.project === 'general';
@@ -419,50 +658,54 @@ export function renderDrawerHeaderSummaryHtml({
     const runsNum = Math.max(0, Number(activeRunsCount) || 0);
     const openNum = Math.max(0, Number(openItemsCount) || 0);
     const runsText = runsNum === 1 ? '1 active run' : `${runsNum} active runs`;
-    const runsClass = runsNum > 0 ? 'drawer-summary-chip drawer-summary-runs is-active' : 'drawer-summary-chip drawer-summary-runs';
-    const runsPrefix = runsNum > 0 ? '● ' : '';
-    return [
-      `<span class="drawer-summary-chip drawer-summary-scope">${escapeHtml(scopeLabel)}</span>`,
-      ...(baseBranchChip ? [baseBranchChip] : []),
-      `<span class="drawer-summary-chip">${escapeHtml(`${openNum} open`)}</span>`,
-      `<span class="${runsClass}">${escapeHtml(`${runsPrefix}${runsText}`)}</span>`,
-      ...telemetryChips,
-    ].join('');
+
+    const parts = [
+      `<span class="drawer-summary-item drawer-summary-scope">${escapeHtml(scopeLabel)}</span>`,
+    ];
+    if (baseBranchItem) parts.push(baseBranchItem);
+    parts.push(`<span class="drawer-summary-item">${escapeHtml(`${openNum} open`)}</span>`);
+
+    if (runsNum > 0 && activeCoord) {
+      parts.push(
+        `<span class="drawer-summary-item drawer-summary-runs is-active status-${liveStatusKey}" title="${escapeHtml(liveTitle)}"><span class="drawer-live-dot status-${liveStatusKey}" aria-hidden="true"></span>${escapeHtml(`${liveLabel} · ${runsText}`)}</span>`
+      );
+    } else if (runsNum > 0) {
+      parts.push(
+        `<span class="drawer-summary-item drawer-summary-runs is-active"><span class="drawer-live-dot status-running" aria-hidden="true"></span>${escapeHtml(runsText)}</span>`
+      );
+    } else if (activeCoord) {
+      parts.push(
+        `<span class="drawer-summary-item drawer-summary-runs is-active status-${liveStatusKey}" title="${escapeHtml(liveTitle)}"><span class="drawer-live-dot status-${liveStatusKey}" aria-hidden="true"></span>${escapeHtml(liveLabel)}</span>`
+      );
+    }
+
+    return parts.join('');
   }
 
   const parts = [];
   const statusKey = sanitizeClassToken(item.status, 'todo');
   const statusLabel = STATUS_LABELS[item.status] || item.status || 'Todo';
   parts.push(
-    `<span class="drawer-summary-chip drawer-summary-status status-${statusKey}">${escapeHtml(statusLabel)}</span>`
+    `<span class="drawer-summary-item drawer-summary-status status-${statusKey}">${escapeHtml(statusLabel)}</span>`
   );
 
-  if (item.priority) {
-    const prioKey = sanitizeClassToken(item.priority, 'medium');
+  if (activeCoord) {
     parts.push(
-      `<span class="drawer-summary-chip drawer-summary-priority priority-${prioKey}">${escapeHtml(item.priority)}</span>`
+      `<span class="drawer-summary-item drawer-summary-live status-${liveStatusKey}" title="${escapeHtml(liveTitle)}"><span class="drawer-live-dot status-${liveStatusKey}" aria-hidden="true"></span>${escapeHtml(liveLabel)}</span>`
     );
   }
 
-  const branch = String(item.code_branch || '').trim();
-  if (branch) {
-    parts.push(
-      `<span class="drawer-summary-chip drawer-summary-branch mono" title="${escapeHtml(`Branch: ${branch}`)}">⎇ ${escapeHtml(branch)}</span>`
-    );
-  }
-
-  if (baseBranchChip) {
-    parts.push(baseBranchChip);
+  if (baseBranchItem) {
+    parts.push(baseBranchItem);
   }
 
   const prUrl = String(item.code_pr || '').trim();
   if (/^https?:\/\//i.test(prUrl)) {
     parts.push(
-      `<a class="drawer-summary-chip drawer-summary-pr" href="${escapeHtml(prUrl)}" target="_blank" rel="noopener noreferrer" title="Open pull request">PR ↗</a>`
+      `<a class="drawer-summary-item drawer-summary-pr" href="${escapeHtml(prUrl)}" target="_blank" rel="noopener noreferrer" title="Open pull request">PR ↗</a>`
     );
   }
 
-  parts.push(...telemetryChips);
   return parts.join('');
 }
 

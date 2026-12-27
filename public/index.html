@@ -251,11 +251,7 @@
     <div class="workbench-body" id="workbenchBody">
       <!-- Primary Pane: Full-Width Live Agent & Sub-Agent Chat -->
       <section class="workbench-chat" id="chatPane">
-        <div class="chat-subagents-bar hidden" id="chatSubagentsBar">
-          <div class="chat-subagents-title">
-            <span>⚡ Sub-Agents</span>
-            <span class="muted small" id="chatSubagentsCount"></span>
-          </div>
+        <div class="chat-subagents-bar hidden" id="chatSubagentsBar" role="status" aria-live="polite">
           <div class="chat-subagents-list" id="chatSubagentsList"></div>
         </div>
 
@@ -439,7 +435,16 @@
               <span>Session History &amp; Token Usage</span>
               <span class="muted small" id="drawerSessionHistorySummary"></span>
             </div>
+            <div class="drawer-telemetry-summary muted small hidden" id="drawerTelemetrySummary"></div>
             <div class="session-history-list" id="drawerSessionHistoryList"></div>
+          </section>
+
+          <section class="drawer-subagents-history-section hidden" id="drawerSubagentsHistorySection">
+            <div class="field-header">
+              <span>Sub-Agents &amp; Stages</span>
+              <span class="muted small" id="drawerSubagentsHistoryCount"></span>
+            </div>
+            <div class="session-history-list" id="drawerSubagentsHistoryList"></div>
           </section>
         </form>
 
