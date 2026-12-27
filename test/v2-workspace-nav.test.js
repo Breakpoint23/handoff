@@ -569,3 +569,104 @@ test('FEAT-054 static checks: strict CSP compliance, preserved DOM IDs, ARIA tab
   );
   assert.match(appJs, /if\s*\(!isScopedView\(state\.view\)\)/);
 });
+
+test('BUG-009 CSS cascade order: base .icon-btn precedes sidebar/topbar overrides and mobile .mobile-filter-btn stays after .topbar-filter-btn', () => {
+  const rawCss = fs.readFileSync(path.resolve('public/styles.css'), 'utf8');
+  const css = rawCss.replace(/\/\*[\s\S]*?\*\//g, '');
+
+  const iconBtnMatches = [...css.matchAll(/(?:^|\n)\s*\.icon-btn\s*\{/g)];
+  const iconBtnHoverMatches = [...css.matchAll(/(?:^|\n)\s*\.icon-btn:hover\s*\{/g)];
+  assert.equal(iconBtnMatches.length, 1, 'Expected exactly one standalone .icon-btn base rule');
+  assert.equal(iconBtnHoverMatches.length, 1, 'Expected exactly one standalone .icon-btn:hover base rule');
+
+  const iconBtnIdx = iconBtnMatches[0].index;
+  const iconBtnHoverIdx = iconBtnHoverMatches[0].index;
+
+  const findRuleIndex = (pattern, label) => {
+    const match = pattern.exec(css);
+    assert.ok(match, `Expected CSS rule for ${label}`);
+    return match.index;
+  };
+
+  const sidebarCollapseIdx = findRuleIndex(/(?:^|\n)\s*\.sidebar-collapse-btn\s*\{/, '.sidebar-collapse-btn');
+  const sidebarAddProjectIdx = findRuleIndex(/(?:^|\n)\s*\.sidebar-add-project-btn\s*\{/, '.sidebar-add-project-btn');
+  const dockIconIdx = findRuleIndex(/(?:^|\n)\s*\.dock-icon-btn\s*\{/, '.dock-icon-btn');
+  const dockIconHoverIdx = findRuleIndex(/(?:^|\n)\s*\.dock-icon-btn:hover\s*\{/, '.dock-icon-btn:hover');
+  const topbarFilterIdx = findRuleIndex(/(?:^|\n)\s*\.topbar-filter-btn\s*\{/, '.topbar-filter-btn');
+  const topbarFilterHoverIdx = findRuleIndex(/(?:^|\n)\s*\.topbar-filter-btn:hover(?:\s*,|\s*\{)/, '.topbar-filter-btn:hover');
+
+  for (const [label, idx] of [
+    ['.sidebar-collapse-btn', sidebarCollapseIdx],
+    ['.sidebar-add-project-btn', sidebarAddProjectIdx],
+    ['.dock-icon-btn', dockIconIdx],
+    ['.topbar-filter-btn', topbarFilterIdx],
+  ]) {
+    assert.ok(
+      iconBtnIdx < idx,
+      `Base .icon-btn (offset ${iconBtnIdx}) must precede ${label} (offset ${idx})`
+    );
+  }
+  assert.ok(
+    iconBtnHoverIdx < dockIconHoverIdx,
+    `Base .icon-btn:hover (offset ${iconBtnHoverIdx}) must precede .dock-icon-btn:hover (offset ${dockIconHoverIdx})`
+  );
+  assert.ok(
+    iconBtnHoverIdx < topbarFilterHoverIdx,
+    `Base .icon-btn:hover (offset ${iconBtnHoverIdx}) must precede .topbar-filter-btn:hover (offset ${topbarFilterHoverIdx})`
+  );
+
+  // Preserve single-class specificity on .topbar-filter-btn so mobile .mobile-filter-btn still overrides it
+  assert.equal(
+    /\.icon-btn\.topbar-filter-btn\b|\.topbar-filter-btn\.icon-btn\b/.test(css),
+    false,
+    '.topbar-filter-btn must keep single-class specificity (do not compound with .icon-btn)'
+  );
+
+  const topbarFilterBlock = /(?:^|\n)\s*\.topbar-filter-btn\s*\{([^}]*)\}/.exec(css);
+  assert.ok(topbarFilterBlock, 'Expected .topbar-filter-btn declaration block');
+  assert.match(topbarFilterBlock[1], /white-space\s*:\s*nowrap\b/, '.topbar-filter-btn must set white-space: nowrap');
+  assert.match(topbarFilterBlock[1], /flex-shrink\s*:\s*0\b/, '.topbar-filter-btn must set flex-shrink: 0');
+
+  const topbarAnchorBlock = /(?:^|\n)\s*\.topbar-filter-anchor\s*\{([^}]*)\}/.exec(css);
+  assert.ok(topbarAnchorBlock, 'Expected .topbar-filter-anchor declaration block');
+  assert.match(topbarAnchorBlock[1], /flex-shrink\s*:\s*0\b/, '.topbar-filter-anchor must set flex-shrink: 0');
+
+  // Verify @media (max-width: 768px) .mobile-filter-btn appears after .topbar-filter-btn with 36x36 sizing
+  const mediaMatches = [...css.matchAll(/@media\s*\(\s*max-width\s*:\s*768px\s*\)\s*\{/g)];
+  assert.ok(mediaMatches.length > 0, 'Expected at least one @media (max-width: 768px) block');
+
+  let mobileFilterMatch = null;
+  for (const m of mediaMatches) {
+    const openBraceIdx = m.index + m[0].length - 1;
+    let depth = 0;
+    let closeBraceIdx = -1;
+    for (let i = openBraceIdx; i < css.length; i += 1) {
+      if (css[i] === '{') depth += 1;
+      else if (css[i] === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          closeBraceIdx = i;
+          break;
+        }
+      }
+    }
+    assert.ok(closeBraceIdx > openBraceIdx, 'Expected balanced braces for @media (max-width: 768px) block');
+    const body = css.slice(openBraceIdx + 1, closeBraceIdx);
+    const rule = /(?:^|\n)\s*\.mobile-filter-btn\s*\{([^}]*)\}/.exec(body);
+    if (rule) {
+      mobileFilterMatch = {
+        mediaIndex: m.index,
+        ruleIndex: openBraceIdx + 1 + rule.index,
+        declarations: rule[1],
+      };
+    }
+  }
+
+  assert.ok(mobileFilterMatch, 'Expected .mobile-filter-btn rule inside @media (max-width: 768px)');
+  assert.ok(
+    mobileFilterMatch.mediaIndex > topbarFilterIdx && mobileFilterMatch.ruleIndex > topbarFilterIdx,
+    '@media (max-width: 768px) .mobile-filter-btn must remain after .topbar-filter-btn'
+  );
+  assert.match(mobileFilterMatch.declarations, /width\s*:\s*36px\b/, 'Mobile .mobile-filter-btn must keep width: 36px');
+  assert.match(mobileFilterMatch.declarations, /height\s*:\s*36px\b/, 'Mobile .mobile-filter-btn must keep height: 36px');
+});
