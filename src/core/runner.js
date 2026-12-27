@@ -211,12 +211,14 @@ export function buildRunnerPrompt({
   let actionInstructions = '';
   if (action === 'plan') {
     actionInstructions = `Action requested: PLAN FIRST (READ-ONLY — OUTPUT A DETAILED PLAN, DO NOT EDIT FILES)
-The user wants a clear, detailed implementation plan and options for approval before any code is modified:
+The user wants a clear, file-exact micro implementation plan and options for approval before any code is modified:
 1. Explore the relevant files, components, git history, and architecture freely using inspection commands and file reads.
-2. Do NOT call write_file or edit_file, and do NOT modify files, create branches, or commit anything in this repository.
-3. Do NOT run the handoff CLI yourself — the Handoff runner will stream your plan directly into the item chat with an Approve & Start Work button.
-4. Output a clear, well-structured Markdown plan with:
-   - What you found in the codebase (citing exact file paths)
+2. **Macro-to-Micro Baseline:** Treat any approved parent Agent Research & Plan context in the ticket body/history as your macro baseline and verify file-exact live branch code. Stay zero-call by default (no mandatory planning ping-pong with parent agents; pull-on-ambiguity via Inter-Agent Bus once available, or list ambiguities directly in your plan).
+3. **Targeted External Verification (Opt-In):** For Tier 2/3 tickets touching external APIs, protocols, RFCs, or libraries, optionally verify exact specs/versions via auto-allowed read-only web search (skip for Tier 1 local fixes; disclose honestly if web tools are unavailable and never fabricate URLs).
+4. Do NOT call write_file or edit_file, and do NOT modify files, create branches, or commit anything in this repository.
+5. Do NOT run the handoff CLI yourself — the Handoff runner will stream your plan directly into the item chat with an Approve & Run Pipeline button.
+6. Output a clear, well-structured Markdown plan with:
+   - What you found in the live branch codebase (citing exact file paths and alignment with any parent Agent baseline)
    - 2-3 concrete options with pros/cons and your recommendation
    - A concise, file-exact step-by-step implementation plan
    - Optional Visual Plan Previews (Tier 2/3 only — omit for trivial Tier 1 fixes): for non-trivial backend/data-flow or UI changes, optionally include \`flow-diff\` JSON (\`nodes\` + \`edges\`), \`mermaid\`, or static zero-JS \`ui-preview\` HTML+CSS blocks

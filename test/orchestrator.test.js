@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  hasExistingPlan,
   buildOrchestratorPrompt,
   buildOrchestratePlanStagePrompt,
   buildExploreStagePrompt,
@@ -14,7 +15,10 @@ import {
   truncateHeadTail,
 } from '../src/core/orchestrator.js';
 import { buildRunnerPrompt } from '../src/core/runner.js';
-import { buildProjectAgentPrompt } from '../src/core/project-agent.js';
+import {
+  buildProjectAgentPrompt,
+  buildCreateTicketsFromPlanPrompt,
+} from '../src/core/project-agent.js';
 import { getDesignRubric } from '../src/core/design-rubric.js';
 
 const sampleItem = {
@@ -419,4 +423,114 @@ test('Agent Plan review & revision prompts audit external citations and preserve
   const revSnippet = revisionPrompt.slice(revStart, revEnd);
   assert.ok(revSnippet.length <= 16000, `Revision snippet ${revSnippet.length} exceeded 16000`);
   assert.ok(revSnippet.length > 12000, `Revision snippet ${revSnippet.length} should use raised 16000 budget`);
+});
+
+test('FEAT-048: Scoped Two-Level Planning embeds Macro-to-Micro handoff, targeted external verification, and hasExistingPlan skip semantics', () => {
+  const macroTicket = {
+    ...sampleItem,
+    id: 'FEAT-048',
+    title: 'Scoped Two-Level Planning',
+    body: 'Approved Research & Plan Spec: Update rubrics and prompts for two-level planning. Acceptance Criteria: npm test passes.',
+  };
+
+  // 1. hasExistingPlan() does NOT falsely skip Stage 1 on macro spec prose without finalized plan headings
+  assert.equal(hasExistingPlan(macroTicket.body, []), false);
+  assert.equal(
+    hasExistingPlan(macroTicket.body, [{ kind: 'text', content: 'Approved macro baseline context.' }]),
+    false
+  );
+  assert.equal(hasExistingPlan('### Implementation Plan\n1. Edit file', []), true);
+  assert.equal(hasExistingPlan('#### Proposed Plan\n1. Step', []), true);
+  assert.equal(hasExistingPlan('## Approved Architecture Plan\n1. Step', []), true);
+  assert.equal(hasExistingPlan(macroTicket.body, [{ kind: 'plan', content: 'Finalized plan' }]), true);
+
+  // 2. Stage 1 orchestrate plan prompt includes Macro-to-Micro baseline + targeted external verification
+  const orchestratePlan = buildOrchestratePlanStagePrompt({
+    item: macroTicket,
+    project: sampleProject,
+    session: { id: 'sess-f48-plan', action: 'orchestrate', user_message: 'Plan FEAT-048' },
+  });
+  assert.match(orchestratePlan, /Macro-to-Micro Baseline/i);
+  assert.match(orchestratePlan, /parent Agent Research & Plan/i);
+  assert.match(orchestratePlan, /live branch state/i);
+  assert.match(orchestratePlan, /zero-call by default/i);
+  assert.match(orchestratePlan, /pull-on-ambiguity.*Inter-Agent Bus/i);
+  assert.match(orchestratePlan, /Targeted External Verification/i);
+  assert.match(orchestratePlan, /read-only web search/i);
+  assert.match(orchestratePlan, /skip for Tier 1/i);
+  assert.match(orchestratePlan, /never fabricate URLs/i);
+  assert.equal(orchestratePlan.includes('NEEDS APPROVAL:'), false);
+
+  // 3. Native orchestrator prompt Stage 1 non-skipped branch includes Macro-to-Micro baseline
+  const nativeOrch = buildOrchestratorPrompt({
+    item: macroTicket,
+    project: sampleProject,
+    session: { id: 'sess-f48-native', action: 'orchestrate', user_message: 'Orchestrate FEAT-048' },
+    recentMessages: [],
+  });
+  assert.match(nativeOrch, /parent Agent Research & Plan/i);
+  assert.match(nativeOrch, /zero-call by default/i);
+  assert.match(nativeOrch, /Inter-Agent Bus/i);
+  assert.match(nativeOrch, /read-only web search/i);
+
+  // 4. Ticket action=plan runner prompt includes Macro-to-Micro baseline + targeted external verification without NEEDS APPROVAL
+  const runnerPlan = buildRunnerPrompt({
+    item: macroTicket,
+    project: sampleProject,
+    session: { id: 'sess-f48-rplan', action: 'plan', user_message: 'Draft plan' },
+  });
+  assert.match(runnerPlan, /Macro-to-Micro Baseline/i);
+  assert.match(runnerPlan, /parent Agent Research & Plan/i);
+  assert.match(runnerPlan, /live branch code/i);
+  assert.match(runnerPlan, /zero-call by default/i);
+  assert.match(runnerPlan, /pull-on-ambiguity.*Inter-Agent Bus/i);
+  assert.match(runnerPlan, /Targeted External Verification/i);
+  assert.match(runnerPlan, /read-only web search/i);
+  assert.match(runnerPlan, /skip for Tier 1/i);
+  assert.equal(runnerPlan.includes('NEEDS APPROVAL:'), false);
+
+  // 5. Ticket-scope Stage 1b/2 Plan Review checks live branch alignment + contested external claims/URLs
+  const ticketPlanReview = buildPlanReviewStagePrompt({
+    item: macroTicket,
+    project: sampleProject,
+    session: { id: 'sess-f48-rev', action: 'plan', user_message: 'Review plan' },
+    proposedPlan: '### Proposed Plan\n1. Update src/core/design-rubric.js',
+    planScope: 'ticket',
+  });
+  assert.match(ticketPlanReview, /live branch codebase/i);
+  assert.match(ticketPlanReview, /parent Agent Research & Plan baseline/i);
+  assert.match(ticketPlanReview, /contested external API\/protocol\/RFC\/library claims or URLs/i);
+  assert.match(ticketPlanReview, /read-only web search/i);
+  assert.match(ticketPlanReview, /unavailability disclosures/i);
+
+  // 6. Project/Workspace Agent prompts & Create Tickets from Plan helper clarify two-level ownership & hasExistingPlan() guard
+  const agentAdvisor = buildProjectAgentPrompt({
+    item: { id: 'AGENT-HANDOFF', project: 'handoff', type: 'agent', title: 'Handoff Agent' },
+    project: sampleProject,
+    session: { id: 's-pa-adv', action: 'message', sandbox: true, user_message: 'Check workflow' },
+  });
+  assert.match(agentAdvisor, /Two-Level Planning/i);
+  assert.match(agentAdvisor, /hasExistingPlan\(\)/);
+  assert.match(agentAdvisor, /### Implementation Plan/);
+
+  const agentPlan = buildProjectAgentPrompt({
+    item: { id: 'AGENT-HANDOFF', project: 'handoff', type: 'agent', title: 'Handoff Agent' },
+    project: sampleProject,
+    session: { id: 's-pa-rp', action: 'plan', sandbox: true, user_message: 'Plan epic' },
+  });
+  assert.match(agentPlan, /macro architecture and ticket decomposition/i);
+  assert.match(agentPlan, /file-exact micro planning grounded in live branch state/i);
+  assert.match(agentPlan, /hasExistingPlan\(\)/);
+
+  const createTicketsPrompt = buildCreateTicketsFromPlanPrompt({
+    title: 'Two-Level Planning Architecture',
+    itemId: 'AGENT-HANDOFF',
+    note: 'Start with ticket 1',
+  });
+  assert.match(createTicketsPrompt, /propose-create --from-item AGENT-HANDOFF/);
+  assert.match(createTicketsPrompt, /Macro-to-Micro baseline/i);
+  assert.match(createTicketsPrompt, /zero-call by default/i);
+  assert.match(createTicketsPrompt, /### Implementation Plan/);
+  assert.match(createTicketsPrompt, /hasExistingPlan\(\)/);
+  assert.match(createTicketsPrompt, /User note: Start with ticket 1/);
 });

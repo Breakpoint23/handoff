@@ -1063,6 +1063,10 @@ test('Agent Plan approval: Create Tickets from Plan enqueues Advisor (action=mes
     assert.equal(dataCreate.followUp.session.metadata.approved_plan_proposal_id, p1.proposal.id);
     assert.equal(dataCreate.followUp.session.metadata.create_tickets_from_plan, true);
     assert.match(dataCreate.followUp.session.user_message, /propose-create/);
+    assert.match(dataCreate.followUp.session.user_message, /Macro-to-Micro baseline/i);
+    assert.match(dataCreate.followUp.session.user_message, /zero-call by default/i);
+    assert.match(dataCreate.followUp.session.user_message, /### Implementation Plan/);
+    assert.match(dataCreate.followUp.session.user_message, /hasExistingPlan\(\)/);
     assert.match(dataCreate.followUp.session.user_message, /Prioritize Ticket A/);
     assert.equal((await store.listSessions({ itemId: agentItem.id })).length, 1);
 
@@ -1262,6 +1266,10 @@ test('DbStore SQL contract: Agent plan Create Tickets from Plan enqueues Advisor
   assert.equal(res.followUp.session.metadata.create_tickets_from_plan, true);
   assert.equal(res.followUp.session.metadata.approved_plan_proposal_id, fakeAgentPlanRow.id);
   assert.match(res.followUp.session.user_message, /propose-create/);
+  assert.match(res.followUp.session.user_message, /Macro-to-Micro baseline/i);
+  assert.match(res.followUp.session.user_message, /zero-call by default/i);
+  assert.match(res.followUp.session.user_message, /### Implementation Plan/);
+  assert.match(res.followUp.session.user_message, /hasExistingPlan\(\)/);
   assert.ok(executedQueries.some((q) => q.sql.startsWith('INSERT INTO agent_sessions')));
 });
 

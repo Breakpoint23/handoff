@@ -139,7 +139,7 @@ export function buildOrchestratorPrompt({
 An approved plan already exists in the item history/chat. Do NOT burn tokens re-planning or spawning a plan reviewer; go directly to Stage 2.`
     : `### Stage 1 — Implementation Plan & Stage 1b Independent Plan Reviewer
 Before editing any files:
-1. Inspect the relevant files read-only and draft a concise, file-exact implementation plan for ${item.id} (for non-trivial Tier 2/3 execution flows or UI changes, optionally include \`flow-diff\` JSON, \`mermaid\`, or static zero-JS \`ui-preview\` HTML+CSS blocks; omit for trivial Tier 1 fixes).
+1. Inspect the relevant files read-only and draft a concise, file-exact micro implementation plan for ${item.id} (treat any approved parent Agent Research & Plan context in the ticket body/history as your macro baseline, verify live branch state, stay zero-call by default — pull-on-ambiguity via Inter-Agent Bus once available rather than mandatory planning ping-pong — and for Tier 2/3 external APIs/protocols/RFCs/libraries optionally verify exact specs via auto-allowed read-only web search; skip for Tier 1 local fixes and disclose if web tools are unavailable; for non-trivial Tier 2/3 execution flows or UI changes, optionally include \`flow-diff\` JSON, \`mermaid\`, or static zero-JS \`ui-preview\` HTML+CSS blocks; omit for trivial Tier 1 fixes).
 2. Spawn ONE fresh read-only \`Independent Plan Reviewer\` via \`invoke_subagent\`:
    - \`TypeName: "research"\`, \`Model: "${researchModel}"\`, \`Role: "Independent Plan Reviewer"\`
    - Ask it to fact-check your plan against the codebase and return \`VERDICT: APPROVE\` or \`VERDICT: CHANGES_REQUESTED\`.
@@ -284,11 +284,13 @@ ${item.body || '(no description)'}${historyBlock}
 ---
 
 ### Your Task
-Explore the relevant files read-only and output a concise, file-exact Markdown implementation plan (under ~6,000 characters) for the Stage 2 Implementer:
-1. Exact file paths, symbols, and existing helpers/modules to reuse.
-2. Core state invariants, schema/store/test parity requirements, and failure modes.
-3. Step-by-step file-exact implementation plan and exact verification commands.
-4. Optional Visual Plan Previews (Tier 2/3 only — omit for trivial Tier 1 fixes): when illustrating backend/data-flow changes or UI changes, optionally include \`flow-diff\` JSON (\`nodes\` + \`edges\`), \`mermaid\`, or static zero-JS \`ui-preview\` HTML+CSS blocks.
+Explore the relevant files read-only and output a concise, file-exact Markdown micro implementation plan (under ~6,000 characters) for the Stage 2 Implementer:
+1. **Macro-to-Micro Baseline:** Treat any approved parent Agent Research & Plan context in the ticket body/history as your macro baseline; ground the micro plan in file-exact live branch state. Stay zero-call by default (no mandatory planning ping-pong with parent agents; pull-on-ambiguity via Inter-Agent Bus once available, or surface unresolved ambiguities explicitly).
+2. **Codebase Grounding:** Exact file paths, symbols, and existing helpers/modules to reuse.
+3. **Invariants & Failure Modes:** Core state invariants, schema/store/test parity requirements, and failure modes.
+4. **Execution & Verification:** Step-by-step file-exact implementation plan and exact verification commands.
+5. **Targeted External Verification (Opt-In):** For Tier 2/3 tickets touching external APIs, protocols, RFCs, or libraries, optionally verify exact specs/versions via auto-allowed read-only web search (skip for Tier 1 local fixes; disclose honestly if web tools are unavailable and never fabricate URLs).
+6. **Optional Visual Plan Previews (Tier 2/3 only — omit for trivial Tier 1 fixes):** when illustrating backend/data-flow changes or UI changes, optionally include \`flow-diff\` JSON (\`nodes\` + \`edges\`), \`mermaid\`, or static zero-JS \`ui-preview\` HTML+CSS blocks.
 
 Note: Immediately after your turn, an Independent Plan Reviewer will fact-check this plan read-only before Stage 2 Implement begins.
 
@@ -715,11 +717,12 @@ ${planSnippet}
 ---
 
 ### Plan Review Instructions
-1. Fact-check the proposed plan against the actual codebase using read-only commands and file reads: verify cited file paths, symbols, existing helpers/modules to reuse, schema/store/test parity points, and repo \`AGENTS.md\` constraints.
-2. Evaluate solution optimality, YAGNI discipline, state invariants, failure modes, and testability against ${item.id}'s requirements and the Objective Plan Review Rubric below.
-3. Start your final response with a single explicit verdict line:
+1. Fact-check the proposed plan against the live branch codebase (and any approved parent Agent Research & Plan baseline context in the ticket) using read-only commands and file reads: verify cited file paths, symbols, existing helpers/modules to reuse, schema/store/test parity points, and repo \`AGENTS.md\` constraints.
+2. Verify any contested external API/protocol/RFC/library claims or URLs via available read-only web search; flag unverified/fabricated citations or missing web-tool unavailability disclosures.
+3. Evaluate solution optimality, YAGNI discipline, state invariants, failure modes, and testability against ${item.id}'s requirements and the Objective Plan Review Rubric below.
+4. Start your final response with a single explicit verdict line:
    \`VERDICT: APPROVE\` or \`VERDICT: CHANGES_REQUESTED\`
-4. Follow with a concise bulleted list of concrete findings (exact file paths, symbols, or missing plan steps).
+5. Follow with a concise bulleted list of concrete findings (exact file paths, symbols, external citation flaws, or missing plan steps).
 
 ${getDesignRubric('plan_review')}`;
 }
