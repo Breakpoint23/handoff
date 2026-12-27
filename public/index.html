@@ -350,6 +350,31 @@
 
       <!-- Collapsible Side Inspector (Ticket Details / Agent Overview) -->
       <div class="workbench-inspector" id="drawerInspector" aria-hidden="true">
+        <div class="inspector-trace-mode-bar" id="inspectorTraceModeBar">
+          <div class="inspector-trace-mode-copy">
+            <span class="inspector-trace-mode-label">Chat Trace</span>
+            <span class="muted small inspector-trace-mode-hint">Fold run artifacts per turn</span>
+          </div>
+          <div class="segmented inspector-trace-mode-segmented" role="radiogroup" aria-label="Chat trace view mode">
+            <button
+              type="button"
+              class="seg-btn active"
+              data-chat-trace-mode="clean"
+              role="radio"
+              aria-checked="true"
+              title="Fold tools, thoughts, subagent stages, routine status updates, and resolved approvals into one trace per turn"
+            >Clean</button>
+            <button
+              type="button"
+              class="seg-btn"
+              data-chat-trace-mode="full"
+              role="radio"
+              aria-checked="false"
+              title="Show every session, subagent event, status update, and resolved approval separately"
+            >Full Trace</button>
+          </div>
+        </div>
+
         <form class="workbench-details" id="drawerForm">
           <input type="text" id="drawerTitle" class="title-input" placeholder="Item title" required />
 

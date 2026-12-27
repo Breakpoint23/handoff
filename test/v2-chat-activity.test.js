@@ -22,7 +22,15 @@ import {
   renderActivityGroupHtml,
   renderActivityStepHtml,
   bindChatActivityEvents,
+  isErrorStatusChangeMessage,
 } from '../public/js/modules/chat-activity.js';
+import {
+  CHAT_TRACE_MODE_STORAGE_KEY,
+  DEFAULT_CHAT_TRACE_MODE,
+  normalizeChatTraceMode,
+  readChatTraceModePreference,
+  writeChatTraceModePreference,
+} from '../public/js/modules/chat-workbench.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -114,14 +122,29 @@ test('groupTimelineEntries groups consecutive tool turns, splits on text/session
   });
   assert.equal(streamingEntries[3].isLive, false);
 
-  // Consecutive tool messages from different sessions split into separate drawers
-  const crossSession = groupTimelineEntries([
+  // Consecutive tool messages from different sessions:
+  // - In full mode, split into separate drawers per session
+  const crossSessionFull = groupTimelineEntries(
+    [
+      { id: 10, session_id: 'sA', kind: 'tool_call', sender_name: 'read_file', content: 'read', metadata: { tool: 'read_file', call_id: 'a1' } },
+      { id: 11, session_id: 'sB', kind: 'tool_call', sender_name: 'run_command', content: 'cmd', metadata: { tool: 'run_command', call_id: 'b1' } },
+    ],
+    { viewMode: 'full' }
+  );
+  assert.equal(crossSessionFull.length, 2);
+  assert.equal(crossSessionFull[0].sessionId, 'sA');
+  assert.equal(crossSessionFull[1].sessionId, 'sB');
+
+  // - In clean mode (default), fold consecutive sessions into one per-turn drawer tracking sessionIds
+  const crossSessionClean = groupTimelineEntries([
     { id: 10, session_id: 'sA', kind: 'tool_call', sender_name: 'read_file', content: 'read', metadata: { tool: 'read_file', call_id: 'a1' } },
     { id: 11, session_id: 'sB', kind: 'tool_call', sender_name: 'run_command', content: 'cmd', metadata: { tool: 'run_command', call_id: 'b1' } },
   ]);
-  assert.equal(crossSession.length, 2);
-  assert.equal(crossSession[0].sessionId, 'sA');
-  assert.equal(crossSession[1].sessionId, 'sB');
+  assert.equal(crossSessionClean.length, 1);
+  assert.equal(crossSessionClean[0].type, 'activity_group');
+  assert.equal(crossSessionClean[0].steps.length, 2);
+  assert.equal(crossSessionClean[0].sessionIds.has('sA'), true);
+  assert.equal(crossSessionClean[0].sessionIds.has('sB'), true);
 });
 
 test('pairToolMessages matches by call_id (even out-of-order), falls back to adjacent legacy rows, and preserves orphans', () => {
@@ -609,4 +632,535 @@ test('app.js integrates chat-activity module instead of raw per-tool details dum
   assert.ok(stepHtml.includes('Search'));
   assert.ok(stepHtml.includes('handoff &lt;test&gt;'));
   assert.ok(!/\son[a-z]+\s*=/i.test(stepHtml));
+});
+
+test('FEAT-044 clean mode folds tools, thoughts, subagent_event, routine status_change, and inactive resolved approvals across child/follow-up sessions into ONE per-turn drawer', () => {
+  const proposalMap = new Map([
+    [
+      'prop-resolved-1',
+      {
+        id: 'prop-resolved-1',
+        item_id: 'FEAT-044',
+        mode: 'update',
+        title: 'Mark FEAT-044 in_progress',
+        summary: 'Updates status to in_progress',
+        status: 'approved',
+        payload: { status: 'in_progress', resolution: { outcome: 'approved', dispatched_session_id: 'sess-done-child' } },
+        created_at: '2026-12-27T01:00:04.000Z',
+        resolved_at: '2026-12-27T01:00:05.000Z',
+      },
+    ],
+  ]);
+
+  const messages = [
+    { id: 1, session_id: 'coord-1', sender_type: 'user', kind: 'text', content: 'Implement FEAT-044', created_at: '2026-12-27T01:00:00.000Z' },
+    { id: 2, session_id: 'coord-1', sender_type: 'agent', sender_name: 'thinking', kind: 'thought', content: 'Reviewing existing trace grouping.', metadata: { thought_id: 't1' }, created_at: '2026-12-27T01:00:01.000Z' },
+    { id: 3, session_id: 'coord-1', sender_type: 'agent', sender_name: 'read_file', kind: 'tool_call', content: 'read_file', metadata: { tool: 'read_file', call_id: 'c1', input: { Path: 'public/js/modules/chat-activity.js' } }, created_at: '2026-12-27T01:00:02.000Z' },
+    { id: 4, session_id: 'coord-1', sender_type: 'agent', sender_name: 'tool', kind: 'tool_result', content: 'ok', metadata: { call_id: 'c1', is_error: false }, created_at: '2026-12-27T01:00:03.000Z' },
+    {
+      id: 5,
+      session_id: 'sub-1',
+      sender_type: 'subagent',
+      sender_name: 'Plan Reviewer',
+      kind: 'subagent_event',
+      content: 'Reviewed FEAT-044 implementation plan — APPROVED.',
+      metadata: { parent_session_id: 'coord-1', subagent_key: 'plan-reviewer', harness: 'codex', model: 'gpt-5', status: 'completed' },
+      created_at: '2026-12-27T01:00:03.500Z',
+    },
+    {
+      id: 6,
+      session_id: 'coord-1',
+      sender_type: 'agent',
+      sender_name: 'agy',
+      kind: 'approval_request',
+      content: 'Updates status to in_progress',
+      metadata: { proposal_id: 'prop-resolved-1', mode: 'update', status: 'approved' },
+      created_at: '2026-12-27T01:00:04.000Z',
+    },
+    {
+      id: 7,
+      session_id: 'coord-1',
+      sender_type: 'system',
+      sender_name: 'user',
+      kind: 'status_change',
+      content: 'Approved proposal: Mark FEAT-044 in_progress',
+      metadata: { proposal_id: 'prop-resolved-1', decision: 'approved' },
+      created_at: '2026-12-27T01:00:05.000Z',
+    },
+    // Follow-up session tool call (no user/agent text in between)
+    {
+      id: 8,
+      session_id: 'followup-2',
+      sender_type: 'agent',
+      sender_name: 'edit_file',
+      kind: 'tool_call',
+      content: 'edit_file',
+      metadata: { tool: 'edit_file', call_id: 'c2', input: { Path: 'public/js/modules/chat-activity.js', Target: 'a', Replacement: 'b' } },
+      created_at: '2026-12-27T01:00:06.000Z',
+    },
+    {
+      id: 9,
+      session_id: 'followup-2',
+      sender_type: 'agent',
+      sender_name: 'tool',
+      kind: 'tool_result',
+      content: 'Applied edit',
+      metadata: { call_id: 'c2', is_error: false },
+      created_at: '2026-12-27T01:00:07.000Z',
+    },
+    { id: 10, session_id: 'followup-2', sender_type: 'agent', kind: 'text', content: 'Implemented FEAT-044.', created_at: '2026-12-27T01:00:08.000Z' },
+  ];
+
+  // Clean mode (default): user msg -> 1 collapsed per-turn drawer -> agent text reply
+  const cleanEntries = groupTimelineEntries(messages, {
+    proposalMap,
+    activeSessionIds: new Set(),
+    hasActiveSession: false,
+  });
+
+  assert.equal(cleanEntries.length, 3);
+  assert.equal(cleanEntries[0].type, 'message');
+  assert.equal(cleanEntries[1].type, 'activity_group');
+  assert.equal(cleanEntries[2].type, 'message');
+
+  const group = cleanEntries[1];
+  assert.equal(group.isLive, false);
+  assert.equal(group.steps.length, 6);
+  assert.deepEqual(
+    group.steps.map((s) => s.category),
+    ['thought', 'read', 'subagent', 'approval', 'status', 'edit']
+  );
+  assert.equal(group.sessionIds instanceof Set, true);
+  assert.equal(group.sessionIds.has('coord-1'), true);
+  assert.equal(group.sessionIds.has('sub-1'), true);
+  assert.equal(group.sessionIds.has('followup-2'), true);
+
+  // Accurate isLive detection when a child or follow-up session inside sessionIds is active
+  const liveBeforeFinalReply = groupTimelineEntries(messages.slice(0, 9), {
+    proposalMap,
+    activeSessionIds: new Set(['followup-2']),
+    hasActiveSession: true,
+    liveThought: {
+      sessionId: 'followup-3',
+      thoughtId: 'lt-3',
+      text: 'Double-checking tests…',
+      startedAt: Date.now() - 400,
+    },
+  });
+  assert.equal(liveBeforeFinalReply.length, 2);
+  assert.equal(liveBeforeFinalReply[1].type, 'activity_group');
+  assert.equal(liveBeforeFinalReply[1].isLive, true);
+  assert.equal(liveBeforeFinalReply[1].sessionIds.has('followup-3'), true);
+  assert.equal(liveBeforeFinalReply[1].steps[liveBeforeFinalReply[1].steps.length - 1].category, 'thought');
+
+  // Rendered HTML includes breakdown counts, subagent/approval/status icons, and Details button
+  const html = renderActivityGroupHtml(group);
+  assert.ok(html.includes('6 steps'));
+  assert.ok(html.includes('1 thought, 1 read, 1 edit, 1 sub-agent, 1 approval, 1 update'));
+  assert.ok(html.includes('Plan Reviewer'));
+  assert.ok(html.includes('data-open-approval-detail="prop-resolved-1"'));
+  assert.ok(html.includes('data-approval-msg-id="6"'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(html));
+
+  // Full mode parity: preserves per-session splitting & standalone cards
+  const fullEntries = groupTimelineEntries(messages, {
+    proposalMap,
+    activeSessionIds: new Set(),
+    viewMode: 'full',
+  });
+  assert.deepEqual(
+    fullEntries.map((e) => (e.type === 'activity_group' ? `group:${e.sessionId}` : `msg:${e.message.kind}`)),
+    [
+      'msg:text',
+      'group:coord-1',
+      'msg:subagent_event',
+      'msg:approval_request',
+      'msg:status_change',
+      'group:followup-2',
+      'msg:text',
+    ]
+  );
+});
+
+test('FEAT-044 pairToolMessages invariants: hasResult=true, active-only subagent running, trailing unpaired-tool scan safety, and legacy result guard', () => {
+  const proposalMap = new Map([
+    [
+      'p-res',
+      {
+        id: 'p-res',
+        mode: 'plan',
+        title: 'Saved plan',
+        status: 'approved',
+        payload: { resolution: { plan_only: true } },
+      },
+    ],
+  ]);
+
+  const bucketMessages = [
+    // Historical running subagent_event followed by completed for same session -> earlier running must NOT stay running
+    {
+      id: 301,
+      session_id: 'sub-old',
+      sender_type: 'subagent',
+      sender_name: 'Code Reviewer',
+      kind: 'subagent_event',
+      content: 'Starting review…',
+      metadata: { parent_session_id: 'coord-1', subagent_key: 'reviewer', status: 'running' },
+    },
+    {
+      id: 302,
+      session_id: 'sub-old',
+      sender_type: 'subagent',
+      sender_name: 'Code Reviewer',
+      kind: 'subagent_event',
+      content: 'Review complete — APPROVED.',
+      metadata: { parent_session_id: 'coord-1', subagent_key: 'reviewer', status: 'completed' },
+    },
+    // Active running subagent_event in activeSessionIds -> MUST be running with hasResult=true
+    {
+      id: 303,
+      session_id: 'sub-live',
+      sender_type: 'subagent',
+      sender_name: 'Delivery Agent',
+      kind: 'subagent_event',
+      content: 'Opening PR…',
+      metadata: { parent_session_id: 'coord-1', subagent_key: 'delivery', status: 'running' },
+    },
+    // Legacy tool_result without call_id right after subagent_event -> MUST NOT corrupt subagent step
+    {
+      id: 304,
+      session_id: 'coord-1',
+      sender_type: 'agent',
+      sender_name: 'tool',
+      kind: 'tool_result',
+      content: 'stray legacy output',
+      metadata: {},
+    },
+    // Routine status_change & resolved approval_request -> hasResult=true, status='done'
+    {
+      id: 305,
+      session_id: 'coord-1',
+      sender_type: 'system',
+      sender_name: 'Handoff',
+      kind: 'status_change',
+      content: 'Plan saved',
+      metadata: { proposal_id: 'p-res', decision: 'approved' },
+    },
+    {
+      id: 306,
+      session_id: 'coord-1',
+      sender_type: 'agent',
+      sender_name: 'agy',
+      kind: 'approval_request',
+      content: 'Plan summary',
+      metadata: { proposal_id: 'p-res', mode: 'plan', status: 'approved' },
+    },
+    // Failed subagent_event -> isError=true, status='error', hasResult=true
+    {
+      id: 307,
+      session_id: 'sub-fail',
+      sender_type: 'subagent',
+      sender_name: 'Verifier',
+      kind: 'subagent_event',
+      content: 'Lint failed',
+      metadata: { parent_session_id: 'coord-1', subagent_key: 'verifier', status: 'failed' },
+    },
+  ];
+
+  const steps = pairToolMessages(bucketMessages, {
+    groupId: 'grp:id:301',
+    proposalMap,
+    activeSessionIds: new Set(['coord-1', 'sub-old', 'sub-live']),
+  });
+
+  assert.equal(steps.length, 7);
+  // 0: superseded running subagent -> done, hasResult=true
+  assert.equal(steps[0].category, 'subagent');
+  assert.equal(steps[0].hasResult, true);
+  assert.equal(steps[0].status, 'done');
+  // 1: completed subagent -> done, hasResult=true
+  assert.equal(steps[1].status, 'done');
+  assert.equal(steps[1].hasResult, true);
+  // 2: live subagent -> running, hasResult=true
+  assert.equal(steps[2].category, 'subagent');
+  assert.equal(steps[2].hasResult, true);
+  assert.equal(steps[2].status, 'running');
+  // 3: stray legacy tool_result stayed orphan tool step
+  assert.equal(steps[3].category, 'tool');
+  assert.equal(steps[3].isOrphanResult, true);
+  // 4: status_change -> done, hasResult=true
+  assert.equal(steps[4].category, 'status');
+  assert.equal(steps[4].hasResult, true);
+  assert.equal(steps[4].status, 'done');
+  // 5: resolved approval -> done, hasResult=true
+  assert.equal(steps[5].category, 'approval');
+  assert.equal(steps[5].hasResult, true);
+  assert.equal(steps[5].status, 'done');
+  // 6: failed subagent -> error, hasResult=true
+  assert.equal(steps[6].category, 'subagent');
+  assert.equal(steps[6].hasResult, true);
+  assert.equal(steps[6].isError, true);
+  assert.equal(steps[6].status, 'error');
+
+  // Historical subagent_event with status='running' when NOT in activeSessionIds -> done (never stuck spinner)
+  const historicalSteps = pairToolMessages(
+    [
+      {
+        id: 350,
+        session_id: 'sub-historical',
+        sender_type: 'subagent',
+        sender_name: 'Implementer',
+        kind: 'subagent_event',
+        content: 'Working…',
+        metadata: { parent_session_id: 'coord-old', subagent_key: 'impl', status: 'running' },
+      },
+    ],
+    { activeSessionIds: new Set() }
+  );
+  assert.equal(historicalSteps[0].status, 'done');
+  assert.equal(historicalSteps[0].hasResult, true);
+
+  // Trailing unpaired-tool scan in a live group MUST NOT flip trailing status_change / approval / completed subagent to running
+  const [liveGroup] = groupTimelineEntries(
+    [
+      {
+        id: 401,
+        session_id: 'coord-live',
+        sender_type: 'agent',
+        sender_name: 'read_file',
+        kind: 'tool_call',
+        content: 'read_file',
+        metadata: { tool: 'read_file', call_id: 'rc1', input: { Path: 'a.js' } },
+      },
+      {
+        id: 402,
+        session_id: 'coord-live',
+        sender_type: 'agent',
+        sender_name: 'tool',
+        kind: 'tool_result',
+        content: 'ok',
+        metadata: { call_id: 'rc1', is_error: false },
+      },
+      {
+        id: 403,
+        session_id: 'coord-live',
+        sender_type: 'system',
+        sender_name: 'Handoff',
+        kind: 'status_change',
+        content: 'Approved note',
+        metadata: { proposal_id: 'p-res', decision: 'approved' },
+      },
+      {
+        id: 404,
+        session_id: 'coord-live',
+        sender_type: 'agent',
+        sender_name: 'agy',
+        kind: 'approval_request',
+        content: 'Saved plan',
+        metadata: { proposal_id: 'p-res', mode: 'plan', status: 'approved' },
+      },
+    ],
+    {
+      proposalMap,
+      activeSessionIds: new Set(['coord-live']),
+      hasActiveSession: true,
+    }
+  );
+  assert.equal(liveGroup.isLive, true);
+  assert.equal(liveGroup.steps[1].category, 'status');
+  assert.equal(liveGroup.steps[1].status, 'done');
+  assert.equal(liveGroup.steps[2].category, 'approval');
+  assert.equal(liveGroup.steps[2].status, 'done');
+});
+
+test('FEAT-044 breakout invariants: pending approvals, active Stop Run, active Stop Override, crash/orphan notices, quota_alert, user/agent text/plan never fold', () => {
+  const proposalMap = new Map([
+    [
+      'p-pending',
+      { id: 'p-pending', mode: 'plan', title: 'Approve Plan', status: 'pending', payload: {} },
+    ],
+    [
+      'p-active-dispatched',
+      {
+        id: 'p-active-dispatched',
+        mode: 'dispatch',
+        title: 'Run FEAT-044',
+        status: 'approved',
+        payload: {
+          resolution: { target_item_id: 'FEAT-044', dispatched_session_id: 'sess-running-target' },
+        },
+      },
+    ],
+    [
+      'p-inactive-dispatched',
+      {
+        id: 'p-inactive-dispatched',
+        mode: 'dispatch',
+        title: 'Run FEAT-010 (finished)',
+        status: 'approved',
+        payload: {
+          resolution: { target_item_id: 'FEAT-010', dispatched_session_id: 'sess-finished-target' },
+        },
+      },
+    ],
+  ]);
+
+  const messages = [
+    // Tool before pending approval
+    { id: 1, session_id: 's1', sender_type: 'agent', sender_name: 'read_file', kind: 'tool_call', content: 'read', metadata: { tool: 'read_file', call_id: 'c1' } },
+    // 1. Pending approval -> BREAK OUT
+    { id: 2, session_id: 's1', sender_type: 'agent', kind: 'approval_request', content: 'Plan', metadata: { proposal_id: 'p-pending', mode: 'plan', status: 'pending' } },
+    // 2. Resolved approval with ACTIVE dispatched_session_id -> BREAK OUT (preserves live ■ Stop Run)
+    { id: 3, session_id: 's1', sender_type: 'agent', kind: 'approval_request', content: 'Dispatched', metadata: { proposal_id: 'p-active-dispatched', mode: 'dispatch', status: 'approved' } },
+    // 3. Direct dispatch with ACTIVE dispatched_session_id -> BREAK OUT (preserves live Open + ■ Stop Override)
+    {
+      id: 4,
+      session_id: 's1',
+      sender_type: 'system',
+      sender_name: 'agent:project',
+      kind: 'status_change',
+      content: 'Dispatched **FEAT-044**: Fix crash handling',
+      metadata: {
+        direct_dispatch: true,
+        resolution: { target_item_id: 'FEAT-044', dispatched_session_id: 'sess-queued-override' },
+      },
+    },
+    // 4. Direct dispatch with INACTIVE session whose title contains "crash" -> MUST FOLD (no false error breakout!)
+    {
+      id: 5,
+      session_id: 's1',
+      sender_type: 'system',
+      sender_name: 'agent:project',
+      kind: 'status_change',
+      content: 'Dispatched **BUG-099**: Fix orphan crash on startup',
+      metadata: {
+        direct_dispatch: true,
+        resolution: { target_item_id: 'BUG-099', dispatched_session_id: 'sess-done-override' },
+      },
+    },
+    // Inactive resolved approval -> FOLDS together with #5 into one drawer
+    { id: 6, session_id: 's1', sender_type: 'agent', kind: 'approval_request', content: 'Done dispatch', metadata: { proposal_id: 'p-inactive-dispatched', mode: 'dispatch', status: 'approved' } },
+    // 5. Orphan reconciliation status_change -> BREAK OUT
+    {
+      id: 7,
+      session_id: 's1',
+      sender_type: 'system',
+      sender_name: 'Handoff',
+      kind: 'status_change',
+      content: 'Session marked failed after runner restart.',
+      metadata: { status: 'failed', orphan_reconciled: true },
+    },
+    // 6. Metadata is_error status_change -> BREAK OUT
+    {
+      id: 8,
+      session_id: 's1',
+      sender_type: 'system',
+      sender_name: 'Handoff',
+      kind: 'status_change',
+      content: 'Runner exited unexpectedly.',
+      metadata: { is_error: true },
+    },
+    // 7. quota_alert -> BREAK OUT
+    {
+      id: 9,
+      session_id: 's1',
+      sender_type: 'system',
+      sender_name: 'Quota',
+      kind: 'quota_alert',
+      content: 'Quota threshold exceeded',
+      metadata: {},
+    },
+    // 8. Agent plan reply -> BREAK OUT
+    { id: 10, session_id: 's1', sender_type: 'agent', kind: 'plan', content: '## Plan', metadata: {} },
+    // 9. User message -> BREAK OUT
+    { id: 11, session_id: 's1', sender_type: 'user', kind: 'text', content: 'Proceed', metadata: {} },
+  ];
+
+  const entries = groupTimelineEntries(messages, {
+    proposalMap,
+    activeSessionIds: new Set(['s1']),
+    activeDispatchedSessionIds: new Set(['s1', 'sess-running-target', 'sess-queued-override']),
+    viewMode: 'clean',
+  });
+
+  assert.deepEqual(
+    entries.map((e) => (e.type === 'activity_group' ? `group:${e.steps.length}` : `msg:${e.message.id}:${e.message.kind}`)),
+    [
+      'group:1',
+      'msg:2:approval_request',
+      'msg:3:approval_request',
+      'msg:4:status_change',
+      'group:2', // #5 (inactive direct_dispatch with "crash" in title) + #6 (inactive resolved approval)
+      'msg:7:status_change',
+      'msg:8:status_change',
+      'msg:9:quota_alert',
+      'msg:10:plan',
+      'msg:11:text',
+    ]
+  );
+
+  // Verify isErrorStatusChangeMessage guards ticket titles vs real error/orphan notices
+  assert.equal(isErrorStatusChangeMessage(messages[4]), false);
+  assert.equal(isErrorStatusChangeMessage(messages[6]), true);
+  assert.equal(isErrorStatusChangeMessage(messages[7]), true);
+  assert.equal(
+    isErrorStatusChangeMessage({ kind: 'status_change', content: 'Session orphan reconciled', metadata: {} }),
+    true
+  );
+  assert.equal(
+    isErrorStatusChangeMessage({ kind: 'status_change', content: 'Approved proposal: Fix crash in parser', metadata: { proposal_id: 'p-1', decision: 'approved' } }),
+    false
+  );
+});
+
+test('FEAT-044 Clean/Full Trace preference persistence, Inspector toggle DOM, and app.js integration', () => {
+  const map = new Map();
+  const storage = {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => map.set(k, String(v)),
+  };
+
+  assert.equal(CHAT_TRACE_MODE_STORAGE_KEY, 'handoff_chat_trace_mode');
+  assert.equal(DEFAULT_CHAT_TRACE_MODE, 'clean');
+  assert.equal(readChatTraceModePreference(storage), 'clean');
+
+  assert.equal(writeChatTraceModePreference('full', storage), true);
+  assert.equal(storage.getItem(CHAT_TRACE_MODE_STORAGE_KEY), 'full');
+  assert.equal(readChatTraceModePreference(storage), 'full');
+
+  assert.equal(writeChatTraceModePreference('clean', storage), true);
+  assert.equal(readChatTraceModePreference(storage), 'clean');
+
+  // Invalid values normalize to 'clean'
+  storage.setItem(CHAT_TRACE_MODE_STORAGE_KEY, 'bogus');
+  assert.equal(readChatTraceModePreference(storage), 'clean');
+  assert.equal(normalizeChatTraceMode('FULL'), 'full');
+  assert.equal(normalizeChatTraceMode('unknown'), 'clean');
+
+  // Failing storage never throws
+  const brokenStorage = {
+    getItem() {
+      throw new Error('blocked');
+    },
+    setItem() {
+      throw new Error('quota');
+    },
+  };
+  assert.equal(readChatTraceModePreference(brokenStorage), 'clean');
+  assert.equal(writeChatTraceModePreference('full', brokenStorage), false);
+
+  // Inspector DOM & strict CSP check
+  const indexHtml = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8');
+  assert.ok(indexHtml.includes('id="inspectorTraceModeBar"'));
+  assert.ok(indexHtml.includes('data-chat-trace-mode="clean"'));
+  assert.ok(indexHtml.includes('data-chat-trace-mode="full"'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(indexHtml));
+
+  // app.js wiring check
+  const appJs = fs.readFileSync(path.join(ROOT, 'public/js/app.js'), 'utf8');
+  assert.ok(appJs.includes('readChatTraceModePreference'));
+  assert.ok(appJs.includes('writeChatTraceModePreference'));
+  assert.ok(appJs.includes('inspectorTraceModeBar'));
+  assert.ok(appJs.includes('activeDispatchedSessionIds'));
+  assert.ok(appJs.includes('viewMode: state.chatTraceMode'));
 });

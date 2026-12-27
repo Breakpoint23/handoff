@@ -22,6 +22,12 @@ import {
   shouldHandleApprovalModalKeydown,
 } from '../public/js/modules/chat-approvals-ui.js';
 import { renderMarkdown } from '../public/js/markdown-preview.js';
+import {
+  groupTimelineEntries,
+  renderActivityGroupHtml,
+  bindChatActivityEvents,
+  createActivityExpandState,
+} from '../public/js/modules/chat-activity.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -276,14 +282,15 @@ test('Pinned pending-approvals strip hides at 0 and orders blockers ahead of sug
     created_at: '2026-12-25T18:01:00.000Z',
   });
 
-  const ordered = orderPendingProposals([pSuggest, pMerge, pAcp]);
+  const fixedNowMs = Date.parse('2026-12-25T19:00:00.000Z');
+  const ordered = orderPendingProposals([pSuggest, pMerge, pAcp], { nowMs: fixedNowMs });
   assert.deepEqual(
     ordered.map((p) => p.id),
     ['p-acp', 'p-merge', 'p-suggest'],
     'ACP permissions should appear first, followed by merge/approval blockers, then suggestions'
   );
 
-  const stripHtml = renderPendingApprovalsStripHtml([pSuggest, pMerge, pAcp]);
+  const stripHtml = renderPendingApprovalsStripHtml([pSuggest, pMerge, pAcp], { nowMs: fixedNowMs });
   assert.ok(stripHtml.includes('3 pending approvals'));
   assert.ok(stripHtml.includes('has-blockers'));
   assert.ok(stripHtml.includes('data-open-approval-detail="p-acp"'));
@@ -660,4 +667,141 @@ test('Strict CSP compliance: zero inline event handlers in chat-approvals-ui.js,
   assert.ok(!/\son[a-z]+\s*=/i.test(indexHtml), 'public/index.html must not contain inline on* handlers');
   assert.ok(!/\son[a-z]+\s*=/i.test(helperSrc), 'chat-approvals-ui.js must not contain inline on* handlers');
   assert.ok(!/onclick\s*=|onchange\s*=|onsubmit\s*=|onerror\s*=/i.test(appSrc), 'app.js must not emit inline handlers');
+});
+
+test('FEAT-044 folded resolved approvals preserve Details modal trigger, Open links, CSP/XSS safety, and active Stop Run breakout', () => {
+  const approvedProp = makeProposal({
+    id: 'prop-folded-1',
+    mode: 'create',
+    title: 'Create <script>alert(1)</script> ticket',
+    summary: 'Created ticket for follow-up work.',
+    status: 'approved',
+    decision_note: 'Looks good!',
+    payload: { resolution: { created_item_id: 'FEAT-108' } },
+  });
+  const activeDispatchedProp = makeProposal({
+    id: 'prop-live-run',
+    mode: 'dispatch',
+    title: 'Run pipeline on FEAT-108',
+    status: 'approved',
+    payload: {
+      target_item_id: 'FEAT-108',
+      resolution: { target_item_id: 'FEAT-108', dispatched_session_id: 'sess-live-run' },
+    },
+  });
+  const pendingProp = makeProposal({
+    id: 'prop-still-pending',
+    mode: 'merge',
+    title: 'Merge PR #44 into v2',
+    status: 'pending',
+    payload: { code_branch: 'feat/feat-044', target_branch: 'v2' },
+  });
+
+  const proposalMap = new Map([
+    [approvedProp.id, approvedProp],
+    [activeDispatchedProp.id, activeDispatchedProp],
+    [pendingProp.id, pendingProp],
+  ]);
+
+  const messages = [
+    {
+      id: 701,
+      session_id: 's-coord',
+      sender_type: 'agent',
+      sender_name: 'read_file',
+      kind: 'tool_call',
+      content: 'read_file',
+      metadata: { tool: 'read_file', call_id: 'tc-1', input: { Path: 'public/js/app.js' } },
+    },
+    {
+      id: 702,
+      session_id: 's-coord',
+      sender_type: 'agent',
+      sender_name: 'agy',
+      kind: 'approval_request',
+      content: approvedProp.summary,
+      metadata: { proposal_id: approvedProp.id, mode: 'create', status: 'approved' },
+    },
+    {
+      id: 703,
+      session_id: 's-coord',
+      sender_type: 'agent',
+      sender_name: 'agy',
+      kind: 'approval_request',
+      content: 'Dispatched FEAT-108',
+      metadata: { proposal_id: activeDispatchedProp.id, mode: 'dispatch', status: 'approved' },
+    },
+    {
+      id: 704,
+      session_id: 's-coord',
+      sender_type: 'agent',
+      sender_name: 'agy',
+      kind: 'approval_request',
+      content: 'Ready to merge',
+      metadata: { proposal_id: pendingProp.id, mode: 'merge', status: 'pending' },
+    },
+  ];
+
+  // Clean mode: #701 + #702 fold together; #703 (active dispatched_session_id) and #704 (pending) break out
+  const cleanEntries = groupTimelineEntries(messages, {
+    proposalMap,
+    activeSessionIds: new Set(['s-coord']),
+    activeDispatchedSessionIds: new Set(['s-coord', 'sess-live-run']),
+    viewMode: 'clean',
+  });
+
+  assert.equal(cleanEntries.length, 3);
+  assert.equal(cleanEntries[0].type, 'activity_group');
+  assert.equal(cleanEntries[0].steps.length, 2);
+  assert.equal(cleanEntries[0].steps[1].category, 'approval');
+  assert.equal(cleanEntries[0].steps[1].hasResult, true);
+  assert.equal(cleanEntries[0].steps[1].status, 'done');
+
+  assert.equal(cleanEntries[1].type, 'message');
+  assert.equal(cleanEntries[1].message.id, 703);
+  assert.equal(cleanEntries[2].type, 'message');
+  assert.equal(cleanEntries[2].message.id, 704);
+
+  // Rendered folded approval preserves Details trigger, Open FEAT-108 link, decision note, and XSS/CSP safety
+  const html = renderActivityGroupHtml(cleanEntries[0], {
+    expandState: createActivityExpandState(),
+    renderMarkdown,
+  });
+  assert.ok(html.includes('data-open-approval-detail="prop-folded-1"'));
+  assert.ok(html.includes('data-approval-msg-id="702"'));
+  assert.ok(html.includes('data-open-item="FEAT-108"'));
+  assert.ok(html.includes('Looks good!'));
+  assert.ok(!html.includes('<script>'));
+  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  const withoutQuotedVals = html.replace(/"[^"]*"/g, '""');
+  assert.ok(!/<[a-z][^>]*\son[a-z]+\s*=/i.test(withoutQuotedVals));
+
+  // bindChatActivityEvents prevents <details> toggle on Details button click while letting click bubble to #chatPane
+  const detailClickHandlers = [];
+  const fakeDetailBtn = {
+    addEventListener(type, fn) {
+      if (type === 'click') detailClickHandlers.push(fn);
+    },
+  };
+  const fakeContainer = {
+    querySelectorAll(selector) {
+      if (selector.includes('[data-open-approval-detail]')) return [fakeDetailBtn];
+      return [];
+    },
+  };
+  bindChatActivityEvents(fakeContainer, { expandState: createActivityExpandState() });
+  assert.equal(detailClickHandlers.length, 1);
+
+  let prevented = false;
+  let stopped = false;
+  detailClickHandlers[0]({
+    preventDefault() {
+      prevented = true;
+    },
+    stopPropagation() {
+      stopped = true;
+    },
+  });
+  assert.equal(prevented, true, 'Details button inside <summary> should prevent toggling <details>');
+  assert.equal(stopped, false, 'Details button click must bubble to #chatPane delegated modal opener');
 });
