@@ -2,6 +2,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
+import {
+  DEFAULT_ACP_IDLE_TIMEOUT_SECONDS,
+  DEFAULT_ACP_MAX_STALL_RETRIES,
+  parseNonNegativeNumber,
+} from './stall-recovery.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const TOOL_ROOT = path.resolve(__dirname, '../..');
@@ -137,6 +142,15 @@ export function getDefaultConfig() {
       researchModel: process.env.HANDOFF_RESEARCH_MODEL || 'flash',
       reviewModel: process.env.HANDOFF_REVIEW_MODEL || 'flash',
       timeoutSeconds: Number(process.env.HANDOFF_TIMEOUT_SECONDS || 0),
+      idleTimeoutSeconds: parseNonNegativeNumber(
+        process.env.HANDOFF_ACP_IDLE_TIMEOUT_SECONDS,
+        DEFAULT_ACP_IDLE_TIMEOUT_SECONDS
+      ),
+      maxStallRetries: parseNonNegativeNumber(
+        process.env.HANDOFF_ACP_MAX_STALL_RETRIES,
+        DEFAULT_ACP_MAX_STALL_RETRIES,
+        { integer: true }
+      ),
       harnesses: {},
       orchestration: {
         engine: process.env.HANDOFF_ORCHESTRATE_ENGINE || 'runner',
@@ -277,6 +291,28 @@ export function loadConfig() {
   if (process.env.HANDOFF_RUNNER_TRANSPORT) {
     merged.runner.transport = process.env.HANDOFF_RUNNER_TRANSPORT;
   }
+  merged.runner.idleTimeoutSeconds = parseNonNegativeNumber(
+    merged.runner.idleTimeoutSeconds,
+    DEFAULT_ACP_IDLE_TIMEOUT_SECONDS
+  );
+  merged.runner.maxStallRetries = parseNonNegativeNumber(
+    merged.runner.maxStallRetries,
+    DEFAULT_ACP_MAX_STALL_RETRIES,
+    { integer: true }
+  );
+  if (process.env.HANDOFF_ACP_IDLE_TIMEOUT_SECONDS !== undefined) {
+    merged.runner.idleTimeoutSeconds = parseNonNegativeNumber(
+      process.env.HANDOFF_ACP_IDLE_TIMEOUT_SECONDS,
+      DEFAULT_ACP_IDLE_TIMEOUT_SECONDS
+    );
+  }
+  if (process.env.HANDOFF_ACP_MAX_STALL_RETRIES !== undefined) {
+    merged.runner.maxStallRetries = parseNonNegativeNumber(
+      process.env.HANDOFF_ACP_MAX_STALL_RETRIES,
+      DEFAULT_ACP_MAX_STALL_RETRIES,
+      { integer: true }
+    );
+  }
   if (
     process.env.HANDOFF_ORCHESTRATE_ENGINE ||
     process.env.HANDOFF_ORCHESTRATE_MAX_REVIEW_CYCLES !== undefined ||
@@ -390,6 +426,15 @@ export function sanitizeConfigForClient(cfg) {
       researchModel: cfg.runner?.researchModel || 'flash',
       reviewModel: cfg.runner?.reviewModel || 'flash',
       timeoutSeconds: cfg.runner?.timeoutSeconds || 0,
+      idleTimeoutSeconds: parseNonNegativeNumber(
+        cfg.runner?.idleTimeoutSeconds,
+        DEFAULT_ACP_IDLE_TIMEOUT_SECONDS
+      ),
+      maxStallRetries: parseNonNegativeNumber(
+        cfg.runner?.maxStallRetries,
+        DEFAULT_ACP_MAX_STALL_RETRIES,
+        { integer: true }
+      ),
       orchestration: cfg.runner?.orchestration || null,
     },
   };

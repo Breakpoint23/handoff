@@ -359,9 +359,12 @@ export function inferModelTier(modelId) {
  */
 export function normalizeTurnResult(result = {}, harnessId = DEFAULT_HARNESS_ID) {
   const extId = String(result.externalSessionId || result.conversationId || '').trim();
+  const ok = Boolean(result.ok);
+  const rawCode = Number(result.code);
+  const code = ok ? 0 : Number.isFinite(rawCode) && rawCode !== 0 ? rawCode : 1;
   return {
-    ok: Boolean(result.ok),
-    code: result.code ?? (result.ok ? 0 : 1),
+    ok,
+    code,
     signal: result.signal || null,
     error: result.error || '',
     stderr: result.stderr || '',
@@ -379,6 +382,9 @@ export function normalizeTurnResult(result = {}, harnessId = DEFAULT_HARNESS_ID)
     stopReason: result.stopReason || '',
     durationMs: Number(result.durationMs || 0),
     logFile: result.logFile || '',
+    stalled: Boolean(result.stalled),
+    idleDurationMs: Number(result.idleDurationMs || 0),
+    lastToolCallTitle: String(result.lastToolCallTitle || '').trim(),
   };
 }
 
