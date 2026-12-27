@@ -3163,7 +3163,29 @@ export class DbStore {
     );
   }
 
-  async dismissStaleProposals({ itemId = null, staleHours = 24, author = 'user' } = {}) {
+  async dismissStaleProposals({
+    itemId = null,
+    proposalIds = null,
+    staleHours = 24,
+    author = 'user',
+  } = {}) {
+    let scopedProposalIds = null;
+    if (proposalIds !== null && proposalIds !== undefined) {
+      if (!Array.isArray(proposalIds)) {
+        throw new Error('proposalIds must be an array of strings');
+      }
+      scopedProposalIds = [];
+      for (const rawId of proposalIds) {
+        if (typeof rawId !== 'string' || !rawId.trim()) {
+          throw new Error('proposalIds must contain only non-empty strings');
+        }
+        scopedProposalIds.push(rawId.trim());
+      }
+      if (scopedProposalIds.length === 0) {
+        return { ok: true, dismissedCount: 0, proposals: [] };
+      }
+    }
+
     return withTransaction(this.pool, async (client) => {
       const res = await client.query(
         `SELECT p.*,
@@ -3187,8 +3209,9 @@ export class DbStore {
          LEFT JOIN agent_sessions s ON s.id = p.session_id
          WHERE p.status = 'pending'
            AND ($1::text IS NULL OR LOWER(p.item_id) = LOWER($1::text))
+           AND ($2::text[] IS NULL OR p.id::text = ANY($2::text[]))
          FOR UPDATE OF p`,
-        [itemId || null]
+        [itemId || null, scopedProposalIds]
       );
 
       const nowMs = Date.now();

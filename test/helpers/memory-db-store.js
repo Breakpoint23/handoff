@@ -1776,7 +1776,30 @@ export class MemoryDbStore {
     return superseded;
   }
 
-  async dismissStaleProposals({ itemId = null, staleHours = 24, author = 'user' } = {}) {
+  async dismissStaleProposals({
+    itemId = null,
+    proposalIds = null,
+    staleHours = 24,
+    author = 'user',
+  } = {}) {
+    let scopedIdSet = null;
+    if (proposalIds !== null && proposalIds !== undefined) {
+      if (!Array.isArray(proposalIds)) {
+        throw new Error('proposalIds must be an array of strings');
+      }
+      const normalized = [];
+      for (const rawId of proposalIds) {
+        if (typeof rawId !== 'string' || !rawId.trim()) {
+          throw new Error('proposalIds must contain only non-empty strings');
+        }
+        normalized.push(rawId.trim());
+      }
+      if (normalized.length === 0) {
+        return { ok: true, dismissedCount: 0, proposals: [] };
+      }
+      scopedIdSet = new Set(normalized);
+    }
+
     const nowMs = Date.now();
     const staleThresholdMs =
       Number.isFinite(Number(staleHours)) && Number(staleHours) > 0
@@ -1788,6 +1811,7 @@ export class MemoryDbStore {
     for (const prop of this.proposals.values()) {
       if (prop.status !== 'pending') continue;
       if (targetLower && String(prop.item_id || '').toLowerCase() !== targetLower) continue;
+      if (scopedIdSet && !scopedIdSet.has(String(prop.id))) continue;
 
       const payload = prop.payload || {};
       const isAcp = payload.kind === 'acp_permission';
