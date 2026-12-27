@@ -1301,11 +1301,13 @@ kbd {
   overflow: hidden;
 }
 .chat-timeline {
+  position: relative;
   flex: 1;
   min-height: 0;
   min-width: 0;
   overflow-x: hidden;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 16px;
   display: flex;
   flex-direction: column;

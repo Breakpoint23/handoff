@@ -27,6 +27,7 @@ import {
 import {
   formatQuotaStatusMeta,
   getQuotaHealthBadgeCount,
+  getFailoverCandidates,
   renderQuotaAlertCardHtml,
   renderComposerQuotaBannerHtml,
   renderQuotaDashboardHtml,
@@ -101,11 +102,19 @@ import {
 import {
   createActivityExpandState,
   resetActivityExpandState,
+  isActivityGroupExpanded,
+  isActivityStepExpanded,
   extractLiveThoughtExcerpt,
   groupTimelineEntries,
   renderActivityGroupHtml,
   bindChatActivityEvents,
 } from './modules/chat-activity.js';
+import {
+  createScrollController,
+  captureScrollAnchor,
+  restoreScrollAnchor,
+  patchTimelineChildren,
+} from './modules/chat-scroll.js';
 import {
   getProjectRunnerOwnership,
   renderRunnerSessionBadgeHtml,
@@ -300,6 +309,14 @@ let refreshRunnersQueuedIncludeQuota = false;
 let refreshRunnersSeq = 0;
 let lastQuotaFetchAt = 0;
 const announcedRestartResults = new Set(); // `${runnerId}:${commandId}:${status}`
+
+const chatScrollController = createScrollController({
+  nearBottomPx: 80,
+  smoothTimeoutMs: 650,
+  onAutoScrollChange: (next) => {
+    state.chatAutoScroll = next;
+  },
+});
 
 const $ = (id) => document.getElementById(id);
 
@@ -725,13 +742,7 @@ function autoResizeChatInput() {
 }
 
 function updateChatScrollButton() {
-  const tl = $('chatTimeline');
-  const btn = $('btnChatScrollBottom');
-  if (!tl || !btn) return;
-  const distanceFromBottom = tl.scrollHeight - tl.scrollTop - tl.clientHeight;
-  const nearBottom = distanceFromBottom < 80;
-  state.chatAutoScroll = nearBottom;
-  btn.classList.toggle('hidden', nearBottom);
+  chatScrollController.syncScrollButton($('chatTimeline'), $('btnChatScrollBottom'));
 }
 
 function getFilteredItems() {
@@ -2060,7 +2071,7 @@ function bindProposalActionButtons(container) {
                 : 'Changes applied';
         showToast(toastMsg, 'success');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId);
+        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2083,7 +2094,7 @@ function bindProposalActionButtons(container) {
         const targetId = res?.targetItem?.id || res?.item?.id || 'item';
         showToast(`Merge approved — merge agent dispatched on ${targetId}!`, 'success');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId);
+        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2117,7 +2128,7 @@ function bindProposalActionButtons(container) {
           'info'
         );
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId);
+        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2139,7 +2150,7 @@ function bindProposalActionButtons(container) {
         await api.approveProposal(propId, opts);
         showToast('Approved — agent continuing!', 'success');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId);
+        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2155,7 +2166,7 @@ function bindProposalActionButtons(container) {
         await api.approveProposal(propId, { continueAgent: false, note });
         showToast('Approval note saved (agent not resumed)', 'info');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId);
+        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2189,7 +2200,7 @@ function bindProposalActionButtons(container) {
           .join(' · ');
         showToast(`Dispatched ${targetId} (${metaTag})`, 'success');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId);
+        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2212,7 +2223,7 @@ function bindProposalActionButtons(container) {
         await api.approveProposal(propId, opts);
         showToast('Plan approved — Advisor creating ticket proposals!', 'success');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId);
+        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2240,7 +2251,7 @@ function bindProposalActionButtons(container) {
         await api.approveProposal(propId, opts);
         showToast('Plan approved — Run Pipeline dispatched!', 'success');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId);
+        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2257,7 +2268,7 @@ function bindProposalActionButtons(container) {
         await api.approveProposal(propId, { optionId });
         showToast(`Sent "${optionName}" to agent`, 'success');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId);
+        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2274,7 +2285,7 @@ function bindProposalActionButtons(container) {
         await api.rejectProposal(propId, { optionId });
         showToast(`Sent "${optionName}" to agent`, 'info');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId);
+        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2290,7 +2301,7 @@ function bindProposalActionButtons(container) {
         await api.rejectProposal(propId, { dismiss: true, note });
         showToast('Proposal dismissed', 'info');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId);
+        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2308,7 +2319,7 @@ function bindProposalActionButtons(container) {
           'info'
         );
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId);
+        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
       } catch (err) {
         btn.disabled = false;
         showToast(err.message, 'error');
@@ -2323,7 +2334,7 @@ function bindProposalActionButtons(container) {
         showToast('Stop signal sent', 'info');
         await refreshRunners();
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId);
+        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
       } catch (err) {
         showToast(err.message, 'error');
       }
@@ -2339,7 +2350,7 @@ function bindProposalActionButtons(container) {
         await api.rejectProposal(propId, { note });
         showToast('Proposal rejected', 'info');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId);
+        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2570,8 +2581,7 @@ function jumpToApprovalCard(propId) {
     openApprovalDetailModal({ proposalId: propId, queueMode: false });
     return;
   }
-  state.chatAutoScroll = false;
-  card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  chatScrollController.jumpToElement(timeline, card);
   card.classList.remove('is-jump-highlight');
   void card.offsetWidth;
   card.classList.add('is-jump-highlight');
@@ -2621,11 +2631,8 @@ async function loadEarlierMessages() {
   if (!oldest || oldest.id == null) return;
 
   state.activeChat.loadingEarlier = true;
+  chatScrollController.setAutoScroll(false);
   renderChatPane({ preserveScroll: true });
-
-  const timeline = $('chatTimeline');
-  const prevScrollHeight = timeline ? timeline.scrollHeight : 0;
-  const prevScrollTop = timeline ? timeline.scrollTop : 0;
 
   try {
     const res = await api.getItemMessages(itemId, { before: oldest.id, limit: 200 });
@@ -2638,12 +2645,137 @@ async function loadEarlierMessages() {
   } finally {
     state.activeChat.loadingEarlier = false;
     if (state.activeItemId === itemId) {
-      state.chatAutoScroll = false;
+      chatScrollController.setAutoScroll(false);
       renderChatPane({ preserveScroll: true });
-      if (timeline) {
-        const delta = timeline.scrollHeight - prevScrollHeight;
-        timeline.scrollTop = Math.max(0, prevScrollTop + delta);
-        updateChatScrollButton();
+    }
+  }
+}
+
+function buildActivityGroupSig(entry, expandState) {
+  const stepParts = (entry.steps || []).map((s) =>
+    [
+      s.id || '',
+      s.category || '',
+      s.status || '',
+      s.isError ? '1' : '0',
+      s.durationMs || 0,
+      isActivityStepExpanded(expandState, s.id) ? '1' : '0',
+      s.summary || '',
+      String(s.output || '').length,
+      s.approvalInfo?.statusLabel || '',
+      s.subagentInfo?.subStatus || '',
+    ].join(':')
+  );
+  const liveThought = entry.liveThought
+    ? `${entry.liveThought.thoughtId || ''}:${String(entry.liveThought.output || '').length}:${entry.liveThought.thoughtExcerpt || ''}:${entry.liveThought.thoughtPreview || ''}`
+    : '';
+  return [
+    entry.id || '',
+    entry.isLive ? '1' : '0',
+    isActivityGroupExpanded(expandState, entry.id) ? '1' : '0',
+    entry.errorCount || 0,
+    entry.durationMs || 0,
+    entry.activeStep?.id || '',
+    liveThought,
+    stepParts.join('|'),
+  ].join('\u001f');
+}
+
+function buildApprovalCardSig(prop, msg, activeSession) {
+  const baseKey = getApprovalRenderKey(prop, msg, activeSession);
+  const status = prop?.status || msg?.metadata?.status || '';
+  const mode = prop?.mode || msg?.metadata?.mode || '';
+  if (status === 'pending' && mode === 'dispatch') {
+    const catalogKey = (state.harnesses?.harnesses || [])
+      .map((h) => `${h.id}:${h.installed ? 1 : 0}:${(h.models || []).length}`)
+      .join(',');
+    return `${baseKey}\u001f${catalogKey}`;
+  }
+  return baseKey;
+}
+
+function buildQuotaAlertSig(msg) {
+  const alert = msg?.metadata?.quota_alert || {};
+  const failedHarness = alert.harness || msg?.metadata?.harness || 'agy';
+  const liveOptions = getFailoverCandidates(state.quota, state.harnesses, failedHarness);
+  const options =
+    liveOptions.length > 0
+      ? liveOptions
+      : Array.isArray(msg?.metadata?.failover_options)
+        ? msg.metadata.failover_options
+        : [];
+  const optionsSig = options
+    .slice(0, 3)
+    .map((o) => `${o.harness || ''}:${o.model || ''}:${o.status || ''}:${o.name || ''}`)
+    .join(',');
+  let alertJson = '';
+  try {
+    alertJson = JSON.stringify(alert);
+  } catch {
+    alertJson = String(alert.title || '');
+  }
+  return [msg?.id != null ? String(msg.id) : '', String(msg?.content || ''), alertJson, optionsSig].join('\u001f');
+}
+
+function buildChatMessageSig(msg, { isAgent = false, liveDispatchSession = null } = {}) {
+  const directDispatchRes = msg?.metadata?.direct_dispatch ? msg?.metadata?.resolution : null;
+  return [
+    msg?.id != null ? String(msg.id) : '',
+    String(msg?.kind || ''),
+    String(msg?.sender_type || ''),
+    String(msg?.sender_name || ''),
+    String(msg?.content || ''),
+    String(msg?.metadata?.action || ''),
+    String(msg?.metadata?.harness || ''),
+    String(msg?.metadata?.model || ''),
+    String(msg?.metadata?.duration_ms || ''),
+    String(msg?.metadata?.usage?.total_tokens || ''),
+    directDispatchRes?.target_item_id || '',
+    liveDispatchSession ? `${liveDispatchSession.id}:${liveDispatchSession.status}` : '',
+    isAgent ? '1' : '0',
+  ].join('\u001f');
+}
+
+async function hydrateTimelineVisualPreviews(timeline, nodes, renderItemId) {
+  if (!timeline || !Array.isArray(nodes) || nodes.length === 0) return;
+  for (const node of nodes) {
+    if (state.activeItemId !== renderItemId) return;
+    if (!node || !node.isConnected) continue;
+    const startGen = chatScrollController.getUserScrollGen();
+    const prevHeight = Number(node.offsetHeight || 0);
+    const isAboveOrStraddlingTop = Number(node.offsetTop || 0) < Number(timeline.scrollTop || 0);
+    const anchor =
+      !chatScrollController.isAutoScroll() &&
+      chatScrollController.getSmoothIntent() !== 'jump' &&
+      isAboveOrStraddlingTop
+        ? captureScrollAnchor(timeline, { excludeEl: node })
+        : null;
+
+    try {
+      await hydrateVisualPreviews(node);
+    } catch {
+      continue;
+    }
+
+    if (state.activeItemId !== renderItemId) return;
+    if (!node.isConnected) continue;
+
+    if (chatScrollController.isAutoScroll()) {
+      chatScrollController.followIfLatched(timeline);
+    } else if (
+      chatScrollController.getSmoothIntent() !== 'jump' &&
+      chatScrollController.getUserScrollGen() === startGen &&
+      isAboveOrStraddlingTop
+    ) {
+      const heightDelta = Number(node.offsetHeight || 0) - prevHeight;
+      if (anchor || heightDelta !== 0) {
+        chatScrollController.withProgrammaticUpdate(timeline, () => {
+          const restored = anchor ? restoreScrollAnchor(timeline, anchor) : false;
+          if (!restored && heightDelta !== 0) {
+            timeline.scrollTop = Math.max(0, Number(timeline.scrollTop || 0) + heightDelta);
+          }
+          chatScrollController.syncScrollButton(timeline, $('btnChatScrollBottom'));
+        });
       }
     }
   }
@@ -2676,31 +2808,24 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
     stopBtn.classList.add('hidden');
   }
 
-  // Compact live-only Sub-Agents / Stage strip (0px hidden whenever idle)
-  const subBar = $('chatSubagentsBar');
-  const subList = $('chatSubagentsList');
-  if (subBar && subList) {
-    const liveSubHtml = renderLiveSubagentsBarHtml(sessions, {
-      activeParentId: activeCoord?.id || null,
-      escapeHtml,
-    });
-    if (liveSubHtml) {
-      subList.innerHTML = liveSubHtml;
-      subBar.classList.remove('hidden');
-    } else {
-      subList.innerHTML = '';
-      subBar.classList.add('hidden');
-    }
-  }
-
-  // Pinned pending-approvals strip (hidden when pending count is 0)
-  renderChatPendingStrip();
-
-  // Timeline messages
   const timeline = $('chatTimeline');
+  if (!timeline) return;
+
+  const shouldFollow = Boolean(forceScroll || (!preserveScroll && chatScrollController.isAutoScroll()));
+
+  // Build keyed timeline entries before mutating DOM
   const proposalMap = new Map(proposals.map((p) => [p.id, p]));
   const renderedProposalIds = new Set();
   const pendingProposals = proposals.filter((p) => p.status === 'pending');
+  const seenKeys = new Map();
+  const entries = [];
+  const pushEntry = (baseKey, sig, html, { noAnchor = false } = {}) => {
+    const cleanBase = String(baseKey || `entry:${entries.length}`);
+    const count = (seenKeys.get(cleanBase) || 0) + 1;
+    seenKeys.set(cleanBase, count);
+    const key = count === 1 ? cleanBase : `${cleanBase}#${count}`;
+    entries.push({ key, sig: String(sig ?? ''), html, noAnchor });
+  };
 
   if (!messages.length && !pendingProposals.length && !state.liveThought) {
     if (isAgent) {
@@ -2711,42 +2836,48 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
             `<button type="button" class="agent-quick-chip" data-quick-prompt="${escapeHtml(q.prompt)}">${escapeHtml(q.label)}</button>`
         )
         .join('');
-      timeline.innerHTML = `
-        <div class="chat-empty chat-empty-agent">
-          <strong>✦ ${escapeHtml(state.activeItem.title)}</strong>
-          <p>${
-            isWs
-              ? 'Ask about status across all your repositories, triage ideas into tickets, or coordinate active runs.'
-              : 'Ask about this repository, branches, recent commits, backlog priorities, or dispatch tickets.'
-          }</p>
-          <div class="agent-quick-chips">${chips}</div>
-        </div>
-      `;
-      timeline.querySelectorAll('[data-quick-prompt]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          $('chatInput').value = btn.dataset.quickPrompt || '';
-          autoResizeChatInput();
-          $('btnSendChat').click();
-        });
-      });
+      pushEntry(
+        `empty:agent:${state.activeItem.id || (isWs ? 'ws' : state.activeItem.project)}`,
+        `${isWs ? 'ws' : 'proj'}|${state.activeItem.title || ''}`,
+        `
+          <div class="chat-empty chat-empty-agent">
+            <strong>✦ ${escapeHtml(state.activeItem.title)}</strong>
+            <p>${
+              isWs
+                ? 'Ask about status across all your repositories, triage ideas into tickets, or coordinate active runs.'
+                : 'Ask about this repository, branches, recent commits, backlog priorities, or dispatch tickets.'
+            }</p>
+            <div class="agent-quick-chips">${chips}</div>
+          </div>
+        `
+      );
     } else {
-      timeline.innerHTML = `
-        <div class="chat-empty">
-          <strong>Start a live agent session</strong>
-          <p>Pick <b>Plan</b> (detailed plan first), <b>Work</b>, <b>Orchestrate</b>, or send a <b>Chat</b> message below.</p>
-        </div>
-      `;
+      pushEntry(
+        'empty:item',
+        'empty',
+        `
+          <div class="chat-empty">
+            <strong>Start a live agent session</strong>
+            <p>Pick <b>Plan</b> (detailed plan first), <b>Work</b>, <b>Orchestrate</b>, or send a <b>Chat</b> message below.</p>
+          </div>
+        `
+      );
     }
   } else {
-    const loadMoreHtml = hasMoreMessages
-      ? `
-        <div class="chat-load-more-wrap">
-          <button type="button" class="btn btn-ghost btn-xs chat-load-more-btn" id="btnLoadEarlierMessages" ${loadingEarlier ? 'disabled' : ''}>
-            ${loadingEarlier ? 'Loading earlier messages…' : '↑ Load earlier messages'}
-          </button>
-        </div>
-      `
-      : '';
+    if (hasMoreMessages) {
+      pushEntry(
+        'load-more',
+        `loading:${loadingEarlier ? '1' : '0'}`,
+        `
+          <div class="chat-load-more-wrap">
+            <button type="button" class="btn btn-ghost btn-xs chat-load-more-btn" id="btnLoadEarlierMessages" ${loadingEarlier ? 'disabled' : ''}>
+              ${loadingEarlier ? 'Loading earlier messages…' : '↑ Load earlier messages'}
+            </button>
+          </div>
+        `,
+        { noAnchor: true }
+      );
+    }
 
     const activeSessionIds = new Set(
       sessions
@@ -2773,61 +2904,81 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
       viewMode: state.chatTraceMode,
     });
 
-    const messagesHtml = timelineEntries
-      .map((entry) => {
-        if (entry.type === 'activity_group') {
-          return renderActivityGroupHtml(entry, {
+    for (const entry of timelineEntries) {
+      if (entry.type === 'activity_group') {
+        pushEntry(
+          `grp:${entry.id}`,
+          buildActivityGroupSig(entry, state.chatActivityExpandState),
+          renderActivityGroupHtml(entry, {
             expandState: state.chatActivityExpandState,
             escapeHtml,
             formatRelative,
             formatDuration,
             renderMarkdown,
-          });
-        }
+          })
+        );
+        continue;
+      }
 
-        const m = entry.message;
+      const m = entry.message;
 
-        if (m.kind === 'approval_request') {
-          const propId = m.metadata?.proposal_id;
-          if (propId) renderedProposalIds.add(propId);
-          const prop = propId ? proposalMap.get(propId) : null;
-          return renderApprovalCardHtml(prop, m);
-        }
+      if (m.kind === 'approval_request') {
+        const propId = m.metadata?.proposal_id;
+        if (propId) renderedProposalIds.add(propId);
+        const prop = propId ? proposalMap.get(propId) : null;
+        const activeSession = findProposalActiveSession(prop, m);
+        pushEntry(
+          propId ? `prop:${propId}` : `msg:${m.id}`,
+          buildApprovalCardSig(prop, m, activeSession),
+          renderApprovalCardHtml(prop, m)
+        );
+        continue;
+      }
 
-        if (m.kind === 'quota_alert') {
-          return renderQuotaAlertCardHtml(m, {
+      if (m.kind === 'quota_alert') {
+        pushEntry(
+          `msg:${m.id}`,
+          buildQuotaAlertSig(m),
+          renderQuotaAlertCardHtml(m, {
             quota: state.quota,
             harnessesCatalog: state.harnesses,
             escapeHtml,
             formatRelative,
-          });
-        }
+          })
+        );
+        continue;
+      }
 
-        const { headerTagHtml, headerStatsHtml, tooltipText } = renderChatMessageMetaHtml(m, {
-          isAgent,
-          actionLabel,
-          formatCompact,
-          formatDuration,
-          escapeHtml,
-        });
+      const { headerTagHtml, headerStatsHtml, tooltipText } = renderChatMessageMetaHtml(m, {
+        isAgent,
+        actionLabel,
+        formatCompact,
+        formatDuration,
+        escapeHtml,
+      });
 
-        const directDispatchRes = m.metadata?.direct_dispatch ? m.metadata?.resolution : null;
-        let directDispatchActionsHtml = '';
-        if (directDispatchRes?.target_item_id) {
-          const liveSess = findActiveSessionById(directDispatchRes.dispatched_session_id);
-          directDispatchActionsHtml = `
-            <div class="chat-approval-actions" style="margin-top:8px;">
-              <button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(directDispatchRes.target_item_id)}">Open ${escapeHtml(directDispatchRes.target_item_id)}</button>
-              ${
-                liveSess
-                  ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(liveSess.id)}">■ Stop Override</button>`
-                  : ''
-              }
-            </div>
-          `;
-        }
+      const directDispatchRes = m.metadata?.direct_dispatch ? m.metadata?.resolution : null;
+      const liveSess = directDispatchRes?.target_item_id
+        ? findActiveSessionById(directDispatchRes.dispatched_session_id)
+        : null;
+      let directDispatchActionsHtml = '';
+      if (directDispatchRes?.target_item_id) {
+        directDispatchActionsHtml = `
+          <div class="chat-approval-actions" style="margin-top:8px;">
+            <button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(directDispatchRes.target_item_id)}">Open ${escapeHtml(directDispatchRes.target_item_id)}</button>
+            ${
+              liveSess
+                ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(liveSess.id)}">■ Stop Override</button>`
+                : ''
+            }
+          </div>
+        `;
+      }
 
-        return `
+      pushEntry(
+        `msg:${m.id}`,
+        buildChatMessageSig(m, { isAgent, liveDispatchSession: liveSess }),
+        `
           <div class="chat-msg sender-${escapeHtml(m.sender_type)}">
             <div class="chat-msg-header">
               <div class="chat-msg-header-left">
@@ -2842,80 +2993,121 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
             <div class="chat-msg-body md-preview">${renderMarkdown(m.content || '')}</div>
             ${directDispatchActionsHtml}
           </div>
-        `;
-      })
-      .join('');
+        `
+      );
+    }
 
     // Fallback: ensure any pending proposals not yet rendered in messages remain visible & actionable
-    const unrenderedPendingHtml = pendingProposals
+    const unrenderedPending = pendingProposals
       .filter((p) => p.id && !renderedProposalIds.has(p.id))
-      .reverse()
-      .map((p) => renderApprovalCardHtml(p, null))
-      .join('');
+      .reverse();
+    for (const p of unrenderedPending) {
+      const activeSession = findProposalActiveSession(p, null);
+      pushEntry(
+        `prop:${p.id}`,
+        buildApprovalCardSig(p, null, activeSession),
+        renderApprovalCardHtml(p, null)
+      );
+    }
+  }
 
-    timeline.innerHTML = loadMoreHtml + messagesHtml + unrenderedPendingHtml;
+  // Capture anchor before mutating flex siblings or timeline children
+  const isJumping = chatScrollController.getSmoothIntent() === 'jump';
+  const anchor = !shouldFollow && !isJumping ? captureScrollAnchor(timeline) : null;
+  let patchResult = { touched: [], total: 0, removed: 0 };
 
-    const loadMoreBtn = $('btnLoadEarlierMessages');
+  chatScrollController.withProgrammaticUpdate(timeline, () => {
+    // Compact live-only Sub-Agents / Stage strip (0px hidden whenever idle)
+    const subBar = $('chatSubagentsBar');
+    const subList = $('chatSubagentsList');
+    if (subBar && subList) {
+      const liveSubHtml = renderLiveSubagentsBarHtml(sessions, {
+        activeParentId: activeCoord?.id || null,
+        escapeHtml,
+      });
+      if (liveSubHtml) {
+        subList.innerHTML = liveSubHtml;
+        subBar.classList.remove('hidden');
+      } else {
+        subList.innerHTML = '';
+        subBar.classList.add('hidden');
+      }
+    }
+
+    // Pinned pending-approvals strip (hidden when pending count is 0)
+    renderChatPendingStrip();
+
+    // Composer quota banner (scroll managed by this enclosing programmatic block)
+    renderComposerQuotaBanner({ manageScroll: false });
+
+    // Live streaming bubble
+    const streamBox = $('chatStreamingBubble');
+    const streamSender = $('chatStreamingSender');
+    if (streamSender) {
+      const streamLabel = activeCoord?.harness || state.chatHarness || 'agy';
+      streamSender.textContent = `✦ ${streamLabel}`;
+    }
+    if (state.streamingText) {
+      streamBox.classList.remove('hidden');
+      $('chatStreamingContent').innerHTML = renderMarkdown(state.streamingText);
+    } else {
+      streamBox.classList.add('hidden');
+    }
+
+    // Keyed child reconciliation (preserves untouched nodes in place)
+    patchResult = patchTimelineChildren(timeline, entries);
+
+    // Deterministic scroll follow or anchor restoration
+    if (forceScroll) {
+      chatScrollController.scrollToBottomInstant(timeline);
+    } else if (shouldFollow) {
+      chatScrollController.followIfLatched(timeline);
+    } else {
+      if (chatScrollController.getSmoothIntent() !== 'jump') {
+        restoreScrollAnchor(timeline, anchor);
+      }
+      chatScrollController.syncScrollButton(timeline, $('btnChatScrollBottom'));
+    }
+  });
+
+  // Bind interactive handlers & visual preview hydration strictly on newly inserted/replaced nodes
+  const visualNodes = [];
+  for (const node of patchResult.touched) {
+    const loadMoreBtn = node.querySelector?.('#btnLoadEarlierMessages');
     if (loadMoreBtn) {
       loadMoreBtn.addEventListener('click', loadEarlierMessages);
     }
-    bindProposalActionButtons(timeline);
-    bindChatActivityEvents(timeline, {
+    node.querySelectorAll?.('[data-quick-prompt]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        $('chatInput').value = btn.dataset.quickPrompt || '';
+        autoResizeChatInput();
+        $('btnSendChat').click();
+      });
+    });
+    bindProposalActionButtons(node);
+    bindChatActivityEvents(node, {
       expandState: state.chatActivityExpandState,
       onCopy: (ok) => showToast(ok ? 'Command copied' : 'Unable to copy command', ok ? 'info' : 'error'),
     });
-    bindMarkdownEvents(timeline, {
-      onOpenItem: (targetItemId) => openItemDrawer(targetItemId, 'chat'),
-      onJumpToDiffFile: jumpFromFlowDiffToChangeMap,
-      onCopy: (ok, info) =>
-        showToast(
-          ok
-            ? info?.kind === 'file'
-              ? 'File path copied'
-              : 'Code copied'
-            : 'Unable to copy',
-          ok ? 'info' : 'error'
-        ),
-    });
-    bindChatQuotaAlertEvents(timeline, {
+    bindChatQuotaAlertEvents(node, {
       onFailover: (opts) => handleQuotaFailover(opts),
       onSetDefaultHarness: (h, m) => handleSetDefaultHarness(h, m),
       onOpenUsageView: () => openUsageViewFromDrawer(),
     });
-    hydrateVisualPreviews(timeline).catch(() => {});
+    if (node.querySelector?.('.md-visual-block')) {
+      visualNodes.push(node);
+    }
+  }
+  if (visualNodes.length > 0) {
+    hydrateTimelineVisualPreviews(timeline, visualNodes, state.activeItemId);
   }
 
-  renderComposerQuotaBanner();
   if (state.activeItem) {
     renderDrawerHeaderSummary(state.activeItem);
     if (isAgent) {
       renderAgentOverviewPane(state.activeItem);
     } else {
       renderDrawerSessionHistory();
-    }
-  }
-
-  // Live streaming bubble
-  const streamBox = $('chatStreamingBubble');
-  const streamSender = $('chatStreamingSender');
-  if (streamSender) {
-    const streamLabel = activeCoord?.harness || state.chatHarness || 'agy';
-    streamSender.textContent = `✦ ${streamLabel}`;
-  }
-  if (state.streamingText) {
-    streamBox.classList.remove('hidden');
-    $('chatStreamingContent').innerHTML = renderMarkdown(state.streamingText);
-  } else {
-    streamBox.classList.add('hidden');
-  }
-
-  if (!preserveScroll) {
-    if (forceScroll || state.chatAutoScroll) {
-      timeline.scrollTop = timeline.scrollHeight;
-      state.chatAutoScroll = true;
-      $('btnChatScrollBottom')?.classList.add('hidden');
-    } else {
-      updateChatScrollButton();
     }
   }
 }
@@ -3331,7 +3523,7 @@ function syncChatHarnessSwitchHint() {
   syncChatHarnessPill();
 }
 
-function renderComposerQuotaBanner() {
+function renderComposerQuotaBanner({ manageScroll = true } = {}) {
   const slot = $('chatQuotaBanner');
   if (!slot) return;
   const selectedHarness = $('chatHarnessSelect')?.value || state.chatHarness || 'agy';
@@ -3340,18 +3532,50 @@ function renderComposerQuotaBanner() {
     harnessesCatalog: state.harnesses,
     escapeHtml,
   });
-  if (!html) {
-    slot.innerHTML = '';
-    slot.classList.add('hidden');
+  const prevHidden = slot.classList.contains('hidden');
+  const nextHidden = !html;
+  if (prevHidden === nextHidden && slot.innerHTML === html) {
     return;
   }
-  slot.innerHTML = html;
-  slot.classList.remove('hidden');
-  bindChatQuotaAlertEvents(slot, {
-    onFailover: (opts) => handleQuotaFailover(opts),
-    onSetDefaultHarness: (h, m) => handleSetDefaultHarness(h, m),
-    onOpenUsageView: () => openUsageViewFromDrawer(),
-  });
+
+  const timeline = $('chatTimeline');
+  const shouldManageScroll = Boolean(manageScroll && timeline && state.activeItemId);
+  const isJumping = chatScrollController.getSmoothIntent() === 'jump';
+  const anchor =
+    shouldManageScroll && !chatScrollController.isAutoScroll() && !isJumping
+      ? captureScrollAnchor(timeline)
+      : null;
+
+  const applyBanner = () => {
+    if (!html) {
+      slot.innerHTML = '';
+      slot.classList.add('hidden');
+    } else {
+      slot.innerHTML = html;
+      slot.classList.remove('hidden');
+      bindChatQuotaAlertEvents(slot, {
+        onFailover: (opts) => handleQuotaFailover(opts),
+        onSetDefaultHarness: (h, m) => handleSetDefaultHarness(h, m),
+        onOpenUsageView: () => openUsageViewFromDrawer(),
+      });
+    }
+    if (shouldManageScroll) {
+      if (chatScrollController.isAutoScroll()) {
+        chatScrollController.followIfLatched(timeline);
+      } else {
+        if (chatScrollController.getSmoothIntent() !== 'jump') {
+          restoreScrollAnchor(timeline, anchor);
+        }
+        chatScrollController.syncScrollButton(timeline, $('btnChatScrollBottom'));
+      }
+    }
+  };
+
+  if (shouldManageScroll) {
+    chatScrollController.withProgrammaticUpdate(timeline, applyBanner);
+  } else {
+    applyBanner();
+  }
 }
 
 function openUsageViewFromDrawer() {
@@ -3635,7 +3859,7 @@ async function openProjectAgent(slug) {
   }
 }
 
-async function loadItemChat(itemId, { forceScroll = false } = {}) {
+async function loadItemChat(itemId, { forceScroll = false, preserveScroll = false } = {}) {
   const data = await api.getItemChat(itemId);
   if (state.activeItemId !== itemId) return;
   const mergedMessages = mergeFetchedMessages(state.activeChat.messages, data.messages || []);
@@ -3658,7 +3882,7 @@ async function loadItemChat(itemId, { forceScroll = false } = {}) {
   }
   populateDrawerFields(data.item);
   syncChatHarnessPicker({ resetSelection: shouldInitSelection });
-  renderChatPane({ forceScroll });
+  renderChatPane({ forceScroll, preserveScroll });
   syncOpenApprovalModal();
 }
 
@@ -3691,8 +3915,15 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
   state.streamingAfterTool = false;
   state.liveThought = null;
   state.previewMode = false;
-  state.chatAutoScroll = true;
   resetActivityExpandState(state.chatActivityExpandState);
+  const tl = $('chatTimeline');
+  if (tl) {
+    chatScrollController.withProgrammaticUpdate(tl, () => {
+      tl.innerHTML = '';
+      tl.scrollTop = 0;
+    });
+  }
+  chatScrollController.reset(tl, $('btnChatScrollBottom'));
   const initialInspectorOpen = resolveInitialInspectorOpen({
     initialPane,
     isCompactViewport: isCompactWorkbenchViewport(),
@@ -3702,7 +3933,6 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
   $('chatSubagentsBar')?.classList.add('hidden');
   const subList = $('chatSubagentsList');
   if (subList) subList.innerHTML = '';
-  $('btnChatScrollBottom')?.classList.add('hidden');
   $('drawerBody').classList.remove('hidden');
   $('drawerBodyPreview').classList.add('hidden');
 
@@ -3746,15 +3976,13 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
       const previewEl = tl?.querySelector('[data-live-thought-preview]');
       const bodyEl = tl?.querySelector('[data-live-thought-body]');
       if (previewEl) {
-        previewEl.textContent = extractLiveThoughtExcerpt(state.liveThought.text);
-        if (bodyEl) {
-          bodyEl.textContent = state.liveThought.text;
-        }
-        if (state.chatAutoScroll) {
-          tl.scrollTop = tl.scrollHeight;
-        } else {
-          updateChatScrollButton();
-        }
+        chatScrollController.withProgrammaticUpdate(tl, () => {
+          previewEl.textContent = extractLiveThoughtExcerpt(state.liveThought.text);
+          if (bodyEl) {
+            bodyEl.textContent = state.liveThought.text;
+          }
+          chatScrollController.followIfLatched(tl);
+        });
       } else {
         renderChatPane();
       }
@@ -3778,14 +4006,21 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
         return;
       }
       const streamBox = $('chatStreamingBubble');
-      streamBox.classList.remove('hidden');
-      $('chatStreamingContent').innerHTML = renderMarkdown(state.streamingText);
       const tl = $('chatTimeline');
-      if (state.chatAutoScroll) {
-        tl.scrollTop = tl.scrollHeight;
-      } else {
-        updateChatScrollButton();
-      }
+      const isJumping = chatScrollController.getSmoothIntent() === 'jump';
+      const anchor = !chatScrollController.isAutoScroll() && !isJumping ? captureScrollAnchor(tl) : null;
+      chatScrollController.withProgrammaticUpdate(tl, () => {
+        streamBox.classList.remove('hidden');
+        $('chatStreamingContent').innerHTML = renderMarkdown(state.streamingText);
+        if (chatScrollController.isAutoScroll()) {
+          chatScrollController.followIfLatched(tl);
+        } else {
+          if (chatScrollController.getSmoothIntent() !== 'jump') {
+            restoreScrollAnchor(tl, anchor);
+          }
+          chatScrollController.syncScrollButton(tl, $('btnChatScrollBottom'));
+        }
+      });
     },
     message: (data) => {
       if (state.activeItemId !== itemId || !data.message) return;
@@ -3875,6 +4110,7 @@ function closeItemDrawer() {
   state.streamingAfterTool = false;
   state.liveThought = null;
   resetActivityExpandState(state.chatActivityExpandState);
+  chatScrollController.reset($('chatTimeline'), $('btnChatScrollBottom'));
   closeComposerPopovers();
   $('drawerBackdrop').classList.add('hidden');
   $('itemDrawer').classList.add('hidden');
@@ -4275,6 +4511,7 @@ function bindEvents() {
         ok ? 'info' : 'error'
       ),
   };
+  bindMarkdownEvents($('chatTimeline'), mdEventOpts);
   bindMarkdownEvents($('chatStreamingContent'), mdEventOpts);
   bindMarkdownEvents($('drawerBodyPreview'), mdEventOpts);
   bindMarkdownEvents($('mainContent'), mdEventOpts);
@@ -4857,12 +5094,9 @@ function bindEvents() {
   });
 
   // Chat timeline scroll tracking + Jump to latest
-  $('chatTimeline').addEventListener('scroll', updateChatScrollButton, { passive: true });
+  chatScrollController.bind($('chatTimeline'), $('btnChatScrollBottom'));
   $('btnChatScrollBottom').addEventListener('click', () => {
-    const tl = $('chatTimeline');
-    state.chatAutoScroll = true;
-    tl.scrollTo({ top: tl.scrollHeight, behavior: 'smooth' });
-    $('btnChatScrollBottom').classList.add('hidden');
+    chatScrollController.jumpToBottom($('chatTimeline'));
   });
 
   // Delegated listeners for compact in-chat approval cards, pending strip & detail modal (bound once)
@@ -4980,7 +5214,7 @@ function bindEvents() {
       const res = await api.sendItemMessage(sentItemId, payload);
       $('chatInput').value = '';
       $('chatInput').style.height = '';
-      state.chatAutoScroll = true;
+      chatScrollController.setAutoScroll(true);
       if (state.activeItemId === sentItemId) {
         if (res?.message) upsertChatMessage(res.message);
         if (res?.session) {

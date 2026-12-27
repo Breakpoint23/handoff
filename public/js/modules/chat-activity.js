@@ -2173,6 +2173,22 @@ export function renderActivityGroupHtml(
 /* ---------------- Event Binding (CSP-safe) ---------------- */
 
 const copyResetTimers = new WeakMap();
+const boundActivityGroups = new WeakSet();
+const boundActivitySteps = new WeakSet();
+const boundActivityControls = new WeakSet();
+
+function collectMatchingElements(container, selector) {
+  const out = [];
+  if (typeof container.matches === 'function' && container.matches(selector)) {
+    out.push(container);
+  }
+  if (typeof container.querySelectorAll === 'function') {
+    for (const el of container.querySelectorAll(selector)) {
+      out.push(el);
+    }
+  }
+  return out;
+}
 
 export function bindChatActivityEvents(
   container,
@@ -2181,14 +2197,18 @@ export function bindChatActivityEvents(
   if (!container) return;
 
   if (expandState) {
-    container.querySelectorAll('details[data-activity-group]').forEach((detailsEl) => {
+    collectMatchingElements(container, 'details[data-activity-group]').forEach((detailsEl) => {
+      if (boundActivityGroups.has(detailsEl)) return;
+      boundActivityGroups.add(detailsEl);
       detailsEl.addEventListener('toggle', () => {
         const groupId = detailsEl.dataset.activityGroup;
         if (groupId) setActivityGroupExpanded(expandState, groupId, Boolean(detailsEl.open));
       });
     });
 
-    container.querySelectorAll('details[data-activity-step]').forEach((detailsEl) => {
+    collectMatchingElements(container, 'details[data-activity-step]').forEach((detailsEl) => {
+      if (boundActivitySteps.has(detailsEl)) return;
+      boundActivitySteps.add(detailsEl);
       detailsEl.addEventListener('toggle', () => {
         const stepId = detailsEl.dataset.activityStep;
         if (stepId) setActivityStepExpanded(expandState, stepId, Boolean(detailsEl.open));
@@ -2196,20 +2216,29 @@ export function bindChatActivityEvents(
     });
   }
 
-  container.querySelectorAll('.activity-step-summary [data-open-approval-detail], .activity-step-summary [data-open-item]').forEach((btn) => {
+  collectMatchingElements(
+    container,
+    '.activity-step-summary [data-open-approval-detail], .activity-step-summary [data-open-item]'
+  ).forEach((btn) => {
+    if (boundActivityControls.has(btn)) return;
+    boundActivityControls.add(btn);
     btn.addEventListener('click', (event) => {
       // Prevent toggling the parent <details> summary while allowing delegated handlers to run
       event.preventDefault();
     });
   });
 
-  container.querySelectorAll('.activity-step-summary a[href]').forEach((link) => {
+  collectMatchingElements(container, '.activity-step-summary a[href]').forEach((link) => {
+    if (boundActivityControls.has(link)) return;
+    boundActivityControls.add(link);
     link.addEventListener('click', (event) => {
       event.stopPropagation();
     });
   });
 
-  container.querySelectorAll('.activity-copy-btn[data-copy-text]').forEach((btn) => {
+  collectMatchingElements(container, '.activity-copy-btn[data-copy-text]').forEach((btn) => {
+    if (boundActivityControls.has(btn)) return;
+    boundActivityControls.add(btn);
     btn.addEventListener('click', async (event) => {
       event.preventDefault();
       event.stopPropagation();

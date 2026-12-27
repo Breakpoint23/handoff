@@ -561,7 +561,8 @@ test('Activity Drawer integrates live streaming thoughts, auto-collapsed summari
   assert.ok(appJs.includes('liveThought'));
   assert.ok(appJs.includes('hydrateVisualPreviews'));
   assert.ok(appJs.includes('rethemeVisualPreviews'));
-  assert.ok(appJs.includes("hydrateVisualPreviews(timeline)"));
+  assert.ok(appJs.includes('hydrateTimelineVisualPreviews'));
+  assert.ok(appJs.includes('hydrateVisualPreviews(node)'));
   assert.ok(appJs.includes("hydrateVisualPreviews(bodyEl)"));
   assert.ok(appJs.includes("hydrateVisualPreviews($('mainContent'))"));
   assert.ok(appJs.includes("hydrateVisualPreviews($('drawerBodyPreview'))"));

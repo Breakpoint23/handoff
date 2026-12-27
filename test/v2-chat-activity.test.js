@@ -1164,3 +1164,70 @@ test('FEAT-044 Clean/Full Trace preference persistence, Inspector toggle DOM, an
   assert.ok(appJs.includes('activeDispatchedSessionIds'));
   assert.ok(appJs.includes('viewMode: state.chatTraceMode'));
 });
+
+test('BUG-008: bindChatActivityEvents binds root details elements and guards duplicate listeners via WeakSet', () => {
+  const expandState = createActivityExpandState();
+  const rootGroupToggleListeners = [];
+  const childStepToggleListeners = [];
+  const copyClickListeners = [];
+
+  const childStepEl = {
+    dataset: { activityStep: 'step-root-1' },
+    open: false,
+    matches: (sel) => sel === 'details[data-activity-step]',
+    querySelectorAll: () => [],
+    addEventListener(type, fn) {
+      if (type === 'toggle') childStepToggleListeners.push(fn);
+    },
+  };
+
+  const copyBtn = {
+    dataset: { copyText: 'git status' },
+    textContent: 'Copy',
+    classList: {
+      add() {},
+      remove() {},
+    },
+    addEventListener(type, fn) {
+      if (type === 'click') copyClickListeners.push(fn);
+    },
+  };
+
+  // Root container IS the <details data-activity-group="..."> returned by patchTimelineChildren
+  const rootGroupEl = {
+    dataset: { activityGroup: 'grp-root-1' },
+    open: false,
+    matches: (sel) => sel === 'details[data-activity-group]',
+    querySelectorAll(sel) {
+      if (sel === 'details[data-activity-step]') return [childStepEl];
+      if (sel === '.activity-copy-btn[data-copy-text]') return [copyBtn];
+      return [];
+    },
+    addEventListener(type, fn) {
+      if (type === 'toggle') rootGroupToggleListeners.push(fn);
+    },
+  };
+
+  // Binding twice must attach each listener only once (WeakSet guard)
+  bindChatActivityEvents(rootGroupEl, { expandState });
+  bindChatActivityEvents(rootGroupEl, { expandState });
+  bindChatActivityEvents(childStepEl, { expandState });
+  bindChatActivityEvents(childStepEl, { expandState });
+
+  assert.equal(rootGroupToggleListeners.length, 1);
+  assert.equal(childStepToggleListeners.length, 1);
+  assert.equal(copyClickListeners.length, 1);
+
+  // Toggling root group & child step persists into expandState
+  rootGroupEl.open = true;
+  rootGroupToggleListeners[0]();
+  assert.equal(isActivityGroupExpanded(expandState, 'grp-root-1'), true);
+
+  childStepEl.open = true;
+  childStepToggleListeners[0]();
+  assert.equal(isActivityStepExpanded(expandState, 'step-root-1'), true);
+
+  rootGroupEl.open = false;
+  rootGroupToggleListeners[0]();
+  assert.equal(isActivityGroupExpanded(expandState, 'grp-root-1'), false);
+});
