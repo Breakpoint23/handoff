@@ -203,6 +203,66 @@ export function resolveNextTabIndex(currentIndex, key, count) {
 }
 
 /**
+ * Compute fixed-viewport coordinates for #sidebarMenuPopover (FEAT-056).
+ * Strictly gates rightward-of-rail placement on `viewportWidth > 960 && Boolean(collapsed)`
+ * matching CSS `@media (min-width: 961px)` so tablet (`<= 960px`) drawers always open upward.
+ */
+export function computeSidebarMenuPosition({
+  triggerRect = null,
+  menuWidth = 0,
+  menuHeight = 0,
+  viewportWidth = 0,
+  viewportHeight = 0,
+  collapsed = false,
+  margin = 8,
+  gap = 8,
+} = {}) {
+  const safeMargin = Number.isFinite(Number(margin)) ? Math.max(0, Number(margin)) : 8;
+  const safeGap = Number.isFinite(Number(gap)) ? Math.max(0, Number(gap)) : 8;
+  const vw = Number.isFinite(Number(viewportWidth)) ? Math.max(0, Number(viewportWidth)) : 0;
+  const vh = Number.isFinite(Number(viewportHeight)) ? Math.max(0, Number(viewportHeight)) : 0;
+  const mw = Number.isFinite(Number(menuWidth)) ? Math.max(0, Number(menuWidth)) : 0;
+  const mh = Number.isFinite(Number(menuHeight)) ? Math.max(0, Number(menuHeight)) : 0;
+
+  const rect = triggerRect && typeof triggerRect === 'object' ? triggerRect : {};
+  const triggerLeft = Number.isFinite(Number(rect.left)) ? Number(rect.left) : safeMargin;
+  const triggerRight = Number.isFinite(Number(rect.right)) ? Number(rect.right) : triggerLeft;
+  const triggerTop = Number.isFinite(Number(rect.top)) ? Number(rect.top) : safeMargin;
+  const triggerBottom = Number.isFinite(Number(rect.bottom)) ? Number(rect.bottom) : triggerTop;
+
+  const placeRight = vw > 960 && Boolean(collapsed);
+  const rawLeft = placeRight ? triggerRight + safeGap : triggerLeft;
+  const rawTop = placeRight ? triggerBottom - mh : triggerTop - mh - safeGap;
+
+  const maxLeft = Math.max(safeMargin, vw - mw - safeMargin);
+  const maxTop = Math.max(safeMargin, vh - mh - safeMargin);
+  const left = Math.min(Math.max(rawLeft, safeMargin), maxLeft);
+  const top = Math.min(Math.max(rawTop, safeMargin), maxTop);
+
+  return {
+    left: Math.round(left),
+    top: Math.round(top),
+    placement: placeRight ? 'right' : 'top',
+  };
+}
+
+/**
+ * Format a persisted theme ID for compact UI indicators (#sidebarThemeValue, #mobileThemeValue).
+ */
+export function formatThemeDisplayLabel(themeId) {
+  const clean = String(themeId || '').trim();
+  if (!clean) return 'Dark';
+  const lower = clean.toLowerCase();
+  if (lower === 'dark') return 'Dark';
+  if (lower === 'light') return 'Light';
+  const parts = clean.split(/[-_\s]+/).filter(Boolean);
+  if (parts.length === 0) return 'Dark';
+  return parts
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+    .join(' ');
+}
+
+/**
  * Canonical project agent item ID matching migration 002_project_agents.sql.
  */
 export function canonicalAgentIdForProject(slug) {
