@@ -104,6 +104,12 @@ export const AGENT_TRIAGE_HANDOFF_SUBCOMMANDS = Object.freeze([
   'propose-dispatch',
 ]);
 
+export const BUS_HANDOFF_SUBCOMMANDS = Object.freeze([
+  'notify',
+  'ask',
+  'delegate',
+]);
+
 export const VERIFICATION_ELIGIBLE_STAGE_PREFIXES = Object.freeze([
   'stage-explore',
   'stage-plan',
@@ -380,6 +386,7 @@ const READ_ONLY_SHELL_SET = new Set(READ_ONLY_SHELL_COMMANDS);
 const READ_ONLY_GIT_SET = new Set(READ_ONLY_GIT_SUBCOMMANDS);
 const READ_ONLY_HANDOFF_SET = new Set(READ_ONLY_HANDOFF_SUBCOMMANDS);
 const AGENT_TRIAGE_HANDOFF_SET = new Set(AGENT_TRIAGE_HANDOFF_SUBCOMMANDS);
+const BUS_HANDOFF_SET = new Set(BUS_HANDOFF_SUBCOMMANDS);
 
 const DENIED_MUTATING_FILE_SET = new Set(DENIED_SHELL_COMMANDS.mutatingFile);
 const DENIED_INTERPRETER_SET = new Set(DENIED_SHELL_COMMANDS.interpreter);
@@ -1755,15 +1762,47 @@ export function validateSingleSegment(
         subcommand: 'dispatch',
       };
     }
+    if (!inPipeline && sub === 'notify') {
+      return {
+        ok: true,
+        category: 'handoff_bus_notify',
+        rule: 'handoff_bus_notify_cli',
+        reason: 'Inter-Agent Bus async peer note (handoff notify)',
+        commandName: 'handoff',
+        subcommand: 'notify',
+      };
+    }
+    if (!inPipeline && sub === 'ask') {
+      return {
+        ok: true,
+        category: 'handoff_bus_ask',
+        rule: 'handoff_bus_ask_cli',
+        reason: 'Inter-Agent Bus read-only query (handoff ask)',
+        commandName: 'handoff',
+        subcommand: 'ask',
+      };
+    }
+    if (!inPipeline && sub === 'delegate') {
+      return {
+        ok: true,
+        category: 'handoff_bus_delegate',
+        rule: 'handoff_bus_delegate_cli',
+        reason: 'Inter-Agent Bus delegation (handoff delegate)',
+        commandName: 'handoff',
+        subcommand: 'delegate',
+      };
+    }
+    const isStandaloneOnlyHandoff =
+      AGENT_TRIAGE_HANDOFF_SET.has(sub) || sub === 'dispatch' || BUS_HANDOFF_SET.has(sub);
     return {
       ok: false,
-      category: inPipeline && (AGENT_TRIAGE_HANDOFF_SET.has(sub) || sub === 'dispatch') ? 'unsafe' : 'mutating',
+      category: inPipeline && isStandaloneOnlyHandoff ? 'unsafe' : 'mutating',
       reason:
-        inPipeline && (AGENT_TRIAGE_HANDOFF_SET.has(sub) || sub === 'dispatch')
+        inPipeline && isStandaloneOnlyHandoff
           ? `Handoff CLI "${sub}" cannot be chained or piped`
           : `Handoff CLI subcommand "${sub}" is not read-only`,
       rule:
-        inPipeline && (AGENT_TRIAGE_HANDOFF_SET.has(sub) || sub === 'dispatch')
+        inPipeline && isStandaloneOnlyHandoff
           ? 'handoff_cli_chained'
           : 'handoff_mutating_cli',
       commandName: 'handoff',

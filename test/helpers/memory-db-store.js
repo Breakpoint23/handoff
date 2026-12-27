@@ -21,6 +21,7 @@ import { DEFAULT_HARNESS_ID, normalizeHarnessId } from '../../src/core/harnesses
 import { normalizeOrchestrationConfig } from '../../src/core/orchestrator.js';
 import { buildCreateTicketsFromPlanPrompt } from '../../src/core/project-agent.js';
 import { normalizeChangeMap } from '../../src/core/git-delivery.js';
+import { truncateBusAnswer, MAX_BUS_ANSWER_CHARS } from '../../src/core/agent-bus.js';
 import { aggregateUsageSessions } from '../../src/core/quota.js';
 import {
   RUNNER_CONTROL_SETTING_KEY,
@@ -733,12 +734,15 @@ export class MemoryDbStore {
       DEFAULT_HARNESS_ID;
 
     const isAgent = item.type === ITEM_AGENT_TYPE;
+    const isEphemeral = Boolean(
+      metadata && typeof metadata === 'object' && !Array.isArray(metadata) && metadata.ephemeral === true
+    );
     const modelSettings = await this.getModelSettings();
     const explicitModel = cleanModelId(model, { treatInheritAsEmpty: true });
     const rawExplicitEffort = reasoningEffort !== undefined && reasoningEffort !== '' ? reasoningEffort : effort;
     const explicitEffort = cleanReasoningEffort(rawExplicitEffort, { strict: Boolean(rawExplicitEffort) });
 
-    if (persistPreferences) {
+    if (persistPreferences && !isEphemeral) {
       rawItem.chat_pref_harness = effectiveHarness;
       rawItem.chat_model = explicitModel;
       rawItem.chat_effort = explicitEffort;
@@ -775,29 +779,35 @@ export class MemoryDbStore {
     });
     const effectiveEffort = resolvedEffortInfo.effort;
 
-    if (codeBranch !== undefined) rawItem.code_branch = String(codeBranch || '').trim();
-    if (codePr !== undefined) rawItem.code_pr = String(codePr || '').trim();
+    if (!isEphemeral) {
+      if (codeBranch !== undefined) rawItem.code_branch = String(codeBranch || '').trim();
+      if (codePr !== undefined) rawItem.code_pr = String(codePr || '').trim();
+    }
 
     let resumeExternalId = '';
-    const rawChatParam = chatId !== undefined ? String(chatId || '').trim() : null;
-    const isExplicitChatOverride = rawChatParam !== null && rawChatParam !== (rawItem.chat_id || '');
-    if (isExplicitChatOverride) {
-      rawItem.chat_id = rawChatParam;
-      rawItem.chat_harness = rawChatParam ? effectiveHarness : '';
-      resumeExternalId = rawChatParam;
-    } else if (rawItem.chat_id) {
-      const prevHarness = normalizeHarnessId(
-        rawItem.chat_harness || DEFAULT_HARNESS_ID,
-        DEFAULT_HARNESS_ID
-      );
-      if (prevHarness === effectiveHarness) {
-        resumeExternalId = rawItem.chat_id;
+    if (!isEphemeral) {
+      const rawChatParam = chatId !== undefined ? String(chatId || '').trim() : null;
+      const isExplicitChatOverride = rawChatParam !== null && rawChatParam !== (rawItem.chat_id || '');
+      if (isExplicitChatOverride) {
+        rawItem.chat_id = rawChatParam;
+        rawItem.chat_harness = rawChatParam ? effectiveHarness : '';
+        resumeExternalId = rawChatParam;
+      } else if (rawItem.chat_id) {
+        const prevHarness = normalizeHarnessId(
+          rawItem.chat_harness || DEFAULT_HARNESS_ID,
+          DEFAULT_HARNESS_ID
+        );
+        if (prevHarness === effectiveHarness) {
+          resumeExternalId = rawItem.chat_id;
+        }
       }
     }
-    const resumeAgyId = effectiveHarness === DEFAULT_HARNESS_ID ? resumeExternalId : '';
+    const resumeAgyId =
+      !isEphemeral && effectiveHarness === DEFAULT_HARNESS_ID ? resumeExternalId : '';
 
-    const isSandbox =
-      isAgent && action === 'plan'
+    const isSandbox = isEphemeral
+      ? true
+      : isAgent && action === 'plan'
         ? true
         : sandbox !== undefined
           ? Boolean(sandbox)
@@ -861,7 +871,7 @@ export class MemoryDbStore {
     };
     this.sessions.set(session.id, session);
     let supersededProposals = [];
-    if (AUTO_SUPERSEDE_DISPATCH_ACTIONS.includes(action)) {
+    if (!isEphemeral && AUTO_SUPERSEDE_DISPATCH_ACTIONS.includes(action)) {
       supersededProposals = await this.supersedeStaleProposals(item.id, {
         reason:
           action === 'message'
@@ -874,19 +884,38 @@ export class MemoryDbStore {
     const msg = await this.addMessage({
       itemId: item.id,
       sessionId: session.id,
-      senderType: 'user',
-      senderName: author,
-      kind: 'text',
+      senderType: isEphemeral ? 'agent' : 'user',
+      senderName: author || (isEphemeral ? 'agent' : 'user'),
+      kind: isEphemeral ? 'agent_ask' : 'text',
       content: message || `Dispatch: ${action}`,
-      metadata: {
-        action,
-        harness: effectiveHarness,
-        sandbox: isSandbox || undefined,
-        model: effectiveModel || undefined,
-        effort: effectiveEffort || undefined,
-        target_runner_id: effectiveTargetRunnerId || undefined,
-        delivery_policy: effectiveDeliveryPolicy || undefined,
-      },
+      metadata: isEphemeral
+        ? {
+            action,
+            harness: effectiveHarness,
+            sandbox: true,
+            model: effectiveModel || undefined,
+            effort: effectiveEffort || undefined,
+            target_runner_id: effectiveTargetRunnerId || undefined,
+            ephemeral: true,
+            bus_kind: 'agent_ask',
+            correlation_id: sessionMeta.correlation_id || undefined,
+            source_session_id: sessionMeta.source_session_id || undefined,
+            source_item_id: sessionMeta.source_item_id || undefined,
+            source_project: sessionMeta.source_project || undefined,
+            hop_count: sessionMeta.hop_count,
+            visited_items: Array.isArray(sessionMeta.visited_items)
+              ? sessionMeta.visited_items
+              : undefined,
+          }
+        : {
+            action,
+            harness: effectiveHarness,
+            sandbox: isSandbox || undefined,
+            model: effectiveModel || undefined,
+            effort: effectiveEffort || undefined,
+            target_runner_id: effectiveTargetRunnerId || undefined,
+            delivery_policy: effectiveDeliveryPolicy || undefined,
+          },
       skipSupersede: true,
     });
     return { item: await this.getItem(item.id), session, message: msg, supersededProposals };
@@ -1009,7 +1038,59 @@ export class MemoryDbStore {
     };
   }
 
-  async claimNextSession({ runnerId, projects = null, harnesses = null, cwdByProject = {} }) {
+  async listUnreadAgentNotes(itemId) {
+    const targetLower = String(itemId || '').toLowerCase();
+    let maxReadId = 0;
+    for (const s of this.sessions.values()) {
+      if (
+        String(s.item_id || '').toLowerCase() === targetLower &&
+        !s.parent_session_id &&
+        s.status === 'completed' &&
+        s.metadata?.ephemeral !== true &&
+        s.metadata?.bus_read_note_max_id !== undefined
+      ) {
+        const val = Number(s.metadata.bus_read_note_max_id) || 0;
+        if (val > maxReadId) maxReadId = val;
+      }
+    }
+    return this.messages
+      .filter(
+        (m) =>
+          String(m.item_id || '').toLowerCase() === targetLower &&
+          m.kind === 'agent_note' &&
+          Number(m.id) > maxReadId
+      )
+      .sort((a, b) => Number(a.id) - Number(b.id))
+      .slice(0, 20);
+  }
+
+  async countBusEventsForSession(sourceSessionId) {
+    const sid = String(sourceSessionId || '').trim();
+    if (!sid) return { asks: 0, notifies: 0 };
+    const notifies = this.messages.filter(
+      (m) => m.kind === 'agent_note' && String(m.metadata?.source_session_id || '') === sid
+    ).length;
+    const asks = Array.from(this.sessions.values()).filter(
+      (s) => s.metadata?.ephemeral === true && String(s.metadata?.source_session_id || '') === sid
+    ).length;
+    return { asks, notifies };
+  }
+
+  async getSessionAnswerMessage(sessionId) {
+    const matches = this.messages.filter(
+      (m) => m.session_id === sessionId && m.kind === 'agent_answer'
+    );
+    return matches.length > 0 ? matches[matches.length - 1] : null;
+  }
+
+  async claimNextSession({
+    runnerId,
+    projects = null,
+    harnesses = null,
+    cwdByProject = {},
+    askOnly = false,
+    excludeAsk = false,
+  }) {
     const all = Array.from(this.sessions.values()).sort((a, b) =>
       a.created_at.localeCompare(b.created_at)
     );
@@ -1020,6 +1101,9 @@ export class MemoryDbStore {
       ? harnesses.map((h) => normalizeHarnessId(h)).filter(Boolean)
       : null;
 
+    const isEphemeralReadOnlyAsk = (sess, it) =>
+      Boolean(it?.type === ITEM_AGENT_TYPE && sess.sandbox === true && sess.metadata?.ephemeral === true);
+
     const cleanRunnerId = String(runnerId || '').trim();
     const candidate = all.find((s) => {
       if (s.status !== 'queued' || s.parent_session_id || s.cancel_requested) return false;
@@ -1028,8 +1112,20 @@ export class MemoryDbStore {
       if (cleanHarnesses && cleanHarnesses.length && !cleanHarnesses.includes(s.harness || DEFAULT_HARNESS_ID)) {
         return false;
       }
-      if (activeSessions.some((a) => a.item_id === s.item_id)) return false;
       const item = this.items.get(s.item_id);
+      const candidateIsEphemeralAsk = isEphemeralReadOnlyAsk(s, item);
+      if (askOnly && !candidateIsEphemeralAsk) return false;
+      if (excludeAsk && candidateIsEphemeralAsk) return false;
+
+      if (!candidateIsEphemeralAsk) {
+        const blockedSameItem = activeSessions.some((a) => {
+          if (a.item_id !== s.item_id) return false;
+          const aItem = this.items.get(a.item_id);
+          return !isEphemeralReadOnlyAsk(a, aItem);
+        });
+        if (blockedSameItem) return false;
+      }
+
       const isReadOnlyAgent = item?.type === ITEM_AGENT_TYPE && Boolean(s.sandbox);
       if (isReadOnlyAgent) return true;
       const blockedByMutation = activeSessions.some((a) => {
@@ -1049,8 +1145,15 @@ export class MemoryDbStore {
     const item = await this.getItem(candidate.item_id);
     const project = await this.getProject(candidate.project);
     const isAgent = item?.type === ITEM_AGENT_TYPE;
+    const isEphemeral = candidate.metadata?.ephemeral === true;
     const harnessSettings = await this.getHarnessSettings();
     const modelSettings = await this.getModelSettings();
+
+    const unreadAgentNotes = isEphemeral ? [] : await this.listUnreadAgentNotes(candidate.item_id);
+    const maxUnreadNoteId =
+      unreadAgentNotes.length > 0
+        ? Math.max(...unreadAgentNotes.map((n) => Number(n.id) || 0))
+        : 0;
 
     const sessionHarness = normalizeHarnessId(
       candidate.harness || harnessSettings.defaultHarness,
@@ -1098,6 +1201,7 @@ export class MemoryDbStore {
       ...(candidate.metadata && typeof candidate.metadata === 'object' ? candidate.metadata : {}),
       model_source: resolvedModelInfo.source,
       effort_source: resolvedEffortInfo.source,
+      ...(!isEphemeral && maxUnreadNoteId > 0 ? { bus_read_note_max_id: maxUnreadNoteId } : {}),
     };
 
     const orchestratorModels = resolveOrchestratorSubagentModels({
@@ -1106,11 +1210,24 @@ export class MemoryDbStore {
       modelSettings,
     });
 
+    const excludedRecentKinds = new Set([
+      'tool_call',
+      'tool_result',
+      'thought',
+      'agent_note',
+      'agent_ask',
+      'agent_answer',
+    ]);
+    const recentMessages = (await this.listMessages(candidate.item_id)).filter(
+      (m) => !excludedRecentKinds.has(m.kind)
+    );
+
     return {
       session: candidate,
       item,
       project,
-      recentMessages: await this.listMessages(candidate.item_id),
+      recentMessages: recentMessages.slice(-20),
+      unreadAgentNotes,
       projectContext: isAgent ? await this.getAgentContextSnapshot(item.project, candidate.id) : null,
       dispatchPolicy: isAgent ? await this.getEffectiveDispatchPolicy(item.project) : 'approval',
       harnessSettings,
@@ -1140,14 +1257,17 @@ export class MemoryDbStore {
     const extId = String(externalSessionId || agyConversationId || '').trim();
     const resolvedModel = String(model || '').trim();
     const resolvedEffort = cleanReasoningEffort(reasoningEffort || effort);
+    const isEphemeral = s.metadata?.ephemeral === true;
     if (pid !== undefined) s.pid = pid;
     if (extId) {
       s.external_session_id = extId;
       if (effectiveHarness === DEFAULT_HARNESS_ID) s.agy_conversation_id = extId;
-      const item = this.items.get(s.item_id);
-      if (item) {
-        item.chat_id = extId;
-        item.chat_harness = effectiveHarness;
+      if (!isEphemeral) {
+        const item = this.items.get(s.item_id);
+        if (item) {
+          item.chat_id = extId;
+          item.chat_harness = effectiveHarness;
+        }
       }
     }
     if (resolvedModel) s.model = resolvedModel;
@@ -1217,6 +1337,7 @@ export class MemoryDbStore {
       numTurns = 0,
       durationMs = 0,
       metadata = {},
+      busAnswer = '',
     }
   ) {
     const s = this.sessions.get(sessionId);
@@ -1228,15 +1349,18 @@ export class MemoryDbStore {
     const extId = String(externalSessionId || agyConversationId || '').trim();
     const resolvedModel = String(model || '').trim();
     const resolvedEffort = cleanReasoningEffort(reasoningEffort || effort);
+    const isEphemeral = s.metadata?.ephemeral === true;
     s.status = status;
     s.exit_code = exitCode;
     if (extId) {
       s.external_session_id = extId;
       if (effectiveHarness === DEFAULT_HARNESS_ID) s.agy_conversation_id = extId;
-      const item = this.items.get(s.item_id);
-      if (item) {
-        item.chat_id = extId;
-        item.chat_harness = effectiveHarness;
+      if (!isEphemeral) {
+        const item = this.items.get(s.item_id);
+        if (item) {
+          item.chat_id = extId;
+          item.chat_harness = effectiveHarness;
+        }
       }
     }
     if (resolvedModel) s.model = resolvedModel;
@@ -1244,6 +1368,12 @@ export class MemoryDbStore {
     if (usage) s.usage = usage;
     if (metadata && typeof metadata === 'object') {
       s.metadata = { ...(s.metadata || {}), ...metadata };
+    }
+    if (isEphemeral && typeof busAnswer === 'string' && busAnswer.trim()) {
+      s.metadata = {
+        ...(s.metadata || {}),
+        bus_answer: truncateBusAnswer(busAnswer, MAX_BUS_ANSWER_CHARS),
+      };
     }
     s.num_turns = numTurns || 0;
     s.duration_ms = durationMs || 0;

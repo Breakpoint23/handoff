@@ -7,6 +7,7 @@ import {
 } from './markdown.js';
 import { normalizeHarnessId } from './harnesses/base.js';
 import { getDesignRubric } from './design-rubric.js';
+import { formatUnreadAgentNotesBlock, isBusMessageKind } from './agent-bus.js';
 
 export const DEFAULT_ORCHESTRATION_CONFIG = {
   engine: 'runner',
@@ -81,9 +82,10 @@ export function parseReviewVerdict(text = '') {
 export function hasExistingPlan(body, recentMessages = []) {
   const regex = /(?:^|\n)#{2,4}\s+(?:Proposed Plan|Approved Architecture Plan|Implementation Plan)/i;
   if (regex.test(String(body || ''))) return true;
-  return (recentMessages || []).some(
-    (m) => m.kind === 'plan' || regex.test(String(m.content || ''))
-  );
+  return (recentMessages || []).some((m) => {
+    if (!m || isBusMessageKind(m.kind)) return false;
+    return m.kind === 'plan' || regex.test(String(m.content || ''));
+  });
 }
 
 /**
@@ -99,6 +101,7 @@ export function buildOrchestratorPrompt({
   project,
   session,
   recentMessages = [],
+  unreadAgentNotes = [],
   cliPath,
   researchModel = 'flash',
   reviewModel = 'flash',
@@ -131,6 +134,8 @@ export function buildOrchestratorPrompt({
     item.dispatch_message ||
     'Orchestrate end-to-end implementation with independent plan and code review.';
   const planAlreadyPresent = hasExistingPlan(item.body, recentMessages);
+  const unreadNotesText = formatUnreadAgentNotesBlock(unreadAgentNotes);
+  const unreadNotesBlock = unreadNotesText ? `\n\n${unreadNotesText}` : '';
   const chatIdFlag = effectiveChatId ? ` --chat-id ${effectiveChatId}` : '';
   const batchFlag = batchItems.length > 0 ? ` --batch-items ${batchItems.join(',')}` : '';
 
@@ -175,7 +180,7 @@ User Instruction:
 ${userMsg}
 
 Item Description:
-${item.body || '(no description)'}
+${item.body || '(no description)'}${unreadNotesBlock}
 
 ---
 
@@ -260,7 +265,13 @@ function buildSharedItemContext({ item, project, session, resumeChatId = '' }) {
  * Stage 1 (Plan) prompt for unified runner-driven orchestrate when no approved plan exists.
  * Runs strictly read-only and feeds into Stage 1b Independent Plan Reviewer -> Stage 2 Implement.
  */
-export function buildOrchestratePlanStagePrompt({ item, project, session, recentMessages = [] }) {
+export function buildOrchestratePlanStagePrompt({
+  item,
+  project,
+  session,
+  recentMessages = [],
+  unreadAgentNotes = [],
+}) {
   const ctx = buildSharedItemContext({ item, project, session });
   const historyLines = (Array.isArray(recentMessages) ? recentMessages : [])
     .slice(-6)
@@ -269,6 +280,8 @@ export function buildOrchestratePlanStagePrompt({ item, project, session, recent
   const historyBlock = historyLines.length
     ? `\n\nRecent Item Chat History:\n${historyLines.join('\n\n')}`
     : '';
+  const unreadNotesText = formatUnreadAgentNotesBlock(unreadAgentNotes);
+  const unreadNotesBlock = unreadNotesText ? `\n\n${unreadNotesText}` : '';
 
   return `You are the **Implementation Planner** (Stage 1 of Handoff Unified Orchestration, session: ${session?.id || 'local'}) for item ${item.id}.
 This stage is strictly **READ-ONLY** — do NOT edit files, create branches, commit changes, or run the handoff CLI.
@@ -279,7 +292,7 @@ User Instruction:
 ${ctx.userMsg}
 
 Item Description:
-${item.body || '(no description)'}${historyBlock}
+${item.body || '(no description)'}${historyBlock}${unreadNotesBlock}
 
 ---
 
@@ -343,6 +356,7 @@ export function buildImplementStagePrompt({
   project,
   session,
   recentMessages = [],
+  unreadAgentNotes = [],
   planBrief = '',
   exploreBrief = '',
   cliPath,
@@ -376,6 +390,8 @@ export function buildImplementStagePrompt({
     ? '### Stage 1 Reviewed Implementation Plan'
     : '### Stage 1 Codebase Explorer Brief';
   const briefSection = effectiveBrief ? `\n\n---\n\n${briefHeading}\n${effectiveBrief}` : '';
+  const unreadNotesText = formatUnreadAgentNotesBlock(unreadAgentNotes);
+  const unreadNotesBlock = unreadNotesText ? `\n\n${unreadNotesText}` : '';
 
   let deliverySteps = '';
   if (hasDeliveryStage) {
@@ -404,7 +420,7 @@ User Instruction:
 ${ctx.userMsg}
 
 Item Description:
-${item.body || '(no description)'}${historyBlock}${briefSection}
+${item.body || '(no description)'}${historyBlock}${unreadNotesBlock}${briefSection}
 
 ---
 
@@ -434,6 +450,7 @@ export function buildQuickWorkImplementPrompt({
   project,
   session,
   recentMessages = [],
+  unreadAgentNotes = [],
   cliPath,
   harnessId = 'agy',
   resumeChatId = '',
@@ -461,6 +478,8 @@ export function buildQuickWorkImplementPrompt({
   const reviewStep = hasReviewStage
     ? `\nNote: Immediately after your local commit, the Handoff runner will run a fresh read-only **Independent Code Reviewer** (and at most 1 local fix cycle for verified blocking bugs) before handing back to the user for manual \`git push\` / PR / merge.`
     : '';
+  const unreadNotesText = formatUnreadAgentNotesBlock(unreadAgentNotes);
+  const unreadNotesBlock = unreadNotesText ? `\n\n${unreadNotesText}` : '';
 
   return `You were dispatched by Handoff (session: ${session?.id || 'local'}) for item ${item.id}.
 
@@ -470,7 +489,7 @@ User Message:
 ${ctx.userMsg}
 
 Item Description:
-${item.body || '(no description)'}${historyBlock}
+${item.body || '(no description)'}${historyBlock}${unreadNotesBlock}
 
 Action requested: QUICK WORK (LOCAL FEATURE-BRANCH COMMIT ONLY — MANUAL DELIVERY)
 Implement the bug fix or feature described in this Handoff item (following any approved plan in the chat history):

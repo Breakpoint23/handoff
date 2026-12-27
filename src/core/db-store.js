@@ -17,6 +17,7 @@ import { DEFAULT_HARNESS_ID, normalizeHarnessId } from './harnesses/base.js';
 import { normalizeOrchestrationConfig } from './orchestrator.js';
 import { buildCreateTicketsFromPlanPrompt } from './project-agent.js';
 import { normalizeChangeMap } from './git-delivery.js';
+import { truncateBusAnswer, MAX_BUS_ANSWER_CHARS } from './agent-bus.js';
 import { aggregateUsageSessions } from './quota.js';
 import {
   RUNNER_CONTROL_SETTING_KEY,
@@ -1491,6 +1492,9 @@ export class DbStore {
       DEFAULT_HARNESS_ID;
 
     const isAgent = item.type === ITEM_AGENT_TYPE;
+    const isEphemeral = Boolean(
+      metadata && typeof metadata === 'object' && !Array.isArray(metadata) && metadata.ephemeral === true
+    );
     const explicitModel = cleanModelId(model, { treatInheritAsEmpty: true });
     const rawExplicitEffort = reasoningEffort !== undefined && reasoningEffort !== '' ? reasoningEffort : effort;
     const explicitEffort = cleanReasoningEffort(rawExplicitEffort, { strict: Boolean(rawExplicitEffort) });
@@ -1498,7 +1502,7 @@ export class DbStore {
     let nextPrefHarness = item.chat_pref_harness || '';
     let nextChatModel = item.chat_model || '';
     let nextChatEffort = item.chat_effort || '';
-    if (persistPreferences) {
+    if (persistPreferences && !isEphemeral) {
       nextPrefHarness = effectiveHarness;
       nextChatModel = explicitModel;
       nextChatEffort = explicitEffort;
@@ -1506,8 +1510,8 @@ export class DbStore {
 
     const resolvedModelInfo = resolveEffectiveModel({
       explicitModel,
-      stickyModel: persistPreferences ? nextChatModel : item.chat_model || '',
-      stickyHarness: persistPreferences ? nextPrefHarness : item.chat_pref_harness || '',
+      stickyModel: persistPreferences && !isEphemeral ? nextChatModel : item.chat_model || '',
+      stickyHarness: persistPreferences && !isEphemeral ? nextPrefHarness : item.chat_pref_harness || '',
       harness: effectiveHarness,
       defaultHarness: globalHarness.defaultHarness,
       action,
@@ -1521,8 +1525,8 @@ export class DbStore {
 
     const resolvedEffortInfo = resolveEffectiveEffort({
       explicitEffort,
-      stickyEffort: persistPreferences ? nextChatEffort : item.chat_effort || '',
-      stickyHarness: persistPreferences ? nextPrefHarness : item.chat_pref_harness || '',
+      stickyEffort: persistPreferences && !isEphemeral ? nextChatEffort : item.chat_effort || '',
+      stickyHarness: persistPreferences && !isEphemeral ? nextPrefHarness : item.chat_pref_harness || '',
       harness: effectiveHarness,
       defaultHarness: globalHarness.defaultHarness,
       action,
@@ -1534,10 +1538,12 @@ export class DbStore {
     });
     const effectiveEffort = resolvedEffortInfo.effort;
 
-    // Apply optional branch/PR/chatId/sticky preference metadata updates on dispatch
-    const nextBranch = codeBranch !== undefined ? String(codeBranch || '').trim() : item.code_branch;
-    const nextPr = codePr !== undefined ? String(codePr || '').trim() : item.code_pr;
-    const rawChatIdParam = chatId !== undefined ? String(chatId || '').trim() : null;
+    // Apply optional branch/PR/chatId/sticky preference metadata updates on dispatch (never on ephemeral ask)
+    const nextBranch =
+      !isEphemeral && codeBranch !== undefined ? String(codeBranch || '').trim() : item.code_branch;
+    const nextPr =
+      !isEphemeral && codePr !== undefined ? String(codePr || '').trim() : item.code_pr;
+    const rawChatIdParam = !isEphemeral && chatId !== undefined ? String(chatId || '').trim() : null;
     // Ignore echoed item.chat_id when switching harnesses so stale UI/CLI fields cannot leak an incompatible resume ID
     const isExplicitChatOverride =
       rawChatIdParam !== null && rawChatIdParam !== item.chat_id;
@@ -1549,13 +1555,14 @@ export class DbStore {
       : item.chat_harness;
 
     if (
-      nextBranch !== item.code_branch ||
-      nextPr !== item.code_pr ||
-      nextChat !== item.chat_id ||
-      nextChatHarness !== item.chat_harness ||
-      nextPrefHarness !== (item.chat_pref_harness || '') ||
-      nextChatModel !== (item.chat_model || '') ||
-      nextChatEffort !== (item.chat_effort || '')
+      !isEphemeral &&
+      (nextBranch !== item.code_branch ||
+        nextPr !== item.code_pr ||
+        nextChat !== item.chat_id ||
+        nextChatHarness !== item.chat_harness ||
+        nextPrefHarness !== (item.chat_pref_harness || '') ||
+        nextChatModel !== (item.chat_model || '') ||
+        nextChatEffort !== (item.chat_effort || ''))
     ) {
       await client.query(
         `UPDATE items
@@ -1581,24 +1588,28 @@ export class DbStore {
       );
     }
 
-    // Per-harness resume safety: only pass an existing session ID when the harness matches
+    // Per-harness resume safety: ephemeral asks ALWAYS start fresh with empty resume IDs
     let resumeExternalId = '';
-    if (isExplicitChatOverride) {
-      resumeExternalId = rawChatIdParam;
-    } else if (item.chat_id) {
-      const existingChatHarness = normalizeHarnessId(
-        item.chat_harness || DEFAULT_HARNESS_ID,
-        DEFAULT_HARNESS_ID
-      );
-      if (existingChatHarness === effectiveHarness) {
-        resumeExternalId = item.chat_id;
+    if (!isEphemeral) {
+      if (isExplicitChatOverride) {
+        resumeExternalId = rawChatIdParam;
+      } else if (item.chat_id) {
+        const existingChatHarness = normalizeHarnessId(
+          item.chat_harness || DEFAULT_HARNESS_ID,
+          DEFAULT_HARNESS_ID
+        );
+        if (existingChatHarness === effectiveHarness) {
+          resumeExternalId = item.chat_id;
+        }
       }
     }
-    const resumeAgyId = effectiveHarness === DEFAULT_HARNESS_ID ? resumeExternalId : '';
+    const resumeAgyId =
+      !isEphemeral && effectiveHarness === DEFAULT_HARNESS_ID ? resumeExternalId : '';
 
     const sessionId = crypto.randomUUID();
-    const isSandbox =
-      isAgent && action === 'plan'
+    const isSandbox = isEphemeral
+      ? true
+      : isAgent && action === 'plan'
         ? true
         : sandbox !== undefined
           ? Boolean(sandbox)
@@ -1670,7 +1681,7 @@ export class DbStore {
     };
 
     let supersededProposals = [];
-    if (AUTO_SUPERSEDE_DISPATCH_ACTIONS.includes(action)) {
+    if (!isEphemeral && AUTO_SUPERSEDE_DISPATCH_ACTIONS.includes(action)) {
       supersededProposals = await this._supersedeStaleProposalsWithClient(client, item.id, {
         reason:
           action === 'message'
@@ -1685,21 +1696,40 @@ export class DbStore {
       {
         itemId: item.id,
         sessionId: session.id,
-        senderType: 'user',
-        senderName: author || 'user',
-        kind: 'text',
+        senderType: isEphemeral ? 'agent' : 'user',
+        senderName: author || (isEphemeral ? 'agent' : 'user'),
+        kind: isEphemeral ? 'agent_ask' : 'text',
         content: userText || defaultTexts[action] || '',
-        metadata: {
-          action,
-          harness: effectiveHarness,
-          model: effectiveModel || undefined,
-          effort: effectiveEffort || undefined,
-          target_runner_id: effectiveTargetRunnerId || undefined,
-          sandbox: isSandbox || undefined,
-          code_branch: nextBranch || undefined,
-          code_pr: nextPr || undefined,
-          delivery_policy: effectiveDeliveryPolicy || undefined,
-        },
+        metadata: isEphemeral
+          ? {
+              action,
+              harness: effectiveHarness,
+              model: effectiveModel || undefined,
+              effort: effectiveEffort || undefined,
+              target_runner_id: effectiveTargetRunnerId || undefined,
+              sandbox: true,
+              ephemeral: true,
+              bus_kind: 'agent_ask',
+              correlation_id: sessionMeta.correlation_id || undefined,
+              source_session_id: sessionMeta.source_session_id || undefined,
+              source_item_id: sessionMeta.source_item_id || undefined,
+              source_project: sessionMeta.source_project || undefined,
+              hop_count: sessionMeta.hop_count,
+              visited_items: Array.isArray(sessionMeta.visited_items)
+                ? sessionMeta.visited_items
+                : undefined,
+            }
+          : {
+              action,
+              harness: effectiveHarness,
+              model: effectiveModel || undefined,
+              effort: effectiveEffort || undefined,
+              target_runner_id: effectiveTargetRunnerId || undefined,
+              sandbox: isSandbox || undefined,
+              code_branch: nextBranch || undefined,
+              code_pr: nextPr || undefined,
+              delivery_policy: effectiveDeliveryPolicy || undefined,
+            },
         skipSupersede: true,
       },
       client
@@ -1986,12 +2016,91 @@ export class DbStore {
   }
 
   /**
+   * List unread `agent_note` messages for an item since the highest `bus_read_note_max_id`
+   * watermark persisted on completed non-ephemeral parent sessions.
+   * Never falls back to `finished_at` so mid-run notes arriving during 0-note runs are preserved,
+   * and failed/cancelled/ephemeral sessions never advance the watermark.
+   */
+  async listUnreadAgentNotes(itemId, client = this.pool) {
+    const res = await client.query(
+      `SELECT * FROM messages
+       WHERE item_id = $1
+         AND kind = 'agent_note'
+         AND id > COALESCE(
+           (
+             SELECT MAX((metadata->>'bus_read_note_max_id')::bigint)
+             FROM agent_sessions
+             WHERE item_id = $1
+               AND parent_session_id IS NULL
+               AND status = 'completed'
+               AND COALESCE(metadata->>'ephemeral', '') <> 'true'
+               AND metadata ? 'bus_read_note_max_id'
+               AND (metadata->>'bus_read_note_max_id') ~ '^[0-9]+$'
+           ),
+           0
+         )
+       ORDER BY id ASC
+       LIMIT 20`,
+      [itemId]
+    );
+    return res.rows.map(mapMessageRow);
+  }
+
+  async countBusEventsForSession(sourceSessionId) {
+    const sid = String(sourceSessionId || '').trim();
+    if (!sid) return { asks: 0, notifies: 0 };
+    const [notifiesRes, asksRes] = await Promise.all([
+      this.pool.query(
+        `SELECT COUNT(*)::int AS cnt
+         FROM messages
+         WHERE kind = 'agent_note'
+           AND metadata ? 'source_session_id'
+           AND metadata->>'source_session_id' = $1`,
+        [sid]
+      ),
+      this.pool.query(
+        `SELECT COUNT(*)::int AS cnt
+         FROM agent_sessions
+         WHERE metadata ? 'source_session_id'
+           AND metadata->>'source_session_id' = $1
+           AND COALESCE(metadata->>'ephemeral', '') = 'true'`,
+        [sid]
+      ),
+    ]);
+    return {
+      notifies: Number(notifiesRes.rows[0]?.cnt || 0),
+      asks: Number(asksRes.rows[0]?.cnt || 0),
+    };
+  }
+
+  async getSessionAnswerMessage(sessionId) {
+    const res = await this.pool.query(
+      `SELECT * FROM messages
+       WHERE session_id = $1 AND kind = 'agent_answer'
+       ORDER BY id DESC
+       LIMIT 1`,
+      [sessionId]
+    );
+    return res.rows[0] ? mapMessageRow(res.rows[0]) : null;
+  }
+
+  /**
    * Atomically claim the next queued session that this runner can execute.
    * Enforces per-item serialization and per-project mutation serialization across ALL runners,
    * while allowing read-only Project/Workspace Agent chats (type='agent' AND sandbox=TRUE)
-   * to run concurrently with active feature/bug sessions in the same repo.
+   * to run concurrently with active feature/bug sessions in the same repo, and exempting
+   * ephemeral read-only asks (type='agent' AND sandbox=TRUE AND metadata.ephemeral='true')
+   * from the per-item `active_same` lock in both directions to prevent cross-chain deadlocks
+   * and user-chat starvation.
    */
-  async claimNextSession({ runnerId, projects = null, harnesses = null, cwdByProject = {} }) {
+  async claimNextSession({
+    runnerId,
+    projects = null,
+    harnesses = null,
+    cwdByProject = {},
+    askOnly = false,
+    excludeAsk = false,
+  }) {
     return withTransaction(this.pool, async (client) => {
       const params = [];
       let projectFilter = '';
@@ -2012,6 +2121,14 @@ export class DbStore {
       params.push(cleanRunnerId);
       const runnerFilter = `AND (s.target_runner_id = '' OR s.target_runner_id = $${params.length})`;
 
+      const ephemeralAskExpr = `(i.type = 'agent' AND s.sandbox = TRUE AND COALESCE(s.metadata->>'ephemeral', '') = 'true')`;
+      let askFilter = '';
+      if (askOnly) {
+        askFilter = `AND ${ephemeralAskExpr}`;
+      } else if (excludeAsk) {
+        askFilter = `AND NOT ${ephemeralAskExpr}`;
+      }
+
       const pickRes = await client.query(
         `SELECT s.*
          FROM agent_sessions s
@@ -2022,11 +2139,21 @@ export class DbStore {
            ${projectFilter}
            ${harnessFilter}
            ${runnerFilter}
-           AND NOT EXISTS (
-             SELECT 1 FROM agent_sessions active_same
-             WHERE active_same.item_id = s.item_id
-               AND active_same.parent_session_id IS NULL
-               AND active_same.status IN ('running', 'waiting_approval')
+           ${askFilter}
+           AND (
+             ${ephemeralAskExpr}
+             OR NOT EXISTS (
+               SELECT 1 FROM agent_sessions active_same
+               JOIN items active_same_item ON active_same_item.id = active_same.item_id
+               WHERE active_same.item_id = s.item_id
+                 AND active_same.parent_session_id IS NULL
+                 AND active_same.status IN ('running', 'waiting_approval')
+                 AND NOT (
+                   active_same_item.type = 'agent'
+                   AND active_same.sandbox = TRUE
+                   AND COALESCE(active_same.metadata->>'ephemeral', '') = 'true'
+                 )
+             )
            )
            AND (
              (i.type = 'agent' AND s.sandbox = TRUE)
@@ -2071,6 +2198,7 @@ export class DbStore {
       );
 
       const session = mapSessionRow(updRes.rows[0]);
+      const isEphemeral = Boolean(session.metadata?.ephemeral === true);
       const itemRes = await client.query('SELECT * FROM items WHERE id = $1', [session.item_id]);
       const projRes = await client.query('SELECT * FROM projects WHERE slug = $1', [
         session.project,
@@ -2078,11 +2206,19 @@ export class DbStore {
 
       const recentMsgs = await client.query(
         `SELECT * FROM messages
-         WHERE item_id = $1 AND kind NOT IN ('tool_call', 'tool_result', 'thought')
+         WHERE item_id = $1 AND kind NOT IN ('tool_call', 'tool_result', 'thought', 'agent_note', 'agent_ask', 'agent_answer')
          ORDER BY id DESC
          LIMIT 20`,
         [session.item_id]
       );
+
+      const unreadAgentNotes = isEphemeral
+        ? []
+        : await this.listUnreadAgentNotes(session.item_id, client);
+      const maxUnreadNoteId =
+        unreadAgentNotes.length > 0
+          ? Math.max(...unreadAgentNotes.map((n) => Number(n.id) || 0))
+          : 0;
 
       const item = mapItemRow(itemRes.rows[0]);
       const project = mapProjectRow(projRes.rows[0]);
@@ -2145,11 +2281,16 @@ export class DbStore {
       const effortOrSourceChanged =
         resolvedEffortInfo.effort !== (session.reasoning_effort || '') ||
         resolvedEffortInfo.source !== (session.metadata?.effort_source || '');
-      if (modelOrSourceChanged || effortOrSourceChanged) {
+      const busWatermarkChanged =
+        !isEphemeral &&
+        maxUnreadNoteId > 0 &&
+        Number(session.metadata?.bus_read_note_max_id || 0) !== maxUnreadNoteId;
+      if (modelOrSourceChanged || effortOrSourceChanged || busWatermarkChanged) {
         const nextMeta = {
           ...(session.metadata && typeof session.metadata === 'object' ? session.metadata : {}),
           model_source: resolvedModelInfo.source,
           effort_source: resolvedEffortInfo.source,
+          ...(busWatermarkChanged ? { bus_read_note_max_id: maxUnreadNoteId } : {}),
         };
         const modelUpdRes = await client.query(
           `UPDATE agent_sessions
@@ -2177,6 +2318,7 @@ export class DbStore {
         item,
         project,
         recentMessages: recentMsgs.rows.reverse().map(mapMessageRow),
+        unreadAgentNotes,
         projectContext,
         dispatchPolicy,
         harnessSettings,
@@ -2359,7 +2501,8 @@ export class DbStore {
           ]
         );
 
-    if (extId) {
+    const isEphemeral = existing.metadata?.ephemeral === true;
+    if (extId && !isEphemeral) {
       await this.pool.query(
         'UPDATE items SET chat_id = $2, chat_harness = $3, updated_at = NOW() WHERE id = $1',
         [existing.item_id, extId, effectiveHarness]
@@ -2383,6 +2526,7 @@ export class DbStore {
       numTurns = 0,
       durationMs = 0,
       metadata = {},
+      busAnswer = '',
     } = {}
   ) {
     const safeStatus = VALID_SESSION_STATUSES.includes(status) ? status : 'completed';
@@ -2409,7 +2553,11 @@ export class DbStore {
       const agyId = effectiveHarness === DEFAULT_HARNESS_ID ? extId : String(agyConversationId || '').trim();
       const resolvedModel = String(model || '').trim();
       const resolvedEffort = cleanReasoningEffort(reasoningEffort || effort);
+      const isEphemeral = prev.metadata?.ephemeral === true;
       const nextMeta = { ...(prev.metadata || {}), ...(metadata || {}) };
+      if (isEphemeral && typeof busAnswer === 'string' && busAnswer.trim()) {
+        nextMeta.bus_answer = truncateBusAnswer(busAnswer, MAX_BUS_ANSWER_CHARS);
+      }
       const updRes = await client.query(
         `UPDATE agent_sessions
          SET status = $2,
@@ -2498,7 +2646,7 @@ export class DbStore {
         }
       }
 
-      if (extId) {
+      if (extId && !isEphemeral) {
         await client.query(
           'UPDATE items SET chat_id = $2, chat_harness = $3, updated_at = NOW() WHERE id = $1',
           [prev.item_id, extId, effectiveHarness]

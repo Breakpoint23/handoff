@@ -48,7 +48,13 @@ import {
 } from './quota.js';
 import { createRunnerTerminalClient } from './runner-terminal-client.js';
 import { detectRunnerSupervisor, runSafeRunnerSelfUpdate } from './runner-control.js';
-import { evaluatePermissionRequest } from './permission-policy.js';
+import { evaluatePermissionRequest, selectPermissionOption } from './permission-policy.js';
+import {
+  isEphemeralAskSession,
+  truncateBusAnswer,
+  MAX_BUS_ANSWER_CHARS,
+  formatUnreadAgentNotesBlock,
+} from './agent-bus.js';
 import {
   resolveEffectiveModel,
   resolveEffectiveEffort,
@@ -116,6 +122,7 @@ export function buildRunnerPrompt({
   project,
   session,
   recentMessages = [],
+  unreadAgentNotes = [],
   projectContext = null,
   gitSnapshot = null,
   workspaceSnapshots = [],
@@ -131,6 +138,7 @@ export function buildRunnerPrompt({
       project,
       session,
       recentMessages,
+      unreadAgentNotes,
       projectContext,
       gitSnapshot,
       workspaceSnapshots,
@@ -147,6 +155,7 @@ export function buildRunnerPrompt({
       project,
       session,
       recentMessages,
+      unreadAgentNotes,
       cliPath,
       researchModel,
       reviewModel,
@@ -162,6 +171,7 @@ export function buildRunnerPrompt({
       project,
       session,
       recentMessages,
+      unreadAgentNotes,
       cliPath,
       harnessId: harnessName,
       resumeChatId: effectiveChatId,
@@ -260,6 +270,9 @@ ${getDesignRubric('implement')}`;
     }
   }
 
+  const unreadNotesText = formatUnreadAgentNotesBlock(unreadAgentNotes);
+  const unreadNotesBlock = unreadNotesText ? `\n\n${unreadNotesText}` : '';
+
   return `You were dispatched by Handoff (session: ${session?.id || 'local'}) for item ${item.id}.
 
 Item Summary:
@@ -272,7 +285,7 @@ User Message:
 ${userMsg}
 
 Item Description:
-${item.body || '(no description)'}${historyBlock}
+${item.body || '(no description)'}${historyBlock}${unreadNotesBlock}
 
 ${actionInstructions}${action === 'plan' ? '' : `\n\n${blockerRule}`}`;
 }
@@ -366,6 +379,7 @@ export async function startRunnerLoop({
   once = false,
   dryRun = false,
   maxConcurrency,
+  maxAskConcurrency,
   pollIntervalMs,
   harness,
   transport,
@@ -411,6 +425,10 @@ export async function startRunnerLoop({
   const runnerId = config.runnerId || os.hostname();
   const runnerName = config.runnerName || runnerId;
   const concurrency = Math.max(1, Number(maxConcurrency || config.runner?.maxConcurrency || 2));
+  const effectiveMaxAskConcurrency = Math.max(
+    1,
+    Number(maxAskConcurrency || config.runner?.maxAskConcurrency || 2)
+  );
   const pollMs = Math.max(1000, Number(pollIntervalMs || config.runner?.pollIntervalMs || 2500));
   const heartbeatMs = Math.max(5000, Number(config.runner?.heartbeatIntervalMs || 20000));
   const quotaIntervalMs = Math.max(
@@ -669,6 +687,11 @@ export async function startRunnerLoop({
 
   const activeChildren = new Map(); // sessionId -> { child, cancelled, cancel }
   const inFlightPromises = new Set();
+  const askInFlightPromises = new Set();
+  const getAllInFlightPromises = () => [
+    ...Array.from(inFlightPromises),
+    ...Array.from(askInFlightPromises),
+  ];
 
   const cancelActiveEntry = (sessionId, { signal = 'SIGTERM' } = {}) => {
     const entry = activeChildren.get(sessionId);
@@ -850,15 +873,16 @@ export async function startRunnerLoop({
         }
       }
 
-      if (inFlightPromises.size > 0) {
+      const activeCount = inFlightPromises.size + askInFlightPromises.size;
+      if (activeCount > 0) {
         runnerStatus = 'draining';
         await sendHeartbeat(cwdByProject, liveCfg, {
           commandAck: { id: command.id, status: 'draining', bootId },
         });
-        logger.log(`[runner] Draining ${inFlightPromises.size} active session(s) before restart…`);
+        logger.log(`[runner] Draining ${activeCount} active session(s) before restart…`);
 
-        // Wait for active sessions to settle, with a bounded timeout + SIGKILL escalation if force-restarting
-        const allSettled = Promise.allSettled(Array.from(inFlightPromises));
+        // Wait for active sessions (both normal and overflow ask pools) to settle
+        const allSettled = Promise.allSettled(getAllInFlightPromises());
         const waitWithForceDeadline = new Promise((resolve) => {
           let done = false;
           let killTimer = null;
@@ -1064,6 +1088,7 @@ export async function startRunnerLoop({
       item,
       project,
       recentMessages,
+      unreadAgentNotes = [],
       projectContext = null,
       dispatchPolicy = 'approval',
       harnessSettings = null,
@@ -1072,11 +1097,12 @@ export async function startRunnerLoop({
     } = claimed;
     const isAgent = item?.type === ITEM_AGENT_TYPE;
     const isWorkspaceAgent = isAgent && item.project === 'general';
-    const isPlan = session.action === 'plan';
-    const isAgentReadOnly = isAgent && (Boolean(session.sandbox) || isPlan);
+    const isEphemeralAsk = isEphemeralAskSession(session);
+    const isPlan = !isEphemeralAsk && session.action === 'plan';
+    const isAgentReadOnly = isAgent && (Boolean(session.sandbox) || isPlan || isEphemeralAsk);
     // Ticket Plan mode is prompt-driven (same execution permissions as Work/Orchestrate, differing in prompt & Plan card output);
-    // hard read-only sandboxing applies to Project/Workspace Agent Advisor mode or explicitly sandboxed runs.
-    const isReadOnlySession = isAgentReadOnly || Boolean(session.sandbox);
+    // hard read-only sandboxing applies to Project/Workspace Agent Advisor mode, ephemeral asks, or explicitly sandboxed runs.
+    const isReadOnlySession = isAgentReadOnly || Boolean(session.sandbox) || isEphemeralAsk;
     const cliPath = path.join(TOOL_ROOT, 'bin/handoff.js');
     const liveCfg = getLiveConfig();
     const cwd =
@@ -1098,15 +1124,21 @@ export async function startRunnerLoop({
     );
     const harnessOverride = harnessOverrides[sessionHarness] || {};
 
-    // Per-harness resume safety: never pass another harness's conversation/session ID
+    // Per-harness resume safety: ephemeral asks ALWAYS start with an empty resumeChatId
     const itemChatHarness = normalizeHarnessId(
       item.chat_harness || (item.chat_id ? DEFAULT_HARNESS_ID : '')
     );
-    const resumeChatId =
-      session.external_session_id ||
-      (sessionHarness === DEFAULT_HARNESS_ID ? session.agy_conversation_id : '') ||
-      (item.chat_id && itemChatHarness === sessionHarness ? item.chat_id : '') ||
-      '';
+    const resumeChatId = isEphemeralAsk
+      ? ''
+      : session.external_session_id ||
+        (sessionHarness === DEFAULT_HARNESS_ID ? session.agy_conversation_id : '') ||
+        (item.chat_id && itemChatHarness === sessionHarness ? item.chat_id : '') ||
+        '';
+    const effectiveUnreadNotes = isEphemeralAsk
+      ? []
+      : Array.isArray(unreadAgentNotes)
+        ? unreadAgentNotes
+        : [];
 
     const workspaceDefaultHarness = normalizeHarnessId(
       harnessSettings?.defaultHarness || configuredDefaultHarness,
@@ -1173,6 +1205,7 @@ export async function startRunnerLoop({
       project,
       session,
       recentMessages,
+      unreadAgentNotes: effectiveUnreadNotes,
       projectContext,
       gitSnapshot,
       workspaceSnapshots,
@@ -1378,6 +1411,7 @@ export async function startRunnerLoop({
           : null;
       const policyDecision = evaluatePermissionRequest(reqInfo, {
         isAgent,
+        isEphemeralAsk,
         action: session.action,
         sandbox: effectiveStageSandbox,
         readOnly: effectiveStageReadOnly,
@@ -1396,9 +1430,19 @@ export async function startRunnerLoop({
         return policyDecision.resolution;
       }
 
-      if (policyDecision.decision === 'deny') {
+      if (policyDecision.decision === 'deny' || (isEphemeralAsk && policyDecision.decision === 'ask')) {
+        const denyReason =
+          policyDecision.decision === 'deny'
+            ? policyDecision.reason
+            : `Blocked in ephemeral read-only ask session (non-interactive fail-closed): ${policyDecision.reason}`;
+        const denyRule =
+          policyDecision.decision === 'deny' ? policyDecision.rule : 'ephemeral_ask_fail_closed';
+        const denyResolution =
+          policyDecision.decision === 'deny'
+            ? policyDecision.resolution
+            : selectPermissionOption(reqInfo?.options, 'deny', { reason: denyReason });
         logger.log(
-          `[runner] Auto-denied permission on ${item.id} (${reqInfo.title || reqInfo.toolName}): ${policyDecision.reason}`
+          `[runner] Auto-denied permission on ${item.id} (${reqInfo.title || reqInfo.toolName}): ${denyReason}`
         );
         handleEvents([
           {
@@ -1406,16 +1450,16 @@ export async function startRunnerLoop({
             senderType: 'agent',
             senderName: 'permission gate',
             kind: 'tool_result',
-            content: policyDecision.reason,
+            content: denyReason,
             metadata: {
               call_id: reqInfo.toolCallId || undefined,
               is_error: true,
               auto_denied: true,
-              policy_rule: policyDecision.rule,
+              policy_rule: denyRule,
             },
           },
         ]);
-        return policyDecision.resolution;
+        return denyResolution;
       }
 
       await flushEvents();
@@ -1528,6 +1572,7 @@ export async function startRunnerLoop({
             item,
             project,
             recentMessages,
+            unreadAgentNotes: effectiveUnreadNotes,
             cwd,
             logsDir,
             env: runEnv,
@@ -1719,13 +1764,13 @@ export async function startRunnerLoop({
     }
 
     let responseText = runRes.response || '';
-    let messageKind = isPlan ? 'plan' : 'text';
+    let messageKind = isEphemeralAsk ? 'agent_answer' : isPlan ? 'plan' : 'text';
     if (!hasRealResponse) {
       if (wasCancelled) {
         responseText = 'Run stopped by user.';
       } else if (quotaAlert) {
         responseText = quotaAlert.message;
-        messageKind = 'quota_alert';
+        if (!isEphemeralAsk) messageKind = 'quota_alert';
       } else if (deniedList.length > 0) {
         responseText = `**Blocked by headless permission check:** \`${deniedNames}\` was auto-denied by \`agy\` before the agent could finish.${stderrNote}`;
       } else if (!runRes.ok) {
@@ -1738,10 +1783,14 @@ export async function startRunnerLoop({
       const trimmedResp = responseText.trim();
       if (/^error\s*:/i.test(trimmedResp) && trimmedResp.length <= 500) {
         responseText = quotaAlert.message;
-        messageKind = 'quota_alert';
+        if (!isEphemeralAsk) messageKind = 'quota_alert';
       }
     } else if (deniedList.length > 0) {
       responseText += `\n\n> **Blocked Actions:** \`${deniedNames}\` was denied during headless execution.`;
+    }
+    if (isEphemeralAsk) {
+      messageKind = 'agent_answer';
+      responseText = truncateBusAnswer(responseText, MAX_BUS_ANSWER_CHARS);
     }
 
     const finalStatus = wasCancelled
@@ -1835,7 +1884,10 @@ export async function startRunnerLoop({
       }
     }
 
-    if (isPlan && runRes.ok && hasRealResponse && deniedList.length === 0 && !wasCancelled) {
+    if (isEphemeralAsk) {
+      // Strictly suppress auto-proposals on ephemeral read-only ask sessions
+      createProposal = null;
+    } else if (isPlan && runRes.ok && hasRealResponse && deniedList.length === 0 && !wasCancelled) {
       const planTitle = isAgentPlan
         ? isWorkspaceAgent
           ? 'Workspace Research & Plan'
@@ -1934,7 +1986,12 @@ export async function startRunnerLoop({
       }
       await pollProjectProvisions();
 
-      if (restartInProgress || inFlightPromises.size >= concurrency) return;
+      if (
+        restartInProgress ||
+        (inFlightPromises.size >= concurrency && askInFlightPromises.size >= effectiveMaxAskConcurrency)
+      ) {
+        return;
+      }
       let cwdByProject;
       try {
         const mapped = await discoverMappedProjects();
@@ -1947,47 +2004,55 @@ export async function startRunnerLoop({
       const mappedSlugs = Object.keys(cwdByProject);
       if (mappedSlugs.length === 0) return;
 
-      while (!restartInProgress && inFlightPromises.size < concurrency) {
-        let claimRes;
-        try {
-          claimRes = await client.request('/api/runner/claim', {
-            method: 'POST',
-            body: {
-              runnerId,
-              projects: mappedSlugs,
-              harnesses: getClaimableHarnesses(),
-              cwdByProject,
-            },
-          });
-        } catch (err) {
-          logger.error(`[runner] Claim failed: ${err.message}`);
-          break;
+      const claimPool = async (targetPool, limit, claimFlags) => {
+        while (!restartInProgress && targetPool.size < limit) {
+          let claimRes;
+          try {
+            claimRes = await client.request('/api/runner/claim', {
+              method: 'POST',
+              body: {
+                runnerId,
+                projects: mappedSlugs,
+                harnesses: getClaimableHarnesses(),
+                cwdByProject,
+                ...claimFlags,
+              },
+            });
+          } catch (err) {
+            logger.error(`[runner] Claim failed: ${err.message}`);
+            break;
+          }
+
+          if (claimRes?.pendingCommand && claimRes.pendingCommand.action === 'restart') {
+            handleRestartCommand(claimRes.pendingCommand, cwdByProject).catch((err) => {
+              logger.error(`[runner] Restart handler error: ${err.message}`);
+            });
+            break;
+          }
+
+          if (!claimRes.claimed) break;
+
+          const claimedSid = claimRes.claimed?.session?.id;
+          if (claimedSid) claimedSessionIds.add(claimedSid);
+
+          const p = executeClaimedSession(claimRes.claimed, cwdByProject)
+            .catch((err) => {
+              logger.error(`[runner] Session execution error: ${err.message}`);
+            })
+            .finally(() => {
+              if (claimedSid) claimedSessionIds.delete(claimedSid);
+              targetPool.delete(p);
+            });
+          targetPool.add(p);
+
+          if (restartInProgress) break;
         }
+      };
 
-        if (claimRes?.pendingCommand && claimRes.pendingCommand.action === 'restart') {
-          handleRestartCommand(claimRes.pendingCommand, cwdByProject).catch((err) => {
-            logger.error(`[runner] Restart handler error: ${err.message}`);
-          });
-          break;
-        }
-
-        if (!claimRes.claimed) break;
-
-        const claimedSid = claimRes.claimed?.session?.id;
-        if (claimedSid) claimedSessionIds.add(claimedSid);
-
-        const p = executeClaimedSession(claimRes.claimed, cwdByProject)
-          .catch((err) => {
-            logger.error(`[runner] Session execution error: ${err.message}`);
-          })
-          .finally(() => {
-            if (claimedSid) claimedSessionIds.delete(claimedSid);
-            inFlightPromises.delete(p);
-          });
-        inFlightPromises.add(p);
-
-        if (restartInProgress) break;
-      }
+      // Strict pool split: normal sessions -> inFlightPromises (excludeAsk),
+      // ephemeral read-only asks -> overflow askInFlightPromises (askOnly) to prevent maxConcurrency=1 deadlocks.
+      await claimPool(inFlightPromises, concurrency, { excludeAsk: true });
+      await claimPool(askInFlightPromises, effectiveMaxAskConcurrency, { askOnly: true });
     } finally {
       pollingBusy = false;
     }
@@ -2036,8 +2101,8 @@ export async function startRunnerLoop({
   await pollOnce();
 
   if (once) {
-    if (inFlightPromises.size > 0) {
-      await Promise.allSettled(Array.from(inFlightPromises));
+    while (inFlightPromises.size > 0 || askInFlightPromises.size > 0) {
+      await Promise.allSettled(getAllInFlightPromises());
     }
     if (pendingDiscoveryHeartbeat) {
       await pendingDiscoveryHeartbeat;
@@ -2127,9 +2192,10 @@ export async function startRunnerLoop({
       clearInterval(harnessProbeTimer);
       terminalClient.stop('runner_shutdown');
       logger.log('\n[runner] Stopping…');
-      if (inFlightPromises.size > 0) {
-        logger.log(`[runner] Waiting for ${inFlightPromises.size} active session(s) to finish…`);
-        await Promise.allSettled(Array.from(inFlightPromises));
+      while (inFlightPromises.size > 0 || askInFlightPromises.size > 0) {
+        const remainingCount = inFlightPromises.size + askInFlightPromises.size;
+        logger.log(`[runner] Waiting for ${remainingCount} active session(s) to finish…`);
+        await Promise.allSettled(getAllInFlightPromises());
       }
       logger.log('[runner] Stopped.');
       cleanupAndResolve({ restarted: false });
