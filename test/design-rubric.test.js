@@ -82,6 +82,13 @@ test('plan and plan_revision rubrics include complexity tiers, 6-point lens, and
   assert.match(plan, /never mutate/i);
   assert.match(plan, /never install/i);
   assert.match(plan, /options table/i);
+  // Targeted opt-in external doc/API/RFC verification (FEAT-048)
+  assert.match(plan, /External Docs/i);
+  assert.match(plan, /Tier 2\/3.*APIs\/protocols\/RFCs\/libs/i);
+  assert.match(plan, /read-only web search/i);
+  assert.match(plan, /skip Tier 1/i);
+  assert.match(plan, /unavailable/i);
+  assert.match(plan, /never fabricate URLs/i);
   // Opt-in visual planning conventions
   assert.match(plan, /flow-diff/);
   assert.match(plan, /mermaid/);
@@ -113,6 +120,10 @@ test('review, plan_review, and review_fix rubrics enforce two-bucket objectivity
   assert.match(planReview, /Blocking.*CHANGES_REQUESTED/i);
   assert.match(planReview, /Non-blocking.*APPROVE/i);
   assert.match(planReview, /empirical probe/i);
+  assert.match(planReview, /external API\/doc\/RFC citations or URLs/i);
+  assert.match(planReview, /read-only web search/i);
+  assert.match(planReview, /unavailability disclosure/i);
+  assert.equal(planReview.includes('NEEDS APPROVAL:'), false);
 
   const agentResearchPlan = getDesignRubric('agent_research_plan');
   assert.match(agentResearchPlan, /External Research & Solution Design Rubric/);

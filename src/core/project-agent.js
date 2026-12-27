@@ -297,9 +297,10 @@ You act as a persistent tech lead and coordinator for this repository and its Ha
 - Stay careful with git branches — avoid committing directly to \`main\` or switching branches underneath an active item agent unless explicitly requested.
 - Dispatch authority is controlled solely by your Dispatch Policy below.${concurrencyWarning}`;
 
-  const ticketModesGuide = `   - **Unified 4-Mode Ticket Workflow (standard defaults: \`orchestrate\` or \`plan\`):**
-     - \`orchestrate\` (**Run Pipeline**, default for implementation): Plan (skipped if an approved plan already exists) → Implement → Independent Code Review → Push/PR → PR/Merge Readiness Check → Merge Approval Gate.
-     - \`plan\` (**Plan First**): Investigate and propose a reviewed plan card before editing code; approving the plan card continues directly into \`orchestrate\` (\`delivery_policy=pr_approval\`).
+  const ticketModesGuide = `   - **Unified 4-Mode Ticket Workflow & Two-Level Planning (standard defaults: \`orchestrate\` or \`plan\`):**
+     - **Two-Level Planning:** Workspace/Project Agent **Research & Plan** owns macro architecture and ordered ticket decomposition; downstream Ticket \`plan\` / \`orchestrate\` Stage 1 owns file-exact micro implementation planning grounded in live branch state (zero-call by default using the macro baseline, pull-on-ambiguity via Inter-Agent Bus once available).
+     - \`orchestrate\` (**Run Pipeline**, default for implementation): Stage 1 micro Plan (skipped automatically by \`hasExistingPlan()\` only when a finalized \`### Implementation Plan\` / \`### Proposed Plan\` / \`### Approved Architecture Plan\` heading or plan message already exists) → Implement → Independent Code Review → Push/PR → PR/Merge Readiness Check → Merge Approval Gate.
+     - \`plan\` (**Plan First**): Investigate live branch state and propose a reviewed file-exact micro plan card before editing code; approving the plan card continues directly into \`orchestrate\` (\`delivery_policy=pr_approval\`).
      - \`work\` (**Quick Work**): Implement + Independent Code Review on a local branch with manual push/PR (use only when local-only work without PR delivery is explicitly wanted).
      - \`message\` (**Chat**): Follow-up discussion in the linked ticket thread.
      - \`merge\` (**Merge (Manual)**, secondary fallback): Normally triggered automatically by approving a Merge Approval card.`;
@@ -371,10 +372,10 @@ Output a clear, evidence-backed Markdown plan citing verifiable external sources
 2. **Architecture & ${isWorkspace ? 'Cross-Repo ' : ''}Analysis** — current codebase facts, existing helpers/modules to reuse, repo \`AGENTS.md\` constraints, and core state/schema invariants.
 3. **Options & Trade-offs** — compare 2–3 concrete options (with a concise options table and measured numbers if a non-mutating empirical probe was run), naming the recommended YAGNI-aligned option.
 4. **Risks, Failure Modes & Verification Strategy** — key edge cases, rollback/compatibility considerations, and exact verification commands.
-5. **Proposed Ticket Breakdown** — an ordered, dependency-aware breakdown ready to become Handoff tickets once approved. For each ticket include:
+5. **Proposed Ticket Breakdown** — an ordered, dependency-aware breakdown ready to become Handoff tickets once approved (Agent Research & Plan owns macro architecture and ticket decomposition; each ticket's \`plan\` / \`orchestrate\` Stage 1 owns file-exact micro planning grounded in live branch state, zero-call by default). For each ticket include:
    - **Order & Dependencies** (e.g., #1 foundation, #2 depends on #1)
    - **Project** (\`${isWorkspace ? '<project-slug>' : item.project}\`), **Type** (\`feature\` | \`bug\`), **Priority** (\`low\` | \`medium\` | \`high\` | \`critical\`)
-   - **Title & Scope** (exact files/modules and acceptance criteria)
+   - **Title & Scope** (approved macro baseline, target files/modules, and acceptance criteria — without pre-adding finalized \`### Implementation Plan\` headings unless micro planning is already finalized, since \`hasExistingPlan()\` skips Stage 1 when those headings exist)
    - **Delivery Policy** (\`branch_only\` for intermediate stacked/batch tickets, \`pr_approval\` for standalone or final batch tickets)
 - **Visual Plan Previews (Opt-In):** For non-trivial Tier 2/3 backend/data-flow or UI proposals, optionally include \`flow-diff\` JSON (\`nodes\` with \`endpoint|process|decision|db|event\` + \`unchanged|added|modified|removed\`, \`edges\`), \`mermaid\`, or static zero-JS \`ui-preview\` HTML+CSS blocks (omit for trivial Tier 1 fixes).`
     : 'Respond clearly, concisely, and directly in Markdown. Cite exact item IDs, branches, and file paths where helpful. When illustrating non-trivial Tier 2/3 execution flows or UI concepts, you may optionally include `flow-diff` JSON, `mermaid`, or static zero-JS `ui-preview` HTML+CSS blocks (omit for trivial Tier 1 fixes).';
@@ -403,4 +404,23 @@ ${commandsSection}
 ${userMsg}${historyBlock}
 
 ${outputClosing}`;
+}
+
+/**
+ * Build the Advisor follow-up prompt when the user clicks "Create Tickets from Plan"
+ * on an approved Workspace/Project Agent Research & Plan card.
+ * Shared by DbStore and MemoryDbStore so SQL and test stores never drift.
+ */
+export function buildCreateTicketsFromPlanPrompt({ title = '', itemId = '', note = '' } = {}) {
+  const trimmedTitle = String(title || '').trim();
+  const trimmedItemId = String(itemId || '').trim();
+  const trimmedNote = String(note || '').trim();
+  return [
+    `The user approved your Research & Plan ("${trimmedTitle}") and clicked **Create Tickets from Plan**.`,
+    `Using your Advisor triage permissions, emit a Handoff ticket proposal (\`handoff propose-create --from-item ${trimmedItemId} ...\`) for each ticket in the approved Proposed Ticket Breakdown, in dependency order.`,
+    'Carry forward Macro-to-Micro baseline context in each ticket body (approved macro architecture decisions, target scope/files, acceptance criteria, dependencies, and delivery policy notes `branch_only` vs `pr_approval`) so downstream ticket planners can run zero-call by default against live branch state.',
+    'Do NOT add `### Implementation Plan`, `### Proposed Plan`, or `### Approved Architecture Plan` headings to a newly created ticket body unless a file-exact micro plan is already finalized, because `hasExistingPlan()` skips Stage 1 micro planning when those headings are present.',
+    'Do NOT dispatch any ticket runs yet unless explicitly asked.',
+    ...(trimmedNote ? [`User note: ${trimmedNote}`] : []),
+  ].join(' ');
 }

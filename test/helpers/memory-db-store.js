@@ -19,6 +19,7 @@ import {
 } from '../../src/core/markdown.js';
 import { DEFAULT_HARNESS_ID, normalizeHarnessId } from '../../src/core/harnesses/base.js';
 import { normalizeOrchestrationConfig } from '../../src/core/orchestrator.js';
+import { buildCreateTicketsFromPlanPrompt } from '../../src/core/project-agent.js';
 import { normalizeChangeMap } from '../../src/core/git-delivery.js';
 import { aggregateUsageSessions } from '../../src/core/quota.js';
 import {
@@ -1920,12 +1921,11 @@ export class MemoryDbStore {
         const shouldCreateTickets =
           continueAgent !== false && (Boolean(createTickets) || continueAgent === true);
         if (shouldCreateTickets) {
-          const ticketCreationPrompt = [
-            `The user approved your Research & Plan ("${prop.title}") and clicked **Create Tickets from Plan**.`,
-            `Using your Advisor triage permissions, emit a Handoff ticket proposal (\`handoff propose-create --from-item ${resultItem.id} ...\`) for each ticket in the approved Proposed Ticket Breakdown, in dependency order.`,
-            'Include clear descriptions, acceptance criteria, dependencies, and delivery policy notes (`branch_only` vs `pr_approval`) in each ticket body. Do NOT dispatch any ticket runs yet unless explicitly asked.',
-            ...(trimmedNote ? [`User note: ${trimmedNote}`] : []),
-          ].join(' ');
+          const ticketCreationPrompt = buildCreateTicketsFromPlanPrompt({
+            title: prop.title,
+            itemId: resultItem.id,
+            note: trimmedNote,
+          });
           const continued = await this.enqueueSession({
             itemId: resultItem.id,
             action: 'message',
