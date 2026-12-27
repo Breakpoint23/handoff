@@ -32,6 +32,12 @@ import {
 import { createAuthSecurityHandlers } from './routes/auth-security.js';
 import { createPairingHandlers } from './routes/pairing.js';
 import { createRepoDiscoveryHandlers } from './routes/repos.js';
+import { createAgentBusHandlers } from './routes/agent-bus.js';
+import {
+  isEphemeralAskSession,
+  truncateBusAnswer,
+  MAX_BUS_ANSWER_CHARS,
+} from './core/agent-bus.js';
 import { computeDiscoveredReposCatalog } from './core/repo-discovery.js';
 import {
   normalizeModelSettings,
@@ -178,6 +184,7 @@ export function createAppServer({
   stepUpLimiter: customStepUpLimiter = null,
   pairingLimiter: customPairingLimiter = null,
   nodeEnv = undefined,
+  agentBusEnv = undefined,
   nowFn = () => Date.now(),
   onTerminalUpgrade = null,
   terminalRelayOptions = {},
@@ -225,6 +232,80 @@ export function createAppServer({
   // In-memory wakeups for long-polling ACP permission decisions
   const permissionWaitersByProposal = new Map(); // proposalId -> Set<() => void>
   const permissionWaitersBySession = new Map(); // sessionId -> Set<() => void>
+  // In-memory wakeups for long-polling Inter-Agent Bus ephemeral ask completion
+  const sessionWaitersBySession = new Map(); // sessionId -> Set<() => void>
+
+  const notifySessionWaiters = (sessionId) => {
+    if (sessionId && sessionWaitersBySession.has(sessionId)) {
+      for (const wake of sessionWaitersBySession.get(sessionId)) wake();
+      sessionWaitersBySession.delete(sessionId);
+    }
+  };
+
+  const createSessionWaiter = (sessionId, waitMs, req) => {
+    const clampedMs = Math.max(0, Math.min(Number(waitMs || 0), 25000));
+    let done = false;
+    let woken = false;
+    let resolvePromise = null;
+    let timer = null;
+
+    const wake = () => {
+      woken = true;
+      cleanup();
+    };
+
+    const cleanup = () => {
+      if (done) return;
+      done = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (sessionId && sessionWaitersBySession.has(sessionId)) {
+        const set = sessionWaitersBySession.get(sessionId);
+        set.delete(wake);
+        if (set.size === 0) sessionWaitersBySession.delete(sessionId);
+      }
+      req?.off?.('close', wake);
+      if (resolvePromise) {
+        const fn = resolvePromise;
+        resolvePromise = null;
+        fn();
+      }
+    };
+
+    if (clampedMs > 0 && sessionId) {
+      if (!sessionWaitersBySession.has(sessionId)) {
+        sessionWaitersBySession.set(sessionId, new Set());
+      }
+      sessionWaitersBySession.get(sessionId).add(wake);
+      req?.once?.('close', wake);
+    }
+
+    return {
+      wait: () => {
+        if (clampedMs <= 0 || done || woken) {
+          cleanup();
+          return Promise.resolve();
+        }
+        return new Promise((resolve) => {
+          resolvePromise = resolve;
+          timer = setTimeout(cleanup, clampedMs);
+          if (timer.unref) timer.unref();
+        });
+      },
+      cancel: cleanup,
+    };
+  };
+
+  const agentBusHandlers = createAgentBusHandlers({
+    store,
+    hub,
+    sendJson,
+    readJsonBody,
+    createSessionWaiter,
+    env: agentBusEnv || process.env,
+  });
 
   const notifyPermissionWaiters = (proposalId, sessionId) => {
     if (proposalId && permissionWaitersByProposal.has(proposalId)) {
@@ -453,6 +534,17 @@ export function createAppServer({
           return;
         }
         if (await repoHandlers.handleRepoRoutes(req, res, { method, pathname, cfg, authState })) {
+          return;
+        }
+        if (
+          await agentBusHandlers.handleAgentBusRoutes(req, res, {
+            method,
+            pathname,
+            urlObj,
+            cfg,
+            authState,
+          })
+        ) {
           return;
         }
 
@@ -1094,6 +1186,7 @@ export function createAppServer({
             force: Boolean(body?.force),
           });
           notifyPermissionWaiters(null, result.session.id);
+          notifySessionWaiters(result.session.id);
           for (const pid of result.cancelledProposalIds || []) {
             notifyPermissionWaiters(pid, result.session.id);
             const prop = await store.getProposal(pid);
@@ -1532,6 +1625,7 @@ export function createAppServer({
                   reconciledIds.add(s.id);
                   if (closed?.alreadyFinal) continue;
                   notifyPermissionWaiters(null, s.id);
+                  notifySessionWaiters(s.id);
                   const msg = await store.addMessage({
                     itemId: s.item_id,
                     sessionId: s.id,
@@ -1599,6 +1693,8 @@ export function createAppServer({
             projects: Array.isArray(body.projects) ? body.projects : null,
             harnesses: Array.isArray(body.harnesses) ? body.harnesses : null,
             cwdByProject: body.cwdByProject || {},
+            askOnly: Boolean(body.askOnly),
+            excludeAsk: Boolean(body.excludeAsk),
           });
           if (!claimed) return sendJson(res, 200, { claimed: null });
           hub.emitItem(claimed.item.id, 'session_update', { session: claimed.session });
@@ -1833,6 +1929,12 @@ export function createAppServer({
           const sessionId = runnerPermCreateMatch[1];
           const session = await store.getSession(sessionId);
           if (!session) return sendJson(res, 404, { error: 'Session not found.' });
+          if (isEphemeralAskSession(session)) {
+            return sendJson(res, 403, {
+              error: 'Interactive permission requests are forbidden for ephemeral read-only ask sessions.',
+              code: 'BUS_ASK_NON_INTERACTIVE',
+            });
+          }
 
           const body = await readJsonBody(req);
           const options = Array.isArray(body.options) ? body.options : [];
@@ -1957,11 +2059,13 @@ export function createAppServer({
           // Idempotent retry / late completion guard: never duplicate final messages or proposals
           if (session.alreadyFinal) {
             notifyPermissionWaiters(null, session.id);
+            notifySessionWaiters(session.id);
             hub.emitItem(session.item_id, 'session_update', { session });
             hub.emitGlobal('runner_updated', { sessionId: session.id });
             return sendJson(res, 200, { ok: true, session, proposal: null, alreadyFinal: true });
           }
 
+          const isEphemeralAsk = isEphemeralAskSession(session);
           const harnessLabel = session.harness || DEFAULT_HARNESS_ID;
           let failoverOptions = [];
           if (quotaAlert) {
@@ -1976,7 +2080,12 @@ export function createAppServer({
           // Persist final assistant message if provided and not already posted
           let quotaAlertMessagePosted = false;
           if (body.finalMessage && String(body.finalMessage).trim()) {
-            const isQuotaAlertMsg = Boolean(quotaAlert && body.messageKind === 'quota_alert');
+            const isAgentAnswer = isEphemeralAsk || body.messageKind === 'agent_answer';
+            const isQuotaAlertMsg =
+              !isAgentAnswer && Boolean(quotaAlert && body.messageKind === 'quota_alert');
+            const finalContent = isAgentAnswer
+              ? truncateBusAnswer(body.finalMessage, MAX_BUS_ANSWER_CHARS)
+              : String(body.finalMessage).trim();
             const msg = await store.addMessage({
               itemId: session.item_id,
               sessionId: session.id,
@@ -1984,8 +2093,10 @@ export function createAppServer({
               senderName:
                 body.author ||
                 (session.action === 'orchestrate' ? `${harnessLabel}-orchestrator` : harnessLabel),
-              kind: body.messageKind || (session.action === 'plan' ? 'plan' : 'text'),
-              content: String(body.finalMessage).trim(),
+              kind: isAgentAnswer
+                ? 'agent_answer'
+                : body.messageKind || (session.action === 'plan' ? 'plan' : 'text'),
+              content: finalContent,
               metadata: {
                 action: session.action,
                 harness: harnessLabel,
@@ -1995,6 +2106,17 @@ export function createAppServer({
                 duration_ms: session.duration_ms,
                 num_turns: session.num_turns,
                 denied_actions: body.deniedActions || [],
+                ...(isAgentAnswer
+                  ? {
+                      ephemeral: isEphemeralAsk || undefined,
+                      bus_kind: 'agent_answer',
+                      correlation_id: session.metadata?.correlation_id || undefined,
+                      source_session_id: session.metadata?.source_session_id || undefined,
+                      source_item_id: session.metadata?.source_item_id || undefined,
+                      source_project: session.metadata?.source_project || undefined,
+                      hop_count: session.metadata?.hop_count,
+                    }
+                  : {}),
                 ...(isQuotaAlertMsg
                   ? {
                       quota_alert: quotaAlert,
@@ -2002,12 +2124,13 @@ export function createAppServer({
                     }
                   : {}),
               },
+              skipSupersede: isAgentAnswer,
             });
             if (isQuotaAlertMsg) quotaAlertMessagePosted = true;
             hub.emitItem(session.item_id, 'message', { message: msg });
           }
 
-          if (quotaAlert && !quotaAlertMessagePosted) {
+          if (quotaAlert && !quotaAlertMessagePosted && !isEphemeralAsk) {
             const alertMsg = await store.addMessage({
               itemId: session.item_id,
               sessionId: session.id,
@@ -2040,9 +2163,9 @@ export function createAppServer({
             });
           }
 
-          // Optionally auto-create a DB proposal (e.g., for Plan First runs or mid-run blockers)
+          // Optionally auto-create a DB proposal (strictly suppressed on ephemeral ask sessions)
           let proposal = null;
-          if (body.createProposal) {
+          if (body.createProposal && !isEphemeralAsk) {
             const pRes = await store.createProposal({
               mode: body.createProposal.mode || 'plan',
               itemId: session.item_id,
@@ -2094,6 +2217,7 @@ export function createAppServer({
 
           const item = await store.getItem(session.item_id);
           notifyPermissionWaiters(null, session.id);
+          notifySessionWaiters(session.id);
           for (const pid of session.cancelledProposalIds || []) {
             notifyPermissionWaiters(pid, session.id);
             const prop = await store.getProposal(pid);
@@ -2312,6 +2436,10 @@ export function createAppServer({
       for (const wake of set) wake();
     }
     permissionWaitersBySession.clear();
+    for (const set of sessionWaitersBySession.values()) {
+      for (const wake of set) wake();
+    }
+    sessionWaitersBySession.clear();
     terminalRelay.closeAll();
     tickets.clear();
     hub.closeAll();

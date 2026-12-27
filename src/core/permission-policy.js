@@ -9,6 +9,7 @@ import {
   READ_ONLY_GIT_SUBCOMMANDS,
   READ_ONLY_HANDOFF_SUBCOMMANDS,
   AGENT_TRIAGE_HANDOFF_SUBCOMMANDS,
+  BUS_HANDOFF_SUBCOMMANDS,
   VERIFICATION_ELIGIBLE_STAGE_PREFIXES,
   DENIED_SHELL_COMMANDS,
   isVerificationStage,
@@ -27,6 +28,7 @@ export {
   READ_ONLY_GIT_SUBCOMMANDS,
   READ_ONLY_HANDOFF_SUBCOMMANDS,
   AGENT_TRIAGE_HANDOFF_SUBCOMMANDS,
+  BUS_HANDOFF_SUBCOMMANDS,
   VERIFICATION_ELIGIBLE_STAGE_PREFIXES,
   DENIED_SHELL_COMMANDS,
   isVerificationStage,
@@ -297,7 +299,10 @@ export function selectPermissionOption(
   };
 }
 
-function buildReadOnlyDenyReason({ isAgent, isAgentPlan = false, detail }) {
+function buildReadOnlyDenyReason({ isAgent, isAgentPlan = false, isEphemeralAsk = false, detail }) {
+  if (isEphemeralAsk) {
+    return `Blocked in ephemeral read-only ask session: ${detail}. Inter-Agent Bus ask sessions are strictly read-only and non-interactive.`;
+  }
   if (isAgentPlan) {
     return `Blocked in Research & Plan (read-only) mode: ${detail}. Wait for Independent Plan Review to finish, then approve Create Tickets from Plan or switch to Advisor/Hands-On mode.`;
   }
@@ -307,12 +312,22 @@ function buildReadOnlyDenyReason({ isAgent, isAgentPlan = false, detail }) {
   return `Blocked in read-only sandbox mode: ${detail}. Switch to an unsandboxed Work session to modify files or run mutating commands.`;
 }
 
-function allowOnceOrAsk(options, rule, reason) {
+function allowOnceOrAsk(options, rule, reason, { isEphemeralAsk = false } = {}) {
   const resolution = selectPermissionOption(options, 'allow', {
     allowPersistent: false,
     reason,
   });
   if (!resolution) {
+    if (isEphemeralAsk) {
+      const denyReason =
+        'Blocked in ephemeral read-only ask session (non-interactive): harness offered no single-use allow_once option.';
+      return {
+        decision: 'deny',
+        rule: 'ephemeral_ask_no_single_use_allow_option',
+        reason: denyReason,
+        resolution: selectPermissionOption(options, 'deny', { reason: denyReason }),
+      };
+    }
     return {
       decision: 'ask',
       rule: 'no_single_use_allow_option',
@@ -339,10 +354,12 @@ function allowOnceOrAsk(options, rule, reason) {
  */
 export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
   const isAgent = Boolean(context.isAgent);
+  const isEphemeralAsk = Boolean(context.isEphemeralAsk);
   const action = String(context.action || 'message').trim().toLowerCase();
   const isAgentPlan = isAgent && action === 'plan';
-  const isReadOnly =
-    context.readOnly !== undefined
+  const isReadOnly = isEphemeralAsk
+    ? true
+    : context.readOnly !== undefined
       ? Boolean(context.readOnly)
       : Boolean(context.sandbox) || isAgentPlan;
   const dispatchPolicy =
@@ -364,7 +381,7 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
   // 1. Read-only non-shell tools (read_file, grep_search, list_dir, kind='read'|'search')
   if (classified.category === 'read_only') {
     const reason = `Auto-approved read-only tool (${classified.toolName || classified.kind || 'read'})`;
-    return allowOnceOrAsk(options, 'readonly_tool', reason);
+    return allowOnceOrAsk(options, 'readonly_tool', reason, { isEphemeralAsk });
   }
 
   // 2. File edit/write/delete tools
@@ -375,6 +392,7 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       const reason = buildReadOnlyDenyReason({
         isAgent,
         isAgentPlan,
+        isEphemeralAsk,
         detail: `file edit (${label}${targetSuffix}) is disabled`,
       });
       const resolution = selectPermissionOption(options, 'deny', { reason });
@@ -394,6 +412,7 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
         const reason = buildReadOnlyDenyReason({
           isAgent,
           isAgentPlan,
+          isEphemeralAsk,
           detail: 'empty or uninspectable shell command cannot be verified as read-only',
         });
         return {
@@ -418,18 +437,21 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
     });
 
     if (shell.category === 'read_only') {
-      return allowOnceOrAsk(options, shell.rule, shell.reason);
+      return allowOnceOrAsk(options, shell.rule, shell.reason, { isEphemeralAsk });
     }
 
     if (shell.category === 'read_only_verify') {
-      const verifyAllowed = (!isAgent && isVerificationStage(stageKey)) || Boolean(mergeContext?.approved);
+      const verifyAllowed =
+        !isEphemeralAsk &&
+        ((!isAgent && isVerificationStage(stageKey)) || Boolean(mergeContext?.approved));
       if (verifyAllowed) {
-        return allowOnceOrAsk(options, shell.rule, shell.reason);
+        return allowOnceOrAsk(options, shell.rule, shell.reason, { isEphemeralAsk });
       }
       if (isReadOnly) {
         const reason = buildReadOnlyDenyReason({
           isAgent,
           isAgentPlan,
+          isEphemeralAsk,
           detail: `${shell.reason} is only auto-allowed in plan/explore/review verification stages`,
         });
         return {
@@ -521,6 +543,15 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
     }
 
     if (shell.category === 'handoff_triage') {
+      if (isEphemeralAsk) {
+        const reason = `Blocked in ephemeral read-only ask session: confused-deputy guard denies \`handoff ${shell.subcommand}\` during inter-agent Q&A.`;
+        return {
+          decision: 'deny',
+          rule: 'ephemeral_ask_deny_handoff_triage',
+          reason,
+          resolution: selectPermissionOption(options, 'deny', { reason }),
+        };
+      }
       if (isAgentPlan) {
         const reason = `Blocked in Research & Plan (read-only) mode: do not call \`handoff ${shell.subcommand}\` during Research & Plan stages. Output your Proposed Ticket Breakdown in Markdown first so Independent Plan Review can verify it before ticket creation.`;
         return {
@@ -532,7 +563,7 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       }
       if (isAgent) {
         const reason = `Allowed Project Agent Handoff triage command (handoff ${shell.subcommand})`;
-        return allowOnceOrAsk(options, 'agent_handoff_triage', reason);
+        return allowOnceOrAsk(options, 'agent_handoff_triage', reason, { isEphemeralAsk });
       }
       if (isReadOnly) {
         const reason =
@@ -552,6 +583,16 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
     }
 
     if (shell.category === 'handoff_dispatch') {
+      if (isEphemeralAsk) {
+        const reason =
+          'Blocked in ephemeral read-only ask session: confused-deputy guard denies `handoff dispatch` during inter-agent Q&A even on direct-dispatch projects.';
+        return {
+          decision: 'deny',
+          rule: 'ephemeral_ask_deny_handoff_dispatch',
+          reason,
+          resolution: selectPermissionOption(options, 'deny', { reason }),
+        };
+      }
       if (isAgentPlan) {
         const reason =
           'Blocked in Research & Plan (read-only) mode: direct `handoff dispatch` is disabled during Research & Plan stages. Output your Proposed Ticket Breakdown in Markdown first.';
@@ -565,7 +606,7 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       if (isAgent) {
         if (dispatchPolicy === 'direct') {
           const reason = 'Allowed Project Agent direct dispatch (Dispatch Policy = Direct Dispatch)';
-          return allowOnceOrAsk(options, 'agent_direct_dispatch', reason);
+          return allowOnceOrAsk(options, 'agent_direct_dispatch', reason, { isEphemeralAsk });
         }
         const reason =
           'Blocked by Dispatch Policy (Ask via Dispatch Card): direct `handoff dispatch` is disabled. Use `handoff propose-dispatch` instead so the user can approve or override via a Dispatch Card.';
@@ -595,11 +636,104 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       };
     }
 
+    if (shell.category === 'handoff_bus_delegate') {
+      if (isEphemeralAsk) {
+        const reason =
+          'Blocked in ephemeral read-only ask session: confused-deputy guard denies `handoff delegate` during inter-agent Q&A even on direct-dispatch projects.';
+        return {
+          decision: 'deny',
+          rule: 'ephemeral_ask_deny_bus_delegate',
+          reason,
+          resolution: selectPermissionOption(options, 'deny', { reason }),
+        };
+      }
+      if (isAgentPlan) {
+        const reason =
+          'Blocked in Research & Plan (read-only) mode: `handoff delegate` is disabled during Research & Plan stages.';
+        return {
+          decision: 'deny',
+          rule: 'agent_plan_deny_bus_delegate',
+          reason,
+          resolution: selectPermissionOption(options, 'deny', { reason }),
+        };
+      }
+      if (isReadOnly) {
+        const reason = buildReadOnlyDenyReason({
+          isAgent,
+          isAgentPlan,
+          isEphemeralAsk,
+          detail: '`handoff delegate` is not allowed',
+        });
+        return {
+          decision: 'deny',
+          rule: 'readonly_deny_bus_delegate',
+          reason,
+          resolution: selectPermissionOption(options, 'deny', { reason }),
+        };
+      }
+      return {
+        decision: 'ask',
+        rule: 'writable_ask_bus_delegate',
+        reason: shell.reason,
+      };
+    }
+
+    if (shell.category === 'handoff_bus_notify') {
+      if (isEphemeralAsk) {
+        const reason =
+          'Blocked in ephemeral read-only ask session: `handoff notify` is disabled during inter-agent Q&A.';
+        return {
+          decision: 'deny',
+          rule: 'ephemeral_ask_deny_bus_notify',
+          reason,
+          resolution: selectPermissionOption(options, 'deny', { reason }),
+        };
+      }
+      if (isAgentPlan) {
+        const reason =
+          'Blocked in Research & Plan (read-only) mode: `handoff notify` is disabled during Research & Plan stages.';
+        return {
+          decision: 'deny',
+          rule: 'agent_plan_deny_bus_notify',
+          reason,
+          resolution: selectPermissionOption(options, 'deny', { reason }),
+        };
+      }
+      if (!isAgent && isReadOnly) {
+        const reason = buildReadOnlyDenyReason({
+          isAgent: false,
+          detail: '`handoff notify` is disabled during read-only ticket runs',
+        });
+        return {
+          decision: 'deny',
+          rule: 'readonly_deny_bus_notify',
+          reason,
+          resolution: selectPermissionOption(options, 'deny', { reason }),
+        };
+      }
+      return allowOnceOrAsk(
+        options,
+        'handoff_bus_notify_allowed',
+        'Allowed Inter-Agent Bus async peer note (handoff notify)',
+        { isEphemeralAsk }
+      );
+    }
+
+    if (shell.category === 'handoff_bus_ask') {
+      return allowOnceOrAsk(
+        options,
+        'handoff_bus_ask_allowed',
+        'Allowed Inter-Agent Bus read-only query (handoff ask)',
+        { isEphemeralAsk }
+      );
+    }
+
     // Mutating or unsafe shell command (denied binary, unknown binary, dangerous flag, unsafe syntax)
     if (isReadOnly) {
       const reason = buildReadOnlyDenyReason({
         isAgent,
         isAgentPlan,
+        isEphemeralAsk,
         detail: shell.reason,
       });
       return {
@@ -617,7 +751,16 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
     };
   }
 
-  // 4. Other tools (e.g. fetch, browser, unknown MCP tools) -> ask interactively
+  // 4. Other tools (e.g. fetch, browser, unknown MCP tools)
+  if (isEphemeralAsk) {
+    const reason = `Blocked in ephemeral read-only ask session (non-interactive): tool "${reqInfo.toolName || reqInfo.title || 'tool'}" is denied.`;
+    return {
+      decision: 'deny',
+      rule: 'ephemeral_ask_deny_other_tool',
+      reason,
+      resolution: selectPermissionOption(options, 'deny', { reason }),
+    };
+  }
   return {
     decision: 'ask',
     rule: 'default_ask',

@@ -31,6 +31,11 @@ import { formatCompactNumber, formatDuration } from '../src/core/stream-parser.j
 import { runSetupWizard, runPairCommand } from '../src/core/setup-wizard.js';
 import { runDoctor, formatDoctorReport } from '../src/core/doctor.js';
 import { buildGitChangeMap } from '../src/core/git-delivery.js';
+import {
+  runBusNotifyCli,
+  runBusAskCli,
+  DEFAULT_ASK_TIMEOUT_SECONDS,
+} from '../src/core/agent-bus.js';
 
 function parseArgs(argv) {
   const positionals = [];
@@ -75,6 +80,10 @@ Propose changes for user review (saved in PostgreSQL & posted inline in chat):
   handoff propose-update <ID> [--mode update|plan|approval|merge] [--status <status>] [--priority <p>] [--title "<title>"] [--labels a,b] [--branch "<branch>"] [--code-pr "<url>"] [--chat-id "<id>"] [--append-note "<note>"] [--author agent]
   handoff propose-merge <ITEM-ID> --branch <branch> --target <target> [--pr <url>] [--batch-items <ID1,ID2>] [--verification "<verdict>"] --summary "<text>" [--author agent]
   handoff propose-dispatch <TARGET-ID> [--action plan|work|orchestrate|merge|message] [--delivery-policy pr_approval|branch_only] [--message "<msg>"] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model "<m>"] [--runner <runner-id>] [--from-item <AGENT-ID>] [--author agent:project]
+
+Inter-Agent Bus (requires active agent session via HANDOFF_SESSION_ID):
+  handoff notify <TARGET-ID> "<note>" [--json]
+  handoff ask <AGENT-ID> "<question>" [--timeout 90] [--json]
 
 Host Runner & Setup:
   handoff setup [--mode all-in-one|connect-runner] [--tls caddy|tailscale|local] [--domain <host>] [--url <url>] [--pair <token>] [--name <runner-name>] [--install-service] [--start] [--non-interactive] [--json]
@@ -431,6 +440,55 @@ async function main() {
         console.log(JSON.stringify(res, null, 2));
       } else {
         console.log(`Queued ${action} session ${res.session.id} for ${res.item.id}.`);
+      }
+      return;
+    }
+
+    case 'notify': {
+      const targetId = args[0];
+      const note =
+        typeof flags.note === 'string'
+          ? flags.note
+          : typeof flags.message === 'string'
+            ? flags.message
+            : args.slice(1).join(' ');
+      const res = await runBusNotifyCli({
+        api,
+        targetItemId: targetId,
+        note,
+        sourceSessionId: process.env.HANDOFF_SESSION_ID || '',
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(
+          `Sent peer note (#${res.message.id}) to ${res.provenance.target_item_id} (correlation=${res.provenance.correlation_id}).`
+        );
+      }
+      return;
+    }
+
+    case 'ask': {
+      const targetId = args[0];
+      const question =
+        typeof flags.question === 'string'
+          ? flags.question
+          : typeof flags.message === 'string'
+            ? flags.message
+            : args.slice(1).join(' ');
+      const timeoutSec =
+        flags.timeout !== undefined ? flags.timeout : DEFAULT_ASK_TIMEOUT_SECONDS;
+      const res = await runBusAskCli({
+        api,
+        targetItemId: targetId,
+        question,
+        sourceSessionId: process.env.HANDOFF_SESSION_ID || '',
+        timeoutSeconds: timeoutSec,
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(res.answer || '(No answer returned.)');
       }
       return;
     }

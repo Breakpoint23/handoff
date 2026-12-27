@@ -1407,6 +1407,7 @@ export async function runCrossHarnessOrchestration({
   item,
   project,
   recentMessages = [],
+  unreadAgentNotes = [],
   cwd,
   logsDir,
   env = {},
@@ -1502,6 +1503,7 @@ export async function runCrossHarnessOrchestration({
       project,
       session,
       recentMessages,
+      unreadAgentNotes,
     });
     const planRun = await executePlanAndReviewStages({
       runStage,
@@ -1557,6 +1559,7 @@ export async function runCrossHarnessOrchestration({
     project,
     session,
     recentMessages,
+    unreadAgentNotes,
     planBrief,
     cliPath,
     harnessId: implement.harness,
