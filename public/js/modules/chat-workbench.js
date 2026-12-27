@@ -519,7 +519,7 @@ export function renderSubagentHistoryHtml(
 export function renderInspectorTelemetrySummaryHtml(
   sessions = [],
   item = null,
-  { escapeHtml = defaultEscapeHtml } = {}
+  { includeUsage = true, escapeHtml = defaultEscapeHtml } = {}
 ) {
   const telemetry = summarizeChatSessionsTelemetry(sessions, item);
   const parts = [];
@@ -535,13 +535,13 @@ export function renderInspectorTelemetrySummaryHtml(
     );
   }
 
-  if (telemetry.runsCount > 0) {
+  if (includeUsage && telemetry.runsCount > 0) {
     parts.push(
       `<span class="inspector-telemetry-item">${escapeHtml(`${telemetry.runsCount} run${telemetry.runsCount === 1 ? '' : 's'}`)}</span>`
     );
   }
 
-  if (telemetry.usage.total_tokens > 0) {
+  if (includeUsage && telemetry.usage.total_tokens > 0) {
     const breakdownTitle = formatUsageBreakdownTitle(telemetry.usage);
     const title = `${breakdownTitle}${telemetry.runsCount > 0 ? ` (${telemetry.runsCount} run${telemetry.runsCount === 1 ? '' : 's'})` : ''}`;
     parts.push(

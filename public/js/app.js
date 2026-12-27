@@ -579,6 +579,7 @@ function renderDrawerSessionHistory() {
   }
   if (telemetryEl) {
     const telemetryHtml = renderInspectorTelemetrySummaryHtml(sessions, state.activeItem, {
+      includeUsage: !summaryEl,
       escapeHtml,
     });
     telemetryEl.innerHTML = telemetryHtml;
@@ -3108,6 +3109,11 @@ async function persistActiveChatPreferences({ reset = false } = {}) {
       const agentIdx = state.agents.findIndex((a) => a.id === res.item.id);
       if (agentIdx >= 0) state.agents[agentIdx] = res.item;
       renderDrawerHeaderSummary(res.item);
+      if (isAgentChannel(res.item)) {
+        renderAgentOverviewPane(res.item);
+      } else {
+        renderDrawerSessionHistory();
+      }
     }
   } catch {
     // Non-fatal: selection will still be sent & persisted with the next message
@@ -3499,6 +3505,7 @@ function populateDrawerFields(item) {
   $('drawerBodyPreview').innerHTML = renderMarkdown(item.body || '');
   $('drawerUpdatedMeta').textContent = `Updated ${formatRelative(item.updated_at)}`;
   setChatAction(state.chatAction);
+  renderDrawerSessionHistory();
   syncChatHarnessPicker({ resetSelection: state.chatSelectionInitializedFor !== item.id });
 }
 
@@ -3598,6 +3605,9 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
   });
   setInspectorOpen(initialInspectorOpen, { persist: false });
   closeComposerPopovers();
+  $('chatSubagentsBar')?.classList.add('hidden');
+  const subList = $('chatSubagentsList');
+  if (subList) subList.innerHTML = '';
   $('btnChatScrollBottom')?.classList.add('hidden');
   $('drawerBody').classList.remove('hidden');
   $('drawerBodyPreview').classList.add('hidden');
@@ -3943,6 +3953,7 @@ async function refreshData() {
       const fresh = state.items.find((i) => i.id === state.activeItem.id) || state.activeItem;
       state.activeItem = fresh;
       renderDrawerHeaderSummary(fresh);
+      renderDrawerSessionHistory();
     }
   }
 }

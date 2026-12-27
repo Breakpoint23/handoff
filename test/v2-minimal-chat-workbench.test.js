@@ -399,6 +399,16 @@ test('Inspector telemetry summary and subagent history render full secondary met
   assert.ok(telemetryHtml.includes('Think: 1.5k'));
   assert.ok(!/<[^>]*\son[a-z]+\s*=/i.test(telemetryHtml));
 
+  // Ticket inspector omits duplicate runs/tokens when section header already displays them
+  const modelOnlyTelemetryHtml = renderInspectorTelemetrySummaryHtml(
+    sessions,
+    { chat_model: 'google/gemini-3-pro', chat_effort: 'high' },
+    { includeUsage: false }
+  );
+  assert.ok(modelOnlyTelemetryHtml.includes('Sticky: agy · gemini-3-pro · high'));
+  assert.ok(!modelOnlyTelemetryHtml.includes('1 run'));
+  assert.ok(!modelOnlyTelemetryHtml.includes('11.5k tok'));
+
   const subHistoryHtml = renderSubagentHistoryHtml(sessions);
   assert.ok(subHistoryHtml.includes('Code Reviewer'));
   assert.ok(subHistoryHtml.includes('codex · gpt-5.4'));
@@ -584,4 +594,19 @@ test('public/index.html enforces strict CSP and minimalist Phase 1 drawer/compos
     const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
     assert.equal(/\son(?:click|change|input|submit|keydown|keyup|error|load)\s*=/i.test(src), false, `Inline handler found in ${rel}`);
   }
+
+  // Regression guard: sticky model/effort changes & drawer switches keep Inspector telemetry and live subagents bar in sync
+  const appSrc = fs.readFileSync(path.join(ROOT, 'public/js/app.js'), 'utf8');
+  const persistBlock = appSrc.slice(
+    appSrc.indexOf('async function persistActiveChatPreferences'),
+    appSrc.indexOf('function syncChatModelCapabilityNote')
+  );
+  assert.ok(persistBlock.includes('renderDrawerSessionHistory()'), 'persistActiveChatPreferences must refresh ticket inspector telemetry');
+  assert.ok(persistBlock.includes('renderAgentOverviewPane(res.item)'), 'persistActiveChatPreferences must refresh agent overview telemetry');
+
+  const openBlock = appSrc.slice(
+    appSrc.indexOf('async function openItemDrawer'),
+    appSrc.indexOf('// Connect SSE stream before fetching initial chat')
+  );
+  assert.ok(openBlock.includes("$('chatSubagentsBar')?.classList.add('hidden')"), 'openItemDrawer must reset live subagents strip on drawer switch');
 });

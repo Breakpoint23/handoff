@@ -1115,10 +1115,12 @@ kbd {
   color: color-mix(in srgb, #10b981 75%, var(--text-muted));
 }
 .drawer-summary-scope {
+  display: block;
   flex-shrink: 1;
   min-width: 0;
 }
 .drawer-summary-base-branch.is-non-main {
+  display: block;
   color: color-mix(in srgb, var(--warn) 78%, var(--text-muted));
   font-size: 11.5px;
   flex-shrink: 1;
