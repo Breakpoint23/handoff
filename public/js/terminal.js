@@ -5,6 +5,7 @@
  * from public/vendor/ (zero third-party CDN, strict CSP compliant).
  */
 
+import { renderIcon } from './modules/icons.js';
 import {
   MOBILE_TERMINAL_KEYS,
   TERMINAL_QUICK_SNIPPETS,
@@ -1376,17 +1377,20 @@ export function createTerminalController({
 
     if (dockBtn) {
       dockBtn.classList.toggle('hidden', !desktopSplitEligible);
-      dockBtn.textContent = isRight ? '⬓' : '◨';
+      dockBtn.innerHTML = renderIcon(isRight ? 'panel-bottom' : 'panel-right', { size: 15 });
       dockBtn.title = isRight ? 'Dock terminal to bottom' : 'Dock terminal to right side';
       dockBtn.setAttribute('aria-pressed', String(isRight));
       dockBtn.classList.toggle('active', isRight);
     }
     if (collapseBtn) {
-      collapseBtn.textContent = isCollapsed ? '▲' : isRight ? '▸' : '▼';
+      collapseBtn.innerHTML = renderIcon(
+        isCollapsed ? 'chevron-up' : isRight ? 'chevron-right' : 'chevron-down',
+        { size: 15 }
+      );
       collapseBtn.title = isCollapsed ? 'Expand terminal (Ctrl+`)' : 'Collapse terminal (Ctrl+`)';
     }
     if (maxBtn) {
-      maxBtn.textContent = isMaximized ? '❐' : '▢';
+      maxBtn.innerHTML = renderIcon(isMaximized ? 'minimize-2' : 'maximize-2', { size: 14 });
       maxBtn.title = isMaximized
         ? isRight
           ? 'Restore right split width'

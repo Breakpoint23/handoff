@@ -1379,7 +1379,7 @@ test('FEAT-056 static architecture checks: top-level body mount, z-index 48, ARI
   assert.match(indexHtml, /id="btnSidebarMenu"[\s\S]*?aria-expanded="false"[\s\S]*?aria-controls="sidebarMenuPopover"/);
   assert.match(indexHtml, /id="sidebarMenuPopover"[\s\S]*?role="region"[\s\S]*?aria-label="Workspace settings and tools"/);
   assert.match(indexHtml, /id="btnTheme"[\s\S]*?data-keep-menu-open="true"/);
-  assert.match(indexHtml, /id="btnSheetAgentPrompt"[^>]*>✦ Agent Setup<\/button>/);
+  assert.match(indexHtml, /id="btnSheetAgentPrompt"[^>]*>(?:<svg\b[^>]*>[\s\S]*?<\/svg>\s*)Agent Setup<\/button>/);
 
   const requiredFeat056Ids = [
     'btnSidebarMenu',

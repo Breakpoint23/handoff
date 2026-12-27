@@ -632,7 +632,8 @@ test('XSS escaping and unsafe URL blocking across compact cards, pending strip, 
 
   assert.ok(!combined.includes('<script>'));
   assert.ok(!combined.includes('<img '));
-  assert.ok(!combined.includes('<svg '));
+  assert.ok(!combined.includes('<svg onload'));
+  assert.ok(combined.includes('&lt;svg onload=alert(1)&gt;'));
   assert.ok(combined.includes('&lt;img '));
   assert.ok(combined.includes('&lt;script&gt;'));
   assert.ok(combined.includes('prop-&quot;xss'));

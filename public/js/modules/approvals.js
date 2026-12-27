@@ -10,6 +10,7 @@
  */
 
 import { escapeHtml } from './minimal-views.js';
+import { renderIcon } from './icons.js';
 import { computePlanDrift, renderLayeredChangeMapHtml } from './change-map-ui.js';
 import {
   getSupportedEffortsForHarness,
@@ -117,10 +118,10 @@ export function renderMergeProposalMetaHtml(prop, { planFlowFiles = null } = {})
       ? `<span class="merge-batch-pill" title="Tickets closed after merge">Batch: ${escapeHtml(batchItems.join(', '))}</span>`
       : '';
   const baseBranchCalloutHtml = nonMainTarget
-    ? `<div class="merge-base-callout is-non-main" role="note"><span class="merge-base-callout-icon" aria-hidden="true">⚠</span><span>Base branch: <code>${escapeHtml(target)}</code> — targeting non-main branch</span></div>`
+    ? `<div class="merge-base-callout is-non-main" role="note"><span class="merge-base-callout-icon" aria-hidden="true">${renderIcon('alert-triangle', { size: 14 })}</span><span>Base branch: <code>${escapeHtml(target)}</code> — targeting non-main branch</span></div>`
     : '';
   const verificationHtml = verification
-    ? `<div class="merge-verification-note">✓ ${escapeHtml(verification)}</div>`
+    ? `<div class="merge-verification-note">${renderIcon('check', { size: 13 })} ${escapeHtml(verification)}</div>`
     : '';
   const changeMapHtml = changeMap
     ? renderLayeredChangeMapHtml(changeMap, { drift, proposalId: prop.id || '' })
@@ -448,10 +449,10 @@ export function renderApprovalsSectionsHtml({
     <div class="approvals-toolbar">
       <div class="approvals-summary-pills">
         <span class="approvals-summary-pill ${liveBlockers.length > 0 ? 'is-blocker' : ''}">
-          ✋ Live Blockers <strong>${liveBlockers.length}</strong>
+          ${renderIcon('hand', { size: 14 })} Live Blockers <strong>${liveBlockers.length}</strong>
         </span>
         <span class="approvals-summary-pill is-suggestion">
-          ✦ Suggested Changes <strong>${suggestedChanges.length}</strong>
+          ${renderIcon('sparkles', { size: 14 })} Suggested Changes <strong>${suggestedChanges.length}</strong>
         </span>
       </div>
       <div class="approvals-toolbar-actions">
@@ -466,7 +467,7 @@ export function renderApprovalsSectionsHtml({
       <section class="approvals-section is-blockers" aria-label="Live Blockers">
         <div class="approvals-section-header">
           <div class="approvals-section-title-group">
-            <span class="approvals-section-title">✋ Live Blockers (Needs You Now)</span>
+            <span class="approvals-section-title">${renderIcon('hand', { size: 15 })} Live Blockers (Needs You Now)</span>
             <span class="column-count is-blocker">${liveBlockers.length}</span>
           </div>
           <span class="muted small">Paused agents waiting for your permission or decision before continuing.</span>
@@ -483,7 +484,7 @@ export function renderApprovalsSectionsHtml({
       <section class="approvals-section is-suggestions" aria-label="Suggested Changes">
         <div class="approvals-section-header">
           <div class="approvals-section-title-group">
-            <span class="approvals-section-title">✦ Suggested Changes</span>
+            <span class="approvals-section-title">${renderIcon('sparkles', { size: 15 })} Suggested Changes</span>
             <span class="column-count">${suggestedChanges.length}</span>
           </div>
           <span class="muted small">Proposed plans, ticket edits, new items, and agent dispatches — nothing is blocked.</span>

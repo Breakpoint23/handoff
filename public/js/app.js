@@ -7,6 +7,7 @@ import {
   connectItemStream,
 } from './api.js';
 import { escapeHtml, renderMarkdown, bindMarkdownEvents } from './markdown-preview.js';
+import { renderIcon } from './modules/icons.js';
 import {
   hydrateVisualPreviews,
   rethemeVisualPreviews,
@@ -835,7 +836,11 @@ function setChatAction(action) {
   const meta = getComposerModeMeta(next, isAgent);
   const pillIcon = $('chatModePillIcon');
   const pillLabel = $('chatModePillLabel');
-  if (pillIcon) pillIcon.textContent = meta.icon;
+  if (pillIcon) {
+    pillIcon.innerHTML = meta.iconName
+      ? renderIcon(meta.iconName, { size: 14 })
+      : escapeHtml(meta.icon);
+  }
   if (pillLabel) pillLabel.textContent = meta.short;
   const pill = $('btnChatModePill');
   if (pill) {
@@ -946,9 +951,9 @@ function renderSidebar() {
       const vps = getProjectVpsStatus(p);
       const vpsBadge =
         vps.state === 'provisioning'
-          ? `<span class="project-vps-indicator is-provisioning" title="${escapeHtml(vps.label)}">⏳</span>`
+          ? `<span class="project-vps-indicator is-provisioning" title="${escapeHtml(vps.label)}">${renderIcon('clock', { size: 13 })}</span>`
           : vps.state === 'failed'
-            ? `<span class="project-vps-indicator is-failed" title="${escapeHtml(`Provision failed: ${vps.error}`)}">⚠</span>`
+            ? `<span class="project-vps-indicator is-failed" title="${escapeHtml(`Provision failed: ${vps.error}`)}">${renderIcon('alert-triangle', { size: 13 })}</span>`
             : '';
       const projApprovals = approvalCounts.byProject[p.slug] || { total: 0, blockers: 0, stale: 0 };
       const blockerDotHtml =
@@ -973,8 +978,8 @@ function renderSidebar() {
         ${vpsBadge}
         ${blockerDotHtml}
         <span class="project-count">${openCount(p.slug)}</span>
-        <button type="button" class="project-agent-btn ${agBusy ? 'is-busy' : ''}" data-open-project-agent="${escapeHtml(p.slug)}" title="Chat with ${escapeHtml(p.slug === 'general' ? 'Workspace' : p.name)} Agent">✦</button>
-        <button type="button" class="project-edit-btn" data-edit-project="${escapeHtml(p.slug)}" title="Edit project">✎</button>
+        <button type="button" class="project-agent-btn ${agBusy ? 'is-busy' : ''}" data-open-project-agent="${escapeHtml(p.slug)}" title="Chat with ${escapeHtml(p.slug === 'general' ? 'Workspace' : p.name)} Agent">${renderIcon('sparkles', { size: 13 })}</button>
+        <button type="button" class="project-edit-btn" data-edit-project="${escapeHtml(p.slug)}" title="Edit project">${renderIcon('pencil', { size: 13 })}</button>
       </div>
     `;
     })
@@ -989,7 +994,7 @@ function renderSidebar() {
   if (wsBadge) {
     const wsWaiting = wsAgent && isItemWaitingApproval(wsAgent);
     const wsLive = wsAgent && isItemLiveSession(wsAgent);
-    wsBadge.textContent = wsWaiting ? '✋' : '●';
+    wsBadge.innerHTML = wsWaiting ? renderIcon('hand', { size: 11 }) : '●';
     wsBadge.classList.toggle('hidden', !wsWaiting && !wsLive);
   }
 
@@ -1366,7 +1371,7 @@ function renderAgentInboxStrip(projMap) {
       const waiting = isItemWaitingApproval(a);
       const live = isItemLiveSession(a);
       const pill = waiting
-        ? `<span class="inbox-state-pill waiting">✋ Approval</span>`
+        ? `<span class="inbox-state-pill waiting">${renderIcon('hand', { size: 12 })} Approval</span>`
         : live
           ? `<span class="inbox-state-pill live">● Live</span>`
           : `<span class="agent-scope-chip">${isWs ? 'All Projects' : escapeHtml(proj?.name || a.project)}</span>`;
@@ -1378,7 +1383,7 @@ function renderAgentInboxStrip(projMap) {
       return `
         <button type="button" class="agent-strip-card ${waiting ? 'is-waiting' : live ? 'is-live' : ''}" data-open-agent-id="${escapeHtml(a.id)}">
           <div class="agent-strip-top">
-            <span class="agent-strip-title">✦ ${escapeHtml(a.title)}</span>
+            <span class="agent-strip-title">${renderIcon('sparkles', { size: 14 })} ${escapeHtml(a.title)}</span>
             ${pill}
           </div>
           <div class="agent-strip-preview">${escapeHtml(preview)}</div>
@@ -1389,7 +1394,7 @@ function renderAgentInboxStrip(projMap) {
 
   return `
     <div class="inbox-agents-strip">
-      <div class="inbox-section-title">✦ General Agents</div>
+      <div class="inbox-section-title">${renderIcon('sparkles', { size: 13 })} General Agents</div>
       <div class="agent-strip-grid">${cards}</div>
     </div>
   `;
@@ -1406,7 +1411,7 @@ function renderMobilePinnedAgentCard(pinnedAgent, projMap) {
       ? 'is-live'
       : '';
   const statusPill = pinnedAgent.isWaiting
-    ? `<span class="inbox-state-pill waiting">✋ Approval</span>`
+    ? `<span class="inbox-state-pill waiting">${renderIcon('hand', { size: 12 })} Approval</span>`
     : pinnedAgent.isLive
       ? `<span class="inbox-state-pill live">● Live</span>`
       : `<span class="agent-scope-chip">${isWs ? 'All Projects' : escapeHtml(proj?.name || pinnedAgent.project)}</span>`;
@@ -1427,7 +1432,7 @@ function renderMobilePinnedAgentCard(pinnedAgent, projMap) {
       <div class="mobile-pinned-agent-top">
         <span class="mobile-pinned-agent-title">
           <span class="project-dot" style="background:${scopeDotColor}" aria-hidden="true"></span>
-          <span class="mobile-pinned-agent-star" aria-hidden="true">✦</span>
+          <span class="mobile-pinned-agent-star" aria-hidden="true">${renderIcon('sparkles', { size: 14 })}</span>
           <span>${escapeHtml(pinnedAgent.title)}</span>
         </span>
         ${statusPill}
@@ -1481,8 +1486,8 @@ function renderInboxView() {
   const filterBarHtml = `
     <div class="inbox-filter-bar" id="inboxFilterBar">
       <button type="button" class="inbox-filter-chip ${state.inboxFilter === 'all' ? 'active' : ''}" data-inbox-filter="all">All <span>${allFiltered.length}</span></button>
-      <button type="button" class="inbox-filter-chip ${blockerItems.length > 0 ? 'is-blocker-chip' : ''} ${state.inboxFilter === 'blockers' ? 'active' : ''}" data-inbox-filter="blockers">✋ Live Blockers <span>${blockerItems.length}</span></button>
-      <button type="button" class="inbox-filter-chip ${state.inboxFilter === 'suggestions' ? 'active' : ''}" data-inbox-filter="suggestions">✦ Suggested Changes <span>${suggestionItems.length}</span></button>
+      <button type="button" class="inbox-filter-chip ${blockerItems.length > 0 ? 'is-blocker-chip' : ''} ${state.inboxFilter === 'blockers' ? 'active' : ''}" data-inbox-filter="blockers">${renderIcon('hand', { size: 13 })} Live Blockers <span>${blockerItems.length}</span></button>
+      <button type="button" class="inbox-filter-chip ${state.inboxFilter === 'suggestions' ? 'active' : ''}" data-inbox-filter="suggestions">${renderIcon('sparkles', { size: 13 })} Suggested Changes <span>${suggestionItems.length}</span></button>
       <button type="button" class="inbox-filter-chip ${state.inboxFilter === 'attention' ? 'active' : ''}" data-inbox-filter="attention">Needs Action <span>${attentionItems.length}</span></button>
       <button type="button" class="inbox-filter-chip ${state.inboxFilter === 'chats' ? 'active' : ''}" data-inbox-filter="chats">With Chat <span>${chatItems.length}</span></button>
       <button type="button" class="inbox-filter-chip ${state.inboxFilter === 'open' ? 'active' : ''}" data-inbox-filter="open">Open <span>${openItems.length}</span></button>
@@ -1523,7 +1528,7 @@ function renderInboxView() {
         .map((group) => {
           const ag = group.agent;
           const stateIndicatorHtml = group.hasBlocker
-            ? `<span class="inbox-group-state is-blocker" title="Live blocker">✋${group.blockerCount > 0 ? ` ${group.blockerCount}` : ''}</span>`
+            ? `<span class="inbox-group-state is-blocker" title="Live blocker">${renderIcon('hand', { size: 12 })}${group.blockerCount > 0 ? ` ${group.blockerCount}` : ''}</span>`
             : group.hasLive
               ? `<span class="inbox-group-state is-live" title="Active run">●</span>`
               : '';
@@ -1562,7 +1567,7 @@ function renderInboxView() {
                   title="Chat with ${escapeHtml(ag.title)}"
                   aria-label="Open ${escapeHtml(ag.title)}"
                 >
-                  <span aria-hidden="true">✦</span>
+                  <span aria-hidden="true">${renderIcon('sparkles', { size: 13 })}</span>
                   <span>Agent</span>
                 </button>
               </div>
@@ -1621,7 +1626,7 @@ function renderInboxView() {
       sectionsHtml += `
         <section class="inbox-section is-blockers">
           <div class="inbox-section-header">
-            <span>✋ Live Blockers (Needs You Now)</span>
+            <span>${renderIcon('hand', { size: 14 })} Live Blockers (Needs You Now)</span>
             <span class="column-count is-blocker">${liveBlockerList.length}</span>
           </div>
           <div class="inbox-list">${liveBlockerList.map((i) => renderInboxCard(i, projMap, proposalsByItem)).join('')}</div>
@@ -1632,7 +1637,7 @@ function renderInboxView() {
       sectionsHtml += `
         <section class="inbox-section is-suggestions">
           <div class="inbox-section-header">
-            <span>✦ Suggested Changes</span>
+            <span>${renderIcon('sparkles', { size: 14 })} Suggested Changes</span>
             <span class="column-count">${suggestedList.length}</span>
           </div>
           <div class="inbox-list">${suggestedList.map((i) => renderInboxCard(i, projMap, proposalsByItem)).join('')}</div>
@@ -2400,7 +2405,7 @@ function renderUsageView() {
         <div class="empty-state">
           <h3>Could not load quota &amp; usage telemetry</h3>
           <p class="muted small">${escapeHtml(state.usageError)}</p>
-          <button type="button" class="btn btn-primary btn-sm" id="btnRetryUsageLoad">↻ Retry</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btnRetryUsageLoad">${renderIcon('refresh-cw', { size: 13 })} Retry</button>
         </div>
       `;
       $('btnRetryUsageLoad')?.addEventListener('click', () => {
@@ -3330,7 +3335,7 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
         activeCoord.status !== 'queued' &&
         activeCoord.status !== 'waiting_approval'
     );
-    stopBtn.textContent = activeCoord.cancel_requested ? '■ Force Stop' : '■ Stop';
+    stopBtn.innerHTML = `${renderIcon('square', { size: 11 })} ${activeCoord.cancel_requested ? 'Force Stop' : 'Stop'}`;
     stopBtn.title = activeCoord.cancel_requested
       ? 'Click again to force-stop an unresponsive/orphaned run immediately'
       : 'Stop active agent run';
@@ -3372,7 +3377,7 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
         `${isWs ? 'ws' : 'proj'}|${state.activeItem.title || ''}`,
         `
           <div class="chat-empty chat-empty-agent">
-            <strong>✦ ${escapeHtml(state.activeItem.title)}</strong>
+            <strong>${renderIcon('sparkles', { size: 15 })} ${escapeHtml(state.activeItem.title)}</strong>
             <p>${
               isWs
                 ? 'Ask about status across all your repositories, triage ideas into tickets, or coordinate active runs.'
@@ -3402,7 +3407,7 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
         `
           <div class="chat-load-more-wrap">
             <button type="button" class="btn btn-ghost btn-xs chat-load-more-btn" id="btnLoadEarlierMessages" ${loadingEarlier ? 'disabled' : ''}>
-              ${loadingEarlier ? 'Loading earlier messages…' : '↑ Load earlier messages'}
+              ${loadingEarlier ? 'Loading earlier messages…' : `${renderIcon('arrow-up', { size: 12 })} Load earlier messages`}
             </button>
           </div>
         `,
@@ -3521,7 +3526,7 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
             <button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(directDispatchRes.target_item_id)}">Open ${escapeHtml(directDispatchRes.target_item_id)}</button>
             ${
               liveSess
-                ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(liveSess.id)}">■ Stop Override</button>`
+                ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(liveSess.id)}">${renderIcon('square', { size: 11 })} Stop Override</button>`
                 : ''
             }
           </div>
@@ -3598,7 +3603,7 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
     const streamSender = $('chatStreamingSender');
     if (streamSender) {
       const streamLabel = activeCoord?.harness || state.chatHarness || 'agy';
-      streamSender.textContent = `✦ ${streamLabel}`;
+      streamSender.innerHTML = `${renderIcon('sparkles', { size: 13 })} ${escapeHtml(streamLabel)}`;
     }
     if (state.streamingText) {
       streamBox.classList.remove('hidden');
@@ -3728,7 +3733,7 @@ function renderAgentOverviewPane(item) {
               <button type="button" class="btn-link" data-open-item="${escapeHtml(s.item_id)}">${escapeHtml(s.item_id)}</button>
               <span class="muted small">· ${escapeHtml(s.action)} · ${escapeHtml(s.status)}</span>
             </div>
-            <button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(s.id)}">■ Stop</button>
+            <button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(s.id)}">${renderIcon('square', { size: 11 })} Stop</button>
           </div>
         `
           )
@@ -3748,7 +3753,7 @@ function renderAgentOverviewPane(item) {
 
   pane.innerHTML = `
     <div class="agent-ov-header">
-      <div class="agent-ov-title">✦ ${escapeHtml(item.title)}</div>
+      <div class="agent-ov-title">${renderIcon('sparkles', { size: 15 })} ${escapeHtml(item.title)}</div>
       <div class="muted small">${escapeHtml(item.body || '')}</div>
     </div>
 
@@ -3819,7 +3824,7 @@ function renderAgentOverviewPane(item) {
         <code class="small muted">${escapeHtml(item.chat_id ? `${item.chat_id.slice(0, 14)}…` : 'Fresh session')}</code>
         <div style="display:flex;gap:6px;">
           ${item.chat_id ? `<button type="button" class="btn btn-ghost btn-xs" id="btnAgentCopyResume">Copy Resume</button>` : ''}
-          <button type="button" class="btn btn-ghost btn-xs" id="btnAgentOverviewReset">↻ New Context</button>
+          <button type="button" class="btn btn-ghost btn-xs" id="btnAgentOverviewReset">${renderIcon('refresh-cw', { size: 12 })} New Context</button>
         </div>
       </div>
     </div>
@@ -4066,10 +4071,10 @@ function syncChatHarnessSwitchHint() {
     const currentChatHarness = item?.chat_id ? item.chat_harness || 'agy' : '';
     if (currentChatHarness && state.chatHarness && currentChatHarness !== state.chatHarness) {
       const info = getHarnessInfo(state.harnesses, state.chatHarness);
-      hintEl.textContent = `↻ Fresh ${info?.name || state.chatHarness} session (switching from ${currentChatHarness})`;
+      hintEl.innerHTML = `${renderIcon('refresh-cw', { size: 12 })} Fresh ${escapeHtml(info?.name || state.chatHarness)} session (switching from ${escapeHtml(currentChatHarness)})`;
       hintEl.classList.remove('hidden');
     } else {
-      hintEl.textContent = '';
+      hintEl.innerHTML = '';
       hintEl.classList.add('hidden');
     }
   }

@@ -62,8 +62,8 @@ When adding or adjusting a palette, keep `[data-theme="<id>"]`, `.theme-swatch-b
 
 - **4px / 8px spacing rhythm:** Use multiples of `4px` (`4`, `8`, `12`, `16`, `20`, `24`) for padding, gaps, and section margins; reserve `2px`/`6px`/`10px` only for micro-controls (badges, compact pills, icon buttons).
 - **Radii:** `--radius: 10px` (cards, modals, drawers), `--radius-sm: 7px` (buttons, inputs, nav rows), `999px` (status pills & chips).
-- **Typography (strict `font-src 'self'`):** Never load external web fonts or CDN stylesheets. Use `--font` (system UI sans, `14px` body / `1.45` line-height, `12px` metadata, `11px` pills) and `--mono` (system monospace for code, diffs, item IDs, and `kbd`).
-- **Icons:** Inline crisp SVGs (`currentColor`, `1.5–1.75` stroke) or lightweight Unicode glyphs—no external icon fonts or third-party icon CDNs.
+- **Typography (strict `font-src 'self'`):** Never load external web fonts or CDN stylesheets. Self-hosted Latin variable `.woff2` bundles live in `public/vendor/fonts/` (`Inter-Variable.woff2` `100 900`, `JetBrainsMono-Variable.woff2` `100 800`, SIL OFL 1.1 `OFL.txt`) with `font-display: swap`. Use `--font` (`"Inter"`, system fallback; `14px` body / `1.45` line-height, `-0.02em`/`-0.015em` negative heading tracking) and `--mono` (`"JetBrains Mono"`, monospace fallback for code, diffs, item IDs, and `kbd`). Apply `font-variant-numeric: tabular-nums` to counts, token badges, durations, and numeric telemetry.
+- **Icons:** Uniform 1.5px-stroke 24×24 Lucide vector SVGs (`stroke="currentColor"`, `fill="none"`) served from the pure-ESM, CSP-safe registry in [public/js/modules/icons.js](public/js/modules/icons.js) (`renderIcon(name, opts)`) and optically aligned via `.ui-icon`—no external icon fonts, third-party icon CDNs, or mismatched Unicode/emoji chrome.
 
 ---
 
