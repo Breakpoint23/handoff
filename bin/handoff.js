@@ -30,6 +30,7 @@ import {
 import { formatCompactNumber, formatDuration } from '../src/core/stream-parser.js';
 import { runSetupWizard, runPairCommand } from '../src/core/setup-wizard.js';
 import { runDoctor, formatDoctorReport } from '../src/core/doctor.js';
+import { buildGitChangeMap } from '../src/core/git-delivery.js';
 
 function parseArgs(argv) {
   const positionals = [];
@@ -538,6 +539,15 @@ async function main() {
       const pr = strFlag(flags.pr) || strFlag(flags['code-pr']);
       const summary = strFlag(flags.summary) || strFlag(flags['append-note']);
       const verification = strFlag(flags.verification) || strFlag(flags.verdict);
+      let changeMap = null;
+      try {
+        changeMap = buildGitChangeMap({
+          cwd: process.cwd(),
+          targetBranch: target || 'main',
+        });
+      } catch {
+        changeMap = null;
+      }
       const res = await api.request('/api/proposals', {
         method: 'POST',
         body: {
@@ -551,6 +561,7 @@ async function main() {
           batchItems: strFlag(flags['batch-items']) || undefined,
           verification: verification || undefined,
           chatId: strFlag(flags['chat-id']) || undefined,
+          ...(changeMap ? { changeMap } : {}),
           author: strFlag(flags.author) || 'agent',
           sessionId: process.env.HANDOFF_SESSION_ID || null,
         },

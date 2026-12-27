@@ -94,6 +94,11 @@ import {
   renderApprovalsSectionsHtml,
 } from './modules/approvals.js';
 import {
+  extractPlanFlowDiffFiles,
+  bindChangeMapEvents,
+  jumpToChangeMapFile,
+} from './modules/change-map-ui.js';
+import {
   createActivityExpandState,
   resetActivityExpandState,
   extractLiveThoughtExcerpt,
@@ -2466,6 +2471,10 @@ function renderApprovalDetailModal({ queueNavOnly = false } = {}) {
   }
 
   const activeSession = findProposalActiveSession(prop, msg);
+  const planFlowFiles =
+    prop?.mode === 'merge'
+      ? extractPlanFlowDiffFiles(state.activeChat.messages, state.activeChat.proposals)
+      : null;
   const { headerHtml, queueNavHtml, bodyHtml, footerHtml } = renderApprovalDetailModalHtml({
     prop,
     msg,
@@ -2474,6 +2483,7 @@ function renderApprovalDetailModal({ queueNavOnly = false } = {}) {
     queueMode: state.approvalModal.queueMode,
     harnessesCatalog: state.harnesses,
     activeSession,
+    planFlowFiles,
     formatRelative,
     renderMarkdown,
   });
@@ -2566,6 +2576,42 @@ function jumpToApprovalCard(propId) {
   void card.offsetWidth;
   card.classList.add('is-jump-highlight');
   setTimeout(() => card.classList.remove('is-jump-highlight'), 1600);
+}
+
+function jumpFromFlowDiffToChangeMap(filePath) {
+  const cleanPath = String(filePath || '').trim();
+  if (!cleanPath) return;
+
+  let alreadyShowingMerge = false;
+  if (state.approvalModal.open) {
+    const { prop } = resolveModalProposalAndMessage(state.approvalModal);
+    if (prop?.mode === 'merge' && (prop.payload?.change_map || prop.payload?.changeMap)) {
+      alreadyShowingMerge = true;
+    }
+  }
+
+  if (!alreadyShowingMerge) {
+    const candidates = (state.activeChat.proposals || [])
+      .filter((p) => p && p.mode === 'merge' && (p.payload?.change_map || p.payload?.changeMap))
+      .sort((a, b) => {
+        const aPending = a.status === 'pending' ? 0 : 1;
+        const bPending = b.status === 'pending' ? 0 : 1;
+        if (aPending !== bPending) return aPending - bPending;
+        return (Date.parse(b.created_at || '') || 0) - (Date.parse(a.created_at || '') || 0);
+      });
+
+    const targetMerge = candidates[0] || null;
+    if (!targetMerge) {
+      showToast('No Merge Change Map available yet for this item.', 'info');
+      return;
+    }
+    openApprovalDetailModal({ proposalId: targetMerge.id, queueMode: false });
+  }
+
+  const found = jumpToChangeMapFile($('approvalDetailBody'), cleanPath);
+  if (!found) {
+    showToast(`${cleanPath} was not modified in this merge diff.`, 'info');
+  }
 }
 
 async function loadEarlierMessages() {
@@ -2820,6 +2866,7 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
     });
     bindMarkdownEvents(timeline, {
       onOpenItem: (targetItemId) => openItemDrawer(targetItemId, 'chat'),
+      onJumpToDiffFile: jumpFromFlowDiffToChangeMap,
       onCopy: (ok, info) =>
         showToast(
           ok
@@ -4221,6 +4268,7 @@ function openProjectModal(slug = null) {
 function bindEvents() {
   const mdEventOpts = {
     onOpenItem: (targetItemId) => openItemDrawer(targetItemId, 'chat'),
+    onJumpToDiffFile: jumpFromFlowDiffToChangeMap,
     onCopy: (ok, info) =>
       showToast(
         ok ? (info?.kind === 'file' ? 'File path copied' : 'Code copied') : 'Unable to copy',
@@ -4230,6 +4278,8 @@ function bindEvents() {
   bindMarkdownEvents($('chatStreamingContent'), mdEventOpts);
   bindMarkdownEvents($('drawerBodyPreview'), mdEventOpts);
   bindMarkdownEvents($('mainContent'), mdEventOpts);
+  bindChangeMapEvents($('mainContent'));
+  bindChangeMapEvents($('approvalDetailBody'));
 
   const switchView = (view) => {
     state.view = view;
@@ -4861,6 +4911,7 @@ function bindEvents() {
   if ($('approvalDetailBody')) {
     bindMarkdownEvents($('approvalDetailBody'), {
       onOpenItem: (targetItemId) => openItemDrawer(targetItemId, 'chat'),
+      onJumpToDiffFile: jumpFromFlowDiffToChangeMap,
       onCopy: (ok, info) =>
         showToast(
           ok

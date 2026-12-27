@@ -1152,6 +1152,7 @@ export function createAppServer({
             batch_items: body.batchItems ?? body.batch_items,
             verification: body.verification ?? body.verdict,
             delivery_policy: body.deliveryPolicy ?? body.delivery_policy,
+            change_map: body.changeMap ?? body.change_map,
           };
           const result = await store.createProposal({
             mode: body.mode || 'update',

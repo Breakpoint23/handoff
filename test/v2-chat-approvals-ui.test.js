@@ -21,7 +21,13 @@ import {
   syncApprovalModalAfterUpdate,
   shouldHandleApprovalModalKeydown,
 } from '../public/js/modules/chat-approvals-ui.js';
-import { renderMarkdown } from '../public/js/markdown-preview.js';
+import { renderMarkdown, bindMarkdownEvents } from '../public/js/markdown-preview.js';
+import {
+  extractPlanFlowDiffFiles,
+  computePlanDrift,
+  bindChangeMapEvents,
+  jumpToChangeMapFile,
+} from '../public/js/modules/change-map-ui.js';
 import {
   groupTimelineEntries,
   renderActivityGroupHtml,
@@ -804,4 +810,305 @@ test('FEAT-044 folded resolved approvals preserve Details modal trigger, Open li
   });
   assert.equal(prevented, true, 'Details button inside <summary> should prevent toggling <details>');
   assert.equal(stopped, false, 'Details button click must bubble to #chatPane delegated modal opener');
+});
+
+// ---- FEAT-047: Compact Merge Change Map Pills, Drift Authority & Jump-to-Diff ----
+
+test('FEAT-047: buildCompactApprovalMetaPillsHtml renders layer summary & risk pills and renderApprovalDetailModalHtml renders full Change Map with drift', () => {
+  const mergeProp = {
+    id: 'prop-merge-ui-1',
+    item_id: 'FEAT-047',
+    mode: 'merge',
+    status: 'pending',
+    title: 'Merge FEAT-047',
+    summary: 'Ready to merge',
+    payload: {
+      code_branch: 'feat/feat-047',
+      target_branch: 'v2',
+      code_pr: 'https://github.com/Breakpoint23/handoff/pull/47',
+      change_map: {
+        baseRef: 'v2',
+        headSha: 'f00ba12',
+        totals: { files: 3, additions: 85, deletions: 12, binaryFiles: 0 },
+        layers: {
+          schema: { files: 1, additions: 25, deletions: 0 },
+          backend: { files: 1, additions: 40, deletions: 10 },
+          frontend: { files: 1, additions: 20, deletions: 2 },
+          tests: { files: 0, additions: 0, deletions: 0 },
+          config: { files: 0, additions: 0, deletions: 0 },
+        },
+        files: [
+          {
+            path: 'src/core/git-delivery.js',
+            status: 'M',
+            layer: 'backend',
+            additions: 40,
+            deletions: 10,
+            binary: false,
+            patch: '@@ -1,1 +1,2 @@\n+export function buildGitChangeMap() {}',
+          },
+          {
+            path: 'src/db/migrations/004_x.sql',
+            status: 'A',
+            layer: 'schema',
+            additions: 25,
+            deletions: 0,
+            binary: false,
+            patch: '@@ -0,0 +1,1 @@\n+SELECT 1;',
+          },
+          {
+            path: 'public/js/app.js',
+            status: 'M',
+            layer: 'frontend',
+            additions: 20,
+            deletions: 2,
+            binary: false,
+            patch: '@@ -1,1 +1,1 @@\n+bindChangeMapEvents();',
+          },
+        ],
+        truncatedCount: 0,
+        risks: [
+          {
+            code: 'schema_migration',
+            severity: 'high',
+            label: 'Schema / DB Migration',
+            detail: '1 SQL file modified',
+            files: ['src/db/migrations/004_x.sql'],
+          },
+        ],
+      },
+    },
+  };
+
+  // Compact inline pills
+  const compactHtml = buildCompactApprovalMetaPillsHtml(mergeProp);
+  assert.ok(compactHtml.includes('+85'));
+  assert.ok(compactHtml.includes('-12'));
+  assert.ok(compactHtml.includes('3f'));
+  assert.ok(compactHtml.includes('Schema 1'));
+  assert.ok(compactHtml.includes('Backend 1'));
+  assert.ok(compactHtml.includes('Frontend 1'));
+  assert.ok(compactHtml.includes('⚠ 1 risk'));
+  assert.ok(!compactHtml.includes('Tests '));
+
+  // Full detail modal with drift cross-check
+  const modal = renderApprovalDetailModalHtml({
+    prop: mergeProp,
+    planFlowFiles: [{ path: 'src/core/git-delivery.js', status: 'modified', label: 'Git Engine' }],
+    renderMarkdown,
+  });
+  assert.ok(modal.bodyHtml.includes('Layered Change Map'));
+  assert.ok(modal.bodyHtml.includes('1 verified in diff'));
+  assert.ok(modal.bodyHtml.includes('2 unplanned touches'));
+  assert.ok(modal.bodyHtml.includes('data-cm-file="src/core/git-delivery.js"'));
+  const withoutQuotedVals = modal.bodyHtml.replace(/"[^"]*"/g, '""');
+  assert.ok(!/<[a-z][^>]*\son[a-z]+\s*=/i.test(withoutQuotedVals));
+});
+
+test('FEAT-047: extractPlanFlowDiffFiles excludes rejected/dismissed/superseded/pending plan proposals and uses authoritative approved plan', () => {
+  const makeFlowMd = (file) =>
+    '```flow-diff\n' +
+    JSON.stringify({
+      title: 'Flow',
+      nodes: [{ id: 'a', label: 'Step', kind: 'process', status: 'modified', file }],
+      edges: [],
+    }) +
+    '\n```';
+
+  const rejectedPlan = {
+    id: 'plan-rejected',
+    mode: 'plan',
+    status: 'rejected',
+    created_at: '2026-01-02T00:00:00Z',
+    payload: { plan: makeFlowMd('src/should-not-appear-rejected.js') },
+  };
+  const supersededPlan = {
+    id: 'plan-superseded',
+    mode: 'plan',
+    status: 'rejected',
+    created_at: '2026-01-03T00:00:00Z',
+    payload: {
+      plan: makeFlowMd('src/should-not-appear-superseded.js'),
+      resolution: { outcome: 'superseded' },
+    },
+  };
+  const pendingPlan = {
+    id: 'plan-pending',
+    mode: 'plan',
+    status: 'pending',
+    created_at: '2026-01-04T00:00:00Z',
+    payload: { plan: makeFlowMd('src/should-not-appear-pending.js') },
+  };
+
+  const messagesWithOnlyNonApproved = [
+    {
+      id: 1,
+      sender_type: 'agent',
+      kind: 'approval_request',
+      content: makeFlowMd('src/should-not-appear-rejected.js'),
+      metadata: { proposal_id: 'plan-rejected', mode: 'plan', status: 'rejected' },
+    },
+    {
+      id: 2,
+      sender_type: 'agent',
+      kind: 'approval_request',
+      content: makeFlowMd('src/should-not-appear-pending.js'),
+      metadata: { proposal_id: 'plan-pending', mode: 'plan', status: 'pending' },
+    },
+  ];
+
+  // With zero approved plan proposals and only approval_request messages, must return empty
+  const noneExtracted = extractPlanFlowDiffFiles(messagesWithOnlyNonApproved, [
+    rejectedPlan,
+    supersededPlan,
+    pendingPlan,
+  ]);
+  assert.deepEqual(noneExtracted, []);
+
+  // Once an approved plan exists, extract ONLY from the newest approved plan (normalizing ./ and :line)
+  const approvedPlan = {
+    id: 'plan-approved',
+    mode: 'plan',
+    status: 'approved',
+    created_at: '2026-01-01T12:00:00Z',
+    resolved_at: '2026-01-01T12:05:00Z',
+    payload: { plan: makeFlowMd('./src/core/git-delivery.js:42') },
+  };
+  const extracted = extractPlanFlowDiffFiles(messagesWithOnlyNonApproved, [
+    rejectedPlan,
+    supersededPlan,
+    pendingPlan,
+    approvedPlan,
+  ]);
+  assert.equal(extracted.length, 1);
+  assert.equal(extracted[0].path, 'src/core/git-delivery.js');
+
+  const drift = computePlanDrift(
+    {
+      files: [
+        { path: 'src/core/git-delivery.js', status: 'M', layer: 'backend' },
+        { path: 'src/unplanned.js', status: 'M', layer: 'backend' },
+      ],
+    },
+    extracted
+  );
+  assert.equal(drift.verifiedCount, 1);
+  assert.equal(drift.unplannedCount, 1);
+  assert.ok(drift.verifiedFiles.has('src/core/git-delivery.js'));
+  assert.ok(drift.unplannedFiles.has('src/unplanned.js'));
+});
+
+test('FEAT-047: bindMarkdownEvents forwards onJumpToDiffFile and bindChangeMapEvents filters & jumpToChangeMapFile expands target row', async () => {
+  // 1. bindMarkdownEvents -> handleVisualPreviewClick -> onJumpToDiffFile
+  let clickListener = null;
+  const fakeMdContainer = {
+    addEventListener(type, fn) {
+      if (type === 'click') clickListener = fn;
+    },
+  };
+  const jumpedPaths = [];
+  bindMarkdownEvents(fakeMdContainer, {
+    onJumpToDiffFile: (filePath) => jumpedPaths.push(filePath),
+  });
+  assert.ok(clickListener, 'click listener should be attached');
+
+  const jumpBtn = { dataset: { cmJumpFile: 'src/core/git-delivery.js' } };
+  await clickListener({
+    target: {
+      closest(selector) {
+        if (selector === '[data-cm-jump-file]') return jumpBtn;
+        return null;
+      },
+    },
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  assert.deepEqual(jumpedPaths, ['src/core/git-delivery.js']);
+
+  // 2. bindChangeMapEvents filtering + jumpToChangeMapFile
+  const makeClassList = (initial = []) => {
+    const set = new Set(initial);
+    return {
+      add: (c) => set.add(c),
+      remove: (c) => set.delete(c),
+      toggle: (c, force) => (force === undefined ? (set.has(c) ? set.delete(c) : set.add(c)) : force ? set.add(c) : set.delete(c)),
+      contains: (c) => set.has(c),
+    };
+  };
+
+  const tabAll = { dataset: { cmFilter: 'all' }, classList: makeClassList(['active']), setAttribute() {} };
+  const tabSchema = { dataset: { cmFilter: 'schema' }, classList: makeClassList(), setAttribute() {} };
+  const tabUnplanned = { dataset: { cmFilter: 'unplanned' }, classList: makeClassList(), setAttribute() {} };
+
+  let scrolled = false;
+  const rowSchema = {
+    dataset: { cmFile: 'src/db/migrations/004_x.sql', cmLayer: 'schema', cmDrift: 'verified' },
+    classList: makeClassList(),
+    open: false,
+    setAttribute() {},
+    scrollIntoView() {
+      scrolled = true;
+    },
+  };
+  const rowBackend = {
+    dataset: { cmFile: 'src/core/git-delivery.js', cmLayer: 'backend', cmDrift: 'unplanned' },
+    classList: makeClassList(),
+    open: false,
+    setAttribute() {},
+    scrollIntoView() {
+      scrolled = true;
+    },
+  };
+
+  const panel = {
+    dataset: { cmRoot: '1' },
+    querySelectorAll(sel) {
+      if (sel === '[data-cm-filter]') return [tabAll, tabSchema, tabUnplanned];
+      if (sel === '.cm-file-row') return [rowSchema, rowBackend];
+      return [];
+    },
+  };
+  rowSchema.closest = () => panel;
+  rowBackend.closest = () => panel;
+
+  let cmClickHandler = null;
+  const cmContainer = {
+    addEventListener(type, fn) {
+      if (type === 'click') cmClickHandler = fn;
+    },
+    querySelectorAll(sel) {
+      if (sel === '.cm-file-row') return [rowSchema, rowBackend];
+      return [];
+    },
+    querySelector(sel) {
+      if (sel === '[data-cm-root]') return panel;
+      return null;
+    },
+  };
+
+  bindChangeMapEvents(cmContainer);
+  assert.ok(cmClickHandler);
+
+  // Filter to schema: backend row hidden
+  cmClickHandler({
+    target: {
+      closest(sel) {
+        if (sel === '[data-cm-filter]') return { ...tabSchema, closest: () => panel };
+        return null;
+      },
+    },
+    preventDefault() {},
+    stopPropagation() {},
+  });
+  assert.equal(rowSchema.classList.contains('hidden'), false);
+  assert.equal(rowBackend.classList.contains('hidden'), true);
+
+  // Jump to backend file resets filter to 'all', unhides row, opens <details>, and scrolls
+  const found = jumpToChangeMapFile(cmContainer, 'src/core/git-delivery.js');
+  assert.equal(found, true);
+  assert.equal(rowBackend.classList.contains('hidden'), false);
+  assert.equal(rowBackend.open, true);
+  assert.equal(scrolled, true);
+  assert.equal(tabAll.classList.contains('active'), true);
+  assert.equal(jumpToChangeMapFile(cmContainer, 'src/nonexistent.js'), false);
 });

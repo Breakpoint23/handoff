@@ -14,6 +14,7 @@ import {
   isProposalStale,
   partitionProposals,
   classifyInboxItemAttention,
+  renderMergeProposalMetaHtml,
   renderProposalActionButtonsHtml,
   formatProposalStatusLabel,
   getProposalCardStatusClass,
@@ -1262,4 +1263,130 @@ test('DbStore SQL contract: Agent plan Create Tickets from Plan enqueues Advisor
   assert.equal(res.followUp.session.metadata.approved_plan_proposal_id, fakeAgentPlanRow.id);
   assert.match(res.followUp.session.user_message, /propose-create/);
   assert.ok(executedQueries.some((q) => q.sql.startsWith('INSERT INTO agent_sessions')));
+});
+
+test('FEAT-047: renderMergeProposalMetaHtml renders Layered Change Map, risk callouts, filter tabs, hunks, truncation, and Plan-vs-Diff drift badges with strict CSP/XSS safety', () => {
+  const mergeProp = {
+    id: 'prop-merge-cm-1',
+    mode: 'merge',
+    status: 'pending',
+    payload: {
+      code_branch: 'feat/feat-047',
+      target_branch: 'v2',
+      code_pr: 'https://github.com/Breakpoint23/handoff/pull/47',
+      verification: 'Reviewer Verdict: APPROVE',
+      change_map: {
+        baseRef: 'v2',
+        headSha: 'abc1234',
+        totals: { files: 8, additions: 210, deletions: 34, binaryFiles: 1 },
+        layers: {
+          schema: { files: 1, additions: 40, deletions: 0 },
+          backend: { files: 2, additions: 120, deletions: 20 },
+          frontend: { files: 2, additions: 40, deletions: 10 },
+          tests: { files: 2, additions: 10, deletions: 4 },
+          config: { files: 1, additions: 0, deletions: 0 },
+        },
+        files: [
+          {
+            path: 'src/db/migrations/004_audit.sql',
+            status: 'A',
+            layer: 'schema',
+            additions: 40,
+            deletions: 0,
+            binary: false,
+            patch: '@@ -0,0 +1,2 @@\n+ALTER TABLE items ADD COLUMN audit TEXT;',
+          },
+          {
+            path: 'src/core/auth-guard.js',
+            oldPath: 'src/core/old-auth.js',
+            status: 'R',
+            layer: 'backend',
+            additions: 120,
+            deletions: 20,
+            binary: false,
+            patch: '@@ -1,2 +1,2 @@\n-const x = "<script>alert(1)</script>";\n+const x = "safe";',
+            patchTruncated: true,
+          },
+          {
+            path: 'public/img/<img onerror=alert(1)>.png',
+            status: 'A',
+            layer: 'frontend',
+            additions: 0,
+            deletions: 0,
+            binary: true,
+          },
+        ],
+        truncatedCount: 5,
+        risks: [
+          {
+            code: 'schema_migration',
+            severity: 'high',
+            label: 'Schema / DB Migration',
+            detail: '1 SQL file touched',
+            files: ['src/db/migrations/004_audit.sql'],
+          },
+          {
+            code: 'auth_security',
+            severity: 'high',
+            label: 'Auth / Security Sensitive',
+            detail: 'Auth guard modified',
+            files: ['src/core/auth-guard.js'],
+          },
+        ],
+      },
+    },
+  };
+
+  const planFlowFiles = [
+    { path: 'src/db/migrations/004_audit.sql', status: 'added', label: 'Migration' },
+    { path: 'src/core/missing-planned.js', status: 'modified', label: 'Missed File' },
+  ];
+
+  const html = renderMergeProposalMetaHtml(mergeProp, { planFlowFiles });
+
+  // Stacked layer bar & totals
+  assert.ok(html.includes('cm-panel'));
+  assert.ok(html.includes('cm-stacked-bar'));
+  assert.ok(html.includes('is-layer-schema'));
+  assert.ok(html.includes('is-layer-backend'));
+  assert.ok(html.includes('+210'));
+  assert.ok(html.includes('-34'));
+
+  // Automated risk callouts
+  assert.ok(html.includes('data-cm-risk="schema_migration"'));
+  assert.ok(html.includes('data-cm-risk="auth_security"'));
+  assert.ok(html.includes('HIGH RISK'));
+
+  // Layer filter tabs + unplanned filter
+  assert.ok(html.includes('data-cm-filter="all"'));
+  assert.ok(html.includes('data-cm-filter="schema"'));
+  assert.ok(html.includes('data-cm-filter="unplanned"'));
+
+  // Click-to-expand hunks, rename arrow, binary tag, truncation notice
+  assert.ok(html.includes('<details class="cm-file-row"'));
+  assert.ok(html.includes('src/core/old-auth.js'));
+  assert.ok(html.includes('md-diff-line is-add'));
+  assert.ok(html.includes('md-diff-line is-hunk'));
+  assert.ok(html.includes('Diff snippet truncated'));
+  assert.ok(html.includes('cm-binary-tag'));
+  assert.ok(html.includes('+5 additional files omitted'));
+
+  // Plan-vs-Diff drift badges
+  assert.ok(html.includes('1 verified in diff'));
+  assert.ok(html.includes('2 unplanned touches'));
+  assert.ok(html.includes('1 planned not in diff'));
+  assert.ok(html.includes('data-cm-drift="verified"'));
+  assert.ok(html.includes('data-cm-drift="unplanned"'));
+
+  // Strict XSS & CSP checks
+  assert.ok(!html.includes('<script>alert(1)</script>'));
+  assert.ok(!html.includes('<img onerror=alert(1)>'));
+  const withoutQuotedVals = html.replace(/"[^"]*"/g, '""');
+  assert.ok(!/<[a-z][^>]*\son[a-z]+\s*=/i.test(withoutQuotedVals));
+
+  const changeMapSrc = fs.readFileSync(
+    path.join(ROOT, 'public/js/modules/change-map-ui.js'),
+    'utf8'
+  );
+  assert.ok(!/\son(?:click|change|input|keydown|submit|load|error)\s*=/i.test(changeMapSrc));
 });

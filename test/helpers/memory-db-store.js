@@ -19,6 +19,7 @@ import {
 } from '../../src/core/markdown.js';
 import { DEFAULT_HARNESS_ID, normalizeHarnessId } from '../../src/core/harnesses/base.js';
 import { normalizeOrchestrationConfig } from '../../src/core/orchestrator.js';
+import { normalizeChangeMap } from '../../src/core/git-delivery.js';
 import { aggregateUsageSessions } from '../../src/core/quota.js';
 import {
   RUNNER_CONTROL_SETTING_KEY,
@@ -1437,6 +1438,9 @@ export class MemoryDbStore {
         normalizedPayload.verification || normalizedPayload.verdict || ''
       ).trim();
       const chatId = String(normalizedPayload.chat_id || normalizedPayload.chatId || '').trim();
+      const changeMap = normalizeChangeMap(
+        normalizedPayload.change_map ?? normalizedPayload.changeMap
+      );
 
       normalizedPayload = {
         ...normalizedPayload,
@@ -1457,6 +1461,11 @@ export class MemoryDbStore {
       delete normalizedPayload.pr;
       delete normalizedPayload.pr_url;
       delete normalizedPayload.verdict;
+      delete normalizedPayload.changeMap;
+      delete normalizedPayload.change_map;
+      if (changeMap) {
+        normalizedPayload.change_map = changeMap;
+      }
 
       const rawItem = this.items.get(resolvedItem.id);
       if (rawItem) {

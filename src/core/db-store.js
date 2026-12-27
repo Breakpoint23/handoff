@@ -15,6 +15,7 @@ import {
 } from './markdown.js';
 import { DEFAULT_HARNESS_ID, normalizeHarnessId } from './harnesses/base.js';
 import { normalizeOrchestrationConfig } from './orchestrator.js';
+import { normalizeChangeMap } from './git-delivery.js';
 import { aggregateUsageSessions } from './quota.js';
 import {
   RUNNER_CONTROL_SETTING_KEY,
@@ -2745,6 +2746,9 @@ export class DbStore {
           normalizedPayload.verification || normalizedPayload.verdict || ''
         ).trim();
         const chatId = String(normalizedPayload.chat_id || normalizedPayload.chatId || '').trim();
+        const changeMap = normalizeChangeMap(
+          normalizedPayload.change_map ?? normalizedPayload.changeMap
+        );
 
         normalizedPayload = {
           ...normalizedPayload,
@@ -2765,6 +2769,11 @@ export class DbStore {
         delete normalizedPayload.pr;
         delete normalizedPayload.pr_url;
         delete normalizedPayload.verdict;
+        delete normalizedPayload.changeMap;
+        delete normalizedPayload.change_map;
+        if (changeMap) {
+          normalizedPayload.change_map = changeMap;
+        }
 
         // Record branch/PR metadata immediately and keep the item in_progress (never done before merge)
         const nextItemStatus =

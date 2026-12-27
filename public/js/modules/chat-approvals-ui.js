@@ -27,6 +27,7 @@ import {
   partitionProposals,
 } from './approvals.js';
 import { escapeHtml, stripMarkdownPreview } from './minimal-views.js';
+import { renderCompactChangeMapPillsHtml } from './change-map-ui.js';
 
 const EDITABLE_PAYLOAD_FIELDS = [
   'title',
@@ -203,6 +204,11 @@ export function buildCompactApprovalMetaPillsHtml(prop) {
       pills.push(
         `<span class="merge-batch-pill">Batch: ${escapeHtml(String(batchItems.length))}</span>`
       );
+    }
+    const changeMap = payload.change_map || payload.changeMap || null;
+    if (changeMap) {
+      const cmPills = renderCompactChangeMapPillsHtml(changeMap);
+      if (cmPills) pills.push(cmPills);
     }
     return pills.join('');
   }
@@ -727,6 +733,7 @@ export function renderApprovalDetailModalHtml({
   queueMode = false,
   harnessesCatalog = null,
   activeSession = null,
+  planFlowFiles = null,
   formatRelative = () => '',
   renderMarkdown = defaultMarkdownFallback,
 } = {}) {
@@ -790,7 +797,7 @@ export function renderApprovalDetailModalHtml({
   const bodySections = [];
 
   if (isMerge) {
-    bodySections.push(renderMergeProposalMetaHtml(effectiveProp));
+    bodySections.push(renderMergeProposalMetaHtml(effectiveProp, { planFlowFiles }));
   }
 
   if (isAcpPerm) {
