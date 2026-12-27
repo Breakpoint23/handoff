@@ -1,3 +1,8 @@
+import {
+  handleVisualPreviewClick,
+  normalizeVisualPreviewKind,
+} from './modules/visual-preview.js';
+
 export function escapeHtml(str) {
   return String(str ?? '')
     .replace(/&/g, '&amp;')
@@ -350,10 +355,80 @@ export function highlightCodeTokens(code, lang = '') {
   return out;
 }
 
+function renderVisualCodeBlock(visualKind, displayLang, code) {
+  const highlightLang =
+    visualKind === 'flow-diff' ? 'json' : visualKind === 'ui-preview' ? 'html' : 'text';
+  const bodyHtml = highlightCodeTokens(code, highlightLang);
+  const kindClass =
+    visualKind === 'flow-diff'
+      ? 'md-flow-diff-block'
+      : visualKind === 'mermaid'
+        ? 'md-mermaid-block'
+        : 'md-ui-preview-block';
+
+  const modeControlsHtml =
+    visualKind === 'flow-diff'
+      ? `<div class="vp-seg-group" role="group" aria-label="Flow diff mode">
+          <button type="button" class="vp-seg-btn active" data-vp-action="flow-mode" data-vp-value="diff" aria-pressed="true">Diff</button>
+          <button type="button" class="vp-seg-btn" data-vp-action="flow-mode" data-vp-value="before" aria-pressed="false">Before</button>
+          <button type="button" class="vp-seg-btn" data-vp-action="flow-mode" data-vp-value="after" aria-pressed="false">After</button>
+        </div>`
+      : '';
+
+  const uiControlsHtml =
+    visualKind === 'ui-preview'
+      ? `<div class="vp-seg-group" role="group" aria-label="Preview viewport">
+          <button type="button" class="vp-seg-btn active" data-vp-action="viewport" data-vp-value="desktop" aria-pressed="true" title="Desktop (960px)">Desktop</button>
+          <button type="button" class="vp-seg-btn" data-vp-action="viewport" data-vp-value="tablet" aria-pressed="false" title="Tablet (640px)">Tablet</button>
+          <button type="button" class="vp-seg-btn" data-vp-action="viewport" data-vp-value="mobile" aria-pressed="false" title="Mobile (375px)">Mobile</button>
+        </div>
+        <div class="vp-seg-group" role="group" aria-label="Preview theme">
+          <button type="button" class="vp-seg-btn active" data-vp-action="ui-theme" data-vp-value="dark" aria-pressed="true">Dark</button>
+          <button type="button" class="vp-seg-btn" data-vp-action="ui-theme" data-vp-value="light" aria-pressed="false">Light</button>
+        </div>`
+      : '';
+
+  const viewControlsHtml = `<div class="vp-seg-group" role="group" aria-label="View mode">
+    <button type="button" class="vp-seg-btn active" data-vp-action="view" data-vp-value="preview" aria-pressed="true">Preview</button>
+    <button type="button" class="vp-seg-btn" data-vp-action="view" data-vp-value="source" aria-pressed="false">Source</button>
+  </div>`;
+
+  const extraAttrs =
+    visualKind === 'flow-diff'
+      ? ' data-vp-flow-mode="diff"'
+      : visualKind === 'ui-preview'
+        ? ' data-vp-viewport="desktop"'
+        : '';
+
+  const inspectorHtml =
+    visualKind === 'flow-diff' ? '<div class="md-flow-inspector hidden"></div>' : '';
+
+  return [
+    `<div class="md-code-block md-visual-block ${kindClass}" data-lang="${escapeHtml(displayLang)}" data-vp-kind="${escapeHtml(visualKind)}" data-vp-view="preview"${extraAttrs}>`,
+    `<div class="md-code-header md-visual-header">`,
+    `<span class="md-code-lang">${escapeHtml(displayLang)}</span>`,
+    `<div class="vp-toolbar">`,
+    modeControlsHtml,
+    uiControlsHtml,
+    viewControlsHtml,
+    `<button type="button" class="vp-btn" data-vp-action="expand" title="Expand preview" aria-label="Expand preview">Expand</button>`,
+    `<button type="button" class="md-code-copy-btn" data-md-copy-code="1" title="Copy code" aria-label="Copy code">Copy</button>`,
+    `</div>`,
+    `</div>`,
+    `<div class="md-visual-stage-wrap"><div class="md-visual-stage"><div class="vp-placeholder">Rendering visual preview…</div></div>${inspectorHtml}</div>`,
+    `<pre class="md-visual-source hidden"><code class="language-${escapeHtml(displayLang)}">${bodyHtml}</code></pre>`,
+    `</div>`,
+  ].join('');
+}
+
 function renderFencedCodeBlock(rawLang, rawCode) {
   const code = String(rawCode ?? '').replace(/\n$/, '');
   const langToken = String(rawLang || '').trim().split(/\s+/)[0] || '';
   const safeLang = langToken.toLowerCase().replace(/[^a-z0-9_+-]/g, '');
+  const visualKind = normalizeVisualPreviewKind(safeLang);
+  if (visualKind) {
+    return renderVisualCodeBlock(visualKind, safeLang, code);
+  }
   const isDiff = DIFF_LANGS.has(safeLang) || (!safeLang && looksLikeDiffCode(code));
   const displayLang = safeLang || (isDiff ? 'diff' : 'text');
   const bodyHtml = isDiff ? highlightDiffCode(code) : highlightCodeTokens(code, safeLang);
@@ -767,11 +842,18 @@ async function copyTextWithFeedback(el, text, { clipboard, resetDelayMs, default
  */
 export function bindMarkdownEvents(
   container,
-  { onOpenItem = null, onCopy = null, clipboard = null, resetDelayMs = 1400 } = {}
+  {
+    onOpenItem = null,
+    onCopy = null,
+    clipboard = null,
+    resetDelayMs = 1400,
+    theme = null,
+    mermaidLoader = null,
+  } = {}
 ) {
   if (!container || typeof container.addEventListener !== 'function') return;
 
-  const opts = { onOpenItem, onCopy, clipboard, resetDelayMs };
+  const opts = { onOpenItem, onCopy, clipboard, resetDelayMs, theme, mermaidLoader };
   if (boundMarkdownContainers.has(container)) {
     boundMarkdownContainers.set(container, opts);
     return;
@@ -826,6 +908,12 @@ export function bindMarkdownEvents(
       if (itemId && typeof currentOpts.onOpenItem === 'function') {
         currentOpts.onOpenItem(itemId);
       }
+      return;
     }
+
+    await handleVisualPreviewClick(event, container, {
+      theme: currentOpts.theme,
+      mermaidLoader: currentOpts.mermaidLoader,
+    });
   });
 }

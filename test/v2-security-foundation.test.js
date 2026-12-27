@@ -421,6 +421,7 @@ test('CSWSH Origin validation, fail-closed terminal readiness, and strict CSP/se
   const csp = buildCspHeader({ isHttps: true });
   assert.ok(csp.includes("script-src 'self'"));
   assert.ok(!csp.includes("script-src 'self' 'unsafe-inline'"));
+  assert.ok(csp.includes("frame-src 'self'"));
   assert.ok(csp.includes("object-src 'none'"));
   assert.ok(csp.includes("frame-ancestors 'none'"));
 

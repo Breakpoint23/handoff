@@ -374,8 +374,9 @@ Output a clear, evidence-backed Markdown plan citing verifiable external sources
    - **Order & Dependencies** (e.g., #1 foundation, #2 depends on #1)
    - **Project** (\`${isWorkspace ? '<project-slug>' : item.project}\`), **Type** (\`feature\` | \`bug\`), **Priority** (\`low\` | \`medium\` | \`high\` | \`critical\`)
    - **Title & Scope** (exact files/modules and acceptance criteria)
-   - **Delivery Policy** (\`branch_only\` for intermediate stacked/batch tickets, \`pr_approval\` for standalone or final batch tickets)`
-    : 'Respond clearly, concisely, and directly in Markdown. Cite exact item IDs, branches, and file paths where helpful.';
+   - **Delivery Policy** (\`branch_only\` for intermediate stacked/batch tickets, \`pr_approval\` for standalone or final batch tickets)
+- **Visual Plan Previews (Opt-In):** For non-trivial Tier 2/3 backend/data-flow or UI proposals, optionally include \`flow-diff\` JSON (\`nodes\` with \`endpoint|process|decision|db|event\` + \`unchanged|added|modified|removed\`, \`edges\`), \`mermaid\`, or static zero-JS \`ui-preview\` HTML+CSS blocks (omit for trivial Tier 1 fixes).`
+    : 'Respond clearly, concisely, and directly in Markdown. Cite exact item IDs, branches, and file paths where helpful. When illustrating non-trivial Tier 2/3 execution flows or UI concepts, you may optionally include `flow-diff` JSON, `mermaid`, or static zero-JS `ui-preview` HTML+CSS blocks (omit for trivial Tier 1 fixes).';
 
   return `${roleHeader}
 

@@ -554,9 +554,20 @@ test('Activity Drawer integrates live streaming thoughts, auto-collapsed summari
   assert.ok(stepHtml.includes('cat-thought'));
   assert.ok(stepHtml.includes('4s'));
 
-  // 4. Verify app.js wires Phase 2 thought_delta + bindMarkdownEvents cleanly
+  // 4. Verify app.js wires Phase 2 thought_delta + bindMarkdownEvents + FEAT-046 visual preview hooks cleanly
   const appJs = fs.readFileSync(path.join(ROOT, 'public/js/app.js'), 'utf8');
   assert.ok(appJs.includes('bindMarkdownEvents'));
   assert.ok(appJs.includes('thought_delta'));
   assert.ok(appJs.includes('liveThought'));
+  assert.ok(appJs.includes('hydrateVisualPreviews'));
+  assert.ok(appJs.includes('rethemeVisualPreviews'));
+  assert.ok(appJs.includes("hydrateVisualPreviews(timeline)"));
+  assert.ok(appJs.includes("hydrateVisualPreviews(bodyEl)"));
+  assert.ok(appJs.includes("hydrateVisualPreviews($('mainContent'))"));
+  assert.ok(appJs.includes("hydrateVisualPreviews($('drawerBodyPreview'))"));
+  assert.equal(
+    appJs.includes("hydrateVisualPreviews($('chatStreamingContent'))"),
+    false,
+    'Streaming bubble must never be partially hydrated'
+  );
 });

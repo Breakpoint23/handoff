@@ -139,7 +139,7 @@ export function buildOrchestratorPrompt({
 An approved plan already exists in the item history/chat. Do NOT burn tokens re-planning or spawning a plan reviewer; go directly to Stage 2.`
     : `### Stage 1 — Implementation Plan & Stage 1b Independent Plan Reviewer
 Before editing any files:
-1. Inspect the relevant files read-only and draft a concise, file-exact implementation plan for ${item.id}.
+1. Inspect the relevant files read-only and draft a concise, file-exact implementation plan for ${item.id} (for non-trivial Tier 2/3 execution flows or UI changes, optionally include \`flow-diff\` JSON, \`mermaid\`, or static zero-JS \`ui-preview\` HTML+CSS blocks; omit for trivial Tier 1 fixes).
 2. Spawn ONE fresh read-only \`Independent Plan Reviewer\` via \`invoke_subagent\`:
    - \`TypeName: "research"\`, \`Model: "${researchModel}"\`, \`Role: "Independent Plan Reviewer"\`
    - Ask it to fact-check your plan against the codebase and return \`VERDICT: APPROVE\` or \`VERDICT: CHANGES_REQUESTED\`.
@@ -288,6 +288,7 @@ Explore the relevant files read-only and output a concise, file-exact Markdown i
 1. Exact file paths, symbols, and existing helpers/modules to reuse.
 2. Core state invariants, schema/store/test parity requirements, and failure modes.
 3. Step-by-step file-exact implementation plan and exact verification commands.
+4. Optional Visual Plan Previews (Tier 2/3 only — omit for trivial Tier 1 fixes): when illustrating backend/data-flow changes or UI changes, optionally include \`flow-diff\` JSON (\`nodes\` + \`edges\`), \`mermaid\`, or static zero-JS \`ui-preview\` HTML+CSS blocks.
 
 Note: Immediately after your turn, an Independent Plan Reviewer will fact-check this plan read-only before Stage 2 Implement begins.
 

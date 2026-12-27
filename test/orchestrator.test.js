@@ -116,6 +116,8 @@ test('buildRunnerPrompt wires plan rubric and work pre-commit audit without bloa
   });
   assert.ok(planPrompt.includes(getDesignRubric('plan')));
   assert.equal(planPrompt.includes('NEEDS APPROVAL:'), false);
+  assert.match(planPrompt, /flow-diff/);
+  assert.match(planPrompt, /ui-preview/);
 
   const workPrPrompt = buildRunnerPrompt({
     item: sampleItem,
@@ -146,6 +148,7 @@ test('buildRunnerPrompt wires plan rubric and work pre-commit audit without bloa
   });
   assert.equal(mergePrompt.includes(getDesignRubric('implement')), false);
   assert.equal(mergePrompt.includes(getDesignRubric('plan')), false);
+  assert.equal(mergePrompt.includes('flow-diff'), false);
 
   const msgPrompt = buildRunnerPrompt({
     item: sampleItem,
@@ -154,15 +157,28 @@ test('buildRunnerPrompt wires plan rubric and work pre-commit audit without bloa
   });
   assert.equal(msgPrompt.includes(getDesignRubric('implement')), false);
   assert.equal(msgPrompt.includes(getDesignRubric('plan')), false);
+  assert.equal(msgPrompt.includes('flow-diff'), false);
 });
 
-test('buildProjectAgentPrompt embeds compact project_agent design lens for project and workspace agents', () => {
+test('buildProjectAgentPrompt embeds compact project_agent design lens and opt-in visual preview conventions for Advisor and Research & Plan', () => {
   const projPrompt = buildProjectAgentPrompt({
     item: { id: 'AGENT-HANDOFF', project: 'handoff', type: 'agent', title: 'Handoff Agent' },
     project: sampleProject,
     session: { id: 's-pa', action: 'message', sandbox: true, user_message: 'Triage backlog' },
   });
   assert.ok(projPrompt.includes(getDesignRubric('project_agent')));
+  assert.match(projPrompt, /flow-diff/);
+  assert.match(projPrompt, /ui-preview/);
+
+  const projPlanPrompt = buildProjectAgentPrompt({
+    item: { id: 'AGENT-HANDOFF', project: 'handoff', type: 'agent', title: 'Handoff Agent' },
+    project: sampleProject,
+    session: { id: 's-pa-plan', action: 'plan', sandbox: true, user_message: 'Plan feature' },
+  });
+  assert.ok(projPlanPrompt.includes(getDesignRubric('agent_research_plan')));
+  assert.match(projPlanPrompt, /flow-diff/);
+  assert.match(projPlanPrompt, /mermaid/);
+  assert.match(projPlanPrompt, /ui-preview/);
 
   const wsPrompt = buildProjectAgentPrompt({
     item: { id: 'AGENT-WORKSPACE', project: 'general', type: 'agent', title: 'Workspace Agent' },
@@ -229,7 +245,7 @@ test('buildImplementStagePrompt and buildReviewFixStagePrompt stay local-only be
     metadata: { delivery_policy: 'branch_only' },
   };
 
-  // Stage 1 unified orchestrate Plan prompt is strictly read-only with plan rubric
+  // Stage 1 unified orchestrate Plan prompt is strictly read-only with plan rubric & visual conventions
   const planStage = buildOrchestratePlanStagePrompt({
     item: sampleItem,
     project: sampleProject,
@@ -238,6 +254,8 @@ test('buildImplementStagePrompt and buildReviewFixStagePrompt stay local-only be
   assert.match(planStage, /READ-ONLY/);
   assert.match(planStage, /Independent Plan Reviewer/);
   assert.ok(planStage.includes(getDesignRubric('plan')));
+  assert.match(planStage, /flow-diff/);
+  assert.match(planStage, /ui-preview/);
 
   // Stage 2 Implement with default hasDeliveryStage=true: local commit only (no git push, gh pr create, or propose-merge)
   const withDelivery = buildImplementStagePrompt({
