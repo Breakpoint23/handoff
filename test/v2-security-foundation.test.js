@@ -1089,3 +1089,28 @@ test('Configurable 20-minute Web Terminal step-up grace window supports multi-ta
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('Self-hosted .woff2 variable fonts serve with 200 OK, Content-Type font/woff2, wOF2 magic bytes, and strict font-src self CSP', async () => {
+  const store = new MemoryDbStore();
+  const { server, baseUrl } = await startTestServer({ store });
+  try {
+    for (const fontPath of [
+      '/vendor/fonts/Inter-Variable.woff2',
+      '/vendor/fonts/JetBrainsMono-Variable.woff2',
+    ]) {
+      const res = await fetch(`${baseUrl}${fontPath}`);
+      assert.equal(res.status, 200, `${fontPath} must return 200 OK`);
+      assert.equal(res.headers.get('content-type'), 'font/woff2', `${fontPath} must serve with font/woff2`);
+      assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+      const csp = res.headers.get('content-security-policy') || '';
+      assert.ok(csp.includes("font-src 'self'"), `${fontPath} CSP must enforce font-src 'self'`);
+      assert.ok(csp.includes("script-src 'self'"), `${fontPath} CSP must enforce script-src 'self'`);
+
+      const bytes = Buffer.from(await res.arrayBuffer());
+      assert.ok(bytes.length > 10_000, `${fontPath} payload too small (${bytes.length})`);
+      assert.equal(bytes.subarray(0, 4).toString('ascii'), 'wOF2', `${fontPath} must have wOF2 header`);
+    }
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

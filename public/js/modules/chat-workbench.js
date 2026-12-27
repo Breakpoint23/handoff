@@ -4,6 +4,8 @@
  * unified mode popover, harness/model pill formatting, and keyboard shortcuts.
  */
 
+import { renderIcon } from './icons.js';
+
 export const INSPECTOR_STORAGE_KEY = 'handoff_drawer_inspector_open';
 export const CHAT_TRACE_MODE_STORAGE_KEY = 'handoff_chat_trace_mode';
 export const DEFAULT_CHAT_TRACE_MODE = 'clean';
@@ -27,6 +29,7 @@ export const TICKET_CHAT_MODES = [
   {
     action: 'orchestrate',
     icon: '⚡',
+    iconName: 'zap',
     label: 'Run Pipeline',
     short: 'Run Pipeline',
     description: 'Plan → Implement → Code Review → PR & Merge Gate (default)',
@@ -35,6 +38,7 @@ export const TICKET_CHAT_MODES = [
   {
     action: 'plan',
     icon: '📋',
+    iconName: 'clipboard-list',
     label: 'Plan First',
     short: 'Plan First',
     description: 'Explore & propose a reviewed plan before running the pipeline',
@@ -42,6 +46,7 @@ export const TICKET_CHAT_MODES = [
   {
     action: 'work',
     icon: '▶',
+    iconName: 'play',
     label: 'Quick Work',
     short: 'Quick Work',
     description: 'Implement + Independent Code Review on local branch (manual push/PR)',
@@ -49,6 +54,7 @@ export const TICKET_CHAT_MODES = [
   {
     action: 'message',
     icon: '✉',
+    iconName: 'mail',
     label: 'Chat',
     short: 'Chat',
     description: 'Follow-up message in linked thread',
@@ -56,6 +62,7 @@ export const TICKET_CHAT_MODES = [
   {
     action: 'merge',
     icon: '✓',
+    iconName: 'check',
     label: 'Merge (Manual)',
     short: 'Merge',
     description: 'Manual fallback — normally driven by Merge Approval card',
@@ -67,6 +74,7 @@ export const AGENT_CHAT_MODES = [
   {
     action: 'message',
     icon: '🧭',
+    iconName: 'compass',
     label: 'Advisor',
     short: 'Advisor',
     description: 'Silent read-only inspection, triage & dispatch (runs concurrently)',
@@ -74,6 +82,7 @@ export const AGENT_CHAT_MODES = [
   {
     action: 'plan',
     icon: '🔬',
+    iconName: 'flask-conical',
     label: 'Research & Plan',
     short: 'Research & Plan',
     description: 'External web, papers & methodology + codebase research, independent plan review & ticket breakdown',
@@ -81,6 +90,7 @@ export const AGENT_CHAT_MODES = [
   {
     action: 'work',
     icon: '🛠',
+    iconName: 'wrench',
     label: 'Hands-On',
     short: 'Hands-On',
     description: 'Direct repo access with ACP permission approvals',
@@ -226,7 +236,7 @@ export function renderModePopoverOptionsHtml({
       }
       return `${prefix}
         <button type="button" class="${classes.join(' ')}" data-chat-action="${escapeHtml(m.action)}" role="menuitemradio" aria-checked="${isActive ? 'true' : 'false'}">
-          <span class="chat-mode-opt-icon" aria-hidden="true">${escapeHtml(m.icon)}</span>
+          <span class="chat-mode-opt-icon" aria-hidden="true">${m.iconName ? renderIcon(m.iconName, { size: 15 }) : escapeHtml(m.icon)}</span>
           <span class="chat-mode-opt-text">
             <strong>${escapeHtml(m.label)}</strong>
             <span class="muted small">${escapeHtml(m.description)}</span>

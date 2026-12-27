@@ -27,6 +27,7 @@ import {
   partitionProposals,
 } from './approvals.js';
 import { escapeHtml, stripMarkdownPreview } from './minimal-views.js';
+import { renderIcon } from './icons.js';
 import { renderCompactChangeMapPillsHtml } from './change-map-ui.js';
 
 const EDITABLE_PAYLOAD_FIELDS = [
@@ -100,7 +101,8 @@ export function getApprovalModeMeta(prop) {
   if (isAcpPermissionProposal(prop)) {
     return {
       key: 'acp_permission',
-      icon: '🔐',
+      iconName: 'lock',
+      icon: renderIcon('lock', { size: 14 }),
       label: 'Permission',
       pillClass: 'is-blocker is-acp',
       isBlocker: true,
@@ -110,7 +112,8 @@ export function getApprovalModeMeta(prop) {
   if (mode === 'merge') {
     return {
       key: 'merge',
-      icon: '🔀',
+      iconName: 'git-merge',
+      icon: renderIcon('git-merge', { size: 14 }),
       label: 'Merge',
       pillClass: 'is-merge is-blocker',
       isBlocker: true,
@@ -119,7 +122,8 @@ export function getApprovalModeMeta(prop) {
   if (mode === 'dispatch') {
     return {
       key: 'dispatch',
-      icon: '🚀',
+      iconName: 'rocket',
+      icon: renderIcon('rocket', { size: 14 }),
       label: 'Dispatch',
       pillClass: 'is-dispatch',
       isBlocker: false,
@@ -127,9 +131,11 @@ export function getApprovalModeMeta(prop) {
   }
   if (mode === 'plan') {
     const isAgentPlan = isAgentPlanProposal(prop);
+    const iconName = isAgentPlan ? 'map' : 'clipboard-list';
     return {
       key: 'plan',
-      icon: isAgentPlan ? '🗺' : '📋',
+      iconName,
+      icon: renderIcon(iconName, { size: 14 }),
       label: isAgentPlan ? 'Agent Plan' : 'Ticket Plan',
       pillClass: isAgentPlan ? 'is-plan is-agent-plan' : 'is-plan',
       isBlocker: false,
@@ -138,7 +144,8 @@ export function getApprovalModeMeta(prop) {
   if (mode === 'create') {
     return {
       key: 'create',
-      icon: '＋',
+      iconName: 'plus',
+      icon: renderIcon('plus', { size: 14 }),
       label: 'New Ticket',
       pillClass: 'is-create',
       isBlocker: false,
@@ -147,7 +154,8 @@ export function getApprovalModeMeta(prop) {
   if (mode === 'approval') {
     return {
       key: 'approval',
-      icon: '✋',
+      iconName: 'hand',
+      icon: renderIcon('hand', { size: 14 }),
       label: 'Approval',
       pillClass: 'is-blocker is-approval',
       isBlocker: true,
@@ -155,7 +163,8 @@ export function getApprovalModeMeta(prop) {
   }
   return {
     key: 'update',
-    icon: '✎',
+    iconName: 'pencil',
+    icon: renderIcon('pencil', { size: 14 }),
     label: 'Update',
     pillClass: 'is-update',
     isBlocker: false,
@@ -191,7 +200,7 @@ export function buildCompactApprovalMetaPillsHtml(prop) {
       ? 'merge-branch-pill is-non-main-target approval-meta-pill'
       : 'merge-branch-pill approval-meta-pill';
     pills.push(
-      `<span class="${branchPillClass}"${nonMain ? ` title="Base branch ${escapeHtml(target)} (non-main)"` : ''}>${nonMain ? '<span aria-hidden="true">⚠</span> ' : ''}<code>${escapeHtml(branch || 'feature-branch')}</code> <span class="merge-arrow" aria-hidden="true">→</span> <code>${escapeHtml(target)}</code></span>`
+      `<span class="${branchPillClass}"${nonMain ? ` title="Base branch ${escapeHtml(target)} (non-main)"` : ''}>${nonMain ? `${renderIcon('alert-triangle', { size: 12 })} ` : ''}<code>${escapeHtml(branch || 'feature-branch')}</code> <span class="merge-arrow" aria-hidden="true">→</span> <code>${escapeHtml(target)}</code></span>`
     );
     const safePrUrl = sanitizeExternalUrl(payload.code_pr || payload.pr || '');
     if (safePrUrl) {
@@ -344,7 +353,7 @@ function renderResolvedPostActionsHtml(effectiveProp, msg, { activeSession = nul
 
   if (activeSession?.id) {
     parts.push(
-      `<button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(activeSession.id)}">■ Stop Run</button>`
+      `<button type="button" class="btn btn-danger-ghost btn-xs" data-cancel-session="${escapeHtml(activeSession.id)}">${renderIcon('square', { size: 11 })} Stop Run</button>`
     );
   }
 
@@ -483,7 +492,7 @@ export function renderPendingApprovalsStripHtml(proposals = [], ctx = {}) {
             data-jump-approval="${escapeHtml(p.id)}"
             title="Jump to card in chat"
             aria-label="Jump to ${escapeHtml(p.title || meta.label)} in chat"
-          >↓</button>
+          >${renderIcon('arrow-down', { size: 12 })}</button>
         </span>
       `;
     })
@@ -492,7 +501,7 @@ export function renderPendingApprovalsStripHtml(proposals = [], ctx = {}) {
   return `
     <div class="chat-pending-strip-inner${blockerCount > 0 ? ' has-blockers' : ''}">
       <div class="chat-pending-strip-badge${blockerCount > 0 ? ' is-blocker' : ''}">
-        <span aria-hidden="true">${blockerCount > 0 ? '✋' : '✦'}</span>
+        <span aria-hidden="true">${renderIcon(blockerCount > 0 ? 'hand' : 'sparkles', { size: 13 })}</span>
         <span>${escapeHtml(countLabel)}</span>
       </div>
       <div class="pending-strip-chips" role="list" aria-label="Open approval requests">
@@ -833,7 +842,7 @@ export function renderApprovalDetailModalHtml({
   } else if (mode === 'plan') {
     const isAgentPlan = isAgentPlanProposal(effectiveProp);
     bodySections.push(
-      `<div class="approval-plan-scope-bar"><span class="approval-meta-pill">${isAgentPlan ? '🗺 Agent Research &amp; Plan' : '📋 Ticket Implementation Plan'}</span></div>`
+      `<div class="approval-plan-scope-bar"><span class="approval-meta-pill">${renderIcon(isAgentPlan ? 'map' : 'clipboard-list', { size: 13 })} ${isAgentPlan ? 'Agent Research &amp; Plan' : 'Ticket Implementation Plan'}</span></div>`
     );
     pushMarkdownSection('Plan & Summary', payload.plan || msg?.content || effectiveProp.summary);
     pushMarkdownSection('Summary', effectiveProp.summary);
