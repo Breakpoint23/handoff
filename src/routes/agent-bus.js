@@ -2,9 +2,11 @@ import { ITEM_AGENT_TYPE } from '../core/markdown.js';
 import {
   MAX_BUS_ASKS_PER_SESSION,
   MAX_BUS_NOTIFIES_PER_SESSION,
+  MAX_DELEGATES_PER_SESSION,
   MAX_BUS_ANSWER_CHARS,
   TERMINAL_SESSION_STATUSES,
   resolveMaxInterAgentHops,
+  resolveDelegationPolicyIntersection,
   isEphemeralAskSession,
   truncateBusAnswer,
   deriveCallerProvenance,
@@ -13,10 +15,11 @@ import {
 } from '../core/agent-bus.js';
 
 /**
- * Inter-Agent Bus HTTP routes (FEAT-050):
+ * Inter-Agent Bus HTTP routes (FEAT-050 / FEAT-051):
  * - POST /api/agent-bus/notify         (async peer note without waking/superseding)
  * - POST /api/agent-bus/ask            (ephemeral read-only Q&A against canonical AGENT-* channels)
  * - GET  /api/agent-bus/ask/:sessionId (long-polling result retrieval for ephemeral ask)
+ * - POST /api/agent-bus/delegate       (policy-narrowed AGENT-* -> AGENT-* delegation)
  */
 export function createAgentBusHandlers({
   store,
@@ -358,6 +361,221 @@ export function createAgentBusHandlers({
             ? session.metadata.visited_items
             : [],
         },
+      });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/agent-bus/delegate') {
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        const status = /too large/i.test(err?.message || '') ? 413 : 400;
+        sendJson(res, status, { error: err?.message || 'Invalid JSON request body.' });
+        return true;
+      }
+
+      const sourceSessionId =
+        body?.sourceSessionId ?? body?.source_session_id ?? req.headers?.['x-handoff-session-id'] ?? '';
+      const provenance = await deriveCallerProvenance({ store, sourceSessionId });
+
+      if (provenance.sourceIsEphemeral) {
+        sendJson(res, 403, {
+          error: 'handoff delegate is blocked inside ephemeral read-only ask sessions.',
+          code: 'BUS_DELEGATE_BLOCKED_IN_ASK',
+        });
+        return true;
+      }
+      if (provenance.sourceIsAgentPlan) {
+        sendJson(res, 403, {
+          error: 'handoff delegate is blocked in Research & Plan (read-only) mode.',
+          code: 'BUS_DELEGATE_BLOCKED_IN_PLAN',
+        });
+        return true;
+      }
+      if (provenance.sourceItemType !== ITEM_AGENT_TYPE) {
+        sendJson(res, 403, {
+          error: `handoff delegate is restricted to canonical AGENT-* callers (got "${provenance.sourceItemId}" of type "${provenance.sourceItemType}").`,
+          code: 'BUS_DELEGATE_CALLER_NOT_AGENT',
+        });
+        return true;
+      }
+
+      const rawTargetId = String(body?.targetItemId ?? body?.target_item_id ?? '').trim();
+      if (!rawTargetId) {
+        sendJson(res, 400, { error: 'targetItemId is required.' });
+        return true;
+      }
+      const goal = validateBusTextInput(body?.goal ?? body?.message ?? body?.content, 'goal');
+
+      const targetItem = await store.getItem(rawTargetId);
+      if (!targetItem) {
+        sendJson(res, 404, { error: `Target agent channel "${rawTargetId}" not found.` });
+        return true;
+      }
+
+      if (targetItem.id.toLowerCase() === provenance.sourceItemId.toLowerCase()) {
+        sendJson(res, 400, {
+          error: `Cannot delegate to self (${targetItem.id}).`,
+          code: 'BUS_SELF_TARGET',
+        });
+        return true;
+      }
+
+      if (targetItem.type !== ITEM_AGENT_TYPE) {
+        sendJson(res, 400, {
+          error: `handoff delegate can only target canonical AGENT-* channels (got "${targetItem.id}" of type "${targetItem.type}").`,
+          code: 'BUS_DELEGATE_NON_AGENT_TARGET',
+        });
+        return true;
+      }
+
+      if (
+        provenance.visitedItems.some(
+          (visitedId) => String(visitedId || '').toLowerCase() === targetItem.id.toLowerCase()
+        )
+      ) {
+        sendJson(res, 409, {
+          error: `Inter-agent delegation cycle detected: "${targetItem.id}" is already in visited_items [${provenance.visitedItems.join(' -> ')}].`,
+          code: 'BUS_CYCLE_DETECTED',
+        });
+        return true;
+      }
+
+      const maxHops = resolveMaxInterAgentHops(env);
+      if (provenance.hopCount >= maxHops) {
+        sendJson(res, 429, {
+          error: `Inter-agent hop limit exceeded (${provenance.hopCount}/${maxHops}).`,
+          code: 'BUS_HOP_LIMIT_EXCEEDED',
+        });
+        return true;
+      }
+
+      const counts =
+        typeof store.countBusEventsForSession === 'function'
+          ? await store.countBusEventsForSession(provenance.sourceSessionId)
+          : { asks: 0, notifies: 0, delegates: 0 };
+      if (Number(counts.delegates || 0) >= MAX_DELEGATES_PER_SESSION) {
+        sendJson(res, 429, {
+          error: `Per-session delegate limit exceeded (${counts.delegates}/${MAX_DELEGATES_PER_SESSION}).`,
+          code: 'BUS_DELEGATE_CAP_EXCEEDED',
+        });
+        return true;
+      }
+
+      const [callerPolicy, targetPolicy] = await Promise.all([
+        typeof store.getEffectiveDispatchPolicy === 'function'
+          ? store.getEffectiveDispatchPolicy(provenance.sourceProject)
+          : 'approval',
+        typeof store.getEffectiveDispatchPolicy === 'function'
+          ? store.getEffectiveDispatchPolicy(targetItem.project)
+          : 'approval',
+      ]);
+      const effectivePolicy = resolveDelegationPolicyIntersection(callerPolicy, targetPolicy);
+
+      const nextHop = provenance.hopCount + 1;
+      const nextVisited = [...provenance.visitedItems, targetItem.id];
+      const interAgent = {
+        bus_kind: 'agent_delegate',
+        correlation_id: provenance.correlationId,
+        source_session_id: provenance.sourceSessionId,
+        source_item_id: provenance.sourceItemId,
+        source_project: provenance.sourceProject,
+        source_item_type: provenance.sourceItemType,
+        source_action: provenance.sourceAction,
+        sender_name: provenance.senderName,
+        target_item_id: targetItem.id,
+        target_project: targetItem.project,
+        hop_count: nextHop,
+        visited_items: nextVisited,
+        caller_dispatch_policy: callerPolicy,
+        target_dispatch_policy: targetPolicy,
+        effective_dispatch_policy: effectivePolicy,
+      };
+
+      if (effectivePolicy === 'direct') {
+        const enqueued = await store.enqueueSession({
+          itemId: targetItem.id,
+          action: 'message',
+          sandbox: true,
+          message: goal,
+          author: provenance.senderName,
+          metadata: {
+            bus_kind: 'agent_delegate',
+            correlation_id: provenance.correlationId,
+            source_session_id: provenance.sourceSessionId,
+            source_item_id: provenance.sourceItemId,
+            source_project: provenance.sourceProject,
+            source_item_type: provenance.sourceItemType,
+            source_action: provenance.sourceAction,
+            hop_count: nextHop,
+            visited_items: nextVisited,
+            inter_agent: interAgent,
+          },
+        });
+
+        hub?.emitItem(enqueued.item.id, 'message', { message: enqueued.message });
+        hub?.emitItem(enqueued.item.id, 'session_update', { session: enqueued.session });
+        hub?.emitGlobal('item_updated', { item: enqueued.item });
+        hub?.emitGlobal('runner_updated', { sessionId: enqueued.session.id });
+
+        sendJson(res, 201, {
+          ok: true,
+          mode: 'direct',
+          policy: {
+            caller: callerPolicy,
+            target: targetPolicy,
+            effective: effectivePolicy,
+          },
+          session: enqueued.session,
+          message: enqueued.message,
+          provenance: interAgent,
+        });
+        return true;
+      }
+
+      const created = await store.createProposal({
+        mode: 'dispatch',
+        itemId: provenance.sourceItemId,
+        sessionId: provenance.sourceSessionId,
+        title: `Delegate to ${targetItem.id} (Advisor): ${targetItem.title}`,
+        summary: goal,
+        author: provenance.senderName,
+        payload: {
+          target_item_id: targetItem.id,
+          action: 'message',
+          sandbox: true,
+          message: goal,
+          bus_kind: 'agent_delegate',
+          inter_agent: interAgent,
+        },
+      });
+
+      if (created.proposal?.item_id) {
+        hub?.emitItem(created.proposal.item_id, 'proposal_update', {
+          proposal: created.proposal,
+        });
+        if (created.message) {
+          hub?.emitItem(created.proposal.item_id, 'message', { message: created.message });
+        }
+        hub?.emitGlobal(
+          'item_updated',
+          created.item ? { item: created.item } : { itemId: created.proposal.item_id }
+        );
+      }
+      hub?.emitGlobal('proposal_updated', { proposal: created.proposal });
+
+      sendJson(res, 201, {
+        ok: true,
+        mode: 'approval',
+        policy: {
+          caller: callerPolicy,
+          target: targetPolicy,
+          effective: effectivePolicy,
+        },
+        proposal: created.proposal,
+        message: created.message,
+        provenance: interAgent,
       });
       return true;
     }

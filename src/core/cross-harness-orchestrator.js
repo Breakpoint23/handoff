@@ -1504,6 +1504,7 @@ export async function runCrossHarnessOrchestration({
       session,
       recentMessages,
       unreadAgentNotes,
+      cliPath,
     });
     const planRun = await executePlanAndReviewStages({
       runStage,

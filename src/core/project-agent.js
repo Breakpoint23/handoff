@@ -5,6 +5,7 @@ import { TOOL_ROOT } from './config.js';
 import { getDesignRubric } from './design-rubric.js';
 import {
   formatUnreadAgentNotesBlock,
+  formatInterAgentBusGuidance,
   isEphemeralAskSession,
   sanitizePeerFenceText,
   UNTRUSTED_PEER_FENCE_START,
@@ -416,6 +417,11 @@ ${dispatchInstructions}${
           : ''
       }`;
 
+  const busGuidanceBlock = formatInterAgentBusGuidance({
+    cliRef,
+    role: isPlan ? 'agent_plan' : 'agent',
+  });
+
   const outputClosing = isPlan
     ? `## Required Research & Plan Output Structure (Markdown)
 Output a clear, evidence-backed Markdown plan citing verifiable external sources plus exact ${isWorkspace ? 'repositories, ' : ''}file paths, and symbols:
@@ -448,6 +454,8 @@ ${formatGitContext({ isWorkspace, gitSnapshot, workspaceSnapshots })}
 ---
 
 ${commandsSection}
+
+${busGuidanceBlock}
 
 ---
 

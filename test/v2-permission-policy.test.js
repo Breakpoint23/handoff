@@ -2247,3 +2247,72 @@ test('BUG-007: sed single-quoted newline e/w injection fails closed in both eval
     assert.match(res.reason, /CR\/LF/i);
   }
 });
+
+test('FEAT-051: handoff_bus_delegate classification and caller role/mode permission gates', () => {
+  const standaloneCmd = `node ${CLI_PATH} delegate AGENT-BETA 'Inspect migration status'`;
+  const multilineCmd = `node ${CLI_PATH} delegate AGENT-BETA 'Line 1\nLine 2'`;
+  const chainedCmd = `node ${CLI_PATH} delegate AGENT-BETA 'Goal' && ls`;
+  const pipedCmd = `node ${CLI_PATH} delegate AGENT-BETA 'Goal' | cat`;
+
+  // 1. Classification
+  const c1 = classifyShellCommand(standaloneCmd, { cliPath: CLI_PATH, cwd: TOOL_ROOT });
+  assert.equal(c1.category, 'handoff_bus_delegate');
+  assert.equal(c1.rule, 'handoff_bus_delegate_cli');
+
+  const c2 = classifyShellCommand(multilineCmd, { cliPath: CLI_PATH, cwd: TOOL_ROOT });
+  assert.equal(c2.category, 'handoff_bus_delegate');
+
+  const c3 = classifyShellCommand(chainedCmd, { cliPath: CLI_PATH, cwd: TOOL_ROOT });
+  assert.equal(c3.category, 'unsafe');
+  assert.equal(c3.rule, 'handoff_cli_chained');
+
+  const c4 = classifyShellCommand(pipedCmd, { cliPath: CLI_PATH, cwd: TOOL_ROOT });
+  assert.equal(c4.category, 'unsafe');
+  assert.equal(c4.rule, 'handoff_cli_chained');
+
+  // 2. Allowed in Project/Workspace Agent Advisor & Hands-On modes (server enforces policy intersection)
+  for (const ctx of [
+    { isAgent: true, action: 'message', sandbox: true, dispatchPolicy: 'approval', cliPath: CLI_PATH, cwd: TOOL_ROOT },
+    { isAgent: true, action: 'message', sandbox: true, dispatchPolicy: 'direct', cliPath: CLI_PATH, cwd: TOOL_ROOT },
+    { isAgent: true, action: 'work', sandbox: false, dispatchPolicy: 'approval', cliPath: CLI_PATH, cwd: TOOL_ROOT },
+  ]) {
+    const res = evaluatePermissionRequest(shellReq(standaloneCmd), ctx);
+    assert.equal(res.decision, 'allow');
+    assert.equal(res.rule, 'agent_bus_delegate_allowed');
+    assert.equal(res.resolution?.optionId, 'allow_once');
+  }
+
+  // 3. Strictly denied in Research & Plan, Ephemeral Ask, and ALL Ticket sessions (read-only & writable)
+  const rpRes = evaluatePermissionRequest(shellReq(standaloneCmd), {
+    isAgent: true,
+    action: 'plan',
+    sandbox: true,
+    dispatchPolicy: 'direct',
+    cliPath: CLI_PATH,
+    cwd: TOOL_ROOT,
+  });
+  assert.equal(rpRes.decision, 'deny');
+  assert.equal(rpRes.rule, 'agent_plan_deny_bus_delegate');
+
+  const ephRes = evaluatePermissionRequest(shellReq(standaloneCmd), {
+    isAgent: true,
+    isEphemeralAsk: true,
+    action: 'message',
+    sandbox: true,
+    dispatchPolicy: 'direct',
+    cliPath: CLI_PATH,
+    cwd: TOOL_ROOT,
+  });
+  assert.equal(ephRes.decision, 'deny');
+  assert.equal(ephRes.rule, 'ephemeral_ask_deny_bus_delegate');
+
+  for (const ticketCtx of [
+    { isAgent: false, action: 'plan', sandbox: true, cliPath: CLI_PATH, cwd: TOOL_ROOT },
+    { isAgent: false, action: 'work', sandbox: false, cliPath: CLI_PATH, cwd: TOOL_ROOT },
+    { isAgent: false, action: 'orchestrate', sandbox: false, cliPath: CLI_PATH, cwd: TOOL_ROOT },
+  ]) {
+    const res = evaluatePermissionRequest(shellReq(standaloneCmd), ticketCtx);
+    assert.equal(res.decision, 'deny');
+    assert.equal(res.rule, 'ticket_deny_bus_delegate');
+  }
+});

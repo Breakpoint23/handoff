@@ -54,6 +54,7 @@ import {
   truncateBusAnswer,
   MAX_BUS_ANSWER_CHARS,
   formatUnreadAgentNotesBlock,
+  formatInterAgentBusGuidance,
 } from './agent-bus.js';
 import {
   resolveEffectiveModel,
@@ -226,7 +227,7 @@ The user wants a clear, file-exact micro implementation plan and options for app
 2. **Macro-to-Micro Baseline:** Treat any approved parent Agent Research & Plan context in the ticket body/history as your macro baseline and verify file-exact live branch code. Stay zero-call by default (no mandatory planning ping-pong with parent agents; pull-on-ambiguity via Inter-Agent Bus once available, or list ambiguities directly in your plan).
 3. **Targeted External Verification (Opt-In):** For Tier 2/3 tickets touching external APIs, protocols, RFCs, or libraries, optionally verify exact specs/versions via auto-allowed read-only web search (skip for Tier 1 local fixes; disclose honestly if web tools are unavailable and never fabricate URLs).
 4. Do NOT call write_file or edit_file, and do NOT modify files, create branches, or commit anything in this repository.
-5. Do NOT run the handoff CLI yourself — the Handoff runner will stream your plan directly into the item chat with an Approve & Run Pipeline button.
+5. Do NOT run mutating/proposal/dispatch handoff CLI commands yourself (read-only \`handoff ask\` is allowed only on genuine ambiguity) — the Handoff runner will stream your plan directly into the item chat with an Approve & Run Pipeline button.
 6. Output a clear, well-structured Markdown plan with:
    - What you found in the live branch codebase (citing exact file paths and alignment with any parent Agent baseline)
    - 2-3 concrete options with pros/cons and your recommendation
@@ -272,6 +273,13 @@ ${getDesignRubric('implement')}`;
 
   const unreadNotesText = formatUnreadAgentNotesBlock(unreadAgentNotes);
   const unreadNotesBlock = unreadNotesText ? `\n\n${unreadNotesText}` : '';
+  const busGuidanceBlock =
+    action === 'merge'
+      ? ''
+      : `\n\n${formatInterAgentBusGuidance({
+          cliRef,
+          role: action === 'plan' ? 'ticket_plan' : 'ticket_work',
+        })}`;
 
   return `You were dispatched by Handoff (session: ${session?.id || 'local'}) for item ${item.id}.
 
@@ -287,7 +295,7 @@ ${userMsg}
 Item Description:
 ${item.body || '(no description)'}${historyBlock}${unreadNotesBlock}
 
-${actionInstructions}${action === 'plan' ? '' : `\n\n${blockerRule}`}`;
+${actionInstructions}${busGuidanceBlock}${action === 'plan' ? '' : `\n\n${blockerRule}`}`;
 }
 
 export class HandoffApiClient {

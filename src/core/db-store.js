@@ -1680,8 +1680,9 @@ export class DbStore {
       message: '(No message text)',
     };
 
+    const isAgentDelegate = sessionMeta.bus_kind === 'agent_delegate';
     let supersededProposals = [];
-    if (!isEphemeral && AUTO_SUPERSEDE_DISPATCH_ACTIONS.includes(action)) {
+    if (!isEphemeral && !isAgentDelegate && AUTO_SUPERSEDE_DISPATCH_ACTIONS.includes(action)) {
       supersededProposals = await this._supersedeStaleProposalsWithClient(client, item.id, {
         reason:
           action === 'message'
@@ -1696,8 +1697,8 @@ export class DbStore {
       {
         itemId: item.id,
         sessionId: session.id,
-        senderType: isEphemeral ? 'agent' : 'user',
-        senderName: author || (isEphemeral ? 'agent' : 'user'),
+        senderType: isEphemeral || isAgentDelegate ? 'agent' : 'user',
+        senderName: author || (isEphemeral || isAgentDelegate ? 'agent' : 'user'),
         kind: isEphemeral ? 'agent_ask' : 'text',
         content: userText || defaultTexts[action] || '',
         metadata: isEphemeral
@@ -1729,6 +1730,23 @@ export class DbStore {
               code_branch: nextBranch || undefined,
               code_pr: nextPr || undefined,
               delivery_policy: effectiveDeliveryPolicy || undefined,
+              ...(isAgentDelegate
+                ? {
+                    bus_kind: 'agent_delegate',
+                    correlation_id: sessionMeta.correlation_id || undefined,
+                    source_session_id: sessionMeta.source_session_id || undefined,
+                    source_item_id: sessionMeta.source_item_id || undefined,
+                    source_project: sessionMeta.source_project || undefined,
+                    hop_count: sessionMeta.hop_count,
+                    visited_items: Array.isArray(sessionMeta.visited_items)
+                      ? sessionMeta.visited_items
+                      : undefined,
+                    inter_agent: sessionMeta.inter_agent || undefined,
+                    ...(sessionMeta.delegate_proposal_id
+                      ? { delegate_proposal_id: sessionMeta.delegate_proposal_id }
+                      : {}),
+                  }
+                : {}),
             },
         skipSupersede: true,
       },
@@ -2048,8 +2066,8 @@ export class DbStore {
 
   async countBusEventsForSession(sourceSessionId) {
     const sid = String(sourceSessionId || '').trim();
-    if (!sid) return { asks: 0, notifies: 0 };
-    const [notifiesRes, asksRes] = await Promise.all([
+    if (!sid) return { asks: 0, notifies: 0, delegates: 0 };
+    const [notifiesRes, asksRes, directDelegatesRes, proposalDelegatesRes] = await Promise.all([
       this.pool.query(
         `SELECT COUNT(*)::int AS cnt
          FROM messages
@@ -2066,10 +2084,30 @@ export class DbStore {
            AND COALESCE(metadata->>'ephemeral', '') = 'true'`,
         [sid]
       ),
+      this.pool.query(
+        `SELECT COUNT(*)::int AS cnt
+         FROM agent_sessions
+         WHERE metadata ? 'source_session_id'
+           AND metadata->>'source_session_id' = $1
+           AND COALESCE(metadata->>'bus_kind', '') = 'agent_delegate'
+           AND NOT (metadata ? 'delegate_proposal_id')`,
+        [sid]
+      ),
+      this.pool.query(
+        `SELECT COUNT(*)::int AS cnt
+         FROM proposals
+         WHERE mode = 'dispatch'
+           AND payload ? 'inter_agent'
+           AND payload->'inter_agent'->>'source_session_id' = $1`,
+        [sid]
+      ),
     ]);
     return {
       notifies: Number(notifiesRes.rows[0]?.cnt || 0),
       asks: Number(asksRes.rows[0]?.cnt || 0),
+      delegates:
+        Number(directDelegatesRes.rows[0]?.cnt || 0) +
+        Number(proposalDelegatesRes.rows[0]?.cnt || 0),
     };
   }
 
@@ -3305,20 +3343,41 @@ export class DbStore {
             ? cleanReasoningEffort(rawOverrideEffort, { strict: Boolean(String(rawOverrideEffort).trim()) })
             : reqEffort;
 
+        const interAgent =
+          payload.inter_agent && typeof payload.inter_agent === 'object' ? payload.inter_agent : null;
+        const dispatchMetadata = {
+          ...(Array.isArray(payload.batch_items) && payload.batch_items.length > 0
+            ? { batch_items: normalizeBatchItems(payload.batch_items) }
+            : {}),
+          ...(interAgent
+            ? {
+                bus_kind: 'agent_delegate',
+                correlation_id: interAgent.correlation_id || undefined,
+                source_session_id: interAgent.source_session_id || undefined,
+                source_item_id: interAgent.source_item_id || undefined,
+                source_project: interAgent.source_project || undefined,
+                hop_count: interAgent.hop_count,
+                visited_items: Array.isArray(interAgent.visited_items)
+                  ? interAgent.visited_items
+                  : undefined,
+                inter_agent: interAgent,
+                delegate_proposal_id: proposalId,
+              }
+            : {}),
+        };
+
         const dispatched = await this._enqueueSessionWithClient(client, {
           itemId: targetId,
           action: effectiveAction,
           message: effectiveMessage,
+          ...(interAgent ? { sandbox: effectiveAction === 'work' ? false : true } : {}),
           harness: effectiveHarness,
           model: effectiveModel,
           reasoningEffort: effectiveEffort,
           targetRunnerId: payload.target_runner_id ?? payload.targetRunnerId ?? undefined,
-          author,
+          author: interAgent ? interAgent.sender_name || interAgent.source_item_id || author : author,
           deliveryPolicy: payload.delivery_policy || payload.deliveryPolicy || '',
-          metadata:
-            Array.isArray(payload.batch_items) && payload.batch_items.length > 0
-              ? { batch_items: normalizeBatchItems(payload.batch_items) }
-              : {},
+          metadata: dispatchMetadata,
           excludeProposalIds: [proposalId],
         });
         targetItem = dispatched.item;

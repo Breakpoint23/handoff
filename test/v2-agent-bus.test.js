@@ -11,15 +11,19 @@ import { DbStore } from '../src/core/db-store.js';
 import {
   DEFAULT_MAX_INTER_AGENT_HOPS,
   HARD_CAP_INTER_AGENT_HOPS,
+  MAX_DELEGATES_PER_SESSION,
   MAX_BUS_INPUT_CHARS,
   MAX_BUS_ANSWER_CHARS,
   UNTRUSTED_PEER_FENCE_START,
   UNTRUSTED_PEER_FENCE_END,
   resolveMaxInterAgentHops,
+  resolveDelegationPolicyIntersection,
   resolveAskTimeoutSeconds,
   truncateBusAnswer,
   formatUnreadAgentNotesBlock,
+  formatInterAgentBusGuidance,
   runBusAskCli,
+  runBusDelegateCli,
 } from '../src/core/agent-bus.js';
 import {
   classifyShellCommand,
@@ -28,6 +32,7 @@ import {
 import {
   hasExistingPlan,
   buildOrchestratorPrompt,
+  buildOrchestratePlanStagePrompt,
   buildImplementStagePrompt,
   buildQuickWorkImplementPrompt,
 } from '../src/core/orchestrator.js';
@@ -908,6 +913,7 @@ test('FEAT-050 Deadlock freedom (maxConcurrency=1 + cross-chain A<->B), Path 4 r
   }
 });
 
+
 test('FEAT-050 Dual-pool drain: graceful restart awaits BOTH inFlightPromises and askInFlightPromises', async () => {
   const store = new MemoryDbStore();
   await store.createProject({ name: 'Alpha', slug: 'alpha' });
@@ -1410,4 +1416,670 @@ test('FEAT-050 Review fixes: running ask timeout kills hung runner child & frees
     await new Promise((r) => server.close(r));
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('FEAT-051 POST /api/agent-bus/delegate: AGENT->AGENT gating, policy intersection, Advisor sandbox non-escalation, cap/cycle/hop guards, no proposal supersede, SSE events & CLI', async () => {
+  // Pure policy intersection truth table
+  assert.equal(resolveDelegationPolicyIntersection('direct', 'direct'), 'direct');
+  assert.equal(resolveDelegationPolicyIntersection('direct', 'approval'), 'approval');
+  assert.equal(resolveDelegationPolicyIntersection('approval', 'direct'), 'approval');
+  assert.equal(resolveDelegationPolicyIntersection('approval', 'approval'), 'approval');
+  assert.equal(MAX_DELEGATES_PER_SESSION, 3);
+
+  const store = new MemoryDbStore();
+  await store.createProject({ name: 'Alpha', slug: 'alpha' });
+  await store.createProject({ name: 'Beta', slug: 'beta' });
+  await store.createProject({ name: 'Gamma', slug: 'gamma' });
+  const wsAgent = await store.ensureProjectAgent('general');
+  const alphaAgent = await store.ensureProjectAgent('alpha');
+  const betaAgent = await store.ensureProjectAgent('beta');
+  const gammaAgent = await store.ensureProjectAgent('gamma');
+  const alphaTicket = await store.createItem({
+    project: 'alpha',
+    type: 'feature',
+    title: 'Regular ticket caller',
+  });
+  const betaTicket = await store.createItem({
+    project: 'beta',
+    type: 'feature',
+    title: 'Regular ticket target',
+  });
+
+  // Capture SSE events emitted by the server hub
+  const sseGlobal = [];
+  const sseByItem = new Map();
+  const fakeHub = {
+    emitItem(itemId, event, data) {
+      if (!sseByItem.has(itemId)) sseByItem.set(itemId, []);
+      sseByItem.get(itemId).push({ event, data });
+    },
+    emitGlobal(event, data) {
+      sseGlobal.push({ event, data });
+    },
+    addItemClient() {},
+    addGlobalClient() {},
+    closeAll() {},
+  };
+
+  const { server, baseUrl } = await startTestServer(
+    store,
+    { auth: { passwordHash: '', password: '' }, runnerToken: 'tok-del' },
+    { sseHub: fakeHub }
+  );
+
+  try {
+    // 1. Ticket caller is strictly blocked (403 BUS_DELEGATE_CALLER_NOT_AGENT)
+    const ticketSess = await store.enqueueSession({
+      itemId: alphaTicket.id,
+      action: 'work',
+      message: 'Working on ticket',
+    });
+    await store.claimNextSession({ runnerId: 'r1', projects: ['alpha'] });
+    const ticketDel = await apiJson(baseUrl, '/api/agent-bus/delegate', {
+      method: 'POST',
+      token: 'tok-del',
+      body: { sourceSessionId: ticketSess.session.id, targetItemId: betaAgent.id, goal: 'Help' },
+    });
+    assert.equal(ticketDel.status, 403);
+    assert.equal(ticketDel.data.code, 'BUS_DELEGATE_CALLER_NOT_AGENT');
+    await store.completeSession(ticketSess.session.id, { status: 'completed' });
+
+    // 2. Research & Plan caller is strictly blocked (403 BUS_DELEGATE_BLOCKED_IN_PLAN)
+    const planSess = await store.enqueueSession({
+      itemId: alphaAgent.id,
+      action: 'plan',
+      message: 'Research & Plan',
+    });
+    await store.claimNextSession({ runnerId: 'r1', projects: ['alpha'] });
+    const planDel = await apiJson(baseUrl, '/api/agent-bus/delegate', {
+      method: 'POST',
+      token: 'tok-del',
+      body: { sourceSessionId: planSess.session.id, targetItemId: betaAgent.id, goal: 'Help' },
+    });
+    assert.equal(planDel.status, 403);
+    assert.equal(planDel.data.code, 'BUS_DELEGATE_BLOCKED_IN_PLAN');
+    await store.completeSession(planSess.session.id, { status: 'completed' });
+
+    // 3. Ephemeral ask caller is strictly blocked (403 BUS_DELEGATE_BLOCKED_IN_ASK)
+    const askSess = await store.enqueueSession({
+      itemId: alphaAgent.id,
+      action: 'message',
+      sandbox: true,
+      message: 'Ephemeral Q',
+      metadata: {
+        ephemeral: true,
+        bus_kind: 'agent_ask',
+        correlation_id: 'corr-ask',
+        source_session_id: 'root-x',
+        source_item_id: wsAgent.id,
+        hop_count: 1,
+        visited_items: [wsAgent.id, alphaAgent.id],
+      },
+    });
+    await store.claimNextSession({ runnerId: 'r1', projects: ['alpha'], askOnly: true });
+    const askDel = await apiJson(baseUrl, '/api/agent-bus/delegate', {
+      method: 'POST',
+      token: 'tok-del',
+      body: { sourceSessionId: askSess.session.id, targetItemId: betaAgent.id, goal: 'Escalate' },
+    });
+    assert.equal(askDel.status, 403);
+    assert.equal(askDel.data.code, 'BUS_DELEGATE_BLOCKED_IN_ASK');
+    await store.completeSession(askSess.session.id, { status: 'completed' });
+
+    // 4. Active Hands-On AGENT-ALPHA caller (even Hands-On caller must NOT escalate target!)
+    const alphaHandsOn = await store.enqueueSession({
+      itemId: alphaAgent.id,
+      action: 'work',
+      sandbox: false,
+      message: 'Coordinate cross-project work',
+    });
+    await store.claimNextSession({ runnerId: 'r1', projects: ['alpha'] });
+
+    // Validation errors: missing target (400), empty goal (400), overlong goal (400), missing item (404), self (400), non-agent target (400)
+    assert.equal(
+      (await apiJson(baseUrl, '/api/agent-bus/delegate', {
+        method: 'POST',
+        token: 'tok-del',
+        body: { sourceSessionId: alphaHandsOn.session.id, goal: 'No target' },
+      })).status,
+      400
+    );
+    assert.equal(
+      (await apiJson(baseUrl, '/api/agent-bus/delegate', {
+        method: 'POST',
+        token: 'tok-del',
+        body: { sourceSessionId: alphaHandsOn.session.id, targetItemId: betaAgent.id, goal: '   ' },
+      })).status,
+      400
+    );
+    assert.equal(
+      (await apiJson(baseUrl, '/api/agent-bus/delegate', {
+        method: 'POST',
+        token: 'tok-del',
+        body: {
+          sourceSessionId: alphaHandsOn.session.id,
+          targetItemId: betaAgent.id,
+          goal: 'x'.repeat(MAX_BUS_INPUT_CHARS + 1),
+        },
+      })).status,
+      400
+    );
+    assert.equal(
+      (await apiJson(baseUrl, '/api/agent-bus/delegate', {
+        method: 'POST',
+        token: 'tok-del',
+        body: { sourceSessionId: alphaHandsOn.session.id, targetItemId: 'AGENT-NOPE', goal: 'Hi' },
+      })).status,
+      404
+    );
+    const selfDel = await apiJson(baseUrl, '/api/agent-bus/delegate', {
+      method: 'POST',
+      token: 'tok-del',
+      body: { sourceSessionId: alphaHandsOn.session.id, targetItemId: alphaAgent.id, goal: 'Self' },
+    });
+    assert.equal(selfDel.status, 400);
+    assert.equal(selfDel.data.code, 'BUS_SELF_TARGET');
+
+    const nonAgentTarget = await apiJson(baseUrl, '/api/agent-bus/delegate', {
+      method: 'POST',
+      token: 'tok-del',
+      body: { sourceSessionId: alphaHandsOn.session.id, targetItemId: betaTicket.id, goal: 'To ticket' },
+    });
+    assert.equal(nonAgentTarget.status, 400);
+    assert.equal(nonAgentTarget.data.code, 'BUS_DELEGATE_NON_AGENT_TARGET');
+
+    // 5. Policy intersection tests across all 4 pairs + pending proposal non-supersede
+    // Seed a pending user-facing Agent Plan proposal on betaAgent; direct delegate MUST NOT supersede it
+    const { proposal: betaPendingPlan } = await store.createProposal({
+      mode: 'plan',
+      itemId: betaAgent.id,
+      title: 'Beta Research & Plan',
+      summary: 'Pending user review',
+      author: 'agent:agy',
+    });
+
+    // Pair A: approval x approval -> raises dispatch proposal card with inter_agent provenance
+    await store.updateAgentPolicy({ defaultDispatchPolicy: 'approval' });
+    const delAA = await apiJson(baseUrl, '/api/agent-bus/delegate', {
+      method: 'POST',
+      token: 'tok-del',
+      body: {
+        sourceSessionId: alphaHandsOn.session.id,
+        targetItemId: betaAgent.id,
+        goal: 'Audit Beta auth endpoints',
+      },
+    });
+    assert.equal(delAA.status, 201);
+    assert.equal(delAA.data.mode, 'approval');
+    assert.deepEqual(delAA.data.policy, { caller: 'approval', target: 'approval', effective: 'approval' });
+    assert.equal(delAA.data.proposal.mode, 'dispatch');
+    assert.equal(delAA.data.proposal.item_id, alphaAgent.id);
+    assert.equal(delAA.data.proposal.payload.target_item_id, betaAgent.id);
+    assert.equal(delAA.data.proposal.payload.action, 'message');
+    assert.equal(delAA.data.proposal.payload.sandbox, true);
+    assert.equal(delAA.data.proposal.payload.inter_agent.source_item_id, alphaAgent.id);
+    assert.equal(delAA.data.proposal.payload.inter_agent.hop_count, 1);
+    assert.deepEqual(delAA.data.proposal.payload.inter_agent.visited_items, [alphaAgent.id, betaAgent.id]);
+    assert.ok(sseGlobal.some((e) => e.event === 'proposal_updated' && e.data?.proposal?.id === delAA.data.proposal.id));
+    assert.ok((sseByItem.get(alphaAgent.id) || []).some((e) => e.event === 'proposal_update'));
+
+    // Approve that proposal: must launch target in Advisor sandbox=true, propagate provenance + delegate_proposal_id,
+    // NOT supersede betaPendingPlan, and NOT double-count against MAX_DELEGATES_PER_SESSION!
+    const approved = await store.approveProposal(delAA.data.proposal.id, { author: 'user' });
+    assert.equal(approved.dispatchedSession.item_id, betaAgent.id);
+    assert.equal(approved.dispatchedSession.action, 'message');
+    assert.equal(approved.dispatchedSession.sandbox, true, 'Approved delegation must run target in Advisor sandbox=true');
+    assert.equal(approved.dispatchedSession.metadata.bus_kind, 'agent_delegate');
+    assert.equal(approved.dispatchedSession.metadata.delegate_proposal_id, delAA.data.proposal.id);
+    assert.equal(approved.dispatchedSession.metadata.hop_count, 1);
+    assert.deepEqual(approved.dispatchedSession.metadata.visited_items, [alphaAgent.id, betaAgent.id]);
+    assert.equal((await store.getProposal(betaPendingPlan.id)).status, 'pending');
+    assert.equal((await store.countBusEventsForSession(alphaHandsOn.session.id)).delegates, 1);
+    // Cancel queued target session so we can test more pairs cleanly
+    await store.requestCancelSession(approved.dispatchedSession.id, { force: true });
+
+    // Pair B: direct x approval -> still raises approval card
+    await store.updateAgentPolicy({ project: 'alpha', dispatchPolicy: 'direct' });
+    await store.updateAgentPolicy({ project: 'beta', dispatchPolicy: 'approval' });
+    const delDA = await apiJson(baseUrl, '/api/agent-bus/delegate', {
+      method: 'POST',
+      token: 'tok-del',
+      body: {
+        sourceSessionId: alphaHandsOn.session.id,
+        targetItemId: betaAgent.id,
+        goal: 'Pair direct x approval',
+      },
+    });
+    assert.equal(delDA.status, 201);
+    assert.equal(delDA.data.mode, 'approval');
+    assert.deepEqual(delDA.data.policy, { caller: 'direct', target: 'approval', effective: 'approval' });
+
+    // Pair C: approval x direct -> still raises approval card (3rd delegate for alphaHandsOn)
+    await store.updateAgentPolicy({ project: 'alpha', dispatchPolicy: 'approval' });
+    await store.updateAgentPolicy({ project: 'beta', dispatchPolicy: 'direct' });
+    const delAD = await apiJson(baseUrl, '/api/agent-bus/delegate', {
+      method: 'POST',
+      token: 'tok-del',
+      body: {
+        sourceSessionId: alphaHandsOn.session.id,
+        targetItemId: betaAgent.id,
+        goal: 'Pair approval x direct',
+      },
+    });
+    assert.equal(delAD.status, 201);
+    assert.equal(delAD.data.mode, 'approval');
+    assert.deepEqual(delAD.data.policy, { caller: 'approval', target: 'direct', effective: 'approval' });
+
+    // 4th delegate from same session hits MAX_DELEGATES_PER_SESSION=3 (429 BUS_DELEGATE_CAP_EXCEEDED)
+    const fourthDel = await apiJson(baseUrl, '/api/agent-bus/delegate', {
+      method: 'POST',
+      token: 'tok-del',
+      body: {
+        sourceSessionId: alphaHandsOn.session.id,
+        targetItemId: gammaAgent.id,
+        goal: 'Exceed cap',
+      },
+    });
+    assert.equal(fourthDel.status, 429);
+    assert.equal(fourthDel.data.code, 'BUS_DELEGATE_CAP_EXCEEDED');
+
+    // Pair D: direct x direct -> executes directly in Advisor sandbox=true without superseding betaPendingPlan!
+    await store.completeSession(alphaHandsOn.session.id, { status: 'completed' });
+    await store.updateAgentPolicy({ project: 'alpha', dispatchPolicy: 'direct' });
+    await store.updateAgentPolicy({ project: 'beta', dispatchPolicy: 'direct' });
+    await store.updateAgentPolicy({ project: 'gamma', dispatchPolicy: 'direct' });
+    const alphaDirect = await store.enqueueSession({
+      itemId: alphaAgent.id,
+      action: 'work',
+      sandbox: false,
+      message: 'Direct delegation test',
+    });
+    await store.claimNextSession({ runnerId: 'r1', projects: ['alpha'] });
+
+    const delDD = await apiJson(baseUrl, '/api/agent-bus/delegate', {
+      method: 'POST',
+      token: 'tok-del',
+      body: {
+        sourceSessionId: alphaDirect.session.id,
+        targetItemId: betaAgent.id,
+        goal: 'Inspect Beta migration status',
+      },
+    });
+    assert.equal(delDD.status, 201);
+    assert.equal(delDD.data.mode, 'direct');
+    assert.deepEqual(delDD.data.policy, { caller: 'direct', target: 'direct', effective: 'direct' });
+    assert.equal(delDD.data.session.item_id, betaAgent.id);
+    assert.equal(delDD.data.session.action, 'message');
+    assert.equal(delDD.data.session.sandbox, true, 'Direct delegation must ALWAYS start target in Advisor sandbox=true');
+    assert.equal(delDD.data.session.metadata.hop_count, 1);
+    assert.deepEqual(delDD.data.session.metadata.visited_items, [alphaAgent.id, betaAgent.id]);
+    assert.equal(delDD.data.message.sender_type, 'agent');
+    assert.equal(delDD.data.message.metadata.bus_kind, 'agent_delegate');
+    assert.equal(delDD.data.message.metadata.source_item_id, alphaAgent.id);
+    assert.equal((await store.getProposal(betaPendingPlan.id)).status, 'pending', 'Direct delegate must NOT supersede target pending proposals');
+    assert.ok((sseByItem.get(betaAgent.id) || []).some((e) => e.event === 'session_update'));
+    assert.ok(sseGlobal.some((e) => e.event === 'runner_updated' && e.data?.sessionId === delDD.data.session.id));
+
+    // 6. Cycle rejection (409) & hop limit enforcement (429) on delegated chain
+    await store.claimNextSession({ runnerId: 'r1', projects: ['beta'] });
+    const cycleRes = await apiJson(baseUrl, '/api/agent-bus/delegate', {
+      method: 'POST',
+      token: 'tok-del',
+      body: {
+        sourceSessionId: delDD.data.session.id,
+        targetItemId: alphaAgent.id,
+        goal: 'Loop back to Alpha',
+      },
+    });
+    assert.equal(cycleRes.status, 409);
+    assert.equal(cycleRes.data.code, 'BUS_CYCLE_DETECTED');
+
+    // Hop 1 -> Hop 2 (allowed under default MAX_INTER_AGENT_HOPS=2)
+    const hop2 = await apiJson(baseUrl, '/api/agent-bus/delegate', {
+      method: 'POST',
+      token: 'tok-del',
+      body: {
+        sourceSessionId: delDD.data.session.id,
+        targetItemId: gammaAgent.id,
+        goal: 'Second hop to Gamma',
+      },
+    });
+    assert.equal(hop2.status, 201);
+    assert.equal(hop2.data.session.metadata.hop_count, 2);
+    assert.deepEqual(hop2.data.session.metadata.visited_items, [alphaAgent.id, betaAgent.id, gammaAgent.id]);
+
+    // Hop 2 -> Hop 3 blocked by MAX_INTER_AGENT_HOPS=2 (429 BUS_HOP_LIMIT_EXCEEDED)
+    await store.claimNextSession({ runnerId: 'r1', projects: ['gamma'] });
+    const hop3 = await apiJson(baseUrl, '/api/agent-bus/delegate', {
+      method: 'POST',
+      token: 'tok-del',
+      body: {
+        sourceSessionId: hop2.data.session.id,
+        targetItemId: wsAgent.id,
+        goal: 'Third hop exceeds limit',
+      },
+    });
+    assert.equal(hop3.status, 429);
+    assert.equal(hop3.data.code, 'BUS_HOP_LIMIT_EXCEEDED');
+
+    // 7. CLI `runBusDelegateCli` & real `node bin/handoff.js delegate` subprocess
+    const api = new HandoffApiClient({ serverUrl: baseUrl, runnerToken: 'tok-del' });
+    await assert.rejects(() => runBusDelegateCli({ api, targetItemId: '', goal: 'x' }), /Usage: handoff delegate/);
+
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [path.resolve('bin/handoff.js'), 'delegate', gammaAgent.id, 'Coordinate release notes', '--json'],
+      {
+        env: {
+          ...process.env,
+          HANDOFF_SERVER_URL: baseUrl,
+          HANDOFF_RUNNER_TOKEN: 'tok-del',
+          HANDOFF_SESSION_ID: alphaDirect.session.id,
+        },
+      }
+    );
+    const cliParsed = JSON.parse(stdout);
+    assert.equal(cliParsed.ok, true);
+    assert.equal(cliParsed.mode, 'direct');
+    assert.equal(cliParsed.session.item_id, gammaAgent.id);
+    assert.equal(cliParsed.session.sandbox, true);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+test('FEAT-051 Concise token-budgeted Inter-Agent Bus guidance in Project Agent, Runner, and Orchestrator prompts', () => {
+  for (const role of ['agent', 'agent_plan', 'ticket_plan', 'ticket_work']) {
+    const g = formatInterAgentBusGuidance({ cliRef: '/cli/handoff.js', role });
+    assert.ok(g.length > 80 && g.length < 750, `Guidance for ${role} must be concise (got ${g.length} chars)`);
+  }
+
+  const agentItem = { id: 'AGENT-ALPHA', project: 'alpha', type: 'agent', title: 'Alpha Agent' };
+  const ticketItem = { id: 'FEAT-051', project: 'handoff', type: 'feature', status: 'todo', priority: 'high', title: 'Delegate UI', body: 'Spec' };
+  const proj = { slug: 'handoff', name: 'Handoff', default_branch: 'v2' };
+
+  // 1. Project Agent Advisor includes notify, ask, and delegate
+  const advisorPrompt = buildProjectAgentPrompt({
+    item: agentItem,
+    project: { slug: 'alpha', name: 'Alpha' },
+    session: { id: 's-adv', action: 'message', sandbox: true, user_message: 'Status?' },
+    cliPath: '/cli/handoff.js',
+  });
+  assert.match(advisorPrompt, /notify \(async default\)/i);
+  assert.match(advisorPrompt, /ask \(pull-on-ambiguity/i);
+  assert.match(advisorPrompt, /delegate \(Workspace\/Project coordination\)/i);
+
+  // 2. Project Agent Research & Plan includes ask guidance and notes notify/delegate blocked
+  const agentPlanPrompt = buildProjectAgentPrompt({
+    item: agentItem,
+    project: { slug: 'alpha', name: 'Alpha' },
+    session: { id: 's-rp', action: 'plan', sandbox: true, user_message: 'Research?' },
+    cliPath: '/cli/handoff.js',
+  });
+  assert.match(agentPlanPrompt, /ask \(pull-on-ambiguity/i);
+  assert.match(agentPlanPrompt, /`notify` and `delegate` are blocked/i);
+
+  // 3. Ephemeral ask omits coordination guidance
+  const ephPrompt = buildProjectAgentPrompt({
+    item: agentItem,
+    project: { slug: 'alpha', name: 'Alpha' },
+    session: { id: 's-eph', action: 'message', sandbox: true, user_message: 'Port?', metadata: { ephemeral: true } },
+    cliPath: '/cli/handoff.js',
+  });
+  assert.doesNotMatch(ephPrompt, /### Inter-Agent Bus/);
+
+  // 4. Runner ticket plan narrows CLI prohibition and includes read-only ask guidance; merge omits bus guidance
+  const runnerPlanPrompt = buildRunnerPrompt({
+    item: ticketItem,
+    project: proj,
+    session: { id: 's-tp', action: 'plan', sandbox: true },
+    cliPath: '/cli/handoff.js',
+  });
+  assert.match(runnerPlanPrompt, /read-only `handoff ask` is allowed only on genuine ambiguity/i);
+  assert.match(runnerPlanPrompt, /`notify` and `delegate` are blocked/i);
+
+  const runnerWorkPrompt = buildRunnerPrompt({
+    item: ticketItem,
+    project: proj,
+    session: { id: 's-tw', action: 'message', sandbox: false, user_message: 'Hi' },
+    cliPath: '/cli/handoff.js',
+  });
+  assert.match(runnerWorkPrompt, /notify \(async default\)/i);
+  assert.match(runnerWorkPrompt, /ask \(pull-on-ambiguity/i);
+
+  const runnerMergePrompt = buildRunnerPrompt({
+    item: ticketItem,
+    project: proj,
+    session: { id: 's-tm', action: 'merge', sandbox: false },
+    cliPath: '/cli/handoff.js',
+  });
+  assert.doesNotMatch(runnerMergePrompt, /### Inter-Agent Bus/);
+
+  // 5. Orchestrator prompts include appropriate bus guidance
+  const orchPlanPrompt = buildOrchestratePlanStagePrompt({
+    item: ticketItem,
+    project: proj,
+    session: { id: 's-op', action: 'orchestrate', sandbox: true },
+    cliPath: '/cli/handoff.js',
+  });
+  assert.match(orchPlanPrompt, /read-only `handoff ask` is allowed only on genuine ambiguity/i);
+  assert.match(orchPlanPrompt, /\/cli\/handoff\.js ask/);
+
+  const orchNative = buildOrchestratorPrompt({
+    item: ticketItem,
+    project: proj,
+    session: { id: 's-on', action: 'orchestrate' },
+    cliPath: '/cli/handoff.js',
+  });
+  assert.match(orchNative, /### Inter-Agent Bus/);
+
+  const implPrompt = buildImplementStagePrompt({
+    item: ticketItem,
+    project: proj,
+    session: { id: 's-im', action: 'orchestrate' },
+    cliPath: '/cli/handoff.js',
+  });
+  assert.match(implPrompt, /### Inter-Agent Bus/);
+
+  const quickPrompt = buildQuickWorkImplementPrompt({
+    item: ticketItem,
+    project: proj,
+    session: { id: 's-qw', action: 'work' },
+    cliPath: '/cli/handoff.js',
+  });
+  assert.match(quickPrompt, /### Inter-Agent Bus/);
+});
+
+test('FEAT-051 DbStore SQL contract: countBusEventsForSession delegates (no double-count), agent_delegate no-supersede, and approveProposal inter_agent propagation', async () => {
+  // 1. countBusEventsForSession executes 4 queries and sums direct + proposal delegates without double-counting
+  const countQueries = [];
+  const countPool = {
+    async query(sql, params) {
+      countQueries.push({ sql, params });
+      if (/FROM messages/i.test(sql)) return { rows: [{ cnt: 2 }] };
+      if (/ephemeral/i.test(sql)) return { rows: [{ cnt: 1 }] };
+      if (/agent_delegate/i.test(sql)) return { rows: [{ cnt: 1 }] };
+      if (/FROM proposals/i.test(sql)) return { rows: [{ cnt: 2 }] };
+      return { rows: [{ cnt: 0 }] };
+    },
+  };
+  const countStore = new DbStore(countPool);
+  const counts = await countStore.countBusEventsForSession('sess-src-1');
+  assert.deepEqual(counts, { notifies: 2, asks: 1, delegates: 3 });
+  assert.equal(countQueries.length, 4);
+  assert.ok(
+    countQueries.some((q) => /NOT \(metadata \? 'delegate_proposal_id'\)/i.test(q.sql)),
+    'Direct delegate query must exclude proposal-approved sessions via delegate_proposal_id'
+  );
+  assert.ok(
+    countQueries.some((q) => /mode = 'dispatch'[\s\S]*payload \? 'inter_agent'/i.test(q.sql)),
+    'Proposal delegate query must count dispatch proposals with inter_agent payload'
+  );
+  assert.deepEqual(await countStore.countBusEventsForSession(''), { asks: 0, notifies: 0, delegates: 0 });
+
+  // 2. approveProposal on inter_agent dispatch proposal enforces sandbox=true, sets delegate_proposal_id,
+  //    sets message sender_type='agent', and NEVER auto-supersedes target proposals!
+  const executedSql = [];
+  let insertedSessionParams = null;
+  const insertedMessages = [];
+  let supersededCalled = false;
+
+  const targetItemRow = {
+    id: 'AGENT-BETA',
+    project_slug: 'beta',
+    type: 'agent',
+    title: 'Beta Agent',
+    status: 'todo',
+    priority: 'medium',
+    labels: [],
+    author: 'system',
+    body: '',
+    code_branch: '',
+    code_pr: '',
+    chat_id: '',
+    chat_harness: '',
+    chat_pref_harness: '',
+    chat_model: '',
+    chat_effort: '',
+    created_at: new Date(),
+    updated_at: new Date(),
+  };
+
+  const propRow = {
+    id: 'prop-del-1',
+    item_id: 'AGENT-ALPHA',
+    session_id: 'sess-alpha-1',
+    message_id: 55,
+    mode: 'dispatch',
+    title: 'Delegate to AGENT-BETA (Advisor): Beta Agent',
+    summary: 'Inspect Beta',
+    author: 'AGENT-ALPHA',
+    status: 'pending',
+    decision_note: '',
+    payload: {
+      target_item_id: 'AGENT-BETA',
+      action: 'message',
+      sandbox: true,
+      message: 'Inspect Beta',
+      bus_kind: 'agent_delegate',
+      inter_agent: {
+        bus_kind: 'agent_delegate',
+        correlation_id: 'corr-del-1',
+        source_session_id: 'sess-alpha-1',
+        source_item_id: 'AGENT-ALPHA',
+        source_project: 'alpha',
+        sender_name: 'AGENT-ALPHA',
+        target_item_id: 'AGENT-BETA',
+        hop_count: 1,
+        visited_items: ['AGENT-ALPHA', 'AGENT-BETA'],
+      },
+    },
+    created_at: new Date(),
+    resolved_at: null,
+  };
+
+  const mockClient = {
+    async query(sql, params = []) {
+      executedSql.push(sql);
+      if (/^(BEGIN|COMMIT|ROLLBACK)/i.test(sql.trim())) return { rows: [] };
+      if (/SELECT \* FROM proposals WHERE id = \$1 FOR UPDATE/i.test(sql)) {
+        return { rows: [propRow] };
+      }
+      if (/FROM items\b/i.test(sql) && !/INSERT INTO items|UPDATE items/i.test(sql)) {
+        return { rows: [targetItemRow] };
+      }
+      if (/FROM app_settings/i.test(sql)) {
+        return { rows: [] };
+      }
+      if (/SELECT \* FROM projects WHERE slug = \$1/i.test(sql)) {
+        return { rows: [{ slug: 'beta', name: 'Beta', default_branch: 'main' }] };
+      }
+      if (/UPDATE items SET/i.test(sql)) {
+        return { rows: [targetItemRow] };
+      }
+      if (/INSERT INTO agent_sessions/i.test(sql)) {
+        insertedSessionParams = params;
+        return {
+          rows: [
+            {
+              id: params[0],
+              item_id: params[1],
+              project_slug: params[2],
+              harness: params[3],
+              external_session_id: params[4],
+              agy_conversation_id: params[5],
+              role: 'coordinator',
+              model: params[6],
+              action: params[7],
+              user_message: params[8],
+              mode: params[9],
+              sandbox: params[10],
+              status: 'queued',
+              metadata: JSON.parse(params[11]),
+              target_runner_id: params[12],
+              reasoning_effort: params[13],
+              created_at: new Date(),
+              updated_at: new Date(),
+            },
+          ],
+        };
+      }
+      if (/INSERT INTO messages/i.test(sql)) {
+        insertedMessages.push(params);
+        return {
+          rows: [
+            {
+              id: 98 + insertedMessages.length,
+              item_id: params[0],
+              session_id: params[1],
+              sender_type: params[2],
+              sender_name: params[3],
+              kind: params[4],
+              content: params[5],
+              metadata: JSON.parse(params[6]),
+              created_at: new Date(),
+            },
+          ],
+        };
+      }
+      if (/UPDATE proposals/i.test(sql)) {
+        if (/status = 'rejected'/i.test(sql) || /superseded/i.test(String(params[2] || ''))) {
+          supersededCalled = true;
+        }
+        const rawPayload = typeof params[2] === 'string' && params[2].startsWith('{') ? params[2] : '{}';
+        return { rows: [{ ...propRow, status: 'approved', payload: JSON.parse(rawPayload) }] };
+      }
+      if (/UPDATE messages/i.test(sql)) {
+        return { rows: [] };
+      }
+      return { rows: [] };
+    },
+    release() {},
+  };
+
+  const mockPool = {
+    async connect() {
+      return mockClient;
+    },
+    query: (...args) => mockClient.query(...args),
+  };
+
+  const store = new DbStore(mockPool);
+  const res = await store.approveProposal('prop-del-1', { author: 'admin' });
+  assert.equal(supersededCalled, false, 'Delegation approval must NOT auto-supersede target proposals');
+  assert.ok(insertedSessionParams, 'agent_sessions row must be inserted');
+  assert.equal(insertedSessionParams[10], true, 'agent_sessions.sandbox must be TRUE (Advisor)');
+  const sessMeta = JSON.parse(insertedSessionParams[11]);
+  assert.equal(sessMeta.bus_kind, 'agent_delegate');
+  assert.equal(sessMeta.delegate_proposal_id, 'prop-del-1');
+  assert.equal(sessMeta.source_item_id, 'AGENT-ALPHA');
+  assert.equal(sessMeta.hop_count, 1);
+  assert.deepEqual(sessMeta.visited_items, ['AGENT-ALPHA', 'AGENT-BETA']);
+  const delegatedMessageParams = insertedMessages.find((p) => p[4] === 'text');
+  assert.ok(delegatedMessageParams, 'delegated text message row must be inserted');
+  assert.equal(delegatedMessageParams[2], 'agent', 'Delegated message sender_type must be agent');
+  const msgMeta = JSON.parse(delegatedMessageParams[6]);
+  assert.equal(msgMeta.bus_kind, 'agent_delegate');
+  assert.equal(msgMeta.delegate_proposal_id, 'prop-del-1');
+  assert.equal(res.proposal.status, 'approved');
 });

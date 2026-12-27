@@ -657,25 +657,22 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
           resolution: selectPermissionOption(options, 'deny', { reason }),
         };
       }
-      if (isReadOnly) {
-        const reason = buildReadOnlyDenyReason({
-          isAgent,
-          isAgentPlan,
-          isEphemeralAsk,
-          detail: '`handoff delegate` is not allowed',
-        });
+      if (!isAgent) {
+        const reason =
+          'Blocked for ticket sessions: `handoff delegate` is restricted to Workspace/Project Agent (`AGENT-*`) channels. Use `handoff notify` or `handoff ask` instead.';
         return {
           decision: 'deny',
-          rule: 'readonly_deny_bus_delegate',
+          rule: 'ticket_deny_bus_delegate',
           reason,
           resolution: selectPermissionOption(options, 'deny', { reason }),
         };
       }
-      return {
-        decision: 'ask',
-        rule: 'writable_ask_bus_delegate',
-        reason: shell.reason,
-      };
+      return allowOnceOrAsk(
+        options,
+        'agent_bus_delegate_allowed',
+        'Allowed Inter-Agent Bus delegation (handoff delegate); server enforces caller∩target dispatch policy',
+        { isEphemeralAsk }
+      );
     }
 
     if (shell.category === 'handoff_bus_notify') {

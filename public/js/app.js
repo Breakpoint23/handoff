@@ -104,9 +104,11 @@ import {
   resetActivityExpandState,
   isActivityGroupExpanded,
   isActivityStepExpanded,
+  isInterAgentMessage,
   extractLiveThoughtExcerpt,
   groupTimelineEntries,
   renderActivityGroupHtml,
+  renderInterAgentMessageCardHtml,
   bindChatActivityEvents,
 } from './modules/chat-activity.js';
 import {
@@ -2664,6 +2666,9 @@ function buildActivityGroupSig(entry, expandState) {
       String(s.output || '').length,
       s.approvalInfo?.statusLabel || '',
       s.subagentInfo?.subStatus || '',
+      s.interAgentInfo
+        ? `${s.interAgentInfo.kind}:${s.interAgentInfo.peerItemId}:${s.interAgentInfo.hopCount ?? ''}`
+        : '',
     ].join(':')
   );
   const liveThought = entry.liveThought
@@ -2730,6 +2735,11 @@ function buildChatMessageSig(msg, { isAgent = false, liveDispatchSession = null 
     String(msg?.metadata?.model || ''),
     String(msg?.metadata?.duration_ms || ''),
     String(msg?.metadata?.usage?.total_tokens || ''),
+    String(msg?.metadata?.bus_kind || ''),
+    String(msg?.metadata?.source_item_id || ''),
+    String(msg?.metadata?.target_item_id || ''),
+    String(msg?.metadata?.hop_count ?? ''),
+    String(msg?.metadata?.correlation_id || ''),
     directDispatchRes?.target_item_id || '',
     liveDispatchSession ? `${liveDispatchSession.id}:${liveDispatchSession.status}` : '',
     isAgent ? '1' : '0',
@@ -2944,6 +2954,28 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
             harnessesCatalog: state.harnesses,
             escapeHtml,
             formatRelative,
+          })
+        );
+        continue;
+      }
+
+      if (isInterAgentMessage(m)) {
+        const { headerStatsHtml, tooltipText } = renderChatMessageMetaHtml(m, {
+          isAgent,
+          actionLabel,
+          formatCompact,
+          formatDuration,
+          escapeHtml,
+        });
+        pushEntry(
+          `msg:${m.id}`,
+          buildChatMessageSig(m, { isAgent }),
+          renderInterAgentMessageCardHtml(m, {
+            escapeHtml,
+            formatRelative,
+            renderMarkdown,
+            headerStatsHtml,
+            tooltipText,
           })
         );
         continue;

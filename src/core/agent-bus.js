@@ -13,6 +13,7 @@ export const DEFAULT_MAX_INTER_AGENT_HOPS = 2;
 export const HARD_CAP_INTER_AGENT_HOPS = 3;
 export const MAX_BUS_ASKS_PER_SESSION = 3;
 export const MAX_BUS_NOTIFIES_PER_SESSION = 5;
+export const MAX_DELEGATES_PER_SESSION = 3;
 export const MAX_BUS_INPUT_CHARS = 2000;
 export const MAX_BUS_ANSWER_CHARS = 4000;
 export const DEFAULT_ASK_TIMEOUT_SECONDS = 90;
@@ -53,6 +54,61 @@ export function isEphemeralReadOnlyAsk(session, item) {
 
 export function isBusMessageKind(kind) {
   return BUS_MESSAGE_KINDS.includes(String(kind || '').trim());
+}
+
+/**
+ * Intersect caller and target project dispatch policies:
+ * direct execution is allowed ONLY when BOTH caller and target projects use 'direct';
+ * otherwise fall back to 'approval' (Dispatch Proposal Card).
+ */
+export function resolveDelegationPolicyIntersection(callerPolicy, targetPolicy) {
+  const caller =
+    String(callerPolicy || 'approval').trim().toLowerCase() === 'direct' ? 'direct' : 'approval';
+  const target =
+    String(targetPolicy || 'approval').trim().toLowerCase() === 'direct' ? 'direct' : 'approval';
+  return caller === 'direct' && target === 'direct' ? 'direct' : 'approval';
+}
+
+/**
+ * Concise, token-budgeted Inter-Agent Bus guidance tailored to caller role & execution mode.
+ * Roles: 'agent' (Workspace/Project Advisor or Hands-On), 'agent_plan' (Research & Plan),
+ * 'ticket_plan' (read-only ticket plan / orchestrate Stage 1), 'ticket_work' (writable ticket).
+ */
+export function formatInterAgentBusGuidance({ cliRef = 'bin/handoff.js', role = 'agent' } = {}) {
+  const ref = String(cliRef || 'bin/handoff.js').trim();
+  const normalizedRole = String(role || 'agent').trim().toLowerCase();
+
+  if (normalizedRole === 'agent_plan') {
+    return [
+      '### Inter-Agent Bus (Read-Only Planning)',
+      `- **ask (pull-on-ambiguity Q&A):** Stay zero-call when local context suffices; use \`node ${ref} ask <AGENT-ID> '<question>' [--timeout 90]\` only when a cross-project fact is unclear.`,
+      '- `notify` and `delegate` are blocked during Research & Plan.',
+    ].join('\n');
+  }
+
+  if (normalizedRole === 'ticket_plan') {
+    return [
+      '### Inter-Agent Bus (Read-Only Planning)',
+      `- **ask (pull-on-ambiguity Q&A):** Stay zero-call by default; use \`node ${ref} ask <AGENT-ID> '<question>' [--timeout 90]\` only to resolve genuine cross-project or parent-plan ambiguity.`,
+      '- `notify` and `delegate` are blocked during read-only planning.',
+    ].join('\n');
+  }
+
+  if (normalizedRole === 'ticket_work') {
+    return [
+      '### Inter-Agent Bus',
+      `- **notify (async default):** Leave a non-blocking peer note without waking target agents: \`node ${ref} notify <TARGET-ID> '<note>'\`.`,
+      `- **ask (pull-on-ambiguity Q&A):** Query an \`AGENT-*\` channel read-only only when cross-project details are unclear: \`node ${ref} ask <AGENT-ID> '<question>' [--timeout 90]\`.`,
+      '- `delegate` is reserved for Workspace/Project `AGENT-*` channels.',
+    ].join('\n');
+  }
+
+  return [
+    '### Inter-Agent Bus (Cross-Project Coordination)',
+    `- **notify (async default):** Leave a non-blocking peer note on any item/agent without waking it: \`node ${ref} notify <TARGET-ID> '<note>'\`.`,
+    `- **ask (pull-on-ambiguity Q&A):** Query another \`AGENT-*\` channel read-only only when cross-project facts are unclear (stay zero-call when local context suffices): \`node ${ref} ask <AGENT-ID> '<question>' [--timeout 90]\`.`,
+    `- **delegate (Workspace/Project coordination):** Hand off a goal to another \`AGENT-*\` channel: \`node ${ref} delegate <AGENT-ID> '<goal>'\` (respects caller∩target dispatch policy; runs target in Advisor sandbox without escalation, or raises a Dispatch Card when either side requires approval).`,
+  ].join('\n');
 }
 
 /**
@@ -296,6 +352,30 @@ export async function runBusNotifyCli({
     body: {
       targetItemId: target,
       note: content,
+      sourceSessionId: String(sourceSessionId || '').trim(),
+    },
+  });
+}
+
+/**
+ * Execute `handoff delegate <AGENT-ID> <goal>` via the server Inter-Agent Bus API.
+ */
+export async function runBusDelegateCli({
+  api,
+  targetItemId,
+  goal,
+  sourceSessionId = '',
+}) {
+  const target = String(targetItemId || '').trim();
+  const content = String(goal ?? '').trim();
+  if (!target || !content) {
+    throw new Error('Usage: handoff delegate <AGENT-ID> "<goal>" [--json]');
+  }
+  return api.request('/api/agent-bus/delegate', {
+    method: 'POST',
+    body: {
+      targetItemId: target,
+      goal: content,
       sourceSessionId: String(sourceSessionId || '').trim(),
     },
   });
