@@ -20,6 +20,7 @@ const EXPECTED_STAGES = [
   'review',
   'review_fix',
   'plan_review',
+  'agent_research_plan',
   'agent_plan_review',
   'plan_revision',
   'project_agent',
@@ -30,7 +31,7 @@ function estimateTokens(text) {
   return Math.ceil(String(text || '').length / 4);
 }
 
-test('design-rubric exports all 9 concise, sandbox-safe stage blocks', () => {
+test('design-rubric exports all 10 concise, sandbox-safe stage blocks', () => {
   assert.deepEqual([...DESIGN_RUBRIC_STAGES], EXPECTED_STAGES);
 
   for (const stage of EXPECTED_STAGES) {
@@ -108,9 +109,33 @@ test('review, plan_review, and review_fix rubrics enforce two-bucket objectivity
   assert.match(planReview, /Non-blocking.*APPROVE/i);
   assert.match(planReview, /empirical probe/i);
 
+  const agentResearchPlan = getDesignRubric('agent_research_plan');
+  assert.match(agentResearchPlan, /External Research & Solution Design Rubric/);
+  assert.match(agentResearchPlan, /papers/i);
+  assert.match(agentResearchPlan, /RFCs|specs/i);
+  assert.match(agentResearchPlan, /official docs/i);
+  assert.match(agentResearchPlan, /benchmarks/i);
+  assert.match(agentResearchPlan, /dates.*versions.*URLs/i);
+  assert.match(agentResearchPlan, /unavailable/i);
+  assert.match(agentResearchPlan, /never fabricate/i);
+  assert.match(agentResearchPlan, /Tier 1/i);
+  assert.match(agentResearchPlan, /Tier 2/i);
+  assert.match(agentResearchPlan, /Tier 3/i);
+  assert.match(agentResearchPlan, /Reuse/i);
+  assert.match(agentResearchPlan, /invariants/i);
+  assert.match(agentResearchPlan, /O\(n\^2\)|N\+1/i);
+  assert.match(agentResearchPlan, /AGENTS\.md/);
+  assert.match(agentResearchPlan, /YAGNI/i);
+  assert.match(agentResearchPlan, /failure modes/i);
+  assert.match(agentResearchPlan, /non-mutating empirical probes/i);
+  assert.equal(agentResearchPlan.includes('NEEDS APPROVAL:'), false);
+
   const agentPlanReview = getDesignRubric('agent_plan_review');
   assert.match(agentPlanReview, /Blocking.*CHANGES_REQUESTED/i);
   assert.match(agentPlanReview, /Non-blocking.*APPROVE/i);
+  assert.match(agentPlanReview, /external citations/i);
+  assert.match(agentPlanReview, /versions\/recency|recency/i);
+  assert.match(agentPlanReview, /methodology fit/i);
   assert.match(agentPlanReview, /cross-repo/i);
   assert.match(agentPlanReview, /ticket boundaries/i);
   assert.match(agentPlanReview, /branch_only/i);

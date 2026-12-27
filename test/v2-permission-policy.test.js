@@ -1883,3 +1883,83 @@ test('Agent Research & Plan (isAgent + action=plan) blocks handoff_triage and ha
   assert.equal(advisorDirect.decision, 'allow');
   assert.equal(advisorDirect.rule, 'agent_direct_dispatch');
 });
+
+test('permission-policy auto-allows explicitly named read-only web-search tools while keeping URL-fetch tools on ask and curl/wget denied', () => {
+  const contexts = [
+    { isAgent: true, action: 'plan', sandbox: true, cliPath: CLI_PATH, cwd: TOOL_ROOT },
+    { isAgent: true, action: 'message', sandbox: true, cliPath: CLI_PATH, cwd: TOOL_ROOT },
+    { isAgent: false, action: 'plan', sandbox: true, cliPath: CLI_PATH, cwd: TOOL_ROOT },
+    { isAgent: false, action: 'plan', sandbox: false, cliPath: CLI_PATH, cwd: TOOL_ROOT },
+  ];
+
+  const webSearchRequests = [
+    { toolName: 'search_web', kind: 'search', options: STD_OPTIONS },
+    { toolName: 'web_search', kind: 'other', options: STD_OPTIONS },
+    { toolName: 'google_web_search', kind: 'fetch', options: STD_OPTIONS },
+    { toolName: 'WebSearch', kind: 'other', options: STD_OPTIONS },
+    { toolName: 'mcp__search__google_web_search', kind: 'other', options: STD_OPTIONS },
+    { toolName: 'default_api:search_web', kind: 'fetch', options: STD_OPTIONS },
+  ];
+
+  for (const ctx of contexts) {
+    for (const req of webSearchRequests) {
+      const res = evaluatePermissionRequest(req, ctx);
+      assert.equal(
+        res.decision,
+        'allow',
+        `Expected ALLOW for web search tool ${req.toolName} (kind=${req.kind}), got ${res.decision}: ${res.reason}`
+      );
+      assert.equal(res.rule, 'readonly_tool');
+      assert.equal(res.resolution?.outcome, 'selected');
+      assert.equal(res.resolution?.optionId, 'allow_once');
+    }
+  }
+
+  // Fail-closed SSRF boundary: arbitrary URL-fetch tools MUST stay on decision='ask',
+  // even when tagged with kind='fetch', kind='read', or kind='search'.
+  const urlFetchRequests = [
+    { toolName: 'web_fetch', kind: 'fetch', options: STD_OPTIONS },
+    { toolName: 'fetch_url', kind: 'read', options: STD_OPTIONS },
+    { toolName: 'read_url_content', kind: 'search', options: STD_OPTIONS },
+    { toolName: 'WebFetch', kind: 'other', options: STD_OPTIONS },
+    { toolName: 'mcp__net__web_fetch', kind: 'read', options: STD_OPTIONS },
+    { toolName: 'custom_http_fetcher', kind: 'fetch', options: STD_OPTIONS },
+  ];
+
+  for (const ctx of contexts) {
+    for (const req of urlFetchRequests) {
+      assert.equal(
+        classifyToolRequest(req).category,
+        'other',
+        `URL fetch tool ${req.toolName} (kind=${req.kind}) must classify as 'other'`
+      );
+      const res = evaluatePermissionRequest(req, ctx);
+      assert.equal(
+        res.decision,
+        'ask',
+        `Expected ASK for URL fetch tool ${req.toolName} (kind=${req.kind}), got ${res.decision}: ${res.reason}`
+      );
+    }
+  }
+
+  // Disguised shell command inside a web-search tool name still routes to shell policy and is denied
+  const agentPlanCtx = { isAgent: true, action: 'plan', sandbox: true, cliPath: CLI_PATH, cwd: TOOL_ROOT };
+  const disguisedSearch = evaluatePermissionRequest(
+    {
+      toolName: 'search_web',
+      kind: 'search',
+      command: 'curl https://169.254.169.254/latest/meta-data/',
+      options: STD_OPTIONS,
+    },
+    agentPlanCtx
+  );
+  assert.equal(disguisedSearch.decision, 'deny');
+
+  // Shell curl/wget remain strictly denied in Agent Research & Plan and all read-only modes
+  for (const cmd of ['curl https://example.com', 'wget https://example.com']) {
+    const planDeny = evaluatePermissionRequest(shellReq(cmd), agentPlanCtx);
+    assert.equal(planDeny.decision, 'deny', `Expected DENY in Agent Research & Plan for: ${cmd}`);
+    assert.equal(planDeny.resolution?.optionId, 'reject_once');
+    assert.match(planDeny.reason, /Research & Plan/i);
+  }
+});

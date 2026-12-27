@@ -11,6 +11,7 @@ import {
   buildDeliveryStagePrompt,
   buildPlanReviewStagePrompt,
   buildPlanRevisionStagePrompt,
+  truncateHeadTail,
 } from '../src/core/orchestrator.js';
 import { buildRunnerPrompt } from '../src/core/runner.js';
 import { buildProjectAgentPrompt } from '../src/core/project-agent.js';
@@ -310,4 +311,94 @@ test('buildImplementStagePrompt and buildReviewFixStagePrompt stay local-only be
   assert.match(quickWork, /Independent Code Reviewer/);
   assert.ok(quickWork.includes(getDesignRubric('implement')));
   assert.doesNotMatch(quickWork, /node .* propose-merge/);
+});
+
+test('truncateHeadTail preserves leading and trailing sections within exact maxChars budget', () => {
+  assert.equal(truncateHeadTail('short plan', 100), 'short plan');
+  assert.equal(truncateHeadTail('exact', 5), 'exact');
+  assert.equal(truncateHeadTail('anything', 0), '');
+  assert.equal(truncateHeadTail('small budget fallback text', 12), 'small budget');
+
+  const head = 'HEAD-START: External Research & Citations\n';
+  const middle = 'M'.repeat(4000);
+  const tail = '\nTAIL-END: Proposed Ticket Breakdown (#1, #2, #3)';
+  const combined = `${head}${middle}${tail}`;
+
+  const truncated = truncateHeadTail(combined, 600);
+  assert.ok(truncated.length <= 600, `Expected <= 600 chars, got ${truncated.length}`);
+  assert.ok(truncated.includes('HEAD-START: External Research & Citations'));
+  assert.ok(truncated.includes('TAIL-END: Proposed Ticket Breakdown (#1, #2, #3)'));
+  assert.match(truncated, /chars omitted/);
+});
+
+test('Agent Plan review & revision prompts audit external citations and preserve trailing Proposed Ticket Breakdown on long plans', () => {
+  const agentItem = {
+    id: 'AGENT-WORKSPACE',
+    project: 'general',
+    type: 'agent',
+    status: 'todo',
+    priority: 'high',
+    title: 'Workspace Agent',
+    body: '',
+  };
+  const session = {
+    id: 'sess-agent-plan',
+    action: 'plan',
+    user_message: 'Research state-of-the-art eval frameworks and propose tickets',
+  };
+
+  const leadingSection =
+    '## 1. External Research & State-of-the-Art Synthesis\n- Paper: RFC 9999 (2026) https://example.org/rfc9999\n';
+  const trailingSection =
+    '\n## 5. Proposed Ticket Breakdown\n1. Ticket #1 (branch_only): Core rubric\n2. Ticket #2 (pr_approval): Integration tests\n';
+  const longPlan = `${leadingSection}${'Detailed citation & benchmark analysis line.\n'.repeat(800)}${trailingSection}`;
+  assert.ok(longPlan.length > 30000);
+
+  // Stage 2: Agent Plan Review (24,000 char head+tail budget)
+  const reviewPrompt = buildPlanReviewStagePrompt({
+    item: agentItem,
+    project: { slug: 'general', name: 'General' },
+    session,
+    proposedPlan: longPlan,
+    planScope: 'agent',
+  });
+  assert.match(reviewPrompt, /Audit external research claims, citations/i);
+  assert.match(reviewPrompt, /available read-only web search to verify contested external claims/i);
+  assert.match(reviewPrompt, /methodology fit/i);
+  assert.ok(reviewPrompt.includes(getDesignRubric('agent_plan_review')));
+  assert.ok(reviewPrompt.includes('External Research & State-of-the-Art Synthesis'));
+  assert.ok(reviewPrompt.includes('https://example.org/rfc9999'));
+  assert.ok(reviewPrompt.includes('Proposed Ticket Breakdown'));
+  assert.ok(reviewPrompt.includes('Ticket #2 (pr_approval): Integration tests'));
+  assert.match(reviewPrompt, /chars omitted/);
+
+  // Extract plan snippet to confirm 24,000-char cap
+  const reviewStart = reviewPrompt.indexOf('### Stage 1 Research & Plan Proposal\n') + '### Stage 1 Research & Plan Proposal\n'.length;
+  const reviewEnd = reviewPrompt.indexOf('\n\n---\n\n### Agent Plan Review Instructions');
+  const reviewSnippet = reviewPrompt.slice(reviewStart, reviewEnd);
+  assert.ok(reviewSnippet.length <= 24000, `Review snippet ${reviewSnippet.length} exceeded 24000`);
+  assert.ok(reviewSnippet.length > 20000, `Review snippet ${reviewSnippet.length} should use raised 24000 budget`);
+
+  // Stage 2b: Agent Plan Revision without resumeChatId (16,000 char head+tail budget)
+  const revisionPrompt = buildPlanRevisionStagePrompt({
+    item: agentItem,
+    project: { slug: 'general', name: 'General' },
+    session,
+    proposedPlan: longPlan,
+    planReviewOutput: 'VERDICT: CHANGES_REQUESTED\n- Verify RFC 9999 date and tighten Ticket #2 scope.',
+    resumeChatId: '',
+    planScope: 'agent',
+  });
+  assert.match(revisionPrompt, /Preserve and strengthen verified external citations/i);
+  assert.match(revisionPrompt, /removing or replacing any stale, inaccurate, or unverified citations/i);
+  assert.ok(revisionPrompt.includes('External Research & State-of-the-Art Synthesis'));
+  assert.ok(revisionPrompt.includes('Proposed Ticket Breakdown'));
+  assert.ok(revisionPrompt.includes('Ticket #2 (pr_approval): Integration tests'));
+  assert.match(revisionPrompt, /chars omitted/);
+
+  const revStart = revisionPrompt.indexOf('### Original Stage 1 Proposed Plan\n') + '### Original Stage 1 Proposed Plan\n'.length;
+  const revEnd = revisionPrompt.indexOf('\n\n---\n\n### Revision Instructions');
+  const revSnippet = revisionPrompt.slice(revStart, revEnd);
+  assert.ok(revSnippet.length <= 16000, `Revision snippet ${revSnippet.length} exceeded 16000`);
+  assert.ok(revSnippet.length > 12000, `Revision snippet ${revSnippet.length} should use raised 16000 budget`);
 });

@@ -356,13 +356,19 @@ test('buildProjectAgentPrompt renders strictly read-only Research & Plan instruc
     dispatchPolicy: 'direct',
   });
   assert.match(projPlanPrompt, /RESEARCH & PLAN \(STRICTLY READ-ONLY — NO MUTATIONS OR PREMATURE TICKETS\)/);
-  assert.match(projPlanPrompt, /Engineering & Solution Design Rubric/);
+  assert.match(projPlanPrompt, /External Research & Solution Design Rubric/);
+  assert.match(projPlanPrompt, /external state-of-the-art research/i);
+  assert.match(projPlanPrompt, /read-only web-search tools/i);
+  assert.match(projPlanPrompt, /disclose honestly if web tools are unavailable/i);
   assert.match(projPlanPrompt, /Available Read-Only Handoff Inspection Commands/);
   assert.match(projPlanPrompt, /Do NOT call `propose-create`/);
-  assert.match(projPlanPrompt, /Options & Trade-offs/);
-  assert.match(projPlanPrompt, /Risks, Failure Modes & Verification Strategy/);
-  assert.match(projPlanPrompt, /Proposed Ticket Breakdown/);
+  assert.match(projPlanPrompt, /1\.\s+\*\*External Research & State-of-the-Art Synthesis\*\*/);
+  assert.match(projPlanPrompt, /2\.\s+\*\*Architecture & Analysis\*\*/);
+  assert.match(projPlanPrompt, /3\.\s+\*\*Options & Trade-offs\*\*/);
+  assert.match(projPlanPrompt, /4\.\s+\*\*Risks, Failure Modes & Verification Strategy\*\*/);
+  assert.match(projPlanPrompt, /5\.\s+\*\*Proposed Ticket Breakdown\*\*/);
   assert.match(projPlanPrompt, /branch_only.*pr_approval/i);
+  assert.equal(projPlanPrompt.includes('NEEDS APPROVAL:'), false);
   assert.doesNotMatch(projPlanPrompt, /Direct Dispatch Enabled/);
 
   const wsPlanPrompt = buildProjectAgentPrompt({
@@ -372,9 +378,11 @@ test('buildProjectAgentPrompt renders strictly read-only Research & Plan instruc
     dispatchPolicy: 'approval',
   });
   assert.match(wsPlanPrompt, /Handoff Workspace Agent/);
+  assert.match(wsPlanPrompt, /External Research & Solution Design Rubric/);
   assert.match(wsPlanPrompt, /across all mapped workspace repositories/);
-  assert.match(wsPlanPrompt, /Architecture & Cross-Repo Analysis/);
-  assert.match(wsPlanPrompt, /Proposed Ticket Breakdown/);
+  assert.match(wsPlanPrompt, /1\.\s+\*\*External Research & State-of-the-Art Synthesis\*\*/);
+  assert.match(wsPlanPrompt, /2\.\s+\*\*Architecture & Cross-Repo Analysis\*\*/);
+  assert.match(wsPlanPrompt, /5\.\s+\*\*Proposed Ticket Breakdown\*\*/);
   assert.doesNotMatch(wsPlanPrompt, /init-project --name/);
 });
 
