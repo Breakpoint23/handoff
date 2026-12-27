@@ -423,6 +423,84 @@ test('captureScrollAnchor & restoreScrollAnchor: card fold fallback, load-more n
   assert.equal(belowNode.offsetTop - tl3.scrollTop, 162);
 });
 
+test('restoreScrollAnchor skips no-op scrollTop writes and jumpToElement survives concurrent streaming updates', () => {
+  const sched = createFakeScheduler();
+  let scrollTopValue = 400;
+  let scrollTopWrites = 0;
+
+  const baseTl = createFakeTimeline({ scrollHeight: 2000, clientHeight: 500, scrollTop: scrollTopValue });
+  Object.defineProperty(baseTl, 'scrollTop', {
+    get() {
+      return scrollTopValue;
+    },
+    set(v) {
+      scrollTopWrites += 1;
+      scrollTopValue = v;
+    },
+    enumerable: true,
+    configurable: true,
+  });
+
+  const btn = { classList: createFakeClassList(['hidden']) };
+  const ctrl = createScrollController({
+    nearBottomPx: 80,
+    smoothTimeoutMs: 650,
+    setTimer: sched.setTimer,
+    clearTimer: sched.clearTimer,
+    scheduleFrame: sched.scheduleFrame,
+    cancelFrame: sched.cancelFrame,
+  });
+  ctrl.bind(baseTl, btn);
+
+  const n1 = createFakeNode({ key: 'msg:1', offsetTop: 300, offsetHeight: 150 });
+  const n2 = createFakeNode({ key: 'prop:target', offsetTop: 1200, offsetHeight: 150 });
+  baseTl.insertBefore(n1, null);
+  baseTl.insertBefore(n2, null);
+
+  // 1. No-op restoreScrollAnchor must NOT write container.scrollTop when offset hasn't changed
+  const noopAnchor = captureScrollAnchor(baseTl);
+  assert.equal(restoreScrollAnchor(baseTl, noopAnchor), true);
+  assert.equal(scrollTopWrites, 0, 'No-op restoreScrollAnchor must not write scrollTop');
+
+  // When offset DOES shift, restoreScrollAnchor writes scrollTop once
+  n1.offsetTop = 360;
+  assert.equal(restoreScrollAnchor(baseTl, noopAnchor), true);
+  assert.equal(scrollTopWrites, 1);
+  assert.equal(baseTl.scrollTop, 460);
+
+  // 2. Active jumpToElement smooth scroll survives concurrent streaming updates without writing scrollTop
+  scrollTopWrites = 0;
+  ctrl.jumpToElement(baseTl, n2);
+  assert.equal(ctrl.getSmoothIntent(), 'jump');
+  assert.equal(ctrl.isAutoScroll(), false);
+
+  // Simulate mid-flight smooth scroll frame + concurrent delta / renderChatPane programmatic update
+  scrollTopValue = 820; // browser advancing smooth scroll internally
+  baseTl.dispatchEvent('scroll');
+  assert.equal(ctrl.getSmoothIntent(), 'jump');
+
+  const isJumping = ctrl.getSmoothIntent() === 'jump';
+  const anchorDuringJump = !ctrl.isAutoScroll() && !isJumping ? captureScrollAnchor(baseTl) : null;
+  ctrl.withProgrammaticUpdate(baseTl, () => {
+    // Flex sibling (#chatStreamingBubble) shrinks clientHeight during jump
+    baseTl.clientHeight = 420;
+    if (ctrl.getSmoothIntent() !== 'jump') {
+      restoreScrollAnchor(baseTl, anchorDuringJump);
+    }
+    ctrl.syncScrollButton(baseTl, btn);
+  });
+
+  assert.equal(scrollTopWrites, 0, 'Concurrent updates during jump smooth scroll must not write scrollTop');
+  assert.equal(ctrl.getSmoothIntent(), 'jump');
+  assert.equal(ctrl.isAutoScroll(), false);
+
+  // Smooth scroll completes via scrollend at target card
+  scrollTopValue = 1150;
+  baseTl.dispatchEvent('scrollend');
+  assert.equal(ctrl.getSmoothIntent(), null);
+  assert.equal(ctrl.isAutoScroll(), false);
+});
+
 test('patchTimelineChildren: keyed reconciliation preserves untouched nodes, replaces changed sigs, and deduplicates keys', () => {
   const tl = createFakeTimeline();
   const parseHtml = (html, entry) => createFakeNode({ html, key: entry.key, sig: entry.sig });
@@ -510,6 +588,10 @@ test('BUG-008 integration: app.js and styles.css wire scroll controller, preserv
     chatTimelineBlock[0].includes('overflow-anchor: none;'),
     '.chat-timeline must disable browser heuristic overflow-anchor'
   );
+  assert.ok(
+    chatTimelineBlock[0].includes('position: relative;'),
+    '.chat-timeline must establish an explicit offsetParent for child offsetTop anchoring'
+  );
 
   const appJs = fs.readFileSync(path.join(ROOT, 'public/js/app.js'), 'utf8');
   assert.ok(appJs.includes("from './modules/chat-scroll.js'"));
@@ -518,6 +600,9 @@ test('BUG-008 integration: app.js and styles.css wire scroll controller, preserv
   assert.ok(appJs.includes('restoreScrollAnchor'));
   assert.ok(appJs.includes('patchTimelineChildren'));
   assert.ok(appJs.includes('hydrateTimelineVisualPreviews'));
+  assert.ok(appJs.includes('if (!node || !node.isConnected) continue;'));
+  assert.ok(appJs.includes('if (!node.isConnected) continue;'));
+  assert.ok(appJs.includes("chatScrollController.getSmoothIntent() !== 'jump'"));
   assert.ok(appJs.includes("bindMarkdownEvents($('chatTimeline')"));
   assert.ok(appJs.includes('loadItemChat(state.activeItemId, { preserveScroll: true })'));
   assert.equal(

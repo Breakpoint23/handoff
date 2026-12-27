@@ -2739,12 +2739,15 @@ function buildChatMessageSig(msg, { isAgent = false, liveDispatchSession = null 
 async function hydrateTimelineVisualPreviews(timeline, nodes, renderItemId) {
   if (!timeline || !Array.isArray(nodes) || nodes.length === 0) return;
   for (const node of nodes) {
-    if (!node || !node.isConnected || state.activeItemId !== renderItemId) return;
+    if (state.activeItemId !== renderItemId) return;
+    if (!node || !node.isConnected) continue;
     const startGen = chatScrollController.getUserScrollGen();
     const prevHeight = Number(node.offsetHeight || 0);
     const isAboveOrStraddlingTop = Number(node.offsetTop || 0) < Number(timeline.scrollTop || 0);
     const anchor =
-      !chatScrollController.isAutoScroll() && isAboveOrStraddlingTop
+      !chatScrollController.isAutoScroll() &&
+      chatScrollController.getSmoothIntent() !== 'jump' &&
+      isAboveOrStraddlingTop
         ? captureScrollAnchor(timeline, { excludeEl: node })
         : null;
 
@@ -2754,11 +2757,13 @@ async function hydrateTimelineVisualPreviews(timeline, nodes, renderItemId) {
       continue;
     }
 
-    if (!node.isConnected || state.activeItemId !== renderItemId) return;
+    if (state.activeItemId !== renderItemId) return;
+    if (!node.isConnected) continue;
 
     if (chatScrollController.isAutoScroll()) {
       chatScrollController.followIfLatched(timeline);
     } else if (
+      chatScrollController.getSmoothIntent() !== 'jump' &&
       chatScrollController.getUserScrollGen() === startGen &&
       isAboveOrStraddlingTop
     ) {
@@ -3007,7 +3012,8 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
   }
 
   // Capture anchor before mutating flex siblings or timeline children
-  const anchor = !shouldFollow ? captureScrollAnchor(timeline) : null;
+  const isJumping = chatScrollController.getSmoothIntent() === 'jump';
+  const anchor = !shouldFollow && !isJumping ? captureScrollAnchor(timeline) : null;
   let patchResult = { touched: [], total: 0, removed: 0 };
 
   chatScrollController.withProgrammaticUpdate(timeline, () => {
@@ -3057,7 +3063,9 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
     } else if (shouldFollow) {
       chatScrollController.followIfLatched(timeline);
     } else {
-      restoreScrollAnchor(timeline, anchor);
+      if (chatScrollController.getSmoothIntent() !== 'jump') {
+        restoreScrollAnchor(timeline, anchor);
+      }
       chatScrollController.syncScrollButton(timeline, $('btnChatScrollBottom'));
     }
   });
@@ -3532,8 +3540,9 @@ function renderComposerQuotaBanner({ manageScroll = true } = {}) {
 
   const timeline = $('chatTimeline');
   const shouldManageScroll = Boolean(manageScroll && timeline && state.activeItemId);
+  const isJumping = chatScrollController.getSmoothIntent() === 'jump';
   const anchor =
-    shouldManageScroll && !chatScrollController.isAutoScroll()
+    shouldManageScroll && !chatScrollController.isAutoScroll() && !isJumping
       ? captureScrollAnchor(timeline)
       : null;
 
@@ -3554,7 +3563,9 @@ function renderComposerQuotaBanner({ manageScroll = true } = {}) {
       if (chatScrollController.isAutoScroll()) {
         chatScrollController.followIfLatched(timeline);
       } else {
-        restoreScrollAnchor(timeline, anchor);
+        if (chatScrollController.getSmoothIntent() !== 'jump') {
+          restoreScrollAnchor(timeline, anchor);
+        }
         chatScrollController.syncScrollButton(timeline, $('btnChatScrollBottom'));
       }
     }
@@ -3996,14 +4007,17 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
       }
       const streamBox = $('chatStreamingBubble');
       const tl = $('chatTimeline');
-      const anchor = !chatScrollController.isAutoScroll() ? captureScrollAnchor(tl) : null;
+      const isJumping = chatScrollController.getSmoothIntent() === 'jump';
+      const anchor = !chatScrollController.isAutoScroll() && !isJumping ? captureScrollAnchor(tl) : null;
       chatScrollController.withProgrammaticUpdate(tl, () => {
         streamBox.classList.remove('hidden');
         $('chatStreamingContent').innerHTML = renderMarkdown(state.streamingText);
         if (chatScrollController.isAutoScroll()) {
           chatScrollController.followIfLatched(tl);
         } else {
-          restoreScrollAnchor(tl, anchor);
+          if (chatScrollController.getSmoothIntent() !== 'jump') {
+            restoreScrollAnchor(tl, anchor);
+          }
           chatScrollController.syncScrollButton(tl, $('btnChatScrollBottom'));
         }
       });

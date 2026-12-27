@@ -482,8 +482,11 @@ export function restoreScrollAnchor(container, anchor) {
   for (const cand of anchor.candidates) {
     const el = byKey.get(cand.key);
     if (!el) continue;
+    const currentTop = Number(container.scrollTop || 0);
     const nextTop = Math.max(0, Number(el.offsetTop || 0) - Number(cand.offset || 0));
-    container.scrollTop = nextTop;
+    if (nextTop !== currentTop) {
+      container.scrollTop = nextTop;
+    }
     return true;
   }
 
