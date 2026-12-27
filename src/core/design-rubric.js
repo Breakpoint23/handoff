@@ -95,7 +95,7 @@ Revise the plan to resolve every verified blocking finding while keeping the des
 - Decline false-positive or speculative review items concisely with file/line evidence instead of over-engineering the plan.`,
 
   project_agent: `### Engineering Design Lens
-Apply proportionate rigor (**Tier 1** fix / **Tier 2** feature / **Tier 3** architecture) when advising or drafting dispatch plans. Favor reuse, clean invariants, sound complexity/I/O, \`AGENTS.md\` compliance, YAGNI, and testable failure modes. Recommend read-only \`plan\` runs (with non-mutating probes when needed) before \`work\`/\`orchestrate\`. For Tier 2/3 flow or UI concepts, optionally include \`flow-diff\`, \`mermaid\`, or static zero-JS \`ui-preview\` (omit for trivial Tier 1 fixes).`,
+Apply proportionate rigor (**Tier 1** fix / **Tier 2** feature / **Tier 3** architecture) when advising or drafting tickets. Audit downstream callers and validators before pitching security, parser, or schema changes; favor reuse, clean invariants, \`AGENTS.md\` compliance, YAGNI, and testable failure modes. Escalate Tier 2/3 topics to read-only **Research & Plan** before \`orchestrate\`/\`work\`. For Tier 2/3 flow or UI concepts, optionally include \`flow-diff\`, \`mermaid\`, or static zero-JS \`ui-preview\` (omit for trivial Tier 1 fixes).`,
 });
 
 /**

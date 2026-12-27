@@ -6,14 +6,19 @@
  * Fails closed on all write/input redirections (`>`, `>>`, `<`, `<<`, `<<<`,
  * `|&`, `&>`), backgrounding (`&`), command/parameter/process substitutions,
  * ANSI-C/locale quoting (`$'...'`, `$"..."`), subshells (`(...)`), standalone
- * brace blocks (`{`, `}`), control/multiline characters, inline env-var
- * prefixes (`FOO=bar`), malformed quotes/chains, and excessive length/segments.
+ * brace blocks (`{`, `}`), non-LF control characters (including CR `\r` and NUL),
+ * unquoted/double-quoted/escaped newlines, inline env-var prefixes (`FOO=bar`),
+ * malformed quotes/chains, and excessive length/segments.
+ *
+ * Literal LF (`\n`) inside single quotes (`'...'`) is allowed and flagged via
+ * `hasQuotedNewline: true` so downstream command validators can restrict it to
+ * an explicit single-segment allowlist.
  */
 
 export const MAX_COMMAND_LENGTH = 8192;
 export const MAX_COMMAND_SEGMENTS = 12;
 
-const CONTROL_CHAR_RE = /[\x00-\x08\x0a-\x1f\x7f]/;
+const NON_LF_CONTROL_CHAR_RE = /[\x00-\x08\x0b-\x1f\x7f]/;
 const ENV_PREFIX_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const PARAM_EXPANSION_START_RE = /^[A-Za-z_0-9@*#?$!-]/;
 
@@ -22,13 +27,15 @@ function isShellBoundary(ch) {
 }
 
 function fail(reason, rule) {
-  return { ok: false, segments: [], operators: [], reason, rule };
+  return { ok: false, segments: [], operators: [], hasQuotedNewline: false, reason, rule };
 }
 
 /**
- * Strictly tokenize a single-line POSIX shell command into segments separated
- * by `&&`, `||`, `;`, or `|`, stripping only verified stderr-only redirections
- * (`2>/dev/null`, `2> /dev/null`, `2>&1`).
+ * Strictly tokenize a POSIX shell command into segments separated by `&&`, `||`,
+ * `;`, or `|`, stripping only verified stderr-only redirections (`2>/dev/null`,
+ * `2> /dev/null`, `2>&1`). Rejects unquoted/double-quoted/escaped newlines and
+ * all non-LF control chars; allows literal LF inside single quotes and flags
+ * `hasQuotedNewline: true` on the parse result.
  */
 export function tokenizeShellCommand(rawCommand) {
   if (typeof rawCommand !== 'string') {
@@ -40,10 +47,10 @@ export function tokenizeShellCommand(rawCommand) {
       'shell_command_too_long'
     );
   }
-  if (CONTROL_CHAR_RE.test(rawCommand)) {
-    return fail('Multiline commands and control characters are rejected', 'shell_multiline');
+  if (NON_LF_CONTROL_CHAR_RE.test(rawCommand)) {
+    return fail('Multiline CR and control characters are rejected', 'shell_multiline');
   }
-  const trimmed = rawCommand.trim();
+  const trimmed = rawCommand.replace(/^[ \t]+|[ \t]+$/g, '');
   if (!trimmed) {
     return fail('Command is empty', 'empty_command');
   }
@@ -55,6 +62,7 @@ export function tokenizeShellCommand(rawCommand) {
   let tokenWasQuoted = false;
   let inSingle = false;
   let inDouble = false;
+  let hasQuotedNewline = false;
 
   const flushToken = () => {
     if (!hasToken) return;
@@ -91,6 +99,9 @@ export function tokenizeShellCommand(rawCommand) {
       if (ch === "'") {
         inSingle = false;
       } else {
+        if (ch === '\n') {
+          hasQuotedNewline = true;
+        }
         current += ch;
       }
       continue;
@@ -101,11 +112,18 @@ export function tokenizeShellCommand(rawCommand) {
         inDouble = false;
         continue;
       }
+      if (ch === '\n' || ch === '\r') {
+        return fail('Multiline commands inside double quotes are rejected', 'shell_multiline');
+      }
       if (ch === '\\') {
         if (i + 1 >= trimmed.length) {
           return fail('Unclosed escape sequence in double quotes', 'shell_malformed_quote');
         }
-        current += trimmed[++i];
+        const escaped = trimmed[++i];
+        if (escaped === '\n' || escaped === '\r') {
+          return fail('Escaped newlines inside double quotes are rejected', 'shell_multiline');
+        }
+        current += escaped;
         continue;
       }
       if (ch === '`') {
@@ -130,6 +148,9 @@ export function tokenizeShellCommand(rawCommand) {
     }
 
     // Unquoted mode
+    if (ch === '\n' || ch === '\r') {
+      return fail('Unquoted multiline commands are rejected', 'shell_multiline');
+    }
     if (ch === ' ' || ch === '\t') {
       flushToken();
       continue;
@@ -150,7 +171,11 @@ export function tokenizeShellCommand(rawCommand) {
       if (i + 1 >= trimmed.length) {
         return fail('Dangling trailing backslash in command', 'shell_malformed_quote');
       }
-      current += trimmed[++i];
+      const escaped = trimmed[++i];
+      if (escaped === '\n' || escaped === '\r') {
+        return fail('Escaped multiline line continuations are rejected', 'shell_multiline');
+      }
+      current += escaped;
       hasToken = true;
       tokenWasQuoted = true;
       continue;
@@ -279,7 +304,7 @@ export function tokenizeShellCommand(rawCommand) {
     }
   }
 
-  return { ok: true, segments, operators, reason: '', rule: '' };
+  return { ok: true, segments, operators, hasQuotedNewline, reason: '', rule: '' };
 }
 
 /**

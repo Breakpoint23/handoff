@@ -626,6 +626,13 @@ function validateSedScript(script) {
   if (typeof script !== 'string' || !script.trim()) {
     return { ok: false, reason: 'Empty sed script is rejected', rule: 'shell_mutating_flag' };
   }
+  if (/[\r\n]/.test(script)) {
+    return {
+      ok: false,
+      reason: 'Multiline sed scripts containing CR/LF are rejected',
+      rule: 'shell_mutating_flag',
+    };
+  }
   const len = script.length;
   let i = 0;
 
@@ -1849,6 +1856,24 @@ export function validateSingleSegment(
   };
 }
 
+function isQuotedNewlineAllowed(res) {
+  if (!res || !res.ok) return false;
+  if (res.category === 'handoff_triage' || res.category === 'handoff_dispatch') {
+    return true;
+  }
+  if (typeof res.category === 'string' && res.category.startsWith('handoff_bus_')) {
+    return true;
+  }
+  if (
+    res.category === 'delivery_allowed' &&
+    res.commandName === 'gh' &&
+    (res.subcommand === 'pr create' || res.subcommand === 'pr edit')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Inspect a shell command string (single command, pipeline, or compound chain)
  * and classify it as:
@@ -1874,7 +1899,7 @@ export function classifyShellCommand(
     };
   }
 
-  const { segments, operators } = parsed;
+  const { segments, operators, hasQuotedNewline } = parsed;
   if (segments.length === 1) {
     const res = validateSingleSegment(segments[0], {
       cliPath,
@@ -1883,12 +1908,31 @@ export function classifyShellCommand(
       mergeContext,
       deliveryContext,
     });
+    if (hasQuotedNewline && res.ok && !isQuotedNewlineAllowed(res)) {
+      return {
+        category: 'unsafe',
+        reason: `Single-quoted multiline arguments are not allowed for "${res.subcommand ? `${res.commandName} ${res.subcommand}` : res.commandName || segments[0][0] || 'command'}"`,
+        rule: 'shell_multiline_disallowed',
+        commandName: res.commandName || segments[0][0] || '',
+        subcommand: res.subcommand || '',
+      };
+    }
     return {
       category: res.category,
       reason: res.reason,
       rule: res.rule,
       commandName: res.commandName || '',
       subcommand: res.subcommand || '',
+    };
+  }
+
+  if (hasQuotedNewline) {
+    return {
+      category: 'unsafe',
+      reason: 'Single-quoted multiline arguments cannot be used in piped or chained commands',
+      rule: 'shell_multiline_chain',
+      commandName: segments[0][0] || '',
+      subcommand: '',
     };
   }
 

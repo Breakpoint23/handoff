@@ -10,6 +10,7 @@ import { spawnAcpAgent } from '../src/core/acp-client.js';
 import {
   tokenizeShellCommand,
   tokenizeShellPipeline,
+  validateSingleSegment,
   classifyShellCommand,
   classifyToolRequest,
   selectPermissionOption,
@@ -1961,5 +1962,288 @@ test('permission-policy auto-allows explicitly named read-only web-search tools 
     assert.equal(planDeny.decision, 'deny', `Expected DENY in Agent Research & Plan for: ${cmd}`);
     assert.equal(planDeny.resolution?.optionId, 'reject_once');
     assert.match(planDeny.reason, /Research & Plan/i);
+  }
+});
+
+test('BUG-007: tokenizeShellCommand tracks hasQuotedNewline for single-quoted LF and rejects unquoted, double-quoted, escaped, and CR/control newlines', () => {
+  const singleLine = tokenizeShellCommand('git status --short');
+  assert.equal(singleLine.ok, true);
+  assert.equal(singleLine.hasQuotedNewline, false);
+
+  const quotedLf = tokenizeShellCommand(
+    `node ${CLI_PATH} propose-create --project handoff --type bug --title 'Title' --body '## Summary\n- item 1\n- item 2'`
+  );
+  assert.equal(quotedLf.ok, true);
+  assert.equal(quotedLf.hasQuotedNewline, true);
+  assert.equal(quotedLf.segments.length, 1);
+  assert.equal(quotedLf.segments[0].at(-1), '## Summary\n- item 1\n- item 2');
+
+  const rejectedInputs = [
+    '\nls -la',
+    'ls -la\n',
+    '   \n   ',
+    'ls -la\npwd',
+    "handoff propose-create --body 'line1'\n'line2'",
+    'handoff propose-create --body "line1\nline2"',
+    'handoff propose-create --body "line1\\\nline2"',
+    'handoff propose-create --body \\\n foo',
+    "handoff propose-create --body 'line1\r\nline2'",
+    "handoff propose-create --body 'line1\rline2'",
+    "handoff propose-create --body 'line1\0line2'",
+    "handoff propose-create --body 'line1\x0bline2'",
+  ];
+
+  for (const raw of rejectedInputs) {
+    const parsed = tokenizeShellCommand(raw);
+    assert.equal(parsed.ok, false, `Expected parse failure for ${JSON.stringify(raw)}`);
+    assert.equal(parsed.hasQuotedNewline, false);
+    assert.equal(parsed.rule, 'shell_multiline', `Expected shell_multiline for ${JSON.stringify(raw)}, got ${parsed.rule}`);
+  }
+});
+
+test('BUG-007: scoped single-quoted multiline allowlist permits standalone handoff propose-*/dispatch and stage-deliver gh pr create/edit while failing closed elsewhere', () => {
+  const advisorApprovalCtx = {
+    isAgent: true,
+    action: 'message',
+    sandbox: true,
+    dispatchPolicy: 'approval',
+    cliPath: CLI_PATH,
+    cwd: TOOL_ROOT,
+  };
+  const advisorDirectCtx = { ...advisorApprovalCtx, dispatchPolicy: 'direct' };
+  const agentPlanCtx = {
+    isAgent: true,
+    action: 'plan',
+    sandbox: true,
+    dispatchPolicy: 'direct',
+    cliPath: CLI_PATH,
+    cwd: TOOL_ROOT,
+  };
+  const deliveryPrCtx = {
+    isAgent: false,
+    action: 'orchestrate',
+    sandbox: false,
+    readOnly: false,
+    stageKey: 'stage-deliver',
+    deliveryContext: {
+      approved: true,
+      deliveryPolicy: 'pr_approval',
+      targetBranch: 'v2',
+      sourceBranch: 'fix/bug-007-scoped-multiline-quoting',
+      codePr: 'https://github.com/Breakpoint23/handoff/pull/47',
+      repoOwnerSlug: 'breakpoint23/handoff',
+    },
+    cliPath: CLI_PATH,
+    cwd: TOOL_ROOT,
+  };
+
+  // 1. Standalone single-quoted multiline handoff propose-* allowed in Advisor
+  const multilineProposeCmds = [
+    `node ${CLI_PATH} propose-create --project handoff --type bug --title 'Multiline body' --body '## Problem\nLine 2\n\n## Scope\n- Point A' --author agent:project`,
+    `node ${CLI_PATH} propose-update BUG-007 --status in_progress --append-note 'Line 1\nLine 2' --author agent:project`,
+    `node ${CLI_PATH} propose-dispatch BUG-007 --action orchestrate --from-item AGENT-HANDOFF --message 'Step 1\nStep 2' --author agent:project`,
+    `handoff propose-create --project handoff --type feature --title 'Short CLI' --body 'Line A\nLine B'`,
+  ];
+
+  for (const cmd of multilineProposeCmds) {
+    const advisorRes = evaluatePermissionRequest(shellReq(cmd), advisorApprovalCtx);
+    assert.equal(advisorRes.decision, 'allow', `Expected ALLOW in Advisor for: ${cmd} (got ${advisorRes.decision}: ${advisorRes.reason})`);
+    assert.equal(advisorRes.rule, 'agent_handoff_triage');
+    assert.equal(advisorRes.resolution?.optionId, 'allow_once');
+
+    // Research & Plan MUST still block premature propose-* even with multiline
+    const planRes = evaluatePermissionRequest(shellReq(cmd), agentPlanCtx);
+    assert.equal(planRes.decision, 'deny');
+    assert.equal(planRes.rule, 'agent_plan_deny_handoff_triage');
+  }
+
+  // 2. Standalone single-quoted multiline handoff dispatch allowed ONLY under direct policy
+  const multilineDispatchCmd = `node ${CLI_PATH} dispatch BUG-007 --action orchestrate --message '## Instructions\n- Run npm test\n- Verify node --check'`;
+  const directAllow = evaluatePermissionRequest(shellReq(multilineDispatchCmd), advisorDirectCtx);
+  assert.equal(directAllow.decision, 'allow');
+  assert.equal(directAllow.rule, 'agent_direct_dispatch');
+  assert.equal(directAllow.resolution?.optionId, 'allow_once');
+
+  const approvalDeny = evaluatePermissionRequest(shellReq(multilineDispatchCmd), advisorApprovalCtx);
+  assert.equal(approvalDeny.decision, 'deny');
+  assert.equal(approvalDeny.rule, 'agent_dispatch_policy_approval');
+
+  const planDispatchDeny = evaluatePermissionRequest(shellReq(multilineDispatchCmd), agentPlanCtx);
+  assert.equal(planDispatchDeny.decision, 'deny');
+  assert.equal(planDispatchDeny.rule, 'agent_plan_deny_handoff_dispatch');
+
+  // 3. Standalone single-quoted multiline gh pr create / gh pr edit allowed ONLY in stage-deliver with pr_approval
+  const multilinePrCreate =
+    "gh pr create --base v2 --head fix/bug-007-scoped-multiline-quoting --title 'BUG-007' --body '## Summary\n- Scoped newline allowlist\n- Hardened sed validator'";
+  const multilinePrEdit =
+    "gh pr edit 47 --title 'BUG-007' --body '## Updated\n- Verified npm test'";
+
+  for (const cmd of [multilinePrCreate, multilinePrEdit]) {
+    const deliverRes = evaluatePermissionRequest(shellReq(cmd), deliveryPrCtx);
+    assert.equal(deliverRes.decision, 'allow', `Expected ALLOW in stage-deliver for: ${cmd} (got ${deliverRes.decision}: ${deliverRes.reason})`);
+    assert.equal(deliverRes.resolution?.optionId, 'allow_once');
+
+    // Blocked / asked under branch_only, Quick Work, stage-implement, and Advisor
+    assert.equal(
+      evaluatePermissionRequest(shellReq(cmd), {
+        ...deliveryPrCtx,
+        deliveryContext: { ...deliveryPrCtx.deliveryContext, deliveryPolicy: 'branch_only' },
+      }).decision,
+      'ask'
+    );
+    assert.equal(
+      evaluatePermissionRequest(shellReq(cmd), { ...deliveryPrCtx, action: 'work' }).decision,
+      'ask'
+    );
+    assert.equal(
+      evaluatePermissionRequest(shellReq(cmd), { ...deliveryPrCtx, stageKey: 'stage-implement' }).decision,
+      'ask'
+    );
+    assert.equal(evaluatePermissionRequest(shellReq(cmd), advisorDirectCtx).decision, 'deny');
+  }
+
+  // Protected-branch hard-deny must NOT be downgraded to ask by multiline handling
+  const protectedPrCreate =
+    "gh pr create --base v2 --head main --title 'Bad' --body 'Line 1\nLine 2'";
+  const protectedRes = evaluatePermissionRequest(shellReq(protectedPrCreate), deliveryPrCtx);
+  assert.equal(protectedRes.decision, 'deny');
+  assert.equal(protectedRes.rule, 'delivery_deny_protected_branch');
+
+  // 4. Non-allowlisted single commands with single-quoted newlines fail closed (unsafe -> deny in RO, ask in writable)
+  const disallowedSingleMultiline = [
+    "echo 'line1\nline2'",
+    "grep 'foo\nbar' package.json",
+    `node ${CLI_PATH} list --project 'handoff\nextra'`,
+    "git status 'a\nb'",
+    "gh pr view '47\nextra'",
+  ];
+  for (const cmd of disallowedSingleMultiline) {
+    const classified = classifyShellCommand(cmd, { cliPath: CLI_PATH, cwd: TOOL_ROOT });
+    assert.equal(classified.category, 'unsafe', `Expected unsafe for ${cmd}`);
+    assert.equal(classified.rule, 'shell_multiline_disallowed', `Expected shell_multiline_disallowed for ${cmd}`);
+
+    const advisorRes = evaluatePermissionRequest(shellReq(cmd), advisorDirectCtx);
+    assert.equal(advisorRes.decision, 'deny', `Expected DENY in Advisor for: ${cmd}`);
+    const workRes = evaluatePermissionRequest(shellReq(cmd), {
+      isAgent: false,
+      action: 'work',
+      sandbox: false,
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+    });
+    assert.equal(workRes.decision, 'ask', `Expected ASK in Work for: ${cmd}`);
+  }
+
+  // 5. Any pipe or chain (&&, ||, ;, |) containing a single-quoted newline fails closed (shell_multiline_chain)
+  const chainedMultilineCmds = [
+    `git push -u origin fix/bug-007-scoped-multiline-quoting && ${multilinePrCreate}`,
+    `${multilinePrCreate} || pwd`,
+    `${multilinePrCreate}; pwd`,
+    `${multilinePrCreate} | head -n 5`,
+    `node ${CLI_PATH} propose-create --project handoff --type bug --title 'T' --body 'A\nB' && pwd`,
+    `echo 'a\nb' | cat`,
+  ];
+  for (const cmd of chainedMultilineCmds) {
+    const classified = classifyShellCommand(cmd, {
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+      deliveryContext: deliveryPrCtx.deliveryContext,
+    });
+    assert.equal(classified.category, 'unsafe', `Expected unsafe for chained multiline: ${cmd}`);
+    assert.equal(classified.rule, 'shell_multiline_chain', `Expected shell_multiline_chain for: ${cmd}`);
+
+    assert.equal(evaluatePermissionRequest(shellReq(cmd), deliveryPrCtx).decision, 'ask');
+    assert.equal(evaluatePermissionRequest(shellReq(cmd), advisorDirectCtx).decision, 'deny');
+  }
+
+  // 6. Double-quoted and unquoted multiline remain denied/asked even on allowlisted commands
+  const badQuoteAllowlisted = [
+    `node ${CLI_PATH} propose-create --project handoff --type bug --title 'T' --body "line1\nline2"`,
+    `node ${CLI_PATH} propose-create --project handoff --type bug --title 'T' --body 'line1'\n'line2'`,
+    'gh pr create --base v2 --head fix/bug-007-scoped-multiline-quoting --title "T" --body "line1\nline2"',
+  ];
+  for (const cmd of badQuoteAllowlisted) {
+    const classified = classifyShellCommand(cmd, {
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+      deliveryContext: deliveryPrCtx.deliveryContext,
+    });
+    assert.equal(classified.category, 'unsafe');
+    assert.equal(classified.rule, 'shell_multiline');
+    assert.equal(evaluatePermissionRequest(shellReq(cmd), advisorDirectCtx).decision, 'deny');
+    assert.equal(evaluatePermissionRequest(shellReq(cmd), deliveryPrCtx).decision, 'ask');
+  }
+});
+
+test('BUG-007: sed single-quoted newline e/w injection fails closed in both evaluatePermissionRequest and direct validateSingleSegment (CR and LF)', () => {
+  const sedInjections = [
+    "sed 'a\\\ne id' package.json",
+    "sed 'a\ne id' package.json",
+    "sed 'i\nw /tmp/pwned' package.json",
+    "sed 'c\ne id' package.json",
+    "sed ':lbl\ne id' package.json",
+    "sed 'b lbl\nw /tmp/pwned' package.json",
+    "sed '#comment\ne id' package.json",
+    "sed 's/a/b/\ne id' package.json",
+    "sed -e '1p' -e 'a\ne id' package.json",
+  ];
+
+  const advisorCtx = {
+    isAgent: true,
+    action: 'message',
+    sandbox: true,
+    dispatchPolicy: 'direct',
+    cliPath: CLI_PATH,
+    cwd: TOOL_ROOT,
+  };
+  const sandboxPlanCtx = {
+    isAgent: false,
+    action: 'plan',
+    sandbox: true,
+    cliPath: CLI_PATH,
+    cwd: TOOL_ROOT,
+  };
+  const workCtx = {
+    isAgent: false,
+    action: 'work',
+    sandbox: false,
+    cliPath: CLI_PATH,
+    cwd: TOOL_ROOT,
+  };
+
+  for (const cmd of sedInjections) {
+    const classified = classifyShellCommand(cmd, { cliPath: CLI_PATH, cwd: TOOL_ROOT });
+    assert.equal(classified.category, 'mutating', `Expected mutating (from validateSedScript) for ${cmd}`);
+    assert.equal(classified.rule, 'shell_mutating_flag');
+
+    const advisorRes = evaluatePermissionRequest(shellReq(cmd), advisorCtx);
+    assert.equal(advisorRes.decision, 'deny', `Expected DENY in Advisor for ${cmd}`);
+    assert.equal(advisorRes.rule, 'shell_mutating_flag');
+
+    const planRes = evaluatePermissionRequest(shellReq(cmd), sandboxPlanCtx);
+    assert.equal(planRes.decision, 'deny', `Expected DENY in sandboxed plan for ${cmd}`);
+
+    const workRes = evaluatePermissionRequest(shellReq(cmd), workCtx);
+    assert.equal(workRes.decision, 'ask', `Expected ASK in writable work for ${cmd}`);
+  }
+
+  // Direct validateSingleSegment defense-in-depth for both LF (\n) and CR (\r)
+  const directScripts = [
+    'a\ne id',
+    'i\nw /tmp/out',
+    'c\ne id',
+    ':lbl\ne id',
+    'b lbl\ne id',
+    '#comment\ne id',
+    's/a/b/\ne id',
+    '1p\re id',
+    'a\r\nw /tmp/out',
+  ];
+  for (const script of directScripts) {
+    const res = validateSingleSegment(['sed', script, 'package.json']);
+    assert.equal(res.ok, false, `Expected validateSingleSegment to reject sed script ${JSON.stringify(script)}`);
+    assert.equal(res.category, 'mutating');
+    assert.equal(res.rule, 'shell_mutating_flag');
+    assert.match(res.reason, /CR\/LF/i);
   }
 });

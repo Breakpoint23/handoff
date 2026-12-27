@@ -60,6 +60,8 @@ test('project-agent helpers collect git snapshots, find common workspace root, a
   });
   assert.match(projPrompt, /Project Agent.*Alpha/);
   assert.match(projPrompt, /ADVISOR \(READ-ONLY \+ TRIAGE\/DISPATCH\)/);
+  assert.match(projPrompt, /audit downstream callers and validators/i);
+  assert.match(projPrompt, /single-quoted multiline Markdown/i);
   assert.match(projPrompt, /propose-dispatch/);
   assert.match(projPrompt, /Unified 4-Mode Ticket Workflow/);
   assert.match(projPrompt, /Run Pipeline/);

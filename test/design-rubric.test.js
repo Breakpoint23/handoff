@@ -143,6 +143,10 @@ test('review, plan_review, and review_fix rubrics enforce two-bucket objectivity
   assert.match(projectAgent, /mermaid/);
   assert.match(projectAgent, /ui-preview/);
   assert.match(projectAgent, /omit for trivial Tier 1/i);
+  assert.match(projectAgent, /downstream callers and validators/i);
+  assert.match(projectAgent, /security, parser, or schema/i);
+  assert.match(projectAgent, /Research & Plan/i);
+  assert.equal(projectAgent.includes('NEEDS APPROVAL:'), false);
 
   const agentPlanReview = getDesignRubric('agent_plan_review');
   assert.match(agentPlanReview, /Blocking.*CHANGES_REQUESTED/i);
