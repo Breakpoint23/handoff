@@ -23,6 +23,10 @@ import {
   renderActivityStepHtml,
   bindChatActivityEvents,
   isErrorStatusChangeMessage,
+  isInterAgentMessage,
+  extractInterAgentInfo,
+  renderInterAgentProvenanceHtml,
+  renderInterAgentMessageCardHtml,
 } from '../public/js/modules/chat-activity.js';
 import {
   CHAT_TRACE_MODE_STORAGE_KEY,
@@ -1230,4 +1234,218 @@ test('BUG-008: bindChatActivityEvents binds root details elements and guards dup
   rootGroupEl.open = false;
   rootGroupToggleListeners[0]();
   assert.equal(isActivityGroupExpanded(expandState, 'grp-root-1'), false);
+});
+
+test('FEAT-051: Inter-Agent messages (agent_note, agent_ask, agent_answer) fold in Clean mode, render standalone cards in Full Trace, preserve hasResult live-turn safety & wire app.js signatures', () => {
+  const messages = [
+    {
+      id: 201,
+      session_id: 'sess-main',
+      sender_type: 'user',
+      sender_name: 'user',
+      kind: 'text',
+      content: 'Check status across projects',
+      created_at: '2026-12-27T10:00:00.000Z',
+    },
+    {
+      id: 202,
+      session_id: null,
+      sender_type: 'agent',
+      sender_name: 'agent:FEAT-010',
+      kind: 'agent_note',
+      content: 'Updated API contract for **beta**.',
+      metadata: {
+        bus_kind: 'agent_note',
+        source_item_id: 'FEAT-010',
+        source_project: 'alpha',
+        correlation_id: 'corr-1',
+        hop_count: 1,
+      },
+      created_at: '2026-12-27T10:00:02.000Z',
+    },
+    {
+      id: 203,
+      session_id: 'sess-ask-done',
+      sender_type: 'agent',
+      sender_name: 'AGENT-ALPHA',
+      kind: 'agent_ask',
+      content: 'Which port does Beta listen on?',
+      metadata: {
+        bus_kind: 'agent_ask',
+        source_item_id: 'AGENT-ALPHA',
+        source_project: 'alpha',
+        correlation_id: 'corr-2',
+        hop_count: 1,
+      },
+      created_at: '2026-12-27T10:00:03.000Z',
+    },
+    {
+      id: 204,
+      session_id: 'sess-ask-done',
+      sender_type: 'agent',
+      sender_name: 'Beta Agent',
+      kind: 'agent_answer',
+      content: 'Port `3456` in `src/server.js`.',
+      metadata: {
+        bus_kind: 'agent_answer',
+        source_item_id: 'AGENT-ALPHA',
+        source_project: 'alpha',
+        correlation_id: 'corr-2',
+        hop_count: 1,
+      },
+      created_at: '2026-12-27T10:00:05.000Z',
+    },
+    {
+      id: 205,
+      session_id: 'sess-main',
+      sender_type: 'agent',
+      sender_name: 'Beta Agent',
+      kind: 'text',
+      content: 'All systems nominal.',
+      created_at: '2026-12-27T10:00:06.000Z',
+    },
+  ];
+
+  // 1. Helpers
+  assert.equal(isInterAgentMessage(messages[0]), false);
+  assert.equal(isInterAgentMessage(messages[1]), true);
+  assert.equal(isInterAgentMessage(messages[2]), true);
+  assert.equal(isInterAgentMessage(messages[3]), true);
+
+  const noteInfo = extractInterAgentInfo(messages[1]);
+  assert.equal(noteInfo.kindLabel, 'Peer Note');
+  assert.equal(noteInfo.peerItemId, 'FEAT-010');
+  assert.equal(noteInfo.direction, 'from');
+  assert.equal(noteInfo.hopCount, 1);
+
+  const answerInfo = extractInterAgentInfo(messages[3]);
+  assert.equal(answerInfo.kindLabel, 'Peer Answer');
+  assert.equal(answerInfo.peerItemId, 'AGENT-ALPHA');
+  assert.equal(answerInfo.direction, 'to');
+  assert.equal(answerInfo.hopCount, 1);
+
+  // 2. Clean mode folds all 3 inter-agent messages into one per-turn activity drawer
+  const cleanEntries = groupTimelineEntries(messages, { viewMode: 'clean' });
+  assert.equal(cleanEntries.length, 3);
+  assert.equal(cleanEntries[0].type, 'message');
+  assert.equal(cleanEntries[1].type, 'activity_group');
+  assert.equal(cleanEntries[1].steps.length, 3);
+  assert.equal(cleanEntries[1].stats.counts.inter_agent, 3);
+  assert.equal(cleanEntries[2].type, 'message');
+
+  const drawerHtml = renderActivityGroupHtml(cleanEntries[1]);
+  assert.match(drawerHtml, /3 peer exchanges/);
+  assert.match(drawerHtml, /inter-agent-kind-pill is-note/);
+  assert.match(drawerHtml, /inter-agent-kind-pill is-ask/);
+  assert.match(drawerHtml, /inter-agent-kind-pill is-answer/);
+  assert.match(drawerHtml, /data-open-item="FEAT-010"/);
+  assert.match(drawerHtml, /data-open-item="AGENT-ALPHA"/);
+  assert.match(drawerHtml, /hop 1/);
+  assert.ok(!/\son[a-z]+\s*=/i.test(drawerHtml), 'Rendered activity drawer must stay strictly CSP-safe');
+
+  // 3. Full Trace mode keeps all 3 inter-agent messages as standalone cards
+  const fullEntries = groupTimelineEntries(messages, { viewMode: 'full' });
+  assert.equal(fullEntries.length, 5);
+  assert.ok(fullEntries.every((e) => e.type === 'message'));
+
+  const cardHtml = renderInterAgentMessageCardHtml(messages[2], {
+    renderMarkdown: (md) => `<p>${md}</p>`,
+  });
+  assert.match(cardHtml, /chat-msg sender-agent is-inter-agent is-inter-agent-ask/);
+  assert.match(cardHtml, /data-inter-agent-kind="agent_ask"/);
+  assert.match(cardHtml, /Peer Ask/);
+  assert.match(cardHtml, /data-open-item="AGENT-ALPHA"/);
+  assert.match(cardHtml, /hop 1/);
+  assert.ok(!/\son[a-z]+\s*=/i.test(cardHtml), 'Standalone inter-agent card must stay strictly CSP-safe');
+
+  // 4. Live-turn hasResult invariant:
+  //    - Trailing agent_note in an active turn MUST stay status='done' (never stuck 'running')
+  //    - Answered agent_ask MUST stay status='done' even if session is still listed active
+  //    - Unanswered active agent_ask renders status='running'
+  const liveEntries = groupTimelineEntries(
+    [
+      messages[1], // agent_note (hasResult: true)
+      messages[2], // answered agent_ask (sess-ask-done)
+      messages[3], // agent_answer (sess-ask-done)
+      {
+        id: 206,
+        session_id: 'sess-ask-live',
+        sender_type: 'agent',
+        sender_name: 'AGENT-GAMMA',
+        kind: 'agent_ask',
+        content: 'Is migration 009 applied?',
+        metadata: { bus_kind: 'agent_ask', source_item_id: 'AGENT-GAMMA', hop_count: 2 },
+        created_at: '2026-12-27T10:00:08.000Z',
+      },
+    ],
+    {
+      activeSessionIds: new Set(['sess-ask-done', 'sess-ask-live']),
+      hasActiveSession: true,
+      viewMode: 'clean',
+    }
+  );
+  assert.equal(liveEntries.length, 1);
+  assert.equal(liveEntries[0].isLive, true);
+  assert.equal(liveEntries[0].steps[0].hasResult, true);
+  assert.equal(liveEntries[0].steps[0].status, 'done');
+  assert.equal(liveEntries[0].steps[1].status, 'done', 'Answered agent_ask must not stay running');
+  assert.equal(liveEntries[0].steps[2].status, 'done');
+  assert.equal(liveEntries[0].steps[3].status, 'running', 'Active unanswered agent_ask should show running');
+  assert.equal(liveEntries[0].activeStep.id, liveEntries[0].steps[3].id);
+
+  // Trailing completed agent_note alone during an active main turn must NOT become running
+  const liveNoteOnly = groupTimelineEntries([messages[1]], {
+    activeSessionIds: new Set(['sess-main']),
+    hasActiveSession: true,
+    viewMode: 'clean',
+  });
+  assert.equal(liveNoteOnly[0].steps[0].hasResult, true);
+  assert.equal(liveNoteOnly[0].steps[0].status, 'done');
+
+  // 5. Provenance HTML escapes untrusted characters cleanly
+  const xssHtml = renderInterAgentProvenanceHtml({
+    kindSlug: 'note',
+    kindLabel: 'Peer Note',
+    peerItemId: 'FEAT-1"><script>alert(1)</script>',
+    direction: 'from',
+    hopCount: 2,
+  });
+  assert.ok(!xssHtml.includes('<script>'));
+  assert.match(xssHtml, /hop 2/);
+
+  // 6. app.js & styles.css wiring check (BUG-008 keyed patching & domain signatures)
+  const appJs = fs.readFileSync(path.join(ROOT, 'public/js/app.js'), 'utf8');
+  assert.ok(appJs.includes('isInterAgentMessage'));
+  assert.ok(appJs.includes('renderInterAgentMessageCardHtml'));
+  assert.ok(appJs.includes('s.interAgentInfo'));
+  assert.ok(appJs.includes('msg?.metadata?.bus_kind'));
+  assert.ok(appJs.includes('msg?.metadata?.hop_count'));
+
+  const stylesCss = fs.readFileSync(path.join(ROOT, 'public/styles.css'), 'utf8');
+  assert.ok(stylesCss.includes('.chat-msg.is-inter-agent'));
+  assert.ok(stylesCss.includes('.inter-agent-item-chip'));
+  assert.ok(stylesCss.includes('.inter-agent-hop-pill'));
+  assert.ok(stylesCss.includes('.activity-cat-icon.cat-inter_agent'));
+
+  // 7. Clicking .inter-agent-item-chip[data-open-item] inside .activity-step-summary prevents
+  //    toggling the parent <details> while allowing [data-open-item] click handler to run
+  const chipClickListeners = [];
+  const summaryChipBtn = {
+    dataset: { openItem: 'AGENT-ALPHA' },
+    addEventListener(type, fn) {
+      if (type === 'click') chipClickListeners.push(fn);
+    },
+  };
+  const fakeDrawer = {
+    matches: () => false,
+    querySelectorAll(sel) {
+      if (sel.includes('.activity-step-summary [data-open-item]')) return [summaryChipBtn];
+      return [];
+    },
+  };
+  bindChatActivityEvents(fakeDrawer);
+  assert.equal(chipClickListeners.length, 1);
+  let prevented = false;
+  chipClickListeners[0]({ preventDefault() { prevented = true; } });
+  assert.equal(prevented, true, 'Summary item chip click must call preventDefault() to avoid toggling <details>');
 });

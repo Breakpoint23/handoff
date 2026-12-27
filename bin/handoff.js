@@ -34,6 +34,7 @@ import { buildGitChangeMap } from '../src/core/git-delivery.js';
 import {
   runBusNotifyCli,
   runBusAskCli,
+  runBusDelegateCli,
   DEFAULT_ASK_TIMEOUT_SECONDS,
 } from '../src/core/agent-bus.js';
 
@@ -84,6 +85,7 @@ Propose changes for user review (saved in PostgreSQL & posted inline in chat):
 Inter-Agent Bus (requires active agent session via HANDOFF_SESSION_ID):
   handoff notify <TARGET-ID> "<note>" [--json]
   handoff ask <AGENT-ID> "<question>" [--timeout 90] [--json]
+  handoff delegate <AGENT-ID> "<goal>" [--json]
 
 Host Runner & Setup:
   handoff setup [--mode all-in-one|connect-runner] [--tls caddy|tailscale|local] [--domain <host>] [--url <url>] [--pair <token>] [--name <runner-name>] [--install-service] [--start] [--non-interactive] [--json]
@@ -489,6 +491,34 @@ async function main() {
         console.log(JSON.stringify(res, null, 2));
       } else {
         console.log(res.answer || '(No answer returned.)');
+      }
+      return;
+    }
+
+    case 'delegate': {
+      const targetId = args[0];
+      const goal =
+        typeof flags.goal === 'string'
+          ? flags.goal
+          : typeof flags.message === 'string'
+            ? flags.message
+            : args.slice(1).join(' ');
+      const res = await runBusDelegateCli({
+        api,
+        targetItemId: targetId,
+        goal,
+        sourceSessionId: process.env.HANDOFF_SESSION_ID || '',
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else if (res.mode === 'direct') {
+        console.log(
+          `Delegated to ${res.provenance.target_item_id} (Advisor session ${res.session.id}, hop=${res.provenance.hop_count}).`
+        );
+      } else {
+        console.log(
+          `Submitted delegation approval card (${res.proposal.id}) for ${res.provenance.target_item_id} (policy=${res.policy.caller}∩${res.policy.target} -> ${res.policy.effective}).`
+        );
       }
       return;
     }

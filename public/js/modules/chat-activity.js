@@ -131,6 +131,14 @@ const CATEGORY_META = {
     iconSvg:
       '<svg class="activity-cat-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="4.5" r="2"/><circle cx="11.5" cy="11.5" r="2"/><path d="M5 6.5v2.5a2.5 2.5 0 0 0 2.5 2.5H9.5"/></svg>',
   },
+  inter_agent: {
+    label: 'Peer',
+    activeVerb: 'Asking',
+    singular: 'peer exchange',
+    plural: 'peer exchanges',
+    iconSvg:
+      '<svg class="activity-cat-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 5.5h8.5"/><path d="m8.8 3.3 2.2 2.2-2.2 2.2"/><path d="M13.5 10.5H5"/><path d="m7.2 8.3-2.2 2.2 2.2 2.2"/></svg>',
+  },
   approval: {
     label: 'Approval',
     activeVerb: 'Approval',
@@ -199,6 +207,7 @@ function normalizeCallId(msg) {
 }
 
 const TERMINAL_SUBAGENT_STATUSES = new Set(['completed', 'failed', 'cancelled', 'error']);
+const INTER_AGENT_KINDS = new Set(['agent_note', 'agent_ask', 'agent_answer']);
 const ERROR_STATUS_VALUES = new Set(['failed', 'error', 'crashed', 'timed_out', 'timeout']);
 const ERROR_LEVEL_VALUES = new Set(['error', 'fatal', 'crash']);
 const ERROR_STATUS_CONTENT_RE = /^(?:session\s+)?orphan|\b(?:crashed|fatal error|session failed)\b/i;
@@ -258,6 +267,122 @@ export function isActivityMessage(msg) {
   return Boolean(isToolActivityMessage(msg) || isThoughtMessage(msg));
 }
 
+export function isInterAgentMessage(msg) {
+  return Boolean(msg && INTER_AGENT_KINDS.has(String(msg.kind || '').trim()));
+}
+
+export function extractInterAgentInfo(msg) {
+  const kind = String(msg?.kind || '').trim();
+  const meta = msg?.metadata && typeof msg.metadata === 'object' ? msg.metadata : {};
+  const nested = meta.inter_agent && typeof meta.inter_agent === 'object' ? meta.inter_agent : {};
+  const sourceItemId = String(meta.source_item_id || nested.source_item_id || '').trim();
+  const sourceProject = String(meta.source_project || nested.source_project || '').trim();
+  const targetItemId = String(meta.target_item_id || nested.target_item_id || '').trim();
+  const correlationId = String(meta.correlation_id || nested.correlation_id || '').trim();
+  const rawHop = meta.hop_count ?? nested.hop_count;
+  const parsedHop = rawHop !== undefined && rawHop !== null && rawHop !== '' ? Number(rawHop) : NaN;
+  const hopCount = Number.isFinite(parsedHop) && parsedHop >= 0 ? Math.floor(parsedHop) : null;
+  const visitedItems = Array.isArray(meta.visited_items)
+    ? meta.visited_items.filter(Boolean)
+    : Array.isArray(nested.visited_items)
+      ? nested.visited_items.filter(Boolean)
+      : [];
+
+  let kindSlug = 'note';
+  let kindLabel = 'Peer Note';
+  if (kind === 'agent_ask') {
+    kindSlug = 'ask';
+    kindLabel = 'Peer Ask';
+  } else if (kind === 'agent_answer') {
+    kindSlug = 'answer';
+    kindLabel = 'Peer Answer';
+  }
+
+  let peerItemId = sourceItemId || targetItemId;
+  let direction = sourceItemId ? 'from' : 'to';
+  if (kind === 'agent_answer') {
+    peerItemId = sourceItemId || targetItemId;
+    direction = 'to';
+  }
+
+  const content = String(msg?.content || '').trim();
+  return {
+    kind,
+    kindSlug,
+    kindLabel,
+    sourceItemId,
+    sourceProject,
+    targetItemId,
+    peerItemId,
+    direction,
+    hopCount,
+    correlationId,
+    visitedItems,
+    preview: stripMarkdownPreview(content, 110),
+  };
+}
+
+export function renderInterAgentProvenanceHtml(
+  info,
+  { escapeHtml = defaultEscapeHtml, compact = false } = {}
+) {
+  if (!info) return '';
+  const parts = [];
+  parts.push(
+    `<span class="inter-agent-kind-pill is-${escapeHtml(info.kindSlug || 'note')}">${escapeHtml(info.kindLabel || 'Peer Note')}</span>`
+  );
+  if (info.peerItemId) {
+    const dirSymbol = info.direction === 'to' ? '→' : '←';
+    const dirWord = info.direction === 'to' ? 'Reply to' : 'From';
+    const projSuffix = info.sourceProject ? ` (${info.sourceProject})` : '';
+    const chipTitle = `${dirWord} ${info.peerItemId}${projSuffix}`;
+    parts.push(
+      `<button type="button" class="inter-agent-item-chip" data-open-item="${escapeHtml(info.peerItemId)}" title="${escapeHtml(chipTitle)}"><span class="inter-agent-dir" aria-hidden="true">${dirSymbol}</span>${escapeHtml(info.peerItemId)}</button>`
+    );
+  }
+  if (Number.isFinite(info.hopCount) && info.hopCount > 0) {
+    parts.push(
+      `<span class="inter-agent-hop-pill" title="Inter-agent hop depth ${escapeHtml(String(info.hopCount))}">hop ${escapeHtml(String(info.hopCount))}</span>`
+    );
+  }
+  return `<span class="inter-agent-provenance${compact ? ' is-compact' : ''}">${parts.join('')}</span>`;
+}
+
+export function renderInterAgentMessageCardHtml(
+  msg,
+  {
+    escapeHtml = defaultEscapeHtml,
+    formatRelative = defaultFormatRelative,
+    renderMarkdown = null,
+    headerStatsHtml = '',
+    tooltipText = '',
+  } = {}
+) {
+  const info = extractInterAgentInfo(msg);
+  const provenanceHtml = renderInterAgentProvenanceHtml(info, { escapeHtml, compact: false });
+  const senderLabel = String(msg?.sender_name || msg?.sender_type || 'agent');
+  const content = String(msg?.content || '');
+  const bodyHtml =
+    typeof renderMarkdown === 'function' ? renderMarkdown(content) : escapeHtml(content);
+  const relTime = formatRelative(msg?.created_at);
+
+  return `
+    <div class="chat-msg sender-agent is-inter-agent is-inter-agent-${escapeHtml(info.kindSlug)}" data-inter-agent-kind="${escapeHtml(info.kind)}">
+      <div class="chat-msg-header">
+        <div class="chat-msg-header-left">
+          <span class="chat-sender">${escapeHtml(senderLabel)}</span>
+          ${provenanceHtml}
+        </div>
+        <div class="chat-msg-header-right">
+          ${headerStatsHtml || ''}
+          <span class="chat-msg-time"${tooltipText ? ` title="${escapeHtml(tooltipText)}"` : ''}>${escapeHtml(relTime)}</span>
+        </div>
+      </div>
+      <div class="chat-msg-body md-preview">${bodyHtml}</div>
+    </div>
+  `;
+}
+
 export function isErrorStatusChangeMessage(msg) {
   if (!msg || msg.kind !== 'status_change') return false;
   const meta = msg.metadata && typeof msg.metadata === 'object' ? msg.metadata : {};
@@ -295,6 +420,10 @@ function isFoldableTraceMessage(
   const dispatchedSet = activeDispatchedSet instanceof Set ? activeDispatchedSet : new Set();
 
   if (msg.kind === 'subagent_event') {
+    return true;
+  }
+
+  if (isInterAgentMessage(msg)) {
     return true;
   }
 
@@ -1085,6 +1214,55 @@ function buildSubagentEventStep({ msg, groupId, stepIndex, activeSet, isSupersed
   };
 }
 
+function deriveInterAgentStepId(msg, groupId, stepIndex) {
+  if (msg?.id !== undefined && msg?.id !== null && String(msg.id) !== '') {
+    return `step:inter_agent:id:${msg.id}`;
+  }
+  return `step:inter_agent:idx:${groupId}:${stepIndex}`;
+}
+
+function buildInterAgentStep({ msg, groupId, stepIndex, activeSet, isAnsweredAsk = false }) {
+  const info = extractInterAgentInfo(msg);
+  const sid = msg?.session_id ? String(msg.session_id).trim() : '';
+  const isRunning =
+    info.kind === 'agent_ask' && Boolean(sid && activeSet?.has?.(sid)) && !isAnsweredAsk;
+  const content = String(msg?.content || '').trim();
+  const explicitDuration = Number(msg?.metadata?.duration_ms ?? msg?.metadata?.durationMs ?? 0);
+  const durationMs = Number.isFinite(explicitDuration) && explicitDuration > 0 ? explicitDuration : 0;
+  const peerSuffix = info.peerItemId
+    ? ` (${info.direction === 'to' ? 'to' : 'from'} ${info.peerItemId})`
+    : '';
+
+  return {
+    id: deriveInterAgentStepId(msg, groupId, stepIndex),
+    callId: '',
+    toolName: info.kind || 'inter_agent',
+    category: 'inter_agent',
+    callMessage: msg || null,
+    resultMessage: null,
+    extraResults: [],
+    input: {},
+    output: content,
+    isError: false,
+    isOrphanResult: false,
+    hasResult: true,
+    status: isRunning ? 'running' : 'done',
+    startedAt: msg?.created_at || '',
+    endedAt: msg?.created_at || '',
+    durationMs,
+    filePath: '',
+    displayPath: '',
+    lineRange: '',
+    commandInfo: null,
+    searchInfo: null,
+    diff: null,
+    interAgentInfo: info,
+    summary: info.preview
+      ? `${info.kindLabel}${peerSuffix}: ${truncateText(info.preview, 72)}`
+      : `${info.kindLabel}${peerSuffix}`,
+  };
+}
+
 function deriveStatusStepId(msg, groupId, stepIndex) {
   if (msg?.id !== undefined && msg?.id !== null && String(msg.id) !== '') {
     return `step:status:id:${msg.id}`;
@@ -1238,6 +1416,14 @@ export function pairToolMessages(
       continue;
     }
 
+    if (isInterAgentMessage(msg)) {
+      rawSteps.push({
+        kind: 'inter_agent',
+        msg,
+      });
+      continue;
+    }
+
     if (msg.kind === 'status_change') {
       rawSteps.push({
         kind: 'status',
@@ -1299,13 +1485,25 @@ export function pairToolMessages(
   }
 
   // Backward scan so an earlier running subagent_event followed by a terminal event for the same
-  // subagent session/key never stays stuck in 'running' state.
+  // subagent session/key never stays stuck in 'running' state, and answered agent_ask steps stay done.
   const supersededRunningSubagentIndices = new Set();
   const seenTerminalSessionIds = new Set();
   const seenTerminalParentKeys = new Set();
+  const answeredAskIndices = new Set();
+  const seenAnsweredAskSessionIds = new Set();
 
   for (let i = rawSteps.length - 1; i >= 0; i -= 1) {
     const raw = rawSteps[i];
+    if (raw.kind === 'inter_agent') {
+      const msg = raw.msg;
+      const sid = msg?.session_id ? String(msg.session_id).trim() : '';
+      if (msg?.kind === 'agent_answer' && sid) {
+        seenAnsweredAskSessionIds.add(sid);
+      } else if (msg?.kind === 'agent_ask' && sid && seenAnsweredAskSessionIds.has(sid)) {
+        answeredAskIndices.add(i);
+      }
+      continue;
+    }
     if (raw.kind !== 'subagent') continue;
     const msg = raw.msg;
     const meta = msg?.metadata && typeof msg.metadata === 'object' ? msg.metadata : {};
@@ -1346,6 +1544,15 @@ export function pairToolMessages(
         isSupersededRunning: supersededRunningSubagentIndices.has(stepIndex),
       });
     }
+    if (raw.kind === 'inter_agent') {
+      return buildInterAgentStep({
+        msg: raw.msg,
+        groupId,
+        stepIndex,
+        activeSet,
+        isAnsweredAsk: answeredAskIndices.has(stepIndex),
+      });
+    }
     if (raw.kind === 'status') {
       return buildStatusChangeStep({
         msg: raw.msg,
@@ -1379,6 +1586,7 @@ export function computeGroupStats(steps) {
     command: 0,
     search: 0,
     subagent: 0,
+    inter_agent: 0,
     approval: 0,
     status: 0,
     tool: 0,
@@ -1403,7 +1611,18 @@ export function computeGroupStats(steps) {
 
 export function formatCategoryBreakdown(stats) {
   if (!stats || !stats.counts) return '';
-  const order = ['thought', 'read', 'edit', 'command', 'search', 'subagent', 'approval', 'status', 'tool'];
+  const order = [
+    'thought',
+    'read',
+    'edit',
+    'command',
+    'search',
+    'subagent',
+    'inter_agent',
+    'approval',
+    'status',
+    'tool',
+  ];
   const parts = [];
   for (const cat of order) {
     const n = stats.counts[cat] || 0;
@@ -1773,6 +1992,15 @@ function renderStepHeaderSubjectHtml(step, escapeHtml) {
     return `<span class="activity-step-verb">${escapeHtml(role)}</span>${runtimePill}${statusPill}${snippet}`;
   }
 
+  if (step.category === 'inter_agent') {
+    const info = step.interAgentInfo || {};
+    const provHtml = renderInterAgentProvenanceHtml(info, { escapeHtml, compact: true });
+    const snippet = info.preview
+      ? `<span class="activity-step-text">${escapeHtml(truncateText(info.preview, 78))}</span>`
+      : '';
+    return `${provHtml}${snippet}`;
+  }
+
   if (step.category === 'status') {
     const info = step.statusInfo || {};
     const text = truncateText(info.preview || step.summary || 'Status update', 96);
@@ -1910,6 +2138,17 @@ function renderStepBodyHtml(step, escapeHtml, renderMarkdown = null) {
     return `${metaBar}${bodyHtml}`;
   }
 
+  if (step.category === 'inter_agent') {
+    const info = step.interAgentInfo || {};
+    const provBar = `<div class="activity-file-bar inter-agent-step-bar">${renderInterAgentProvenanceHtml(info, { escapeHtml, compact: false })}</div>`;
+    const bodyHtml = step.output
+      ? typeof renderMarkdown === 'function'
+        ? `<div class="md-preview activity-status-md">${renderMarkdown(step.output)}</div>`
+        : `<div class="activity-status-body">${escapeHtml(step.output)}</div>`
+      : `<div class="activity-output-empty">${step.status === 'running' ? 'Waiting for peer answer…' : 'Empty peer message'}</div>`;
+    return `${provBar}${bodyHtml}`;
+  }
+
   if (step.category === 'status') {
     const info = step.statusInfo || {};
     const bodyHtml = step.output
@@ -2041,6 +2280,13 @@ function formatLiveTickerSummary(group) {
     const role = active.subagentInfo?.role || 'Sub-Agent';
     const preview = active.subagentInfo?.preview || 'Running…';
     return truncateText(`${role}: ${preview}`, 72);
+  }
+  if (active.category === 'inter_agent') {
+    const info = active.interAgentInfo || {};
+    const peer = info.peerItemId
+      ? ` (${info.direction === 'to' ? '→' : '←'} ${info.peerItemId})`
+      : '';
+    return truncateText(`${info.kindLabel || 'Peer'}${peer}: ${info.preview || 'Waiting…'}`, 72);
   }
   const catMeta = CATEGORY_META[active.category] || CATEGORY_META.tool;
   if (active.category === 'read' && active.displayPath) {

@@ -2440,7 +2440,7 @@ export function createAppServer({
       runnerLivenessTimer = null;
     }
     terminalRelay.closeAll();
-    hub.closeAll();
+    hub?.closeAll?.();
     const result = originalClose(cb);
     if (typeof server.closeIdleConnections === 'function') {
       server.closeIdleConnections();
@@ -2467,7 +2467,7 @@ export function createAppServer({
     sessionWaitersBySession.clear();
     terminalRelay.closeAll();
     tickets.clear();
-    hub.closeAll();
+    hub?.closeAll?.();
   });
 
   return server;

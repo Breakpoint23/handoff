@@ -870,8 +870,9 @@ export class MemoryDbStore {
       updated_at: now,
     };
     this.sessions.set(session.id, session);
+    const isAgentDelegate = sessionMeta.bus_kind === 'agent_delegate';
     let supersededProposals = [];
-    if (!isEphemeral && AUTO_SUPERSEDE_DISPATCH_ACTIONS.includes(action)) {
+    if (!isEphemeral && !isAgentDelegate && AUTO_SUPERSEDE_DISPATCH_ACTIONS.includes(action)) {
       supersededProposals = await this.supersedeStaleProposals(item.id, {
         reason:
           action === 'message'
@@ -884,8 +885,8 @@ export class MemoryDbStore {
     const msg = await this.addMessage({
       itemId: item.id,
       sessionId: session.id,
-      senderType: isEphemeral ? 'agent' : 'user',
-      senderName: author || (isEphemeral ? 'agent' : 'user'),
+      senderType: isEphemeral || isAgentDelegate ? 'agent' : 'user',
+      senderName: author || (isEphemeral || isAgentDelegate ? 'agent' : 'user'),
       kind: isEphemeral ? 'agent_ask' : 'text',
       content: message || `Dispatch: ${action}`,
       metadata: isEphemeral
@@ -915,6 +916,23 @@ export class MemoryDbStore {
             effort: effectiveEffort || undefined,
             target_runner_id: effectiveTargetRunnerId || undefined,
             delivery_policy: effectiveDeliveryPolicy || undefined,
+            ...(isAgentDelegate
+              ? {
+                  bus_kind: 'agent_delegate',
+                  correlation_id: sessionMeta.correlation_id || undefined,
+                  source_session_id: sessionMeta.source_session_id || undefined,
+                  source_item_id: sessionMeta.source_item_id || undefined,
+                  source_project: sessionMeta.source_project || undefined,
+                  hop_count: sessionMeta.hop_count,
+                  visited_items: Array.isArray(sessionMeta.visited_items)
+                    ? sessionMeta.visited_items
+                    : undefined,
+                  inter_agent: sessionMeta.inter_agent || undefined,
+                  ...(sessionMeta.delegate_proposal_id
+                    ? { delegate_proposal_id: sessionMeta.delegate_proposal_id }
+                    : {}),
+                }
+              : {}),
           },
       skipSupersede: true,
     });
@@ -1066,14 +1084,26 @@ export class MemoryDbStore {
 
   async countBusEventsForSession(sourceSessionId) {
     const sid = String(sourceSessionId || '').trim();
-    if (!sid) return { asks: 0, notifies: 0 };
+    if (!sid) return { asks: 0, notifies: 0, delegates: 0 };
     const notifies = this.messages.filter(
       (m) => m.kind === 'agent_note' && String(m.metadata?.source_session_id || '') === sid
     ).length;
     const asks = Array.from(this.sessions.values()).filter(
       (s) => s.metadata?.ephemeral === true && String(s.metadata?.source_session_id || '') === sid
     ).length;
-    return { asks, notifies };
+    const directDelegates = Array.from(this.sessions.values()).filter(
+      (s) =>
+        s.metadata?.bus_kind === 'agent_delegate' &&
+        !s.metadata?.delegate_proposal_id &&
+        String(s.metadata?.source_session_id || '') === sid
+    ).length;
+    const proposalDelegates = Array.from(this.proposals.values()).filter(
+      (p) =>
+        p.mode === 'dispatch' &&
+        p.payload?.inter_agent &&
+        String(p.payload.inter_agent.source_session_id || '') === sid
+    ).length;
+    return { asks, notifies, delegates: directDelegates + proposalDelegates };
   }
 
   async getSessionAnswerMessage(sessionId) {
@@ -1899,20 +1929,42 @@ export class MemoryDbStore {
         rawOverrideEffort !== undefined
           ? cleanReasoningEffort(rawOverrideEffort, { strict: Boolean(String(rawOverrideEffort).trim()) })
           : reqEffort;
+      const interAgent =
+        prop.payload?.inter_agent && typeof prop.payload.inter_agent === 'object'
+          ? prop.payload.inter_agent
+          : null;
+      const dispatchMetadata = {
+        ...(Array.isArray(prop.payload.batch_items) && prop.payload.batch_items.length > 0
+          ? { batch_items: normalizeBatchItems(prop.payload.batch_items) }
+          : {}),
+        ...(interAgent
+          ? {
+              bus_kind: 'agent_delegate',
+              correlation_id: interAgent.correlation_id || undefined,
+              source_session_id: interAgent.source_session_id || undefined,
+              source_item_id: interAgent.source_item_id || undefined,
+              source_project: interAgent.source_project || undefined,
+              hop_count: interAgent.hop_count,
+              visited_items: Array.isArray(interAgent.visited_items)
+                ? interAgent.visited_items
+                : undefined,
+              inter_agent: interAgent,
+              delegate_proposal_id: proposalId,
+            }
+          : {}),
+      };
       const dispatched = await this.enqueueSession({
         itemId: targetId,
         action: effectiveAction,
         message: effectiveMsg,
+        ...(interAgent ? { sandbox: effectiveAction === 'work' ? false : true } : {}),
         harness: effectiveHarness,
         model: effectiveModel,
         reasoningEffort: effectiveEffort,
         targetRunnerId: prop.payload.target_runner_id ?? prop.payload.targetRunnerId ?? undefined,
-        author,
+        author: interAgent ? interAgent.sender_name || interAgent.source_item_id || author : author,
         deliveryPolicy: prop.payload.delivery_policy || prop.payload.deliveryPolicy || '',
-        metadata:
-          Array.isArray(prop.payload.batch_items) && prop.payload.batch_items.length > 0
-            ? { batch_items: normalizeBatchItems(prop.payload.batch_items) }
-            : {},
+        metadata: dispatchMetadata,
         excludeProposalIds: [proposalId],
       });
       targetItem = dispatched.item;

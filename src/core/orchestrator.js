@@ -7,7 +7,11 @@ import {
 } from './markdown.js';
 import { normalizeHarnessId } from './harnesses/base.js';
 import { getDesignRubric } from './design-rubric.js';
-import { formatUnreadAgentNotesBlock, isBusMessageKind } from './agent-bus.js';
+import {
+  formatUnreadAgentNotesBlock,
+  formatInterAgentBusGuidance,
+  isBusMessageKind,
+} from './agent-bus.js';
 
 export const DEFAULT_ORCHESTRATION_CONFIG = {
   engine: 'runner',
@@ -211,6 +215,8 @@ ${getDesignRubric('review_fix')}
 
 ${stage4Instructions}
 
+${formatInterAgentBusGuidance({ cliRef, role: 'ticket_work' })}
+
 ### Mid-Run Blocker / Approval Rule
 If you hit an ambiguity, destructive action, or design choice requiring user approval before continuing:
 - STOP cleanly without guessing.
@@ -271,7 +277,10 @@ export function buildOrchestratePlanStagePrompt({
   session,
   recentMessages = [],
   unreadAgentNotes = [],
+  cliPath,
 }) {
+  const resolvedCli = cliPath || path.join(TOOL_ROOT, 'bin/handoff.js');
+  const cliRef = /\s/.test(resolvedCli) ? `"${resolvedCli}"` : resolvedCli;
   const ctx = buildSharedItemContext({ item, project, session });
   const historyLines = (Array.isArray(recentMessages) ? recentMessages : [])
     .slice(-6)
@@ -284,7 +293,7 @@ export function buildOrchestratePlanStagePrompt({
   const unreadNotesBlock = unreadNotesText ? `\n\n${unreadNotesText}` : '';
 
   return `You are the **Implementation Planner** (Stage 1 of Handoff Unified Orchestration, session: ${session?.id || 'local'}) for item ${item.id}.
-This stage is strictly **READ-ONLY** — do NOT edit files, create branches, commit changes, or run the handoff CLI.
+This stage is strictly **READ-ONLY** — do NOT edit files, create branches, commit changes, or run mutating/proposal/dispatch handoff CLI commands (read-only \`handoff ask\` is allowed only on genuine ambiguity).
 
 ${ctx.summaryBlock}
 
@@ -306,6 +315,8 @@ Explore the relevant files read-only and output a concise, file-exact Markdown m
 6. **Optional Visual Plan Previews (Tier 2/3 only — omit for trivial Tier 1 fixes):** when illustrating backend/data-flow changes or UI changes, optionally include \`flow-diff\` JSON (\`nodes\` + \`edges\`), \`mermaid\`, or static zero-JS \`ui-preview\` HTML+CSS blocks.
 
 Note: Immediately after your turn, an Independent Plan Reviewer will fact-check this plan read-only before Stage 2 Implement begins.
+
+${formatInterAgentBusGuidance({ cliRef, role: 'ticket_plan' })}
 
 ${getDesignRubric('plan')}`;
 }
@@ -432,6 +443,8 @@ ${deliverySteps}${reviewNotice}
 
 ${getDesignRubric('implement')}
 
+${formatInterAgentBusGuidance({ cliRef, role: 'ticket_work' })}
+
 ### Mid-Run Blocker / Approval Rule
 If you hit an ambiguity, destructive action, or design choice requiring user approval before continuing:
 - STOP cleanly without guessing and begin a line with \`NEEDS APPROVAL:\` explaining the exact question, trade-offs, and recommended option.
@@ -499,6 +512,8 @@ Implement the bug fix or feature described in this Handoff item (following any a
 4. **Do NOT run \`git push\`, do NOT open a Pull Request (\`gh pr create\`), and do NOT call \`propose-merge\`.** Quick Work keeps remote delivery manual — stop after your local commit and report the branch name, commit SHA, and test results.${reviewStep}
 
 ${getDesignRubric('implement')}
+
+${formatInterAgentBusGuidance({ cliRef, role: 'ticket_work' })}
 
 If you run into an ambiguity, risky/destructive choice, or anything requiring user approval before proceeding:
 - STOP cleanly without guessing and begin a line with \`NEEDS APPROVAL:\` explaining the exact question, trade-offs, and recommended option.
