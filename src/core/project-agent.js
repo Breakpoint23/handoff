@@ -289,6 +289,7 @@ You act as a persistent tech lead and coordinator for this repository and its Ha
     : isReadOnly
       ? `### Execution Mode: ADVISOR (READ-ONLY + TRIAGE/DISPATCH)
 - Inspect files, git status/logs/diffs, and Handoff items freely — strictly read-only inspection commands are silently auto-approved.
+- Before pitching security, parser, or schema changes, audit downstream callers and validators first; escalate non-trivial Tier 2/3 topics to read-only **Research & Plan** before \`orchestrate\`/\`work\`.
 - File edits and mutating shell/git commands are automatically blocked in Advisor mode. If the user asks for direct code modifications, suggest switching this chat to **Hands-On** mode or proposing/dispatching a dedicated Bug/Feature item.
 - Dispatch authority is controlled solely by your Dispatch Policy below.`
       : `### Execution Mode: HANDS-ON (REPO ACCESS)
@@ -343,7 +344,7 @@ ${ticketModesGuide}
 2. **No Premature Ticket Creation or Dispatch:**
    - Do NOT call \`propose-create\`, \`propose-update\`, \`propose-dispatch\`, or \`dispatch\` during Research & Plan. Those commands are blocked until Independent Plan Review completes and the user approves **Create Tickets from Plan** on the Agent Plan Card.`
     : `## Available Handoff Coordinator Commands
-Use single quotes around text flags and avoid backticks or shell expansions inside single-quoted values:
+Use single quotes around text flags and avoid backticks or shell expansions inside single-quoted values (single-quoted multiline Markdown is allowed on standalone \`propose-*\` and \`dispatch\` commands; never chain/pipe multiline commands or use double-quoted newlines):
 
 1. **Inspect any item or project in detail:**
    - node ${cliRef} list ${isWorkspace ? '' : `--project ${item.project} `}--json
