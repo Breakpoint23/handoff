@@ -996,6 +996,108 @@ test('FEAT-047: extractPlanFlowDiffFiles excludes rejected/dismissed/superseded/
   assert.equal(drift.unplannedCount, 1);
   assert.ok(drift.verifiedFiles.has('src/core/git-delivery.js'));
   assert.ok(drift.unplannedFiles.has('src/unplanned.js'));
+
+  // Production runner shape: approved Plan v1 stores full plan in payload.append_note past 800 chars,
+  // summary & approval_request are truncated at 800 chars, while a later rejected Plan v2 also persisted
+  // a full `kind: 'plan'` agent chat message sharing `session_id: 'sess-plan-v2'`.
+  const longProse = 'Detailed architecture context. '.repeat(35); // > 1000 chars
+  const planV1Full = `#### Proposed Plan\n\n${longProse}\n\n${makeFlowMd('src/core/from-append-note.js')}`;
+  const planV2Full = `#### Proposed Plan v2\n\n${makeFlowMd('src/core/rejected-v2-leak.js')}`;
+
+  const approvedV1RunnerShape = {
+    id: 'plan-v1-approved',
+    session_id: 'sess-plan-v1',
+    mode: 'plan',
+    status: 'approved',
+    created_at: '2026-01-05T10:00:00Z',
+    resolved_at: '2026-01-05T10:05:00Z',
+    summary: planV1Full.slice(0, 800),
+    payload: { append_note: planV1Full },
+  };
+  const rejectedV2RunnerShape = {
+    id: 'plan-v2-rejected',
+    session_id: 'sess-plan-v2',
+    mode: 'plan',
+    status: 'rejected',
+    created_at: '2026-01-05T11:00:00Z',
+    summary: planV2Full.slice(0, 800),
+    payload: { append_note: planV2Full },
+  };
+  const runnerMessages = [
+    {
+      id: 10,
+      session_id: 'sess-plan-v1',
+      sender_type: 'agent',
+      kind: 'approval_request',
+      content: planV1Full.slice(0, 800),
+      metadata: { proposal_id: 'plan-v1-approved', mode: 'plan', status: 'approved' },
+    },
+    {
+      id: 11,
+      session_id: 'sess-plan-v2',
+      sender_type: 'agent',
+      kind: 'plan',
+      content: planV2Full,
+    },
+    {
+      id: 12,
+      session_id: 'sess-plan-v2',
+      sender_type: 'agent',
+      kind: 'approval_request',
+      content: planV2Full.slice(0, 800),
+      metadata: { proposal_id: 'plan-v2-rejected', mode: 'plan', status: 'rejected' },
+    },
+    {
+      id: 13,
+      session_id: 'sess-orphan-plan',
+      sender_type: 'agent',
+      kind: 'plan',
+      content: makeFlowMd('src/core/unapproved-orphan-plan.js'),
+    },
+  ];
+
+  // Must extract Plan v1 from payload.append_note and ignore rejected Plan v2's `kind: 'plan'` message
+  const fromRunnerApproved = extractPlanFlowDiffFiles(runnerMessages, [
+    approvedV1RunnerShape,
+    rejectedV2RunnerShape,
+  ]);
+  assert.deepEqual(
+    fromRunnerApproved.map((f) => f.path),
+    ['src/core/from-append-note.js']
+  );
+
+  // With only rejected Plan v2 and unapproved `kind: 'plan'` messages, must return [] (zero leakage)
+  const fromOnlyRejectedPlanMsgs = extractPlanFlowDiffFiles(runnerMessages, [
+    rejectedV2RunnerShape,
+  ]);
+  assert.deepEqual(fromOnlyRejectedPlanMsgs, []);
+
+  // Approved plan whose flow-diff only lives in its linked `kind: 'plan'` message (same session_id)
+  const approvedLinkedOnly = {
+    id: 'plan-linked-msg',
+    session_id: 'sess-approved-plan-msg',
+    mode: 'plan',
+    status: 'approved',
+    created_at: '2026-01-06T00:00:00Z',
+    summary: 'Short summary',
+    payload: {},
+  };
+  const linkedPlanExtracted = extractPlanFlowDiffFiles(
+    [
+      {
+        id: 20,
+        session_id: 'sess-approved-plan-msg',
+        sender_type: 'agent',
+        kind: 'plan',
+        content: makeFlowMd('src/core/from-linked-plan-msg.js'),
+      },
+    ],
+    [approvedLinkedOnly]
+  );
+  assert.deepEqual(
+    linkedPlanExtracted.map((f) => f.path),
+    ['src/core/from-linked-plan-msg.js']
+  );
 });
 
 test('FEAT-047: bindMarkdownEvents forwards onJumpToDiffFile and bindChangeMapEvents filters & jumpToChangeMapFile expands target row', async () => {
@@ -1051,7 +1153,12 @@ test('FEAT-047: bindMarkdownEvents forwards onJumpToDiffFile and bindChangeMapEv
     },
   };
   const rowBackend = {
-    dataset: { cmFile: 'src/core/git-delivery.js', cmLayer: 'backend', cmDrift: 'unplanned' },
+    dataset: {
+      cmFile: 'src/core/git-delivery.js',
+      cmOldFile: 'src/core/legacy-delivery.js',
+      cmLayer: 'backend',
+      cmDrift: 'unplanned',
+    },
     classList: makeClassList(),
     open: false,
     setAttribute() {},
@@ -1110,5 +1217,11 @@ test('FEAT-047: bindMarkdownEvents forwards onJumpToDiffFile and bindChangeMapEv
   assert.equal(rowBackend.open, true);
   assert.equal(scrolled, true);
   assert.equal(tabAll.classList.contains('active'), true);
+
+  // Jump via pre-rename oldPath (`data-cm-old-file`) also finds and opens the renamed row
+  rowBackend.open = false;
+  assert.equal(jumpToChangeMapFile(cmContainer, 'src/core/legacy-delivery.js'), true);
+  assert.equal(rowBackend.open, true);
+
   assert.equal(jumpToChangeMapFile(cmContainer, 'src/nonexistent.js'), false);
 });

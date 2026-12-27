@@ -108,7 +108,8 @@ function dedupePlannedFiles(entries) {
  * Extract planned `flow-diff` node file paths from an item's authoritative approved plan.
  *
  * Strictly excludes `flow-diff` blocks from `rejected`, `dismissed`, `superseded`, or `pending`
- * `plan` proposals and their linked `approval_request` chat messages.
+ * `plan` proposals, their linked `approval_request` chat messages, and unapproved `kind: 'plan'`
+ * agent messages.
  */
 export function extractPlanFlowDiffFiles(messages = [], proposals = []) {
   const msgList = Array.isArray(messages) ? messages : [];
@@ -122,13 +123,27 @@ export function extractPlanFlowDiffFiles(messages = [], proposals = []) {
         (Date.parse(b.resolved_at || b.created_at || '') || 0) -
         (Date.parse(a.resolved_at || a.created_at || '') || 0)
     );
+  const approvedPlanSessionIds = new Set(
+    approvedPlans.map((p) => p.session_id).filter(Boolean)
+  );
 
   for (const planProp of approvedPlans) {
     const payload = planProp.payload || {};
-    const linkedMsg = msgList.find(
+    const linkedApprovalMsg = msgList.find(
       (m) => m && m.kind === 'approval_request' && m.metadata?.proposal_id === planProp.id
     );
-    const texts = [payload.plan, payload.body, planProp.summary, linkedMsg?.content];
+    const linkedPlanMsgs = planProp.session_id
+      ? msgList.filter((m) => m && m.session_id === planProp.session_id && m.kind === 'plan')
+      : [];
+    const texts = [
+      payload.append_note,
+      payload.appendNote,
+      payload.plan,
+      payload.body,
+      planProp.summary,
+      linkedApprovalMsg?.content,
+      ...linkedPlanMsgs.map((m) => m.content),
+    ];
     const extracted = [];
     for (const t of texts) {
       if (t) extracted.push(...extractFlowDiffFilesFromMarkdown(t));
@@ -138,15 +153,26 @@ export function extractPlanFlowDiffFiles(messages = [], proposals = []) {
     }
   }
 
-  // 2. Fallback: non-approval_request agent/subagent chat messages (newest first)
+  // 2. Fallback: non-approval_request agent/subagent chat messages (newest first),
+  // strictly excluding sessions belonging to non-approved plan proposals and any
+  // `kind: 'plan'` message not linked to an approved plan proposal.
+  const blockedPlanSessionIds = new Set(
+    propList
+      .filter((p) => p && p.mode === 'plan' && p.status !== 'approved' && p.session_id)
+      .map((p) => p.session_id)
+  );
+
   const orderedAgentMsgs = [...msgList]
-    .filter(
-      (m) =>
-        m &&
-        m.kind !== 'approval_request' &&
-        (m.sender_type === 'agent' || m.sender_type === 'subagent') &&
-        m.content
-    )
+    .filter((m) => {
+      if (!m || !m.content) return false;
+      if (m.kind === 'approval_request') return false;
+      if (m.sender_type !== 'agent' && m.sender_type !== 'subagent') return false;
+      if (m.session_id && blockedPlanSessionIds.has(m.session_id)) return false;
+      if (m.kind === 'plan' && (!m.session_id || !approvedPlanSessionIds.has(m.session_id))) {
+        return false;
+      }
+      return true;
+    })
     .reverse();
 
   for (const m of orderedAgentMsgs) {
@@ -401,7 +427,9 @@ export function renderLayeredChangeMapHtml(changeMap, { drift = null, proposalId
         hunkInnerHtml = '<div class="cm-hunk-empty muted small">Diff snippet omitted (outside top churn snippet cap or empty change).</div>';
       }
 
-      return `<details class="cm-file-row" data-cm-file="${escapeHtml(normPath)}" data-cm-layer="${escapeHtml(layer)}"${driftState ? ` data-cm-drift="${driftState}"` : ''}>
+      const normOldPath = f.oldPath ? normalizeDriftPath(f.oldPath) : '';
+
+      return `<details class="cm-file-row" data-cm-file="${escapeHtml(normPath)}"${normOldPath ? ` data-cm-old-file="${escapeHtml(normOldPath)}"` : ''} data-cm-layer="${escapeHtml(layer)}"${driftState ? ` data-cm-drift="${driftState}"` : ''}>
         <summary class="cm-file-summary">
           <span class="cm-file-left">
             <span class="cm-status-badge is-status-${escapeHtml(status.toLowerCase())}" title="Git status ${escapeHtml(status)}">${escapeHtml(status)}</span>
@@ -507,12 +535,18 @@ export function jumpToChangeMapFile(container, filePath) {
   if (!container || !normTarget || typeof container.querySelectorAll !== 'function') return false;
 
   const rows = Array.from(container.querySelectorAll('.cm-file-row'));
-  let match = rows.find((r) => normalizeDriftPath(r.dataset?.cmFile) === normTarget) || null;
+  let match =
+    rows.find(
+      (r) =>
+        normalizeDriftPath(r.dataset?.cmFile) === normTarget ||
+        normalizeDriftPath(r.dataset?.cmOldFile) === normTarget
+    ) || null;
   if (!match) {
     match =
       rows.find((r) => {
         const p = normalizeDriftPath(r.dataset?.cmFile);
-        return p.endsWith(`/${normTarget}`);
+        const oldP = normalizeDriftPath(r.dataset?.cmOldFile);
+        return p.endsWith(`/${normTarget}`) || (oldP && oldP.endsWith(`/${normTarget}`));
       }) || null;
   }
   if (!match) return false;

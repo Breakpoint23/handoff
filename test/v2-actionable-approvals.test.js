@@ -1364,6 +1364,7 @@ test('FEAT-047: renderMergeProposalMetaHtml renders Layered Change Map, risk cal
 
   // Click-to-expand hunks, rename arrow, binary tag, truncation notice
   assert.ok(html.includes('<details class="cm-file-row"'));
+  assert.ok(html.includes('data-cm-old-file="src/core/old-auth.js"'));
   assert.ok(html.includes('src/core/old-auth.js'));
   assert.ok(html.includes('md-diff-line is-add'));
   assert.ok(html.includes('md-diff-line is-hunk'));
