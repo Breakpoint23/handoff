@@ -8,6 +8,15 @@
  *  - Preserving user-expanded group and step states across SSE re-renders
  */
 
+import { normalizeEffectiveProposal, getApprovalModeMeta } from './chat-approvals-ui.js';
+import {
+  formatProposalStatusLabel,
+  getProposalCardStatusClass,
+  sanitizeExternalUrl,
+  formatPrLinkLabel,
+} from './approvals.js';
+import { stripMarkdownPreview } from './minimal-views.js';
+
 const READ_TOOLS = new Set([
   'read_file',
   'view_file',
@@ -114,6 +123,30 @@ const CATEGORY_META = {
     iconSvg:
       '<svg class="activity-cat-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.5"/><path d="m10.7 10.7 3 3"/></svg>',
   },
+  subagent: {
+    label: 'Sub-Agent',
+    activeVerb: 'Running',
+    singular: 'sub-agent',
+    plural: 'sub-agents',
+    iconSvg:
+      '<svg class="activity-cat-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="4.5" r="2"/><circle cx="11.5" cy="11.5" r="2"/><path d="M5 6.5v2.5a2.5 2.5 0 0 0 2.5 2.5H9.5"/></svg>',
+  },
+  approval: {
+    label: 'Approval',
+    activeVerb: 'Approval',
+    singular: 'approval',
+    plural: 'approvals',
+    iconSvg:
+      '<svg class="activity-cat-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="m5.7 8.1 1.6 1.6 3.1-3.3"/></svg>',
+  },
+  status: {
+    label: 'Status',
+    activeVerb: 'Status',
+    singular: 'update',
+    plural: 'updates',
+    iconSvg:
+      '<svg class="activity-cat-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M8 7.5v3.2"/><path d="M8 5.2h.01"/></svg>',
+  },
   tool: {
     label: 'Tool',
     activeVerb: 'Running',
@@ -165,6 +198,54 @@ function normalizeCallId(msg) {
   return String(raw || '').trim();
 }
 
+const TERMINAL_SUBAGENT_STATUSES = new Set(['completed', 'failed', 'cancelled', 'error']);
+const ERROR_STATUS_VALUES = new Set(['failed', 'error', 'crashed', 'timed_out', 'timeout']);
+const ERROR_LEVEL_VALUES = new Set(['error', 'fatal', 'crash']);
+const ERROR_STATUS_CONTENT_RE = /^(?:session\s+)?orphan|\b(?:crashed|fatal error|session failed)\b/i;
+
+function toIdSet(ids) {
+  const out = new Set();
+  if (!ids) return out;
+  if (ids instanceof Set || Array.isArray(ids)) {
+    for (const id of ids) {
+      const clean = String(id || '').trim();
+      if (clean) out.add(clean);
+    }
+  }
+  return out;
+}
+
+function normalizeTraceViewMode(viewMode) {
+  return String(viewMode || '').trim().toLowerCase() === 'full' ? 'full' : 'clean';
+}
+
+function lookupProposal(proposalMap, proposalId) {
+  const cleanId = String(proposalId || '').trim();
+  if (!cleanId || !proposalMap) return null;
+  if (typeof proposalMap.get === 'function') {
+    return proposalMap.get(cleanId) || null;
+  }
+  if (typeof proposalMap === 'object' && Object.prototype.hasOwnProperty.call(proposalMap, cleanId)) {
+    return proposalMap[cleanId] || null;
+  }
+  return null;
+}
+
+function sanitizeToken(val, fallback = 'default') {
+  const clean = String(val || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, '');
+  return clean || fallback;
+}
+
+function formatShortModelLabel(modelId) {
+  const raw = String(modelId || '').trim();
+  if (!raw) return '';
+  const idx = raw.lastIndexOf('/');
+  return idx >= 0 && idx < raw.length - 1 ? raw.slice(idx + 1) : raw;
+}
+
 export function isToolActivityMessage(msg) {
   return Boolean(msg && (msg.kind === 'tool_call' || msg.kind === 'tool_result'));
 }
@@ -175,6 +256,86 @@ export function isThoughtMessage(msg) {
 
 export function isActivityMessage(msg) {
   return Boolean(isToolActivityMessage(msg) || isThoughtMessage(msg));
+}
+
+export function isErrorStatusChangeMessage(msg) {
+  if (!msg || msg.kind !== 'status_change') return false;
+  const meta = msg.metadata && typeof msg.metadata === 'object' ? msg.metadata : {};
+  if (
+    meta.is_error ||
+    meta.isError ||
+    meta.orphan_reconciled ||
+    meta.orphanReconciled ||
+    meta.orphaned ||
+    meta.crashed
+  ) {
+    return true;
+  }
+  const status = String(meta.status || '').trim().toLowerCase();
+  if (ERROR_STATUS_VALUES.has(status)) return true;
+  const level = String(meta.level || meta.severity || '').trim().toLowerCase();
+  if (ERROR_LEVEL_VALUES.has(level)) return true;
+  if (!meta.direct_dispatch && !meta.proposal_id) {
+    const content = String(msg.content || '').trim();
+    if (content && ERROR_STATUS_CONTENT_RE.test(content)) return true;
+  }
+  return false;
+}
+
+function isFoldableTraceMessage(
+  msg,
+  { viewMode = 'clean', proposalMap = null, activeDispatchedSet = null } = {}
+) {
+  if (!msg) return false;
+  if (msg.sender_type === 'user') return false;
+  if (msg.kind === 'quota_alert') return false;
+  if (isActivityMessage(msg)) return true;
+  if (viewMode === 'full') return false;
+
+  const dispatchedSet = activeDispatchedSet instanceof Set ? activeDispatchedSet : new Set();
+
+  if (msg.kind === 'subagent_event') {
+    return true;
+  }
+
+  if (msg.kind === 'status_change') {
+    const meta = msg.metadata && typeof msg.metadata === 'object' ? msg.metadata : {};
+    if (meta.direct_dispatch) {
+      const dispatchedId = String(meta.resolution?.dispatched_session_id || '').trim();
+      if (dispatchedId && dispatchedSet.has(dispatchedId)) {
+        return false;
+      }
+    }
+    if (isErrorStatusChangeMessage(msg)) {
+      return false;
+    }
+    return true;
+  }
+
+  if (msg.kind === 'approval_request') {
+    const propId = msg.metadata?.proposal_id;
+    const prop = lookupProposal(proposalMap, propId);
+    const effectiveProp = normalizeEffectiveProposal(prop, msg);
+    if (String(effectiveProp.status || 'pending').trim().toLowerCase() === 'pending') {
+      return false;
+    }
+    const resolution = effectiveProp.payload?.resolution || msg.metadata?.resolution || null;
+    const dispatchedId = String(resolution?.dispatched_session_id || '').trim();
+    if (dispatchedId && dispatchedSet.has(dispatchedId)) {
+      return false;
+    }
+    return true;
+  }
+
+  return false;
+}
+
+function collectMessageSessionIds(msg, targetSet) {
+  if (!msg || !targetSet) return;
+  const sid = msg.session_id ? String(msg.session_id).trim() : '';
+  const parentSid = msg.metadata?.parent_session_id ? String(msg.metadata.parent_session_id).trim() : '';
+  if (sid) targetSet.add(sid);
+  if (parentSid) targetSet.add(parentSid);
 }
 
 export function extractThoughtPreview(text, max = 96, { preferLatest = false } = {}) {
@@ -863,9 +1024,200 @@ function buildStepSummaryText({
   return toolName;
 }
 
-export function pairToolMessages(toolMessages, { groupId = 'grp:0' } = {}) {
+function deriveSubagentStepId(msg, groupId, stepIndex) {
+  if (msg?.id !== undefined && msg?.id !== null && String(msg.id) !== '') {
+    return `step:subagent:id:${msg.id}`;
+  }
+  const key = String(msg?.metadata?.subagent_key || '').trim();
+  if (key) return `step:subagent:key:${groupId}:${key}:${stepIndex}`;
+  return `step:subagent:idx:${groupId}:${stepIndex}`;
+}
+
+function buildSubagentEventStep({ msg, groupId, stepIndex, activeSet, isSupersededRunning = false }) {
+  const meta = msg?.metadata && typeof msg.metadata === 'object' ? msg.metadata : {};
+  const role = String(msg?.sender_name || meta.role || 'Sub-Agent').trim() || 'Sub-Agent';
+  const subStatus = String(meta.status || '').trim().toLowerCase();
+  const sid = msg?.session_id ? String(msg.session_id).trim() : '';
+  const isRunning =
+    subStatus === 'running' && Boolean(sid && activeSet?.has?.(sid)) && !isSupersededRunning;
+  const isError = subStatus === 'failed' || subStatus === 'error' || Boolean(meta.is_error);
+  const status = isRunning ? 'running' : isError ? 'error' : 'done';
+  const harness = String(meta.harness || '').trim();
+  const model = String(meta.model || '').trim();
+  const content = String(msg?.content || '').trim();
+  const preview = stripMarkdownPreview(content, 110);
+  const explicitDuration = Number(meta.duration_ms ?? meta.durationMs ?? 0);
+  const durationMs = Number.isFinite(explicitDuration) && explicitDuration > 0 ? explicitDuration : 0;
+
+  return {
+    id: deriveSubagentStepId(msg, groupId, stepIndex),
+    callId: '',
+    toolName: role,
+    category: 'subagent',
+    callMessage: msg || null,
+    resultMessage: null,
+    extraResults: [],
+    input: {},
+    output: content,
+    isError,
+    isOrphanResult: false,
+    hasResult: true,
+    status,
+    startedAt: msg?.created_at || '',
+    endedAt: msg?.created_at || '',
+    durationMs,
+    filePath: '',
+    displayPath: '',
+    lineRange: '',
+    commandInfo: null,
+    searchInfo: null,
+    diff: null,
+    subagentInfo: {
+      role,
+      subStatus,
+      harness,
+      model,
+      parentSessionId: String(meta.parent_session_id || '').trim(),
+      subagentKey: String(meta.subagent_key || '').trim(),
+      preview,
+    },
+    summary: preview ? `${role}: ${truncateText(preview, 84)}` : role,
+  };
+}
+
+function deriveStatusStepId(msg, groupId, stepIndex) {
+  if (msg?.id !== undefined && msg?.id !== null && String(msg.id) !== '') {
+    return `step:status:id:${msg.id}`;
+  }
+  return `step:status:idx:${groupId}:${stepIndex}`;
+}
+
+function buildStatusChangeStep({ msg, groupId, stepIndex }) {
+  const meta = msg?.metadata && typeof msg.metadata === 'object' ? msg.metadata : {};
+  const content = String(msg?.content || '').trim();
+  const preview = stripMarkdownPreview(content, 110);
+  const isError = isErrorStatusChangeMessage(msg);
+  const senderName = String(msg?.sender_name || 'Handoff').trim() || 'Handoff';
+  const resolution = meta.resolution && typeof meta.resolution === 'object' ? meta.resolution : null;
+  const targetItemId = String(resolution?.target_item_id || resolution?.created_item_id || '').trim();
+
+  return {
+    id: deriveStatusStepId(msg, groupId, stepIndex),
+    callId: '',
+    toolName: 'status_change',
+    category: 'status',
+    callMessage: msg || null,
+    resultMessage: null,
+    extraResults: [],
+    input: {},
+    output: content,
+    isError,
+    isOrphanResult: false,
+    hasResult: true,
+    status: isError ? 'error' : 'done',
+    startedAt: msg?.created_at || '',
+    endedAt: msg?.created_at || '',
+    durationMs: 0,
+    filePath: '',
+    displayPath: '',
+    lineRange: '',
+    commandInfo: null,
+    searchInfo: null,
+    diff: null,
+    statusInfo: {
+      senderName,
+      preview,
+      statusLabel: String(meta.status || meta.decision || '').trim(),
+      directDispatch: Boolean(meta.direct_dispatch),
+      targetItemId,
+    },
+    summary: preview || 'Status update',
+  };
+}
+
+function deriveApprovalStepId(msg, groupId, stepIndex) {
+  if (msg?.id !== undefined && msg?.id !== null && String(msg.id) !== '') {
+    return `step:approval:id:${msg.id}`;
+  }
+  const propId = String(msg?.metadata?.proposal_id || '').trim();
+  if (propId) return `step:approval:prop:${propId}`;
+  return `step:approval:idx:${groupId}:${stepIndex}`;
+}
+
+function buildResolvedApprovalStep({ msg, proposalMap = null, groupId, stepIndex }) {
+  const propId = String(msg?.metadata?.proposal_id || '').trim();
+  const prop = lookupProposal(proposalMap, propId);
+  const effectiveProp = normalizeEffectiveProposal(prop, msg);
+  const modeMeta = getApprovalModeMeta(effectiveProp);
+  const statusLabel = formatProposalStatusLabel(prop || effectiveProp, msg);
+  const statusClass = getProposalCardStatusClass(prop || effectiveProp, msg);
+  const resolution = effectiveProp.payload?.resolution || msg?.metadata?.resolution || null;
+  let openItemId = '';
+  if (
+    (effectiveProp.status === 'approved' || resolution?.outcome === 'changes_requested') &&
+    resolution?.target_item_id
+  ) {
+    openItemId = String(resolution.target_item_id).trim();
+  } else if (effectiveProp.status === 'approved' && resolution?.created_item_id) {
+    openItemId = String(resolution.created_item_id).trim();
+  }
+  const prUrl =
+    effectiveProp.mode === 'merge'
+      ? sanitizeExternalUrl(effectiveProp.payload?.code_pr || effectiveProp.payload?.pr || '')
+      : '';
+  const msgId = msg?.id !== undefined && msg?.id !== null ? String(msg.id) : '';
+  const content = String(effectiveProp.summary || msg?.content || '').trim();
+  const decisionNote = String(effectiveProp.decision_note || '').trim();
+
+  return {
+    id: deriveApprovalStepId(msg, groupId, stepIndex),
+    callId: '',
+    toolName: 'approval_request',
+    category: 'approval',
+    callMessage: msg || null,
+    resultMessage: null,
+    extraResults: [],
+    input: {},
+    output: content,
+    isError: false,
+    isOrphanResult: false,
+    hasResult: true,
+    status: 'done',
+    startedAt: effectiveProp.created_at || msg?.created_at || '',
+    endedAt: effectiveProp.resolved_at || msg?.created_at || '',
+    durationMs: 0,
+    filePath: '',
+    displayPath: '',
+    lineRange: '',
+    commandInfo: null,
+    searchInfo: null,
+    diff: null,
+    approvalInfo: {
+      proposalId: effectiveProp.id,
+      messageId: msgId,
+      title: effectiveProp.title || 'Proposal',
+      modeLabel: modeMeta.label,
+      modeIcon: modeMeta.icon,
+      modePillClass: modeMeta.pillClass,
+      statusLabel,
+      statusClass,
+      openItemId,
+      prUrl,
+      prLabel: prUrl ? formatPrLinkLabel(prUrl) : '',
+      decisionNote,
+      summaryPreview: stripMarkdownPreview(content, 140),
+    },
+    summary: `${modeMeta.label}: ${effectiveProp.title || 'Proposal'} (${statusLabel})`,
+  };
+}
+
+export function pairToolMessages(
+  toolMessages,
+  { groupId = 'grp:0', proposalMap = null, activeSessionIds = null } = {}
+) {
   const rawSteps = [];
   const byCallId = new Map();
+  const activeSet = toIdSet(activeSessionIds);
 
   for (const msg of toolMessages || []) {
     if (!msg) continue;
@@ -874,6 +1226,30 @@ export function pairToolMessages(toolMessages, { groupId = 'grp:0' } = {}) {
       rawSteps.push({
         kind: 'thought',
         thoughtMsg: msg,
+      });
+      continue;
+    }
+
+    if (msg.kind === 'subagent_event') {
+      rawSteps.push({
+        kind: 'subagent',
+        msg,
+      });
+      continue;
+    }
+
+    if (msg.kind === 'status_change') {
+      rawSteps.push({
+        kind: 'status',
+        msg,
+      });
+      continue;
+    }
+
+    if (msg.kind === 'approval_request') {
+      rawSteps.push({
+        kind: 'approval',
+        msg,
       });
       continue;
     }
@@ -903,10 +1279,10 @@ export function pairToolMessages(toolMessages, { groupId = 'grp:0' } = {}) {
         continue;
       }
 
-      // 2. Adjacent fallback for legacy rows lacking call_id
+      // 2. Adjacent fallback for legacy rows lacking call_id (strictly for tool steps)
       if (!callId && rawSteps.length > 0) {
         const prev = rawSteps[rawSteps.length - 1];
-        if (prev.kind !== 'thought' && prev.callMsg && !prev.resultMsg) {
+        if (prev.kind === 'tool' && prev.callMsg && !prev.resultMsg) {
           prev.resultMsg = msg;
           continue;
         }
@@ -922,10 +1298,65 @@ export function pairToolMessages(toolMessages, { groupId = 'grp:0' } = {}) {
     }
   }
 
+  // Backward scan so an earlier running subagent_event followed by a terminal event for the same
+  // subagent session/key never stays stuck in 'running' state.
+  const supersededRunningSubagentIndices = new Set();
+  const seenTerminalSessionIds = new Set();
+  const seenTerminalParentKeys = new Set();
+
+  for (let i = rawSteps.length - 1; i >= 0; i -= 1) {
+    const raw = rawSteps[i];
+    if (raw.kind !== 'subagent') continue;
+    const msg = raw.msg;
+    const meta = msg?.metadata && typeof msg.metadata === 'object' ? msg.metadata : {};
+    const subStatus = String(meta.status || '').trim().toLowerCase();
+    const sid = msg?.session_id ? String(msg.session_id).trim() : '';
+    const parentSid = meta.parent_session_id ? String(meta.parent_session_id).trim() : '';
+    const skey = meta.subagent_key ? String(meta.subagent_key).trim() : '';
+    const parentKey = skey ? `${parentSid}:${skey}` : '';
+
+    if (subStatus === 'running') {
+      if (
+        (sid && seenTerminalSessionIds.has(sid)) ||
+        (parentKey && seenTerminalParentKeys.has(parentKey))
+      ) {
+        supersededRunningSubagentIndices.add(i);
+      }
+    }
+    if (TERMINAL_SUBAGENT_STATUSES.has(subStatus)) {
+      if (sid) seenTerminalSessionIds.add(sid);
+      if (parentKey) seenTerminalParentKeys.add(parentKey);
+    }
+  }
+
   return rawSteps.map((raw, stepIndex) => {
     if (raw.kind === 'thought') {
       return buildThoughtStep({
         thoughtMsg: raw.thoughtMsg,
+        groupId,
+        stepIndex,
+      });
+    }
+    if (raw.kind === 'subagent') {
+      return buildSubagentEventStep({
+        msg: raw.msg,
+        groupId,
+        stepIndex,
+        activeSet,
+        isSupersededRunning: supersededRunningSubagentIndices.has(stepIndex),
+      });
+    }
+    if (raw.kind === 'status') {
+      return buildStatusChangeStep({
+        msg: raw.msg,
+        groupId,
+        stepIndex,
+      });
+    }
+    if (raw.kind === 'approval') {
+      return buildResolvedApprovalStep({
+        msg: raw.msg,
+        proposalMap,
         groupId,
         stepIndex,
       });
@@ -941,7 +1372,17 @@ export function pairToolMessages(toolMessages, { groupId = 'grp:0' } = {}) {
 }
 
 export function computeGroupStats(steps) {
-  const counts = { thought: 0, read: 0, edit: 0, command: 0, search: 0, tool: 0 };
+  const counts = {
+    thought: 0,
+    read: 0,
+    edit: 0,
+    command: 0,
+    search: 0,
+    subagent: 0,
+    approval: 0,
+    status: 0,
+    tool: 0,
+  };
   let errorCount = 0;
   let runningCount = 0;
 
@@ -962,7 +1403,7 @@ export function computeGroupStats(steps) {
 
 export function formatCategoryBreakdown(stats) {
   if (!stats || !stats.counts) return '';
-  const order = ['thought', 'read', 'edit', 'command', 'search', 'tool'];
+  const order = ['thought', 'read', 'edit', 'command', 'search', 'subagent', 'approval', 'status', 'tool'];
   const parts = [];
   for (const cat of order) {
     const n = stats.counts[cat] || 0;
@@ -992,27 +1433,44 @@ function computeGroupDurationMs(messages, steps = []) {
 }
 
 /**
- * Group consecutive thought / tool_call / tool_result messages into collapsible activity groups.
- * Non-activity messages pass through unchanged as `{ type: 'message', message, index }`.
+ * Group non-conversational run artifacts into collapsible per-turn activity drawers.
+ * - `viewMode: 'clean'` (default): folds tool_call, tool_result, thought, subagent_event,
+ *   routine status_change, and inactive resolved approval_request across child/follow-up
+ *   sessions into one collapsed trace drawer between conversational messages.
+ * - `viewMode: 'full'`: preserves per-session splitting and standalone cards for
+ *   subagent_event, status_change, and approval_request.
+ * Non-folded messages pass through unchanged as `{ type: 'message', message, index }`.
  */
 export function groupTimelineEntries(
   messages = [],
-  { activeSessionIds = null, hasActiveSession = false, isStreamingText = false, liveThought = null } = {}
+  {
+    activeSessionIds = null,
+    activeDispatchedSessionIds = null,
+    hasActiveSession = false,
+    isStreamingText = false,
+    liveThought = null,
+    proposalMap = null,
+    viewMode = 'clean',
+  } = {}
 ) {
   const entries = [];
-  const activeSet =
-    activeSessionIds instanceof Set
-      ? activeSessionIds
-      : Array.isArray(activeSessionIds)
-        ? new Set(activeSessionIds)
-        : new Set();
+  const normalizedViewMode = normalizeTraceViewMode(viewMode);
+  const activeSet = toIdSet(activeSessionIds);
+  const activeDispatchedSet =
+    activeDispatchedSessionIds !== null && activeDispatchedSessionIds !== undefined
+      ? toIdSet(activeDispatchedSessionIds)
+      : activeSet;
 
   let currentBucket = null;
 
   const flushBucket = () => {
     if (!currentBucket) return;
     const groupId = deriveGroupId(currentBucket.messages[0], currentBucket.startIndex);
-    const steps = pairToolMessages(currentBucket.messages, { groupId });
+    const steps = pairToolMessages(currentBucket.messages, {
+      groupId,
+      proposalMap,
+      activeSessionIds: activeSet,
+    });
     const startedAt = currentBucket.messages[0]?.created_at || '';
     const endedAt = currentBucket.messages[currentBucket.messages.length - 1]?.created_at || startedAt;
     const durationMs = computeGroupDurationMs(currentBucket.messages, steps);
@@ -1021,6 +1479,7 @@ export function groupTimelineEntries(
       type: 'activity_group',
       id: groupId,
       sessionId: currentBucket.sessionId,
+      sessionIds: new Set(currentBucket.sessionIds),
       messages: currentBucket.messages,
       steps,
       stats: computeGroupStats(steps),
@@ -1038,10 +1497,17 @@ export function groupTimelineEntries(
   for (let i = 0; i < messages.length; i += 1) {
     const msg = messages[i];
     if (!msg) continue;
-    if (isActivityMessage(msg)) {
-      const msgSessionId = msg.session_id ? String(msg.session_id) : '';
-      // Split consecutive activity bursts if they belong to two different sessions
+    if (
+      isFoldableTraceMessage(msg, {
+        viewMode: normalizedViewMode,
+        proposalMap,
+        activeDispatchedSet,
+      })
+    ) {
+      const msgSessionId = msg.session_id ? String(msg.session_id).trim() : '';
+      // In full mode, split consecutive activity bursts when they belong to two different sessions
       if (
+        normalizedViewMode === 'full' &&
         currentBucket &&
         currentBucket.sessionId &&
         msgSessionId &&
@@ -1050,15 +1516,19 @@ export function groupTimelineEntries(
         flushBucket();
       }
       if (!currentBucket) {
+        const sessionIds = new Set();
+        collectMessageSessionIds(msg, sessionIds);
         currentBucket = {
           startIndex: i,
           sessionId: msgSessionId,
+          sessionIds,
           messages: [msg],
         };
       } else {
         if (!currentBucket.sessionId && msgSessionId) {
           currentBucket.sessionId = msgSessionId;
         }
+        collectMessageSessionIds(msg, currentBucket.sessionIds);
         currentBucket.messages.push(msg);
       }
     } else {
@@ -1072,9 +1542,17 @@ export function groupTimelineEntries(
   if (entries.length > 0 && !isStreamingText) {
     const lastEntry = entries[entries.length - 1];
     if (lastEntry.type === 'activity_group') {
-      const sessionIsActive = lastEntry.sessionId
-        ? activeSet.has(lastEntry.sessionId)
-        : Boolean(hasActiveSession || activeSet.size > 0);
+      let sessionIsActive = false;
+      if (lastEntry.sessionIds && lastEntry.sessionIds.size > 0) {
+        for (const sid of lastEntry.sessionIds) {
+          if (activeSet.has(sid)) {
+            sessionIsActive = true;
+            break;
+          }
+        }
+      } else {
+        sessionIsActive = Boolean(hasActiveSession || activeSet.size > 0);
+      }
       if (sessionIsActive) {
         lastEntry.isLive = true;
         // Mark trailing unpaired tool steps after the last completed step as actively running
@@ -1100,14 +1578,20 @@ export function groupTimelineEntries(
   // Attach live streaming thought preview into trailing active group (or create a live thinking group)
   const liveThoughtText = liveThought && typeof liveThought === 'object' ? String(liveThought.text || '').trim() : '';
   if (liveThoughtText && !isStreamingText) {
-    const ltSessionId = liveThought.sessionId ? String(liveThought.sessionId) : '';
+    const ltSessionId = liveThought.sessionId ? String(liveThought.sessionId).trim() : '';
     const lastEntry = entries.length > 0 ? entries[entries.length - 1] : null;
     const canAttachToLast =
       lastEntry &&
       lastEntry.type === 'activity_group' &&
-      (!lastEntry.sessionId || !ltSessionId || lastEntry.sessionId === ltSessionId);
+      (normalizedViewMode === 'clean' ||
+        !lastEntry.sessionId ||
+        !ltSessionId ||
+        lastEntry.sessionId === ltSessionId);
 
     if (canAttachToLast) {
+      if (ltSessionId && lastEntry.sessionIds) {
+        lastEntry.sessionIds.add(ltSessionId);
+      }
       const liveStep = buildThoughtStep({
         liveThought,
         groupId: lastEntry.id,
@@ -1129,6 +1613,7 @@ export function groupTimelineEntries(
         type: 'activity_group',
         id: groupId,
         sessionId: ltSessionId,
+        sessionIds: new Set(ltSessionId ? [ltSessionId] : []),
         messages: [],
         steps: [liveStep],
         stats: computeGroupStats([liveStep]),
@@ -1269,6 +1754,41 @@ function renderStepHeaderSubjectHtml(step, escapeHtml) {
     return `<span class="activity-step-verb">${escapeHtml(catMeta.label)}</span>${queryHtml}${pathPill}`;
   }
 
+  if (step.category === 'subagent') {
+    const info = step.subagentInfo || {};
+    const role = info.role || catMeta.label;
+    const modelShort = formatShortModelLabel(info.model);
+    const runtimeLabel = [info.harness, modelShort].filter(Boolean).join(' · ');
+    const runtimeTitle = [info.harness, info.model].filter(Boolean).join(' · ');
+    const runtimePill = runtimeLabel
+      ? `<code class="activity-file-pill" title="${escapeHtml(runtimeTitle)}">${escapeHtml(runtimeLabel)}</code>`
+      : '';
+    const statusPill =
+      info.subStatus && step.status !== 'running' && !step.isError
+        ? `<span class="activity-subagent-status status-${escapeHtml(sanitizeToken(info.subStatus, 'completed'))}">${escapeHtml(info.subStatus)}</span>`
+        : '';
+    const snippet = info.preview
+      ? `<span class="activity-step-text">${escapeHtml(truncateText(info.preview, 84))}</span>`
+      : '';
+    return `<span class="activity-step-verb">${escapeHtml(role)}</span>${runtimePill}${statusPill}${snippet}`;
+  }
+
+  if (step.category === 'status') {
+    const info = step.statusInfo || {};
+    const text = truncateText(info.preview || step.summary || 'Status update', 96);
+    return `<span class="activity-step-verb">${escapeHtml(catMeta.label)}</span><span class="activity-step-text">${escapeHtml(text)}</span>`;
+  }
+
+  if (step.category === 'approval') {
+    const info = step.approvalInfo || {};
+    const modePill = `<span class="type-pill ${escapeHtml(info.modePillClass || 'is-update')} activity-approval-pill">${escapeHtml(info.modeLabel || catMeta.label)}</span>`;
+    const titleHtml = `<span class="activity-step-verb" title="${escapeHtml(info.title || 'Proposal')}">${escapeHtml(truncateText(info.title || 'Proposal', 72))}</span>`;
+    const statusHtml = info.statusLabel
+      ? `<span class="activity-approval-status ${escapeHtml(info.statusClass || 'status-approved')}">${escapeHtml(info.statusLabel)}</span>`
+      : '';
+    return `${modePill}${titleHtml}${statusHtml}`;
+  }
+
   const label = step.isOrphanResult ? (step.isError ? 'Tool error' : 'Tool output') : catMeta.label;
   const desc = step.isOrphanResult ? truncateText(step.output || step.summary, 76) : step.summary;
   return `<span class="activity-step-verb">${escapeHtml(label)}</span><span class="activity-step-text">${escapeHtml(desc)}</span>`;
@@ -1367,6 +1887,68 @@ function renderStepBodyHtml(step, escapeHtml, renderMarkdown = null) {
     return `${metaBar}${outputHtml}`;
   }
 
+  if (step.category === 'subagent') {
+    const info = step.subagentInfo || {};
+    const metaParts = [];
+    if (info.harness) {
+      metaParts.push(`<code class="activity-file-full">${escapeHtml(info.harness)}</code>`);
+    }
+    if (info.model) {
+      metaParts.push(`<code class="activity-file-full">${escapeHtml(info.model)}</code>`);
+    }
+    if (info.subStatus) {
+      metaParts.push(
+        `<span class="activity-subagent-status status-${escapeHtml(sanitizeToken(info.subStatus, 'completed'))}">${escapeHtml(info.subStatus)}</span>`
+      );
+    }
+    const metaBar = metaParts.length ? `<div class="activity-file-bar">${metaParts.join('')}</div>` : '';
+    const bodyHtml = step.output
+      ? typeof renderMarkdown === 'function'
+        ? `<div class="md-preview activity-status-md">${renderMarkdown(step.output)}</div>`
+        : `<div class="activity-status-body">${escapeHtml(step.output)}</div>`
+      : `<div class="activity-output-empty">${step.status === 'running' ? 'Sub-agent running…' : 'Stage recorded'}</div>`;
+    return `${metaBar}${bodyHtml}`;
+  }
+
+  if (step.category === 'status') {
+    const info = step.statusInfo || {};
+    const bodyHtml = step.output
+      ? typeof renderMarkdown === 'function'
+        ? `<div class="md-preview activity-status-md">${renderMarkdown(step.output)}</div>`
+        : `<div class="activity-status-body">${escapeHtml(step.output)}</div>`
+      : '<div class="activity-output-empty">Status updated</div>';
+    const actionHtml = info.targetItemId
+      ? `<div class="activity-approval-footer-actions"><button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(info.targetItemId)}">Open ${escapeHtml(info.targetItemId)}</button></div>`
+      : '';
+    return `${bodyHtml}${actionHtml}`;
+  }
+
+  if (step.category === 'approval') {
+    const info = step.approvalInfo || {};
+    const bodyHtml = step.output
+      ? typeof renderMarkdown === 'function'
+        ? `<div class="md-preview activity-status-md">${renderMarkdown(step.output)}</div>`
+        : `<div class="activity-status-body">${escapeHtml(step.output)}</div>`
+      : `<div class="activity-output-empty">${escapeHtml(info.title || 'Resolved proposal')}</div>`;
+    const noteHtml = info.decisionNote
+      ? `<div class="activity-approval-note"><strong>Note:</strong> ${escapeHtml(info.decisionNote)}</div>`
+      : '';
+    const actionParts = [];
+    if (info.openItemId) {
+      actionParts.push(
+        `<button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(info.openItemId)}">Open ${escapeHtml(info.openItemId)}</button>`
+      );
+    } else if (info.prUrl) {
+      actionParts.push(
+        `<a class="btn btn-ghost btn-xs" href="${escapeHtml(info.prUrl)}" target="_blank" rel="noopener noreferrer">Open ${escapeHtml(info.prLabel)}</a>`
+      );
+    }
+    actionParts.push(
+      `<button type="button" class="btn btn-ghost btn-xs chat-approval-details-btn" data-open-approval-detail="${escapeHtml(info.proposalId || '')}"${info.messageId ? ` data-approval-msg-id="${escapeHtml(info.messageId)}"` : ''}>Details</button>`
+    );
+    return `<div class="activity-approval-body">${bodyHtml}${noteHtml}<div class="activity-approval-footer-actions">${actionParts.join('')}</div></div>`;
+  }
+
   // Generic tool
   const argsHtml = renderToolArgsHtml(step.input, escapeHtml);
   const callNote =
@@ -1407,6 +1989,28 @@ export function renderActivityStepHtml(
           ? `<span class="activity-step-duration">${escapeHtml(formatDuration(step.durationMs))}</span>`
           : '';
 
+  const inlineActionsParts = [];
+  if (step.category === 'approval') {
+    const info = step.approvalInfo || {};
+    if (info.openItemId) {
+      inlineActionsParts.push(
+        `<button type="button" class="btn btn-ghost btn-xs activity-step-inline-btn" data-open-item="${escapeHtml(info.openItemId)}">Open ${escapeHtml(info.openItemId)}</button>`
+      );
+    } else if (info.prUrl) {
+      inlineActionsParts.push(
+        `<a class="btn btn-ghost btn-xs activity-step-inline-btn" href="${escapeHtml(info.prUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(info.prLabel)}</a>`
+      );
+    }
+    inlineActionsParts.push(
+      `<button type="button" class="btn btn-ghost btn-xs chat-approval-details-btn activity-step-inline-btn" data-open-approval-detail="${escapeHtml(info.proposalId || '')}"${info.messageId ? ` data-approval-msg-id="${escapeHtml(info.messageId)}"` : ''}>Details</button>`
+    );
+  } else if (step.category === 'status' && step.statusInfo?.targetItemId) {
+    inlineActionsParts.push(
+      `<button type="button" class="btn btn-ghost btn-xs activity-step-inline-btn" data-open-item="${escapeHtml(step.statusInfo.targetItemId)}">Open ${escapeHtml(step.statusInfo.targetItemId)}</button>`
+    );
+  }
+  const inlineActionsHtml = inlineActionsParts.join('');
+
   return `
     <details class="${classes.join(' ')}" data-activity-step="${escapeHtml(step.id)}"${isOpen ? ' open' : ''}>
       <summary class="activity-step-summary">
@@ -1415,6 +2019,7 @@ export function renderActivityStepHtml(
           ${renderStepHeaderSubjectHtml(step, escapeHtml)}
         </span>
         <span class="activity-step-meta">
+          ${inlineActionsHtml}
           ${statusHtml}
           <span class="activity-chevron" aria-hidden="true">▸</span>
         </span>
@@ -1431,6 +2036,11 @@ function formatLiveTickerSummary(group) {
   if (!active) return 'Working…';
   if (active.category === 'thought') {
     return 'Thinking…';
+  }
+  if (active.category === 'subagent') {
+    const role = active.subagentInfo?.role || 'Sub-Agent';
+    const preview = active.subagentInfo?.preview || 'Running…';
+    return truncateText(`${role}: ${preview}`, 72);
   }
   const catMeta = CATEGORY_META[active.category] || CATEGORY_META.tool;
   if (active.category === 'read' && active.displayPath) {
@@ -1585,6 +2195,19 @@ export function bindChatActivityEvents(
       });
     });
   }
+
+  container.querySelectorAll('.activity-step-summary [data-open-approval-detail], .activity-step-summary [data-open-item]').forEach((btn) => {
+    btn.addEventListener('click', (event) => {
+      // Prevent toggling the parent <details> summary while allowing delegated handlers to run
+      event.preventDefault();
+    });
+  });
+
+  container.querySelectorAll('.activity-step-summary a[href]').forEach((link) => {
+    link.addEventListener('click', (event) => {
+      event.stopPropagation();
+    });
+  });
 
   container.querySelectorAll('.activity-copy-btn[data-copy-text]').forEach((btn) => {
     btn.addEventListener('click', async (event) => {

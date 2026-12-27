@@ -39,6 +39,9 @@ import { createRunnerPairingController } from './modules/runner-pairing.js';
 import {
   writeInspectorOpenPreference,
   resolveInitialInspectorOpen,
+  normalizeChatTraceMode,
+  readChatTraceModePreference,
+  writeChatTraceModePreference,
   getDefaultChatAction,
   normalizeChatAction,
   getComposerModeMeta,
@@ -270,6 +273,7 @@ const state = {
   previewMode: false,
   dragItemId: null,
   inspectorOpen: false,
+  chatTraceMode: readChatTraceModePreference(),
   runnersPanel: createRunnersPanelState(),
   chatActivityExpandState: createActivityExpandState(),
   approvalModal: createApprovalModalState(),
@@ -524,6 +528,30 @@ function setInspectorOpen(open, { persist = !isCompactWorkbenchViewport() } = {}
 
 function toggleDrawerInspector() {
   setInspectorOpen(!state.inspectorOpen);
+}
+
+function syncChatTraceModeToggle() {
+  const bar = $('inspectorTraceModeBar');
+  if (!bar) return;
+  const mode = normalizeChatTraceMode(state.chatTraceMode);
+  bar.querySelectorAll('[data-chat-trace-mode]').forEach((btn) => {
+    const isActive = btn.dataset.chatTraceMode === mode;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-checked', isActive ? 'true' : 'false');
+  });
+}
+
+function setChatTraceMode(mode, { persist = true, rerender = true } = {}) {
+  const normalized = normalizeChatTraceMode(mode);
+  const changed = state.chatTraceMode !== normalized;
+  state.chatTraceMode = normalized;
+  if (persist) {
+    writeChatTraceModePreference(normalized);
+  }
+  syncChatTraceModeToggle();
+  if (rerender && changed && state.activeItemId) {
+    renderChatPane({ preserveScroll: true });
+  }
 }
 
 function renderDrawerHeaderSummary(item = state.activeItem) {
@@ -2673,13 +2701,24 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
         .filter((s) => s.status === 'running' || s.status === 'waiting_approval')
         .map((s) => s.id)
     );
+    const activeDispatchedSessionIds = new Set(
+      [
+        ...activeSessionIds,
+        ...sessions.filter((s) => s.status === 'queued').map((s) => s.id),
+        ...(state.runners?.active || []).map((s) => s.id),
+        ...(state.runners?.queued || []).map((s) => s.id),
+      ].filter(Boolean)
+    );
     const timelineEntries = groupTimelineEntries(messages, {
       activeSessionIds,
+      activeDispatchedSessionIds,
       hasActiveSession: Boolean(
         activeCoord && (activeCoord.status === 'running' || activeCoord.status === 'waiting_approval')
       ),
       isStreamingText: Boolean(state.streamingText && state.streamingAfterTool),
       liveThought: state.liveThought,
+      proposalMap,
+      viewMode: state.chatTraceMode,
     });
 
     const messagesHtml = timelineEntries
@@ -3705,7 +3744,8 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
       } else if (
         data.message.kind === 'tool_call' ||
         data.message.kind === 'tool_result' ||
-        data.message.kind === 'thought'
+        data.message.kind === 'thought' ||
+        data.message.kind === 'subagent_event'
       ) {
         state.streamingAfterTool = false;
         state.liveThought = null;
@@ -4402,6 +4442,11 @@ function bindEvents() {
 
   // Collapsible Drawer Inspector Toggle (desktop side-panel / mobile pane switch)
   $('btnToggleInspector')?.addEventListener('click', toggleDrawerInspector);
+  $('inspectorTraceModeBar')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-chat-trace-mode]');
+    if (!btn) return;
+    setChatTraceMode(btn.dataset.chatTraceMode);
+  });
 
   // Theme toggle
   $('btnTheme').addEventListener('click', () => {
@@ -5105,6 +5150,7 @@ async function main() {
   });
 
   bindEvents();
+  syncChatTraceModeToggle();
   setChatAction(state.chatAction);
   syncChatHarnessPill();
 

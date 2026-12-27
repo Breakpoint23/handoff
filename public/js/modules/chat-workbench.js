@@ -5,6 +5,8 @@
  */
 
 export const INSPECTOR_STORAGE_KEY = 'handoff_drawer_inspector_open';
+export const CHAT_TRACE_MODE_STORAGE_KEY = 'handoff_chat_trace_mode';
+export const DEFAULT_CHAT_TRACE_MODE = 'clean';
 
 export const STATUS_LABELS = {
   backlog: 'Backlog',
@@ -122,6 +124,29 @@ export function readInspectorOpenPreference(storage = getDefaultStorage()) {
 export function writeInspectorOpenPreference(open, storage = getDefaultStorage()) {
   try {
     storage?.setItem?.(INSPECTOR_STORAGE_KEY, open ? 'true' : 'false');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function normalizeChatTraceMode(mode) {
+  return String(mode || '').trim().toLowerCase() === 'full' ? 'full' : DEFAULT_CHAT_TRACE_MODE;
+}
+
+export function readChatTraceModePreference(storage = getDefaultStorage()) {
+  try {
+    const raw = storage?.getItem?.(CHAT_TRACE_MODE_STORAGE_KEY);
+    if (raw === null || raw === undefined || raw === '') return DEFAULT_CHAT_TRACE_MODE;
+    return normalizeChatTraceMode(raw);
+  } catch {
+    return DEFAULT_CHAT_TRACE_MODE;
+  }
+}
+
+export function writeChatTraceModePreference(mode, storage = getDefaultStorage()) {
+  try {
+    storage?.setItem?.(CHAT_TRACE_MODE_STORAGE_KEY, normalizeChatTraceMode(mode));
     return true;
   } catch {
     return false;
