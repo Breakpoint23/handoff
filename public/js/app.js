@@ -149,6 +149,8 @@ import {
   writeSidebarCollapsedPreference,
   summarizeActiveFilters,
   resolveNextTabIndex,
+  buildMobileProjectStripItems,
+  groupInboxItemsByProject,
 } from './modules/workspace-nav.js';
 
 const ONBOARDING_DISMISSED_KEY = 'handoff.onboarding.dismissed';
@@ -321,6 +323,7 @@ let refreshRunnersQueued = false;
 let refreshRunnersQueuedIncludeQuota = false;
 let refreshRunnersSeq = 0;
 let lastQuotaFetchAt = 0;
+let lastMobileStripSignature = '';
 const announcedRestartResults = new Set(); // `${runnerId}:${commandId}:${status}`
 
 const chatScrollController = createScrollController({
@@ -813,7 +816,11 @@ function renderSidebar() {
   const projectList = $('projectList');
   const openCount = (slug) =>
     state.items.filter(
-      (i) => (slug === 'all' || i.project === slug) && i.status !== 'done' && i.status !== 'wont_fix'
+      (i) =>
+        i.type !== 'agent' &&
+        (slug === 'all' || i.project === slug) &&
+        i.status !== 'done' &&
+        i.status !== 'wont_fix'
     ).length;
 
   const proposalCtx = getProposalPartitionContext();
@@ -912,7 +919,6 @@ function renderSidebar() {
     wsBadge.classList.toggle('hidden', !wsWaiting && !wsLive);
   }
 
-  const attentionCount = getAttentionCount('all');
   const activeCount = state.runners?.active?.length || 0;
   const runBadge = $('runnerActiveBadge');
   if (runBadge) {
@@ -932,17 +938,29 @@ function renderSidebar() {
     quotaStatusText.textContent = state.quota ? overall.label : '—';
   }
 
-  // Sync mobile bottom nav badges & active states
+  // Sync mobile bottom nav badges (project-scoped for Inbox/Board/Approvals, global for Runners)
+  const scopedAttention = getAttentionCount(state.project);
+  const scopedOpenCount = openCount(state.project);
+  const scopedApprovals =
+    state.project === 'all'
+      ? approvalCounts.all
+      : approvalCounts.byProject[state.project] || { total: 0, blockers: 0, stale: 0 };
+
   const mobileInboxBadge = $('mobileInboxBadge');
   if (mobileInboxBadge) {
-    mobileInboxBadge.textContent = String(attentionCount);
-    mobileInboxBadge.classList.toggle('hidden', attentionCount <= 0);
+    mobileInboxBadge.textContent = String(scopedAttention);
+    mobileInboxBadge.classList.toggle('hidden', scopedAttention <= 0);
+  }
+  const mobileBoardBadge = $('mobileBoardBadge');
+  if (mobileBoardBadge) {
+    mobileBoardBadge.textContent = String(scopedOpenCount);
+    mobileBoardBadge.classList.toggle('hidden', scopedOpenCount <= 0);
   }
   const mobilePropBadge = $('mobileProposalsBadge');
   if (mobilePropBadge) {
-    mobilePropBadge.textContent = String(approvalCounts.all.total);
-    mobilePropBadge.classList.toggle('hidden', approvalCounts.all.total <= 0);
-    mobilePropBadge.classList.toggle('is-blocker', approvalCounts.all.blockers > 0);
+    mobilePropBadge.textContent = String(scopedApprovals.total);
+    mobilePropBadge.classList.toggle('hidden', scopedApprovals.total <= 0);
+    mobilePropBadge.classList.toggle('is-blocker', scopedApprovals.blockers > 0);
   }
   const mobileRunBadge = $('mobileRunnerBadge');
   if (mobileRunBadge) {
@@ -1088,18 +1106,28 @@ function renderTopbar() {
   $('topbarScopeIndicator')?.classList.toggle('mobile-hide-title', scoped);
   titleEl.classList.toggle('mobile-hide-title', scoped);
 
-  const topbarAgent = getAgentForProject(state.project);
+  const agentScope = !scoped || state.project === 'all' ? 'general' : state.project;
+  const agentProj = agentScope === 'general' ? null : projMap.get(agentScope);
+  const topbarAgent = getAgentForProject(agentScope);
   const topbarAgentLabel = $('topbarAgentLabel');
   const topbarAgentDot = $('topbarAgentDot');
+  const topbarAgentBtn = $('btnOpenProjectAgent');
+  const resolvedAgentTitle =
+    !agentProj || agentProj.slug === 'general' ? 'Workspace Agent' : `${agentProj.name} Agent`;
   if (topbarAgentLabel) {
-    topbarAgentLabel.textContent =
-      !activeProj || activeProj.slug === 'general' ? 'Workspace Agent' : `${activeProj.name} Agent`;
+    topbarAgentLabel.textContent = resolvedAgentTitle;
+  }
+  if (topbarAgentBtn) {
+    topbarAgentBtn.title = `Chat with ${resolvedAgentTitle}`;
+    topbarAgentBtn.setAttribute('aria-label', `Open ${resolvedAgentTitle}`);
   }
   if (topbarAgentDot) {
     const busy = topbarAgent && (isItemWaitingApproval(topbarAgent) || isItemLiveSession(topbarAgent));
     topbarAgentDot.classList.toggle('hidden', !busy);
     topbarAgentDot.classList.toggle('waiting', Boolean(topbarAgent && isItemWaitingApproval(topbarAgent)));
   }
+
+  renderMobileProjectStrip({ approvalCounts, proposalCtx, scoped });
 
   if (state.view === 'proposals') {
     titleEl.textContent = activeProj ? activeProj.name : 'All Projects';
@@ -1120,6 +1148,77 @@ function renderTopbar() {
     titleEl.textContent = activeProj ? activeProj.name : 'All Projects';
     const items = getFilteredItems();
     countEl.textContent = `${items.length} ${items.length === 1 ? 'item' : 'items'}`;
+  }
+}
+
+function renderMobileProjectStrip({ approvalCounts, proposalCtx, scoped }) {
+  const strip = $('mobileProjectStrip');
+  const track = $('mobileProjectStripTrack');
+  if (!strip || !track) return;
+
+  strip.classList.toggle('hidden', !scoped);
+  if (!scoped) return;
+
+  const chips = buildMobileProjectStripItems({
+    projects: state.projects,
+    items: state.items,
+    proposals: state.proposals,
+    agents: state.agents,
+    activeProject: state.project,
+    itemMap: proposalCtx.itemMap,
+    partitionCtx: proposalCtx,
+    approvalCounts,
+  });
+
+  const signature = chips
+    .map(
+      (c) =>
+        `${c.slug}|${c.name}|${c.color}|${c.active ? 1 : 0}|${c.openCount}|${c.hasBlocker ? 1 : 0}|${c.hasLive ? 1 : 0}|${c.blockerCount}`
+    )
+    .join('\n');
+
+  if (signature === lastMobileStripSignature && track.childElementCount > 0) {
+    return;
+  }
+
+  const prevScrollLeft = track.scrollLeft;
+  track.innerHTML = chips
+    .map((chip) => {
+      const dotHtml = chip.isAll
+        ? `<span class="project-dot mobile-project-chip-dot is-all" aria-hidden="true"></span>`
+        : `<span class="project-dot mobile-project-chip-dot" style="background:${sanitizeHexColor(chip.color)}" aria-hidden="true"></span>`;
+      const indicatorHtml = chip.hasBlocker
+        ? `<span class="mobile-chip-indicator is-blocker" title="Live blocker" aria-hidden="true"></span>`
+        : chip.hasLive
+          ? `<span class="mobile-chip-indicator is-live" title="Active run" aria-hidden="true"></span>`
+          : '';
+      const countHtml =
+        chip.openCount > 0 ? `<span class="mobile-chip-count">${chip.openCount}</span>` : '';
+      return `
+        <button
+          type="button"
+          class="mobile-project-chip ${chip.active ? 'active' : ''} ${chip.hasBlocker ? 'has-blocker' : chip.hasLive ? 'has-live' : ''}"
+          data-project="${escapeHtml(chip.slug)}"
+          aria-pressed="${chip.active ? 'true' : 'false'}"
+        >
+          ${dotHtml}
+          <span class="mobile-chip-name">${escapeHtml(chip.name)}</span>
+          ${indicatorHtml}
+          ${countHtml}
+        </button>
+      `;
+    })
+    .join('');
+  lastMobileStripSignature = signature;
+  track.scrollLeft = prevScrollLeft;
+}
+
+function scrollActiveMobileProjectChipIntoView() {
+  const track = $('mobileProjectStripTrack');
+  if (!track) return;
+  const activeChip = track.querySelector('.mobile-project-chip.active');
+  if (activeChip && typeof activeChip.scrollIntoView === 'function') {
+    activeChip.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
   }
 }
 
@@ -1221,6 +1320,48 @@ function renderAgentInboxStrip(projMap) {
   `;
 }
 
+function renderMobilePinnedAgentCard(pinnedAgent, projMap) {
+  if (!pinnedAgent) return '';
+  const rec = pinnedAgent.record;
+  const proj = projMap.get(pinnedAgent.project);
+  const isWs = pinnedAgent.isWorkspace;
+  const stateClass = pinnedAgent.isWaiting
+    ? 'is-waiting'
+    : pinnedAgent.isLive
+      ? 'is-live'
+      : '';
+  const statusPill = pinnedAgent.isWaiting
+    ? `<span class="inbox-state-pill waiting">✋ Approval</span>`
+    : pinnedAgent.isLive
+      ? `<span class="inbox-state-pill live">● Live</span>`
+      : `<span class="agent-scope-chip">${isWs ? 'All Projects' : escapeHtml(proj?.name || pinnedAgent.project)}</span>`;
+  const preview = rec?.last_message?.content
+    ? stripMarkdownPreview(rec.last_message.content, 95)
+    : isWs
+      ? 'Cross-project status, triage & repo briefings'
+      : `Repo status, branches & backlog for ${proj?.name || pinnedAgent.project}`;
+  const scopeDotColor = isWs ? 'var(--accent)' : sanitizeHexColor(proj?.color);
+
+  return `
+    <button
+      type="button"
+      class="mobile-pinned-agent-card ${stateClass}"
+      id="mobilePinnedAgentCard"
+      data-open-project-agent="${escapeHtml(pinnedAgent.project)}"
+    >
+      <div class="mobile-pinned-agent-top">
+        <span class="mobile-pinned-agent-title">
+          <span class="project-dot" style="background:${scopeDotColor}" aria-hidden="true"></span>
+          <span class="mobile-pinned-agent-star" aria-hidden="true">✦</span>
+          <span>${escapeHtml(pinnedAgent.title)}</span>
+        </span>
+        ${statusPill}
+      </div>
+      <div class="mobile-pinned-agent-preview">${escapeHtml(preview)}</div>
+    </button>
+  `;
+}
+
 function renderInboxView() {
   const allFiltered = getFilteredItems();
   const projMap = getProjectMap();
@@ -1245,7 +1386,7 @@ function renderInboxView() {
     getActivityTime: getItemActivityTime,
   });
   const liveNowHtml = renderLiveNowStripHtml(liveNowEntries);
-  const agentsStripHtml = renderAgentInboxStrip(projMap);
+  const mobile = isMobileViewport();
   const attentionById = new Map(
     allFiltered.map((i) => [i.id, classifyInboxItemAttention(i, proposalsByItem, proposalCtx)])
   );
@@ -1272,6 +1413,109 @@ function renderInboxView() {
       <button type="button" class="inbox-filter-chip ${state.inboxFilter === 'open' ? 'active' : ''}" data-inbox-filter="open">Open <span>${openItems.length}</span></button>
     </div>
   `;
+
+  if (mobile) {
+    const mobileGrouped = groupInboxItemsByProject({
+      items: visible,
+      projects: state.projects,
+      agents: state.agents,
+      proposalsByItem,
+      activeProject: state.project,
+      partitionCtx: proposalCtx,
+      getActivityTime: getItemActivityTime,
+    });
+    const pinnedAgentHtml = renderMobilePinnedAgentCard(mobileGrouped.pinnedAgent, projMap);
+
+    if (!visible.length) {
+      $('mainContent').innerHTML = `
+        <div class="inbox-view is-mobile-inbox">
+          ${liveNowHtml}
+          ${pinnedAgentHtml}
+          ${filterBarHtml}
+          <div class="empty-state">
+            <h3>Nothing here right now</h3>
+            <p class="muted">Tap <strong>+</strong> to log a bug or feature, or start chatting with <strong>${escapeHtml(mobileGrouped.pinnedAgent?.title || 'Workspace Agent')}</strong> above.</p>
+          </div>
+        </div>
+      `;
+      bindInboxListeners();
+      return;
+    }
+
+    let mobileSectionsHtml = '';
+    if (state.project === 'all') {
+      mobileSectionsHtml = mobileGrouped.groups
+        .map((group) => {
+          const ag = group.agent;
+          const stateIndicatorHtml = group.hasBlocker
+            ? `<span class="inbox-group-state is-blocker" title="Live blocker">✋${group.blockerCount > 0 ? ` ${group.blockerCount}` : ''}</span>`
+            : group.hasLive
+              ? `<span class="inbox-group-state is-live" title="Active run">●</span>`
+              : '';
+          const rowsHtml = group.items
+            .map((item) =>
+              renderMinimalInboxRowHtml(item, {
+                projMap,
+                activeProject: group.slug,
+                proposalsByItem,
+                renderProposalActions: renderProposalActionButtons,
+                formatRelative,
+                getItemActivityIso,
+                actionLabel,
+                formatStatusLabel,
+              })
+            )
+            .join('');
+          return `
+            <section class="inbox-section inbox-project-group ${group.hasBlocker ? 'is-blockers' : group.hasLive ? 'is-live-group' : ''}" data-project-group="${escapeHtml(group.slug)}">
+              <div class="inbox-project-group-header">
+                <button
+                  type="button"
+                  class="inbox-project-group-scope-btn"
+                  data-scope-project="${escapeHtml(group.slug)}"
+                  title="Filter to ${escapeHtml(group.name)}"
+                >
+                  <span class="project-dot" style="background:${sanitizeHexColor(group.color)}" aria-hidden="true"></span>
+                  <span class="inbox-project-group-name">${escapeHtml(group.name)}</span>
+                  <span class="column-count">${group.items.length}</span>
+                  ${stateIndicatorHtml}
+                </button>
+                <button
+                  type="button"
+                  class="inbox-project-agent-btn ${ag.isWaiting ? 'is-waiting' : ag.isLive ? 'is-live' : ''}"
+                  data-open-project-agent="${escapeHtml(group.slug)}"
+                  title="Chat with ${escapeHtml(ag.title)}"
+                  aria-label="Open ${escapeHtml(ag.title)}"
+                >
+                  <span aria-hidden="true">✦</span>
+                  <span>Agent</span>
+                </button>
+              </div>
+              <div class="inbox-list">${rowsHtml}</div>
+            </section>
+          `;
+        })
+        .join('');
+    } else {
+      const scopedItems = mobileGrouped.groups.flatMap((g) => g.items);
+      mobileSectionsHtml = `<div class="inbox-list">${scopedItems
+        .map((i) => renderInboxCard(i, projMap, proposalsByItem))
+        .join('')}</div>`;
+    }
+
+    $('mainContent').innerHTML = `
+      <div class="inbox-view is-mobile-inbox">
+        ${liveNowHtml}
+        ${pinnedAgentHtml}
+        ${filterBarHtml}
+        ${mobileSectionsHtml}
+      </div>
+    `;
+    bindInboxListeners();
+    return;
+  }
+
+  const agentsStripHtml = renderAgentInboxStrip(projMap);
 
   if (!visible.length) {
     $('mainContent').innerHTML = `
@@ -1351,6 +1595,22 @@ function bindInboxListeners() {
   const container = $('mainContent');
   container.querySelectorAll('[data-open-agent-id]').forEach((btn) => {
     btn.addEventListener('click', () => openItemDrawer(btn.dataset.openAgentId, 'chat'));
+  });
+  container.querySelectorAll('[data-open-project-agent]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openProjectAgent(btn.dataset.openProjectAgent);
+    });
+  });
+  container.querySelectorAll('[data-scope-project]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const slug = btn.dataset.scopeProject;
+      if (!slug) return;
+      state.project = slug;
+      renderMain();
+      scrollActiveMobileProjectChipIntoView();
+    });
   });
   container.querySelectorAll('[data-inbox-filter]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -4769,7 +5029,9 @@ function bindEvents() {
     openProjectAgent('general');
   });
   $('btnOpenProjectAgent')?.addEventListener('click', () => {
-    openProjectAgent(state.project);
+    const agentScope =
+      !isScopedView(state.view) || state.project === 'all' ? 'general' : state.project;
+    openProjectAgent(agentScope);
   });
   document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
     btn.addEventListener('click', () => switchView(btn.dataset.view));
@@ -4819,6 +5081,7 @@ function bindEvents() {
       $('sidebarBackdrop').classList.add('hidden');
       closeModal('projectSheetModal');
       renderMain();
+      scrollActiveMobileProjectChipIntoView();
     }
   };
   const handleProjectListKeydown = (e) => {
@@ -4835,6 +5098,33 @@ function bindEvents() {
   $('projectList').addEventListener('keydown', handleProjectListKeydown);
   $('mobileProjectList').addEventListener('click', handleProjectListClick);
   $('mobileProjectList').addEventListener('keydown', handleProjectListKeydown);
+  $('mobileProjectStrip')?.addEventListener('click', (e) => {
+    const chip = e.target.closest('[data-project]');
+    if (!chip) return;
+    const nextProject = chip.dataset.project;
+    if (!nextProject) return;
+    state.project = nextProject;
+    if (!isScopedView(state.view)) {
+      state.view = isMobileViewport() ? 'inbox' : 'board';
+    }
+    closeModal('projectSheetModal');
+    renderMain();
+    scrollActiveMobileProjectChipIntoView();
+  });
+
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    const mobileMql = window.matchMedia('(max-width: 768px)');
+    const onMobileBreakpointChange = () => {
+      if (state.view === 'inbox') {
+        renderInboxView();
+      }
+    };
+    if (typeof mobileMql.addEventListener === 'function') {
+      mobileMql.addEventListener('change', onMobileBreakpointChange);
+    } else if (typeof mobileMql.addListener === 'function') {
+      mobileMql.addListener(onMobileBreakpointChange);
+    }
+  }
 
   // Mobile project/workspace bottom sheet & filter toggle
   $('btnMobileProjectSheet').addEventListener('click', () => openModal('projectSheetModal'));

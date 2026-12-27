@@ -170,6 +170,7 @@ test('Minimal 2-line Inbox rows keep default view clean and tuck secondary badge
   assert.ok(html.includes('2m ago'));
   assert.ok(html.includes('agent:agy: Updated the layout with minimal-views.js'));
   assert.ok(html.includes('inbox-row-project'));
+  assert.ok(html.includes('inbox-row-project-name'));
   assert.ok(html.includes('inbox-row-hover-meta'));
   assert.ok(html.includes('feat/feat-026-minimal-inbox-runners'));
   assert.ok(html.includes('💬 5'));
@@ -177,6 +178,17 @@ test('Minimal 2-line Inbox rows keep default view clean and tuck secondary badge
   assert.ok(html.includes('phase-2'));
   assert.ok(!html.includes('>extra<'));
   assert.ok(!/\son[a-z]+\s*=/i.test(html));
+
+  // Passing activeProject: group.slug (used by FEAT-053 mobile project-grouped Inbox) suppresses redundant project name
+  const scopedRowHtml = renderMinimalInboxRowHtml(item, {
+    projMap: PROJ_MAP,
+    activeProject: 'handoff',
+    formatRelative: () => '2m ago',
+    formatStatusLabel: () => 'In Progress',
+  });
+  assert.ok(scopedRowHtml.includes('inbox-row-project'));
+  assert.ok(!scopedRowHtml.includes('inbox-row-project-name'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(scopedRowHtml));
 
   // Pending proposals still render inline approval buttons
   const propMap = new Map([['FEAT-026', [{ id: 'prop-1', mode: 'plan' }]]]);

@@ -6,7 +6,12 @@
  * - Sidebar rail collapse persistence, active filter summaries, and tab keyboard nav
  */
 
-import { isProposalLiveBlocker, isProposalStale } from './approvals.js';
+import {
+  classifyInboxItemAttention,
+  isProposalLiveBlocker,
+  isProposalStale,
+} from './approvals.js';
+import { isItemLiveSession, sanitizeHexColor } from './minimal-views.js';
 
 export const SCOPED_VIEWS = Object.freeze(['board', 'list', 'inbox', 'proposals']);
 export const SIDEBAR_COLLAPSED_STORAGE_KEY = 'handoff:sidebarCollapsed';
@@ -195,4 +200,296 @@ export function resolveNextTabIndex(currentIndex, key, count) {
   if (key === 'Home') return 0;
   if (key === 'End') return total - 1;
   return -1;
+}
+
+/**
+ * Canonical project agent item ID matching migration 002_project_agents.sql.
+ */
+export function canonicalAgentIdForProject(slug) {
+  const clean = String(slug || '').trim();
+  if (!clean || clean === 'all' || clean === 'general') return 'AGENT-WORKSPACE';
+  return `AGENT-${clean.replace(/[^a-zA-Z0-9]+/g, '-').toUpperCase()}`;
+}
+
+function defaultActivityTime(item) {
+  if (!item) return 0;
+  const candidates = [item.last_message?.created_at, item.updated_at, item.created_at]
+    .filter(Boolean)
+    .map((iso) => Date.parse(iso))
+    .filter((ts) => Number.isFinite(ts));
+  return candidates.length ? Math.max(...candidates) : 0;
+}
+
+function normalizeProposalsByItem(proposalsByItem) {
+  if (proposalsByItem instanceof Map) return proposalsByItem;
+  if (proposalsByItem && typeof proposalsByItem === 'object') {
+    return new Map(Object.entries(proposalsByItem));
+  }
+  return new Map();
+}
+
+/**
+ * Build 1-tap horizontal mobile Project Filter Strip items (All Projects + visible repos)
+ * in a single O(P + I + A + Pr) pass.
+ *
+ * Strictly separates live blockers (active_session.status === 'waiting_approval' or
+ * non-stale live blocker proposals) from Suggested Changes.
+ */
+export function buildMobileProjectStripItems({
+  projects = [],
+  items = [],
+  proposals = [],
+  agents = [],
+  activeProject = 'all',
+  itemMap = null,
+  partitionCtx = null,
+  approvalCounts = null,
+} = {}) {
+  const activeSlug = String(activeProject || 'all').trim() || 'all';
+  const needFallbackItemMap = !approvalCounts && !itemMap && !partitionCtx?.itemMap;
+  const fallbackItemMap = needFallbackItemMap ? new Map() : null;
+
+  const openByProject = new Map();
+  const liveProjects = new Set();
+  const waitingSessionProjects = new Set();
+  const agentByProject = new Map();
+
+  let totalOpen = 0;
+  let anyLive = false;
+  let anyWaitingSession = false;
+
+  for (const item of items || []) {
+    if (!item || typeof item !== 'object') continue;
+    if (fallbackItemMap && item.id) fallbackItemMap.set(item.id, item);
+
+    const slug = String(item.project || 'general').trim() || 'general';
+    if (item.type !== 'agent') {
+      if (item.status !== 'done' && item.status !== 'wont_fix') {
+        totalOpen += 1;
+        openByProject.set(slug, (openByProject.get(slug) || 0) + 1);
+      }
+    }
+    if (isItemLiveSession(item)) {
+      liveProjects.add(slug);
+      anyLive = true;
+    }
+    if (item.active_session?.status === 'waiting_approval') {
+      waitingSessionProjects.add(slug);
+      anyWaitingSession = true;
+    }
+  }
+
+  for (const agent of agents || []) {
+    if (!agent || typeof agent !== 'object') continue;
+    if (fallbackItemMap && agent.id) fallbackItemMap.set(agent.id, agent);
+
+    const slug = String(agent.project || 'general').trim() || 'general';
+    if (!agentByProject.has(slug)) agentByProject.set(slug, agent);
+
+    if (isItemLiveSession(agent)) {
+      liveProjects.add(slug);
+      anyLive = true;
+    }
+    if (agent.active_session?.status === 'waiting_approval') {
+      waitingSessionProjects.add(slug);
+      anyWaitingSession = true;
+    }
+  }
+
+  const effectiveItemMap = partitionCtx?.itemMap || itemMap || fallbackItemMap;
+  const counts =
+    approvalCounts ||
+    computeProjectApprovalCounts(proposals, effectiveItemMap, partitionCtx || {});
+
+  const allTotals = counts.all || { total: 0, blockers: 0, stale: 0 };
+  const wsAgent = agentByProject.get('general') || null;
+
+  const entries = [
+    {
+      slug: 'all',
+      name: 'All Projects',
+      color: '#6366f1',
+      isAll: true,
+      active: activeSlug === 'all',
+      openCount: totalOpen,
+      pendingApprovals: allTotals.total || 0,
+      blockerCount: allTotals.blockers || 0,
+      hasBlocker: Boolean((allTotals.blockers || 0) > 0 || anyWaitingSession),
+      hasLive: Boolean(anyLive),
+      agentId: wsAgent?.id || canonicalAgentIdForProject('general'),
+    },
+  ];
+
+  for (const proj of projects || []) {
+    if (!proj || typeof proj !== 'object') continue;
+    const slug = String(proj.slug || '').trim();
+    if (!slug) continue;
+
+    const openCount = openByProject.get(slug) || 0;
+    const projApprovals = counts.byProject?.[slug] || { total: 0, blockers: 0, stale: 0 };
+    const isActive = activeSlug === slug;
+
+    if (
+      slug === 'general' &&
+      !shouldShowGeneralProject({
+        openCount,
+        pendingApprovals: projApprovals.total || 0,
+        isActive,
+      })
+    ) {
+      continue;
+    }
+
+    const projAgent = agentByProject.get(slug) || null;
+    entries.push({
+      slug,
+      name: proj.name || slug,
+      color: sanitizeHexColor(proj.color),
+      isAll: false,
+      active: isActive,
+      openCount,
+      pendingApprovals: projApprovals.total || 0,
+      blockerCount: projApprovals.blockers || 0,
+      hasBlocker: Boolean((projApprovals.blockers || 0) > 0 || waitingSessionProjects.has(slug)),
+      hasLive: liveProjects.has(slug),
+      agentId: projAgent?.id || canonicalAgentIdForProject(slug),
+    });
+  }
+
+  return entries;
+}
+
+function buildAgentMeta(slug, projMap, agentByProject, proposalsMap, partitionCtx) {
+  const targetSlug = !slug || slug === 'all' ? 'general' : slug;
+  const isWorkspace = targetSlug === 'general';
+  const proj = projMap.get(targetSlug) || null;
+  const record = agentByProject.get(targetSlug) || null;
+  const id = record?.id || canonicalAgentIdForProject(targetSlug);
+  const title =
+    record?.title || (isWorkspace ? 'Workspace Agent' : `${proj?.name || targetSlug} Agent`);
+  const attention = record
+    ? classifyInboxItemAttention(record, proposalsMap, partitionCtx)
+    : 'idle';
+  const isWaiting = attention === 'blocker';
+  const isLive = Boolean(record && isItemLiveSession(record));
+
+  return {
+    id,
+    project: targetSlug,
+    title,
+    isWorkspace,
+    isWaiting,
+    isLive,
+    isBusy: isWaiting || isLive,
+    record,
+  };
+}
+
+/**
+ * Group mobile Inbox threads by project, order projects with live blockers or active runs
+ * first, attach each project's canonical AGENT-<SLUG> metadata, and resolve the pinned
+ * Workspace Agent (All Projects / general) vs Project Agent (single project).
+ */
+export function groupInboxItemsByProject({
+  items = [],
+  projects = [],
+  agents = [],
+  proposalsByItem = new Map(),
+  activeProject = 'all',
+  partitionCtx = {},
+  getActivityTime = defaultActivityTime,
+} = {}) {
+  const activeSlug = String(activeProject || 'all').trim() || 'all';
+  const activityFn = typeof getActivityTime === 'function' ? getActivityTime : defaultActivityTime;
+  const proposalsMap = normalizeProposalsByItem(proposalsByItem);
+
+  const projMap = new Map();
+  for (const proj of projects || []) {
+    if (!proj || typeof proj !== 'object') continue;
+    const slug = String(proj.slug || '').trim();
+    if (slug) projMap.set(slug, proj);
+  }
+
+  const agentByProject = new Map();
+  for (const agent of agents || []) {
+    if (!agent || typeof agent !== 'object') continue;
+    const slug = String(agent.project || 'general').trim() || 'general';
+    if (!agentByProject.has(slug)) agentByProject.set(slug, agent);
+  }
+
+  const pinnedSlug = activeSlug === 'all' || activeSlug === 'general' ? 'general' : activeSlug;
+  const pinnedAgent = buildAgentMeta(pinnedSlug, projMap, agentByProject, proposalsMap, partitionCtx);
+
+  const buckets = new Map();
+
+  for (const item of items || []) {
+    if (!item || typeof item !== 'object' || item.type === 'agent') continue;
+    const slug = String(item.project || 'general').trim() || 'general';
+    if (activeSlug !== 'all' && slug !== activeSlug) continue;
+
+    if (!buckets.has(slug)) {
+      const proj = projMap.get(slug) || null;
+      const agent = buildAgentMeta(slug, projMap, agentByProject, proposalsMap, partitionCtx);
+      buckets.set(slug, {
+        slug,
+        name: proj?.name || (slug === 'general' ? 'General' : slug),
+        color: sanitizeHexColor(proj?.color),
+        agent,
+        entries: [],
+        blockerCount: 0,
+        liveCount: 0,
+        latestActivityTime: 0,
+      });
+    }
+
+    const bucket = buckets.get(slug);
+    const attention = classifyInboxItemAttention(item, proposalsMap, partitionCtx);
+    const isBlocker = attention === 'blocker';
+    const isLive = isItemLiveSession(item);
+    const activityTime = Number(activityFn(item) || 0);
+
+    if (isBlocker) bucket.blockerCount += 1;
+    if (isLive) bucket.liveCount += 1;
+    if (activityTime > bucket.latestActivityTime) bucket.latestActivityTime = activityTime;
+
+    bucket.entries.push({ item, isBlocker, isLive, activityTime });
+  }
+
+  const groups = [];
+  for (const bucket of buckets.values()) {
+    bucket.entries.sort((a, b) => {
+      if (a.isBlocker !== b.isBlocker) return a.isBlocker ? -1 : 1;
+      if (a.isLive !== b.isLive) return a.isLive ? -1 : 1;
+      if (b.activityTime !== a.activityTime) return b.activityTime - a.activityTime;
+      return String(a.item.id || '').localeCompare(String(b.item.id || ''));
+    });
+
+    groups.push({
+      slug: bucket.slug,
+      name: bucket.name,
+      color: bucket.color,
+      agent: bucket.agent,
+      items: bucket.entries.map((e) => e.item),
+      blockerCount: bucket.blockerCount,
+      liveCount: bucket.liveCount,
+      hasBlocker: bucket.blockerCount > 0 || bucket.agent.isWaiting,
+      hasLive: bucket.liveCount > 0 || bucket.agent.isLive,
+      latestActivityTime: bucket.latestActivityTime,
+    });
+  }
+
+  groups.sort((a, b) => {
+    if (a.hasBlocker !== b.hasBlocker) return a.hasBlocker ? -1 : 1;
+    if (a.hasLive !== b.hasLive) return a.hasLive ? -1 : 1;
+    if (b.latestActivityTime !== a.latestActivityTime) {
+      return b.latestActivityTime - a.latestActivityTime;
+    }
+    return a.name.localeCompare(b.name);
+  });
+
+  return {
+    activeProject: activeSlug,
+    pinnedAgent,
+    groups,
+  };
 }
