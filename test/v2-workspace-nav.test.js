@@ -15,6 +15,9 @@ import {
   writeSidebarCollapsedPreference,
   summarizeActiveFilters,
   resolveNextTabIndex,
+  canonicalAgentIdForProject,
+  buildMobileProjectStripItems,
+  groupInboxItemsByProject,
 } from '../public/js/modules/workspace-nav.js';
 import { DbStore } from '../src/core/db-store.js';
 import { MemoryDbStore, startTestServer } from './helpers/memory-db-store.js';
@@ -669,4 +672,387 @@ test('BUG-009 CSS cascade order: base .icon-btn precedes sidebar/topbar override
   );
   assert.match(mobileFilterMatch.declarations, /width\s*:\s*36px\b/, 'Mobile .mobile-filter-btn must keep width: 36px');
   assert.match(mobileFilterMatch.declarations, /height\s*:\s*36px\b/, 'Mobile .mobile-filter-btn must keep height: 36px');
+});
+
+test('FEAT-053 canonicalAgentIdForProject and buildMobileProjectStripItems (5-arg signature, deduplication, blocker vs suggestion separation, general gating)', () => {
+  assert.equal(canonicalAgentIdForProject('general'), 'AGENT-WORKSPACE');
+  assert.equal(canonicalAgentIdForProject('all'), 'AGENT-WORKSPACE');
+  assert.equal(canonicalAgentIdForProject(''), 'AGENT-WORKSPACE');
+  assert.equal(canonicalAgentIdForProject('handoff'), 'AGENT-HANDOFF');
+  assert.equal(canonicalAgentIdForProject('my_web.app'), 'AGENT-MY-WEB-APP');
+
+  const nowIso = new Date().toISOString();
+  const projects = [
+    { slug: 'general', name: 'General', color: '#6366f1' },
+    { slug: 'alpha', name: 'Alpha', color: '#10b981' },
+    { slug: 'beta', name: 'Beta', color: '#f59e0b' },
+    { slug: 'gamma', name: 'Gamma', color: '#0ea5e9' },
+  ];
+  const items = [
+    {
+      id: 'FEAT-A1',
+      project: 'alpha',
+      type: 'feature',
+      status: 'in_progress',
+      pending_proposals_count: 1,
+      active_session: { id: 'sess-a1', status: 'running' },
+    },
+    {
+      id: 'BUG-A2',
+      project: 'alpha',
+      type: 'bug',
+      status: 'done',
+    },
+    {
+      id: 'FEAT-B1',
+      project: 'beta',
+      type: 'feature',
+      status: 'todo',
+      pending_proposals_count: 1, // Only a Suggested Change (plan), NOT a blocker
+    },
+    {
+      id: 'FEAT-G1',
+      project: 'gamma',
+      type: 'feature',
+      status: 'in_progress',
+      active_session: { id: 'sess-g1', status: 'waiting_approval' },
+    },
+    // Defensive: an agent record accidentally included in items must NOT inflate openCount
+    {
+      id: 'AGENT-ALPHA',
+      project: 'alpha',
+      type: 'agent',
+      status: 'in_progress',
+    },
+  ];
+  const agents = [
+    { id: 'AGENT-WORKSPACE', project: 'general', type: 'agent', title: 'Workspace Agent' },
+    { id: 'AGENT-ALPHA', project: 'alpha', type: 'agent', title: 'Alpha Agent' },
+    {
+      id: 'AGENT-BETA',
+      project: 'beta',
+      type: 'agent',
+      title: 'Beta Agent',
+      pending_proposals_count: 1,
+    },
+  ];
+  const proposals = [
+    // Cross-project merge blocker touching alpha & beta (must count ONCE in All Projects)
+    {
+      id: 'prop-merge-alpha-beta',
+      mode: 'merge',
+      item_id: 'FEAT-A1',
+      status: 'pending',
+      created_at: nowIso,
+      payload: { batch_items: ['FEAT-A1', 'FEAT-B1'] },
+    },
+    // Suggested Change (plan) on beta -> must NOT trigger hasBlocker on its own
+    {
+      id: 'prop-plan-beta',
+      mode: 'plan',
+      item_id: 'FEAT-B1',
+      status: 'pending',
+      created_at: nowIso,
+      payload: { plan: 'Step 1' },
+    },
+  ];
+
+  // Call with the exact 5-arg ticket signature (no itemMap / approvalCounts passed)
+  const chips = buildMobileProjectStripItems({
+    projects,
+    items,
+    proposals,
+    agents,
+    activeProject: 'alpha',
+  });
+
+  // general is hidden when empty and inactive
+  assert.deepEqual(
+    chips.map((c) => c.slug),
+    ['all', 'alpha', 'beta', 'gamma']
+  );
+
+  const allChip = chips.find((c) => c.slug === 'all');
+  const alphaChip = chips.find((c) => c.slug === 'alpha');
+  const betaChip = chips.find((c) => c.slug === 'beta');
+  const gammaChip = chips.find((c) => c.slug === 'gamma');
+
+  // Open counts exclude done/wont_fix and type === 'agent'
+  assert.equal(allChip.openCount, 3);
+  assert.equal(allChip.pendingApprovals, 2); // Deduplicated cross-project merge + plan
+  assert.equal(allChip.blockerCount, 1); // Only 1 distinct merge blocker
+  assert.equal(allChip.hasBlocker, true);
+  assert.equal(allChip.hasLive, true);
+  assert.equal(allChip.active, false);
+  assert.equal(allChip.agentId, 'AGENT-WORKSPACE');
+
+  assert.equal(alphaChip.active, true);
+  assert.equal(alphaChip.openCount, 1);
+  assert.equal(alphaChip.blockerCount, 1);
+  assert.equal(alphaChip.hasBlocker, true);
+  assert.equal(alphaChip.hasLive, true);
+  assert.equal(alphaChip.agentId, 'AGENT-ALPHA');
+
+  // beta sees the cross-project merge blocker via fallback itemMap
+  assert.equal(betaChip.openCount, 1);
+  assert.equal(betaChip.pendingApprovals, 2);
+  assert.equal(betaChip.blockerCount, 1);
+  assert.equal(betaChip.hasBlocker, true);
+  assert.equal(betaChip.hasLive, false);
+
+  // gamma has waiting_approval session -> hasBlocker = true even with 0 blocker proposals
+  assert.equal(gammaChip.openCount, 1);
+  assert.equal(gammaChip.blockerCount, 0);
+  assert.equal(gammaChip.hasBlocker, true);
+  assert.equal(gammaChip.agentId, 'AGENT-GAMMA');
+
+  // Suggested Changes alone must NOT set hasBlocker
+  const suggestionOnlyChips = buildMobileProjectStripItems({
+    projects,
+    items: [
+      {
+        id: 'FEAT-B1',
+        project: 'beta',
+        type: 'feature',
+        status: 'todo',
+        pending_proposals_count: 2,
+      },
+    ],
+    proposals: [
+      {
+        id: 'prop-plan-only',
+        mode: 'plan',
+        item_id: 'FEAT-B1',
+        status: 'pending',
+        created_at: nowIso,
+        payload: { plan: 'Just a plan' },
+      },
+    ],
+    agents: [{ id: 'AGENT-BETA', project: 'beta', type: 'agent', pending_proposals_count: 1 }],
+    activeProject: 'general',
+  });
+  const betaSug = suggestionOnlyChips.find((c) => c.slug === 'beta');
+  const allSug = suggestionOnlyChips.find((c) => c.slug === 'all');
+  assert.equal(betaSug.pendingApprovals, 1);
+  assert.equal(betaSug.blockerCount, 0);
+  assert.equal(betaSug.hasBlocker, false);
+  assert.equal(allSug.hasBlocker, false);
+  // general appears when activeProject === 'general'
+  assert.ok(suggestionOnlyChips.some((c) => c.slug === 'general' && c.active));
+});
+
+test('FEAT-053 groupInboxItemsByProject orders blockers and live runs first, attaches canonical agents, and resolves pinned agent', () => {
+  const nowIso = new Date().toISOString();
+  const projects = [
+    { slug: 'general', name: 'General', color: '#6366f1' },
+    { slug: 'alpha', name: 'Alpha', color: '#10b981' },
+    { slug: 'beta', name: 'Beta', color: '#f59e0b' },
+    { slug: 'gamma', name: 'Gamma', color: '#0ea5e9' },
+    { slug: 'delta', name: 'Delta', color: '#ec4899' },
+  ];
+  const agents = [
+    {
+      id: 'AGENT-WORKSPACE',
+      project: 'general',
+      type: 'agent',
+      title: 'Workspace Agent',
+      active_session: { id: 'sess-ws', status: 'running' },
+    },
+    {
+      id: 'AGENT-ALPHA',
+      project: 'alpha',
+      type: 'agent',
+      title: 'Alpha Agent',
+      pending_proposals_count: 1, // Suggestion only -> must NOT mark isWaiting
+    },
+    {
+      id: 'AGENT-BETA',
+      project: 'beta',
+      type: 'agent',
+      title: 'Beta Agent',
+    },
+  ];
+  const items = [
+    // delta: newest idle item
+    {
+      id: 'FEAT-D1',
+      project: 'delta',
+      type: 'feature',
+      status: 'todo',
+      updated_at: '2026-12-27T16:00:00Z',
+    },
+    // alpha: suggested change only (must NOT outrank live or blocker)
+    {
+      id: 'FEAT-A1',
+      project: 'alpha',
+      type: 'feature',
+      status: 'in_progress',
+      pending_proposals_count: 1,
+      updated_at: '2026-12-27T15:00:00Z',
+    },
+    // gamma: live running session (no agent record in state.agents -> canonical fallback)
+    {
+      id: 'FEAT-G1',
+      project: 'gamma',
+      type: 'feature',
+      status: 'in_progress',
+      active_session: { id: 'sess-g', status: 'running' },
+      updated_at: '2026-12-27T14:00:00Z',
+    },
+    // beta: older blocker item + newer idle item
+    {
+      id: 'FEAT-B-IDLE',
+      project: 'beta',
+      type: 'feature',
+      status: 'todo',
+      updated_at: '2026-12-27T16:30:00Z',
+    },
+    {
+      id: 'BUG-B-BLOCK',
+      project: 'beta',
+      type: 'bug',
+      status: 'in_progress',
+      updated_at: '2026-12-27T12:00:00Z',
+    },
+    // agent record passed in items must be ignored
+    {
+      id: 'AGENT-BETA',
+      project: 'beta',
+      type: 'agent',
+      status: 'in_progress',
+      updated_at: '2026-12-27T17:00:00Z',
+    },
+  ];
+  const proposalsByItem = new Map([
+    [
+      'BUG-B-BLOCK',
+      [
+        {
+          id: 'p-block',
+          mode: 'approval',
+          item_id: 'BUG-B-BLOCK',
+          status: 'pending',
+          created_at: nowIso,
+          payload: {},
+        },
+      ],
+    ],
+    [
+      'FEAT-A1',
+      [
+        {
+          id: 'p-sug',
+          mode: 'plan',
+          item_id: 'FEAT-A1',
+          status: 'pending',
+          created_at: nowIso,
+          payload: { plan: 'Draft' },
+        },
+      ],
+    ],
+    [
+      'AGENT-ALPHA',
+      [
+        {
+          id: 'p-agent-sug',
+          mode: 'dispatch',
+          item_id: 'AGENT-ALPHA',
+          status: 'pending',
+          created_at: nowIso,
+          payload: {},
+        },
+      ],
+    ],
+  ]);
+
+  // 1. All Projects scope -> pinned Workspace Agent + project groups ordered blocker -> live -> recency
+  const allGrouped = groupInboxItemsByProject({
+    items,
+    projects,
+    agents,
+    proposalsByItem,
+    activeProject: 'all',
+  });
+  assert.equal(allGrouped.pinnedAgent.id, 'AGENT-WORKSPACE');
+  assert.equal(allGrouped.pinnedAgent.isWorkspace, true);
+  assert.equal(allGrouped.pinnedAgent.isLive, true);
+  assert.equal(allGrouped.pinnedAgent.isWaiting, false);
+
+  assert.deepEqual(
+    allGrouped.groups.map((g) => g.slug),
+    ['beta', 'gamma', 'delta', 'alpha']
+  );
+
+  // Within beta, blocker item is ordered before newer idle item; agent record excluded
+  const betaGroup = allGrouped.groups[0];
+  assert.deepEqual(
+    betaGroup.items.map((i) => i.id),
+    ['BUG-B-BLOCK', 'FEAT-B-IDLE']
+  );
+  assert.equal(betaGroup.hasBlocker, true);
+  assert.equal(betaGroup.blockerCount, 1);
+  assert.equal(betaGroup.agent.id, 'AGENT-BETA');
+
+  // gamma has canonical fallback agent metadata even when omitted from agents[]
+  const gammaGroup = allGrouped.groups[1];
+  assert.equal(gammaGroup.hasLive, true);
+  assert.equal(gammaGroup.hasBlocker, false);
+  assert.equal(gammaGroup.agent.id, 'AGENT-GAMMA');
+  assert.equal(gammaGroup.agent.title, 'Gamma Agent');
+  assert.equal(gammaGroup.agent.record, null);
+
+  // alpha has only Suggested Changes -> NOT marked as blocker or agent.isWaiting
+  const alphaGroup = allGrouped.groups[3];
+  assert.equal(alphaGroup.hasBlocker, false);
+  assert.equal(alphaGroup.agent.isWaiting, false);
+
+  // 2. Single-project scope -> pinned Project Agent + only that project's group
+  const singleGrouped = groupInboxItemsByProject({
+    items,
+    projects,
+    agents,
+    proposalsByItem,
+    activeProject: 'gamma',
+  });
+  assert.equal(singleGrouped.pinnedAgent.id, 'AGENT-GAMMA');
+  assert.equal(singleGrouped.pinnedAgent.isWorkspace, false);
+  assert.deepEqual(
+    singleGrouped.groups.map((g) => g.slug),
+    ['gamma']
+  );
+});
+
+test('FEAT-053 static checks: mobile project strip, <= 768px parity, scrollLeft preservation, flex-shrink, desktop preservation & strict CSP', () => {
+  const indexHtml = fs.readFileSync(path.resolve('public/index.html'), 'utf8');
+  const appJs = fs.readFileSync(path.resolve('public/js/app.js'), 'utf8');
+  const navJs = fs.readFileSync(path.resolve('public/js/modules/workspace-nav.js'), 'utf8');
+  const css = fs.readFileSync(path.resolve('public/styles.css'), 'utf8');
+
+  // Required FEAT-053 DOM IDs
+  for (const id of ['mobileProjectStrip', 'mobileProjectStripTrack', 'mobileBoardBadge']) {
+    assert.ok(indexHtml.includes(`id="${id}"`), `public/index.html must include id="${id}"`);
+  }
+
+  // Strict CSP (zero inline on* handlers)
+  assert.equal(/\son[a-z]+\s*=/i.test(indexHtml), false, 'public/index.html must have zero inline on* handlers');
+  assert.equal(/\son[a-z]+\s*=/i.test(navJs), false, 'workspace-nav.js must have zero inline on* handlers');
+  assert.equal(/<[^>]*\son[a-z]+\s*=\s*['"]/i.test(appJs), false, 'app.js must have zero inline HTML on* handlers');
+
+  // <= 768px breakpoint parity across JS and CSS
+  assert.match(appJs, /function isMobileViewport\s*\(\)\s*\{[\s\S]*?\(max-width:\s*768px\)/);
+  assert.match(appJs, /matchMedia\(['"]\(max-width:\s*768px\)['"]\)/);
+  assert.match(appJs, /renderMobileProjectStrip/);
+  assert.match(appJs, /track\.scrollLeft\s*=\s*prevScrollLeft/);
+  assert.match(appJs, /scrollActiveMobileProjectChipIntoView/);
+  assert.match(appJs, /renderMobilePinnedAgentCard/);
+  // Desktop Inbox branch preserved
+  assert.match(appJs, /const agentsStripHtml = renderAgentInboxStrip\(projMap\);/);
+  // Scoped mobile bottom nav badges
+  assert.match(appJs, /const scopedAttention = getAttentionCount\(state\.project\);/);
+  assert.match(appJs, /const mobileBoardBadge = \$\('mobileBoardBadge'\);/);
+
+  // CSS invariants: strip hidden on desktop, flex-shrink: 0 on strip & chips inside <= 768px
+  assert.match(css, /\.mobile-project-strip\s*\{[^}]*flex-shrink\s*:\s*0\b/);
+  assert.match(css, /\.mobile-project-chip\s*\{[^}]*flex-shrink\s*:\s*0\b/);
+  assert.match(css, /#btnOpenProjectAgent\s*\{[^}]*height\s*:\s*36px\b/);
 });

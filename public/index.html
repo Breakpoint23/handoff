@@ -271,6 +271,10 @@
         </div>
       </header>
 
+      <nav class="mobile-project-strip hidden" id="mobileProjectStrip" aria-label="Filter by project">
+        <div class="mobile-project-strip-track" id="mobileProjectStripTrack"></div>
+      </nav>
+
       <section class="content" id="mainContent"></section>
 
       <!-- Mobile Bottom Navigation Bar -->
@@ -285,6 +289,7 @@
         <button type="button" class="bottom-nav-item" data-view="board" id="bottomNavBoard">
           <span class="bottom-nav-icon-wrap">
             <span class="bottom-nav-icon">▦</span>
+            <span class="bottom-nav-badge is-muted hidden" id="mobileBoardBadge">0</span>
           </span>
           <span class="bottom-nav-label">Board</span>
         </button>
