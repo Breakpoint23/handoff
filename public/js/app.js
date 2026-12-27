@@ -149,9 +149,11 @@ import {
   writeSidebarCollapsedPreference,
   summarizeActiveFilters,
   resolveNextTabIndex,
+  formatThemeDisplayLabel,
   buildMobileProjectStripItems,
   groupInboxItemsByProject,
 } from './modules/workspace-nav.js';
+import { createSidebarMenuController } from './modules/sidebar-menu.js';
 
 const ONBOARDING_DISMISSED_KEY = 'handoff.onboarding.dismissed';
 
@@ -317,6 +319,7 @@ let itemStream = null;
 let terminalController = null;
 let runnerPairingController = null;
 let modelSettingsController = null;
+let sidebarMenuController = null;
 let liveSyncTimer = null;
 let refreshRunnersInFlight = null;
 let refreshRunnersQueued = false;
@@ -549,7 +552,42 @@ function getAttentionCount(scope = 'all') {
   return itemCount + agentCount;
 }
 
+function closeMobileSidebar() {
+  sidebarMenuController?.close();
+  $('sidebar')?.classList.remove('open');
+  $('sidebarBackdrop')?.classList.add('hidden');
+}
+
+function syncThemeIndicators(themeId = document.documentElement.dataset.theme || 'dark') {
+  const label = formatThemeDisplayLabel(themeId);
+  const sidebarThemeValue = $('sidebarThemeValue');
+  if (sidebarThemeValue) sidebarThemeValue.textContent = label;
+  const mobileThemeValue = $('mobileThemeValue');
+  if (mobileThemeValue) mobileThemeValue.textContent = label;
+}
+
+function toggleTheme() {
+  const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  localStorage.setItem('handoff_theme', next);
+  syncThemeIndicators(next);
+  terminalController?.syncTheme();
+  rethemeVisualPreviews(next).catch(() => {});
+}
+
+async function performLogout() {
+  sidebarMenuController?.close();
+  closeModal('projectSheetModal');
+  try {
+    await api.logout();
+    window.location.reload();
+  } catch (err) {
+    showToast(err?.message || 'Sign out failed', 'error');
+  }
+}
+
 function applySidebarCollapsedState() {
+  sidebarMenuController?.close();
   const collapsed = Boolean(state.sidebarCollapsed);
   $('appShell')?.classList.toggle('sidebar-collapsed', collapsed);
   const toggleBtn = $('btnToggleSidebar');
@@ -562,8 +600,7 @@ function applySidebarCollapsedState() {
 }
 
 async function openAgentSkillModal() {
-  $('sidebar')?.classList.remove('open');
-  $('sidebarBackdrop')?.classList.add('hidden');
+  closeMobileSidebar();
   closeModal('projectSheetModal');
   openModal('agentModal');
   try {
@@ -1012,9 +1049,10 @@ function renderSidebar() {
     if (mTxt) mTxt.textContent = 'No runners online';
   }
 
-  $('btnLogout').classList.toggle('hidden', !state.config.authEnabled);
-  const sheetLogout = $('btnSheetLogout');
-  if (sheetLogout) sheetLogout.classList.toggle('hidden', !state.config.authEnabled);
+  const hideAuthControls = !state.config.authEnabled;
+  $('btnLogout')?.classList.toggle('hidden', hideAuthControls);
+  $('sidebarMenuLogoutDivider')?.classList.toggle('hidden', hideAuthControls);
+  $('btnSheetLogout')?.classList.toggle('hidden', hideAuthControls);
 }
 
 function renderTopbar() {
@@ -4788,6 +4826,7 @@ function startGlobalEvents() {
 // ---- Modals & Event Bindings ----
 
 function openModal(id) {
+  sidebarMenuController?.close();
   $(id).classList.remove('hidden');
 }
 function closeModal(id) {
@@ -4998,8 +5037,7 @@ function bindEvents() {
 
   const switchView = (view) => {
     state.view = view;
-    $('sidebar').classList.remove('open');
-    $('sidebarBackdrop').classList.add('hidden');
+    closeMobileSidebar();
     closeModal('projectSheetModal');
     renderMain();
     if (view === 'runners') {
@@ -5009,6 +5047,20 @@ function bindEvents() {
     }
     $('mainContent').scrollTop = 0;
   };
+
+  // Sidebar Settings & Tools Disclosure Popover (FEAT-056)
+  sidebarMenuController = createSidebarMenuController({
+    triggerEl: $('btnSidebarMenu'),
+    popoverEl: $('sidebarMenuPopover'),
+    sidebarEl: $('sidebar'),
+    backdropEl: $('sidebarBackdrop'),
+    isCollapsed: () => Boolean(state.sidebarCollapsed),
+    onCloseSidebar: () => {
+      $('sidebar')?.classList.remove('open');
+      $('sidebarBackdrop')?.classList.add('hidden');
+    },
+  });
+  sidebarMenuController.bindEvents();
 
   // Navigation (desktop sidebar + topbar tabs + mobile bottom bar)
   applySidebarCollapsedState();
@@ -5192,8 +5244,7 @@ function bindEvents() {
   terminalController.bindEvents();
 
   $('btnOpenTerminal')?.addEventListener('click', () => {
-    $('sidebar').classList.remove('open');
-    $('sidebarBackdrop').classList.add('hidden');
+    closeMobileSidebar();
     terminalController.open({ project: state.project !== 'all' ? state.project : '' });
   });
   $('btnSheetTerminal')?.addEventListener('click', () => {
@@ -5209,8 +5260,7 @@ function bindEvents() {
     modelSettingsController?.open();
   });
   $('btnModelSettings')?.addEventListener('click', () => {
-    $('sidebar')?.classList.remove('open');
-    $('sidebarBackdrop')?.classList.add('hidden');
+    closeMobileSidebar();
     modelSettingsController?.open();
   });
   $('btnOpenModelPolicy')?.addEventListener('click', () => {
@@ -5222,11 +5272,11 @@ function bindEvents() {
     securitySettings.open();
   });
   $('btnSecuritySettings')?.addEventListener('click', () => {
+    closeMobileSidebar();
     securitySettings.open();
   });
   $('btnSheetLogout').addEventListener('click', () => {
-    closeModal('projectSheetModal');
-    $('btnLogout').click();
+    performLogout();
   });
   $('btnSheetNewProject').addEventListener('click', () => {
     closeModal('projectSheetModal');
@@ -5271,12 +5321,12 @@ function bindEvents() {
 
   // Mobile sidebar
   $('btnMobileMenu').addEventListener('click', () => {
+    sidebarMenuController?.close();
     $('sidebar').classList.toggle('open');
     $('sidebarBackdrop').classList.toggle('hidden');
   });
   $('sidebarBackdrop').addEventListener('click', () => {
-    $('sidebar').classList.remove('open');
-    $('sidebarBackdrop').classList.add('hidden');
+    closeMobileSidebar();
   });
 
   // Collapsible Drawer Inspector Toggle (desktop side-panel / mobile pane switch)
@@ -5287,14 +5337,9 @@ function bindEvents() {
     setChatTraceMode(btn.dataset.chatTraceMode);
   });
 
-  // Theme toggle
-  $('btnTheme').addEventListener('click', () => {
-    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
-    document.documentElement.dataset.theme = next;
-    localStorage.setItem('handoff_theme', next);
-    terminalController?.syncTheme();
-    rethemeVisualPreviews(next).catch(() => {});
-  });
+  // Theme toggle (sidebar disclosure popover + mobile bottom sheet)
+  $('btnTheme')?.addEventListener('click', () => toggleTheme());
+  $('btnSheetTheme')?.addEventListener('click', () => toggleTheme());
 
   // Buttons
   $('btnNewItem').addEventListener('click', openCreateItemModal);
@@ -5311,9 +5356,8 @@ function bindEvents() {
     await navigator.clipboard.writeText($('agentPromptText').textContent);
     showToast('Copied agent skill instructions', 'success');
   });
-  $('btnLogout').addEventListener('click', async () => {
-    await api.logout();
-    window.location.reload();
+  $('btnLogout').addEventListener('click', () => {
+    performLogout();
   });
 
   // Modal close
@@ -5881,6 +5925,7 @@ function bindEvents() {
       const loginVisible = $('loginScreen') && !$('loginScreen').classList.contains('hidden');
       if (!loginVisible && !isAnyModalOpen()) {
         e.preventDefault();
+        sidebarMenuController?.close();
         terminalController?.toggle({ project: state.project !== 'all' ? state.project : '' });
       }
       return;
@@ -5901,6 +5946,10 @@ function bindEvents() {
       const harnessOpen = $('chatHarnessPopover') && !$('chatHarnessPopover').classList.contains('hidden');
       if (modeOpen || harnessOpen) {
         closeComposerPopovers();
+        return;
+      }
+      if (sidebarMenuController?.isOpen?.()) {
+        sidebarMenuController.close({ returnFocus: true });
         return;
       }
       if (state.mobileFiltersOpen) {
@@ -5979,6 +6028,7 @@ async function bootWorkspace() {
 async function main() {
   const savedTheme = localStorage.getItem('handoff_theme');
   if (savedTheme) document.documentElement.dataset.theme = savedTheme;
+  syncThemeIndicators(document.documentElement.dataset.theme);
 
   setUnauthorizedHandler(() => {
     if (globalStream) globalStream.close();

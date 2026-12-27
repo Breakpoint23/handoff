@@ -15,10 +15,13 @@ import {
   writeSidebarCollapsedPreference,
   summarizeActiveFilters,
   resolveNextTabIndex,
+  computeSidebarMenuPosition,
+  formatThemeDisplayLabel,
   canonicalAgentIdForProject,
   buildMobileProjectStripItems,
   groupInboxItemsByProject,
 } from '../public/js/modules/workspace-nav.js';
+import { createSidebarMenuController } from '../public/js/modules/sidebar-menu.js';
 import { DbStore } from '../src/core/db-store.js';
 import { MemoryDbStore, startTestServer } from './helpers/memory-db-store.js';
 
@@ -593,15 +596,15 @@ test('BUG-009 CSS cascade order: base .icon-btn precedes sidebar/topbar override
 
   const sidebarCollapseIdx = findRuleIndex(/(?:^|\n)\s*\.sidebar-collapse-btn\s*\{/, '.sidebar-collapse-btn');
   const sidebarAddProjectIdx = findRuleIndex(/(?:^|\n)\s*\.sidebar-add-project-btn\s*\{/, '.sidebar-add-project-btn');
-  const dockIconIdx = findRuleIndex(/(?:^|\n)\s*\.dock-icon-btn\s*\{/, '.dock-icon-btn');
-  const dockIconHoverIdx = findRuleIndex(/(?:^|\n)\s*\.dock-icon-btn:hover\s*\{/, '.dock-icon-btn:hover');
+  const sidebarTerminalIdx = findRuleIndex(/(?:^|\n)\s*\.sidebar-terminal-btn\s*\{/, '.sidebar-terminal-btn');
+  const sidebarTerminalHoverIdx = findRuleIndex(/(?:^|\n)\s*\.sidebar-terminal-btn:hover\s*\{/, '.sidebar-terminal-btn:hover');
   const topbarFilterIdx = findRuleIndex(/(?:^|\n)\s*\.topbar-filter-btn\s*\{/, '.topbar-filter-btn');
   const topbarFilterHoverIdx = findRuleIndex(/(?:^|\n)\s*\.topbar-filter-btn:hover(?:\s*,|\s*\{)/, '.topbar-filter-btn:hover');
 
   for (const [label, idx] of [
     ['.sidebar-collapse-btn', sidebarCollapseIdx],
     ['.sidebar-add-project-btn', sidebarAddProjectIdx],
-    ['.dock-icon-btn', dockIconIdx],
+    ['.sidebar-terminal-btn', sidebarTerminalIdx],
     ['.topbar-filter-btn', topbarFilterIdx],
   ]) {
     assert.ok(
@@ -610,15 +613,20 @@ test('BUG-009 CSS cascade order: base .icon-btn precedes sidebar/topbar override
     );
   }
   assert.ok(
-    iconBtnHoverIdx < dockIconHoverIdx,
-    `Base .icon-btn:hover (offset ${iconBtnHoverIdx}) must precede .dock-icon-btn:hover (offset ${dockIconHoverIdx})`
+    iconBtnHoverIdx < sidebarTerminalHoverIdx,
+    `Base .icon-btn:hover (offset ${iconBtnHoverIdx}) must precede .sidebar-terminal-btn:hover (offset ${sidebarTerminalHoverIdx})`
   );
   assert.ok(
     iconBtnHoverIdx < topbarFilterHoverIdx,
     `Base .icon-btn:hover (offset ${iconBtnHoverIdx}) must precede .topbar-filter-btn:hover (offset ${topbarFilterHoverIdx})`
   );
 
-  // Preserve single-class specificity on .topbar-filter-btn so mobile .mobile-filter-btn still overrides it
+  // Preserve single-class specificity on .sidebar-terminal-btn and .topbar-filter-btn
+  assert.equal(
+    /\.icon-btn\.sidebar-terminal-btn\b|\.sidebar-terminal-btn\.icon-btn\b/.test(css),
+    false,
+    '.sidebar-terminal-btn must keep single-class specificity (do not compound with .icon-btn)'
+  );
   assert.equal(
     /\.icon-btn\.topbar-filter-btn\b|\.topbar-filter-btn\.icon-btn\b/.test(css),
     false,
@@ -1055,4 +1063,374 @@ test('FEAT-053 static checks: mobile project strip, <= 768px parity, scrollLeft 
   assert.match(css, /\.mobile-project-strip\s*\{[^}]*flex-shrink\s*:\s*0\b/);
   assert.match(css, /\.mobile-project-chip\s*\{[^}]*flex-shrink\s*:\s*0\b/);
   assert.match(css, /#btnOpenProjectAgent\s*\{[^}]*height\s*:\s*36px\b/);
+});
+
+test('FEAT-056 computeSidebarMenuPosition & formatThemeDisplayLabel cover expanded, 56px rail, tablet <=960px collapsed trap, and clamping', () => {
+  // 1. Expanded desktop sidebar -> opens upward above footer trigger
+  const expanded = computeSidebarMenuPosition({
+    triggerRect: { left: 10, right: 170, top: 856, bottom: 888 },
+    menuWidth: 236,
+    menuHeight: 280,
+    viewportWidth: 1440,
+    viewportHeight: 900,
+    collapsed: false,
+  });
+  assert.deepEqual(expanded, { left: 10, top: 568, placement: 'top' });
+
+  // 2. Collapsed 56px desktop rail (> 960px) -> opens rightward, bottom-aligned
+  const collapsedDesktop = computeSidebarMenuPosition({
+    triggerRect: { left: 9, right: 47, top: 856, bottom: 888 },
+    menuWidth: 236,
+    menuHeight: 280,
+    viewportWidth: 1440,
+    viewportHeight: 900,
+    collapsed: true,
+  });
+  assert.deepEqual(collapsedDesktop, { left: 55, top: 608, placement: 'right' });
+
+  // 3. Exact desktop rail boundary 961px -> right; 960px tablet with persisted collapsed=true -> upward!
+  const boundaryDesktop = computeSidebarMenuPosition({
+    triggerRect: { left: 9, right: 47, top: 800, bottom: 832 },
+    menuWidth: 236,
+    menuHeight: 280,
+    viewportWidth: 961,
+    viewportHeight: 900,
+    collapsed: true,
+  });
+  assert.equal(boundaryDesktop.placement, 'right');
+  assert.equal(boundaryDesktop.left, 55);
+
+  const tabletCollapsed = computeSidebarMenuPosition({
+    triggerRect: { left: 10, right: 210, top: 760, bottom: 792 },
+    menuWidth: 236,
+    menuHeight: 280,
+    viewportWidth: 960,
+    viewportHeight: 820,
+    collapsed: true,
+  });
+  assert.deepEqual(tabletCollapsed, { left: 10, top: 472, placement: 'top' });
+
+  // 4. Short / narrow viewport clamping within [8, max(8, viewport - size - 8)]
+  const clamped = computeSidebarMenuPosition({
+    triggerRect: { left: 220, right: 390, top: 220, bottom: 252 },
+    menuWidth: 240,
+    menuHeight: 280,
+    viewportWidth: 400,
+    viewportHeight: 260,
+    collapsed: false,
+  });
+  assert.deepEqual(clamped, { left: 152, top: 8, placement: 'top' });
+
+  // 5. Theme display labels
+  assert.equal(formatThemeDisplayLabel('dark'), 'Dark');
+  assert.equal(formatThemeDisplayLabel('light'), 'Light');
+  assert.equal(formatThemeDisplayLabel('solarized-dark'), 'Solarized Dark');
+  assert.equal(formatThemeDisplayLabel('catppuccin_mocha'), 'Catppuccin Mocha');
+  assert.equal(formatThemeDisplayLabel(''), 'Dark');
+  assert.equal(formatThemeDisplayLabel(null), 'Dark');
+});
+
+function createMockClassList(initial = []) {
+  const set = new Set(initial);
+  return {
+    add: (...cls) => cls.forEach((c) => set.add(c)),
+    remove: (...cls) => cls.forEach((c) => set.delete(c)),
+    contains: (c) => set.has(c),
+    toggle: (c, force) => {
+      if (force === undefined) {
+        if (set.has(c)) {
+          set.delete(c);
+          return false;
+        }
+        set.add(c);
+        return true;
+      }
+      if (force) set.add(c);
+      else set.delete(c);
+      return Boolean(force);
+    },
+  };
+}
+
+function createMockEmitter() {
+  const listeners = new Map();
+  return {
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn);
+    },
+    emit(type, event = {}) {
+      for (const fn of listeners.get(type) || []) fn(event);
+    },
+  };
+}
+
+test('FEAT-056 createSidebarMenuController manages disclosure state, positioning, dismissal, keep-open theme slot, and keyboard navigation', () => {
+  const docEmitter = createMockEmitter();
+  const winEmitter = createMockEmitter();
+  const sidebarEmitter = createMockEmitter();
+  const backdropEmitter = createMockEmitter();
+  const triggerEmitter = createMockEmitter();
+  const popoverEmitter = createMockEmitter();
+
+  const mockDocument = {
+    ...docEmitter,
+    activeElement: null,
+    documentElement: { clientWidth: 1440, clientHeight: 900 },
+  };
+  const mockWindow = {
+    ...winEmitter,
+    innerWidth: 1440,
+    innerHeight: 900,
+  };
+
+  let triggerFocusCount = 0;
+  const triggerEl = {
+    ...triggerEmitter,
+    classList: createMockClassList(),
+    attrs: { 'aria-expanded': 'false' },
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+    },
+    getAttribute(k) {
+      return this.attrs[k] ?? null;
+    },
+    getBoundingClientRect: () => ({ left: 9, right: 47, top: 856, bottom: 888 }),
+    contains: (target) => target === triggerEl,
+    focus() {
+      triggerFocusCount += 1;
+      mockDocument.activeElement = triggerEl;
+    },
+  };
+
+  const makeButton = (id, { hidden = false, disabled = false, keepOpen = false } = {}) => {
+    const btn = {
+      id,
+      disabled,
+      classList: createMockClassList(hidden ? ['hidden'] : []),
+      dataset: keepOpen ? { keepMenuOpen: 'true' } : {},
+      getAttribute(k) {
+        if (k === 'data-keep-menu-open') return keepOpen ? 'true' : null;
+        return null;
+      },
+      closest(selector) {
+        if (selector === 'button') return btn;
+        if (selector === '.hidden') return btn.classList.contains('hidden') ? btn : null;
+        if (selector === '[data-keep-menu-open="true"]') return keepOpen ? btn : null;
+        return null;
+      },
+      focus() {
+        mockDocument.activeElement = btn;
+      },
+    };
+    return btn;
+  };
+
+  const btnModels = makeButton('btnModelSettings');
+  const btnTheme = makeButton('btnTheme', { keepOpen: true });
+  const btnDisabled = makeButton('btnDisabled', { disabled: true });
+  const btnSecurity = makeButton('btnSecuritySettings');
+  const btnLogout = makeButton('btnLogout', { hidden: true });
+  const allButtons = [btnModels, btnTheme, btnDisabled, btnSecurity, btnLogout];
+
+  const popoverEl = {
+    ...popoverEmitter,
+    classList: createMockClassList(['hidden']),
+    style: {},
+    dataset: {},
+    attrs: {},
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+    },
+    getBoundingClientRect: () => ({ width: 236, height: 280 }),
+    querySelectorAll: (sel) => (sel === 'button' ? allButtons : []),
+    contains: (target) => target === popoverEl || allButtons.includes(target),
+  };
+
+  let collapsed = true;
+  let sidebarClosedCount = 0;
+
+  const controller = createSidebarMenuController({
+    triggerEl,
+    popoverEl,
+    sidebarEl: sidebarEmitter,
+    backdropEl: backdropEmitter,
+    isCollapsed: () => collapsed,
+    onCloseSidebar: () => {
+      sidebarClosedCount += 1;
+    },
+    documentRef: mockDocument,
+    windowRef: mockWindow,
+  });
+  controller.bindEvents();
+
+  // Click trigger opens popover and places right of 56px collapsed desktop rail
+  triggerEl.emit('click', { stopPropagation() {} });
+  assert.equal(controller.isOpen(), true);
+  assert.equal(popoverEl.classList.contains('hidden'), false);
+  assert.equal(triggerEl.getAttribute('aria-expanded'), 'true');
+  assert.equal(popoverEl.style.left, '55px');
+  assert.equal(popoverEl.style.top, '608px');
+  assert.equal(popoverEl.dataset.placement, 'right');
+
+  // ArrowDown / ArrowUp / Home / End skip disabled and hidden buttons
+  mockDocument.activeElement = btnModels;
+  popoverEl.emit('keydown', { key: 'ArrowDown', preventDefault() {} });
+  assert.equal(mockDocument.activeElement, btnTheme);
+  popoverEl.emit('keydown', { key: 'ArrowDown', preventDefault() {} });
+  assert.equal(mockDocument.activeElement, btnSecurity, 'Disabled button must be skipped');
+  popoverEl.emit('keydown', { key: 'ArrowDown', preventDefault() {} });
+  assert.equal(mockDocument.activeElement, btnModels, 'Hidden logout button must be skipped and wrap to first');
+  popoverEl.emit('keydown', { key: 'End', preventDefault() {} });
+  assert.equal(mockDocument.activeElement, btnSecurity);
+  popoverEl.emit('keydown', { key: 'Home', preventDefault() {} });
+  assert.equal(mockDocument.activeElement, btnModels);
+
+  // Clicking data-keep-menu-open="true" (#btnTheme) keeps popover open
+  popoverEl.emit('click', { target: btnTheme });
+  assert.equal(controller.isOpen(), true);
+  assert.equal(sidebarClosedCount, 0);
+
+  // Escape inside popover closes and returns focus to triggerEl
+  let escapedStopped = false;
+  popoverEl.emit('keydown', {
+    key: 'Escape',
+    preventDefault() {},
+    stopPropagation() {
+      escapedStopped = true;
+    },
+  });
+  assert.equal(escapedStopped, true);
+  assert.equal(controller.isOpen(), false);
+  assert.equal(triggerEl.getAttribute('aria-expanded'), 'false');
+  assert.equal(triggerFocusCount, 1);
+
+  // Tablet width <= 960px with collapsed=true still places upward ('top')
+  mockWindow.innerWidth = 820;
+  controller.open();
+  assert.equal(popoverEl.dataset.placement, 'top');
+
+  // Clicking a normal action button dismisses popover and closes tablet sidebar
+  popoverEl.emit('click', { target: btnModels });
+  assert.equal(controller.isOpen(), false);
+  assert.equal(sidebarClosedCount, 1);
+
+  // Outside click, resize, scroll, and backdrop click all dismiss
+  controller.open();
+  mockDocument.emit('click', { target: { outside: true } });
+  assert.equal(controller.isOpen(), false);
+
+  controller.open();
+  mockWindow.emit('resize');
+  assert.equal(controller.isOpen(), false);
+
+  controller.open();
+  sidebarEmitter.emit('scroll');
+  assert.equal(controller.isOpen(), false);
+
+  controller.open();
+  backdropEmitter.emit('click');
+  assert.equal(controller.isOpen(), false);
+
+  // destroy() removes event listeners
+  controller.destroy();
+  triggerEl.emit('click', { stopPropagation() {} });
+  assert.equal(controller.isOpen(), false);
+});
+
+test('FEAT-056 static architecture checks: top-level body mount, z-index 48, ARIA disclosure, theme slots, decoupled logout, and stale CSS removal', () => {
+  const indexHtml = fs.readFileSync(path.resolve('public/index.html'), 'utf8');
+  const appJs = fs.readFileSync(path.resolve('public/js/app.js'), 'utf8');
+  const navJs = fs.readFileSync(path.resolve('public/js/modules/workspace-nav.js'), 'utf8');
+  const menuJs = fs.readFileSync(path.resolve('public/js/modules/sidebar-menu.js'), 'utf8');
+  const rawCss = fs.readFileSync(path.resolve('public/styles.css'), 'utf8');
+  const css = rawCss.replace(/\/\*[\s\S]*?\*\//g, '');
+
+  // Strict CSP: zero inline on* handlers
+  assert.equal(/\son[a-z]+\s*=/i.test(indexHtml), false, 'public/index.html must have zero inline on* handlers');
+  assert.equal(/\son[a-z]+\s*=/i.test(navJs), false, 'workspace-nav.js must have zero inline on* handlers');
+  assert.equal(/<[^>]*\son[a-z]+\s*=\s*['"]/i.test(menuJs), false, 'sidebar-menu.js must have zero inline HTML on* handlers');
+  assert.equal(/<[^>]*\son[a-z]+\s*=\s*['"]/i.test(appJs), false, 'app.js must have zero inline HTML on* handlers');
+
+  // Legacy 7-icon dock removed
+  assert.equal(indexHtml.includes('sidebar-utility-dock'), false, 'Legacy .sidebar-utility-dock must be removed from index.html');
+  assert.equal(indexHtml.includes('dock-icon-btn'), false, 'Legacy .dock-icon-btn must be removed from index.html');
+  assert.equal(css.includes('.sidebar-utility-dock'), false, 'Legacy .sidebar-utility-dock CSS must be removed');
+  assert.equal(css.includes('.dock-icon-btn'), false, 'Legacy .dock-icon-btn CSS must be removed');
+
+  // Top-level <body> mount of #sidebarMenuPopover strictly outside <aside id="sidebar"> and after .app-shell
+  const sidebarOpenMatch = /<aside\b[^>]*\bid="sidebar"[^>]*>/.exec(indexHtml);
+  const sidebarOpenIdx = sidebarOpenMatch ? sidebarOpenMatch.index : -1;
+  const sidebarCloseIdx = indexHtml.indexOf('</aside>', sidebarOpenIdx);
+  const mainCloseIdx = indexHtml.indexOf('</main>', sidebarCloseIdx);
+  const appShellCloseIdx = indexHtml.indexOf('</div>', mainCloseIdx);
+  const popoverIdx = indexHtml.indexOf('id="sidebarMenuPopover"');
+  assert.ok(sidebarOpenIdx > 0 && sidebarCloseIdx > sidebarOpenIdx, 'Expected <aside id="sidebar">');
+  assert.ok(appShellCloseIdx > mainCloseIdx && mainCloseIdx > sidebarCloseIdx, 'Expected </main> and closing .app-shell </div>');
+  assert.ok(
+    popoverIdx > appShellCloseIdx,
+    '#sidebarMenuPopover must be mounted at top-level <body> scope after .app-shell (never inside <aside id="sidebar">)'
+  );
+
+  // WAI-ARIA disclosure semantics & FEAT-055 inline swatch slots
+  assert.match(indexHtml, /id="btnSidebarMenu"[\s\S]*?aria-expanded="false"[\s\S]*?aria-controls="sidebarMenuPopover"/);
+  assert.match(indexHtml, /id="sidebarMenuPopover"[\s\S]*?role="region"[\s\S]*?aria-label="Workspace settings and tools"/);
+  assert.match(indexHtml, /id="btnTheme"[\s\S]*?data-keep-menu-open="true"/);
+  assert.match(indexHtml, /id="btnSheetAgentPrompt"[^>]*>✦ Agent Setup<\/button>/);
+
+  const requiredFeat056Ids = [
+    'btnSidebarMenu',
+    'sidebarMenuPopover',
+    'sidebarThemeSlot',
+    'sidebarThemeValue',
+    'sidebarMenuLogoutDivider',
+    'mobileThemeSlot',
+    'btnSheetTheme',
+    'mobileThemeValue',
+    'navRunners',
+    'navUsage',
+    'runnerActiveBadge',
+    'quotaAlertBadge',
+    'btnOpenTerminal',
+    'btnModelSettings',
+    'btnAgentPrompt',
+    'btnSheetAgentPrompt',
+    'btnRefresh',
+    'btnTheme',
+    'btnSecuritySettings',
+    'btnLogout',
+    'projectSheetModal',
+    'mobileProjectList',
+  ];
+  for (const id of requiredFeat056Ids) {
+    assert.ok(indexHtml.includes(`id="${id}"`), `public/index.html must include id="${id}"`);
+  }
+
+  // CSS layering, collapsed 4-icon footer, and removal of stale #btnTheme 36x36 rule
+  const popoverCssBlock = /(?:^|\n)\s*\.sidebar-menu-popover\s*\{([^}]*)\}/.exec(css);
+  assert.ok(popoverCssBlock, 'Expected .sidebar-menu-popover CSS rule');
+  assert.match(popoverCssBlock[1], /position\s*:\s*fixed\b/);
+  assert.match(popoverCssBlock[1], /z-index\s*:\s*48\b/);
+  assert.match(css, /\.app-shell\.sidebar-collapsed\s+\.sidebar-footer-bar\s*\{[^}]*flex-direction\s*:\s*column-reverse\b/);
+  assert.equal(
+    /#btnTheme\s*\{[^}]*width\s*:\s*36px\b/.test(css),
+    false,
+    'Stale @media (max-width: 768px) #btnTheme { width: 36px; height: 36px; } rule must be removed'
+  );
+
+  // app.js wiring: controller import, decoupled performLogout(), boot + toggle syncThemeIndicators(), divider sync
+  assert.match(appJs, /import\s*\{\s*createSidebarMenuController\s*\}\s*from\s*'\.\/modules\/sidebar-menu\.js'/);
+  assert.match(appJs, /async function performLogout\s*\(/);
+  assert.equal(
+    appJs.includes("$('btnLogout').click()"),
+    false,
+    'btnSheetLogout must call performLogout() directly instead of DOM .click() delegation'
+  );
+  assert.match(appJs, /function syncThemeIndicators\s*\(/);
+  assert.match(appJs, /localStorage\.getItem\('handoff_theme'\)[\s\S]{0,160}syncThemeIndicators\(/);
+  assert.match(appJs, /\$\('sidebarMenuLogoutDivider'\)\?\.classList\.toggle\('hidden'/);
+  assert.match(appJs, /sidebarMenuController\?\.isOpen\?\.\(\)/);
 });

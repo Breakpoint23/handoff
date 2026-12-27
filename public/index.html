@@ -140,14 +140,27 @@
           </button>
         </nav>
 
-        <div class="footer-actions sidebar-utility-dock" role="toolbar" aria-label="Workspace utilities">
-          <button type="button" class="icon-btn dock-icon-btn" id="btnOpenTerminal" title="Toggle VPS Web Terminal (Ctrl+`)" aria-label="Toggle Web Terminal">&gt;_</button>
-          <button type="button" class="icon-btn dock-icon-btn" id="btnModelSettings" title="Model Policy &amp; Defaults" aria-label="Model Settings">◈</button>
-          <button type="button" class="icon-btn dock-icon-btn" id="btnAgentPrompt" title="Agent Skill &amp; Host Runner Setup" aria-label="Agent Skill &amp; Host Runner Setup">✦</button>
-          <button type="button" class="icon-btn dock-icon-btn" id="btnRefresh" title="Refresh data" aria-label="Refresh data">↻</button>
-          <button type="button" class="icon-btn dock-icon-btn" id="btnTheme" title="Toggle theme" aria-label="Toggle theme">◐</button>
-          <button type="button" class="icon-btn dock-icon-btn" id="btnSecuritySettings" title="Security &amp; 2FA Settings" aria-label="Security Settings">⚙</button>
-          <button type="button" class="icon-btn dock-icon-btn hidden" id="btnLogout" title="Sign out" aria-label="Sign out">⏻</button>
+        <div class="sidebar-footer-bar">
+          <button
+            type="button"
+            class="sidebar-menu-trigger"
+            id="btnSidebarMenu"
+            aria-expanded="false"
+            aria-controls="sidebarMenuPopover"
+            title="Workspace settings &amp; tools"
+            aria-label="Settings &amp; Tools"
+          >
+            <span class="sidebar-menu-trigger-icon" aria-hidden="true">⚙</span>
+            <span class="sidebar-menu-trigger-label">Settings &amp; Tools</span>
+            <span class="sidebar-menu-trigger-caret" aria-hidden="true">▴</span>
+          </button>
+          <button
+            type="button"
+            class="icon-btn sidebar-terminal-btn"
+            id="btnOpenTerminal"
+            title="Toggle VPS Web Terminal (Ctrl+`)"
+            aria-label="Toggle Web Terminal"
+          >&gt;_</button>
         </div>
       </div>
     </aside>
@@ -315,6 +328,65 @@
         </button>
       </nav>
     </main>
+  </div>
+
+  <!-- Sidebar Settings & Tools Disclosure Popover (FEAT-056) -->
+  <div
+    class="sidebar-menu-popover hidden"
+    id="sidebarMenuPopover"
+    role="region"
+    aria-label="Workspace settings and tools"
+  >
+    <div class="sidebar-menu-group">
+      <div class="sidebar-menu-heading">Workspace</div>
+      <button type="button" class="sidebar-menu-item" id="btnModelSettings">
+        <span class="sidebar-menu-item-icon" aria-hidden="true">◈</span>
+        <span class="sidebar-menu-item-label">Model Policy &amp; Defaults</span>
+      </button>
+      <button type="button" class="sidebar-menu-item" id="btnRefresh">
+        <span class="sidebar-menu-item-icon" aria-hidden="true">↻</span>
+        <span class="sidebar-menu-item-label">Refresh Workspace</span>
+      </button>
+    </div>
+
+    <div class="sidebar-menu-divider" role="separator"></div>
+
+    <div class="sidebar-menu-group">
+      <div class="sidebar-menu-heading">Appearance</div>
+      <div class="sidebar-theme-slot" id="sidebarThemeSlot" data-keep-menu-open="true">
+        <button
+          type="button"
+          class="sidebar-menu-item"
+          id="btnTheme"
+          data-keep-menu-open="true"
+          aria-label="Toggle theme"
+        >
+          <span class="sidebar-menu-item-icon" aria-hidden="true">◐</span>
+          <span class="sidebar-menu-item-label">Theme</span>
+          <span class="sidebar-menu-item-value" id="sidebarThemeValue">Dark</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="sidebar-menu-divider" role="separator"></div>
+
+    <div class="sidebar-menu-group">
+      <div class="sidebar-menu-heading">Setup &amp; Security</div>
+      <button type="button" class="sidebar-menu-item" id="btnAgentPrompt">
+        <span class="sidebar-menu-item-icon" aria-hidden="true">✦</span>
+        <span class="sidebar-menu-item-label">Agent Skill &amp; Setup</span>
+      </button>
+      <button type="button" class="sidebar-menu-item" id="btnSecuritySettings">
+        <span class="sidebar-menu-item-icon" aria-hidden="true">⚙</span>
+        <span class="sidebar-menu-item-label">Security &amp; 2FA</span>
+      </button>
+    </div>
+
+    <div class="sidebar-menu-divider hidden" id="sidebarMenuLogoutDivider" role="separator"></div>
+    <button type="button" class="sidebar-menu-item sidebar-menu-item-danger hidden" id="btnLogout">
+      <span class="sidebar-menu-item-icon" aria-hidden="true">⏻</span>
+      <span class="sidebar-menu-item-label">Sign Out</span>
+    </button>
   </div>
 
   <!-- Minimal Chat Workbench Drawer (Full-Width Chat + Collapsible Inspector) -->
@@ -996,16 +1068,33 @@
           <span class="dot" id="mobileRunnerStatusDot"></span>
           <span id="mobileRunnerStatusText">Checking runners…</span>
         </div>
-        <div class="sheet-quick-actions">
-          <button type="button" class="btn btn-agent btn-sm" id="btnSheetWorkspaceAgent">✦ Workspace Agent</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btnSheetUsageView">◔ Quota &amp; Usage</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btnSheetTerminal">&gt;_ Terminal</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btnSheetListView">☰ List View</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btnSheetRefresh">↻ Refresh</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btnSheetAgentPrompt">✦ Agent</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btnSheetModelSettings">◈ Models</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="btnSheetSecuritySettings">⚙ Security</button>
-          <button type="button" class="btn btn-danger-ghost btn-sm hidden" id="btnSheetLogout">⏻ Sign Out</button>
+        <div class="sheet-actions-group">
+          <div class="sheet-group-label">Workspace</div>
+          <div class="sheet-quick-actions">
+            <button type="button" class="btn btn-agent btn-sm" id="btnSheetWorkspaceAgent">✦ Workspace Agent</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnSheetUsageView">◔ Quota &amp; Usage</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnSheetTerminal">&gt;_ Terminal</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnSheetListView">☰ List View</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnSheetRefresh">↻ Refresh</button>
+          </div>
+        </div>
+        <div class="sheet-actions-group">
+          <div class="sheet-group-label">Appearance</div>
+          <div class="mobile-theme-slot" id="mobileThemeSlot">
+            <button type="button" class="btn btn-ghost btn-sm sheet-theme-btn" id="btnSheetTheme" aria-label="Toggle theme">
+              <span class="sheet-theme-btn-label">◐ Theme</span>
+              <span class="sheet-theme-value" id="mobileThemeValue">Dark</span>
+            </button>
+          </div>
+        </div>
+        <div class="sheet-actions-group">
+          <div class="sheet-group-label">Setup &amp; Security</div>
+          <div class="sheet-quick-actions">
+            <button type="button" class="btn btn-ghost btn-sm" id="btnSheetAgentPrompt">✦ Agent Setup</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnSheetModelSettings">◈ Models</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnSheetSecuritySettings">⚙ Security</button>
+            <button type="button" class="btn btn-danger-ghost btn-sm hidden" id="btnSheetLogout">⏻ Sign Out</button>
+          </div>
         </div>
         <div class="sheet-section-header">
           <span class="nav-label">Projects</span>
