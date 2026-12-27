@@ -2419,8 +2419,8 @@ kbd {
   align-self: flex-start;
   width: 100%;
   max-width: 100%;
-  border-left: 3px solid #a855f7;
-  background: rgba(168, 85, 247, 0.06);
+  border-left: 3px solid var(--accent);
+  background: var(--accent-tint);
 }
 .chat-msg.sender-system {
   align-self: center;
@@ -7664,18 +7664,18 @@ body.terminal-resizing .drawer-workbench {
 
 /* Collapsible Thinking / Reasoning inside Activity Drawer */
 .chat-activity-drawer.is-thinking {
-  border-color: rgba(168, 85, 247, 0.48);
-  background: linear-gradient(180deg, rgba(168, 85, 247, 0.08) 0%, var(--bg-elev) 100%);
+  border-color: var(--accent-border);
+  background: linear-gradient(180deg, var(--accent-tint) 0%, var(--bg-elev) 100%);
 }
 .activity-drawer-status-icon.is-thought {
-  color: #c084fc;
+  color: var(--accent-text);
 }
 .activity-live-thought-preview {
   width: 100%;
   padding: 5px 9px;
-  border-left: 2px solid rgba(168, 85, 247, 0.55);
+  border-left: 2px solid var(--accent-border-strong);
   border-radius: 0 5px 5px 0;
-  background: rgba(168, 85, 247, 0.06);
+  background: var(--accent-tint);
   color: var(--text-muted);
   font-size: 11.5px;
   line-height: 1.45;
@@ -7689,9 +7689,9 @@ body.terminal-resizing .drawer-workbench {
   display: none;
 }
 .activity-cat-icon.cat-thought {
-  color: #c084fc;
-  background: rgba(168, 85, 247, 0.14);
-  border-color: rgba(168, 85, 247, 0.32);
+  color: var(--accent-text);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
 }
 .activity-thought-snippet {
   color: var(--text-muted);
@@ -7705,7 +7705,7 @@ body.terminal-resizing .drawer-workbench {
 .activity-thought-body {
   padding: 8px 10px;
   border: 1px solid var(--border);
-  border-left: 2px solid rgba(168, 85, 247, 0.5);
+  border-left: 2px solid var(--accent-border-strong);
   border-radius: var(--radius-sm);
   background: var(--bg);
   color: var(--text-muted);
@@ -7715,7 +7715,7 @@ body.terminal-resizing .drawer-workbench {
   overflow: auto;
 }
 .activity-thought-body.is-streaming {
-  border-color: rgba(168, 85, 247, 0.45);
+  border-color: var(--accent-border);
 }
 .activity-thought-plain {
   white-space: pre-wrap;
@@ -7731,7 +7731,7 @@ body.terminal-resizing .drawer-workbench {
   color: var(--text-muted);
 }
 
-/* Light Theme Adjustments for Phase 2 Rich Markdown & Thinking */
+/* Light Theme Adjustments for Phase 2 Rich Markdown */
 [data-theme-mode="light"] .md-code-header {
   background: #f1f5f9;
 }
@@ -7767,13 +7767,6 @@ body.terminal-resizing .drawer-workbench {
 [data-theme-mode="light"] .md-callout-important .md-callout-title { color: #7c3aed; }
 [data-theme-mode="light"] .md-callout-warning .md-callout-title { color: #d97706; }
 [data-theme-mode="light"] .md-callout-caution .md-callout-title { color: #dc2626; }
-[data-theme-mode="light"] .activity-drawer-status-icon.is-thought,
-[data-theme-mode="light"] .activity-cat-icon.cat-thought {
-  color: #7c3aed;
-}
-[data-theme-mode="light"] .activity-live-thought-preview {
-  background: rgba(124, 58, 237, 0.06);
-}
 
 /* ---- Inter-Agent Bus Provenance Chips & Standalone Cards (FEAT-051) ---- */
 .chat-msg.is-inter-agent {

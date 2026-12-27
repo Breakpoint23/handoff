@@ -332,7 +332,7 @@ test('FEAT-055 static checks: HTML slots, CSS tokens & light-mode polarity selec
     `Found leftover descendant [data-theme="light"] selector: ${leftoverDescendant?.[0] || ''}`
   );
   const lightModeRules = css.match(/\[data-theme-mode="light"\]\s+\./g) || [];
-  assert.ok(lightModeRules.length >= 100, `Expected >=100 [data-theme-mode="light"] rules, found ${lightModeRules.length}`);
+  assert.ok(lightModeRules.length >= 90, `Expected >=90 [data-theme-mode="light"] rules, found ${lightModeRules.length}`);
 
   // All 6 #fff-on-var(--accent) contrast sites use var(--accent-fg, #fff)
   assert.match(css, /\.btn-primary\s*\{[^}]*color\s*:\s*var\(--accent-fg,\s*#fff\)/);
@@ -545,4 +545,140 @@ test('FEAT-058: static CSS leak guard blocks hardcoded indigo outside default da
   assert.match(designMd, /--specular-top/);
   assert.match(designMd, /4px\s*\/\s*8px/i);
   assert.match(designMd, /Banned Anti-Patterns/i);
+});
+
+test('BUG-010: chat thinking/thought drawer and subagent cards use semantic --accent-* tokens with zero hardcoded purple leaks', () => {
+  const rawCss = fs.readFileSync(path.resolve('public/styles.css'), 'utf8');
+  const css = rawCss.replace(/\/\*[\s\S]*?\*\//g, '');
+
+  const rules = [];
+  const ruleRe = /([^{}@;}]+)\{([^{}]+)\}/g;
+  let match;
+  while ((match = ruleRe.exec(css)) !== null) {
+    const selectors = match[1]
+      .split(',')
+      .map((s) => s.trim().replace(/\s+/g, ' '))
+      .filter(Boolean);
+    rules.push({ selectors, body: match[2] });
+  }
+
+  const forbiddenPurplePatterns = [
+    /#a855f7\b/i,
+    /#c084fc\b/i,
+    /#7c3aed\b/i,
+    /#a78bfa\b/i,
+    /#9333ea\b/i,
+    /#8b5cf6\b/i,
+    /#6d28d9\b/i,
+    /rgba?\(\s*168\s*,\s*85\s*,\s*247\b/i,
+    /rgba?\(\s*124\s*,\s*58\s*,\s*237\b/i,
+    /rgba?\(\s*139\s*,\s*92\s*,\s*246\b/i,
+    /rgba?\(\s*192\s*,\s*132\s*,\s*252\b/i,
+    /rgba?\(\s*147\s*,\s*51\s*,\s*234\b/i,
+  ];
+
+  const requiredAccentRules = [
+    {
+      selector: '.chat-activity-drawer.is-thinking',
+      expected: [
+        /border-color\s*:\s*var\(--accent-border\)/,
+        /background\s*:\s*linear-gradient\([^;]*var\(--accent-tint\)/,
+      ],
+    },
+    {
+      selector: '.activity-drawer-status-icon.is-thought',
+      expected: [/color\s*:\s*var\(--accent-text\)/],
+    },
+    {
+      selector: '.activity-live-thought-preview',
+      expected: [
+        /border-left\s*:[^;]*var\(--accent-border-strong\)/,
+        /background\s*:\s*var\(--accent-tint\)/,
+      ],
+    },
+    {
+      selector: '.activity-cat-icon.cat-thought',
+      expected: [
+        /color\s*:\s*var\(--accent-text\)/,
+        /background\s*:\s*var\(--accent-soft\)/,
+        /border-color\s*:\s*var\(--accent-border\)/,
+      ],
+    },
+    {
+      selector: '.activity-thought-body',
+      expected: [/border-left\s*:[^;]*var\(--accent-border-strong\)/],
+    },
+    {
+      selector: '.activity-thought-body.is-streaming',
+      expected: [/border-color\s*:\s*var\(--accent-border\)/],
+    },
+    {
+      selector: '.chat-msg.sender-subagent',
+      expected: [
+        /border-left\s*:[^;]*var\(--accent\)/,
+        /background\s*:\s*var\(--accent-tint\)/,
+      ],
+    },
+  ];
+
+  for (const { selector, expected } of requiredAccentRules) {
+    const matching = rules.filter((r) => r.selectors.includes(selector));
+    assert.ok(matching.length > 0, `Expected CSS rule for ${selector}`);
+    const combinedBody = matching.map((r) => r.body).join('\n');
+    for (const pattern of expected) {
+      assert.match(combinedBody, pattern, `${selector} must use semantic accent token matching ${pattern}`);
+    }
+  }
+
+  // Guard every rule (including any [data-theme-mode="light"] or compound selector) touching thinking/thought/subagent classes
+  const guardedSelectorFragments = [
+    '.chat-activity-drawer.is-thinking',
+    '.activity-drawer-status-icon.is-thought',
+    '.activity-live-thought-preview',
+    '.activity-cat-icon.cat-thought',
+    '.activity-thought-body',
+    '.chat-msg.sender-subagent',
+  ];
+
+  for (const rule of rules) {
+    const matchedSelector = rule.selectors.find((sel) =>
+      guardedSelectorFragments.some((frag) => sel.includes(frag))
+    );
+    if (!matchedSelector) continue;
+
+    for (const pattern of forbiddenPurplePatterns) {
+      const leak = pattern.exec(rule.body);
+      assert.equal(
+        leak,
+        null,
+        `Found hardcoded purple leak (${leak?.[0] || ''}) in rule "${matchedSelector}"`
+      );
+    }
+
+    assert.equal(
+      matchedSelector.includes('[data-theme-mode="light"]'),
+      false,
+      `Unexpected light-mode override for themed thinking/subagent rule: "${matchedSelector}"`
+    );
+  }
+
+  // Syntax highlighting and markdown callout semantics remain intentionally intact
+  const mdTokDark = rules.find((r) => r.selectors.includes('.md-tok-keyword'));
+  assert.ok(mdTokDark, 'Expected .md-tok-keyword rule');
+  assert.match(mdTokDark.body, /color\s*:\s*#c084fc/i);
+
+  const mdTokLight = rules.find((r) => r.selectors.includes('[data-theme-mode="light"] .md-tok-keyword'));
+  assert.ok(mdTokLight, 'Expected [data-theme-mode="light"] .md-tok-keyword rule');
+  assert.match(mdTokLight.body, /color\s*:\s*#7c3aed/i);
+
+  const calloutDark = rules.find((r) => r.selectors.includes('.md-callout-important'));
+  assert.ok(calloutDark, 'Expected .md-callout-important rule');
+  assert.match(calloutDark.body, /border-left-color\s*:\s*#a78bfa/i);
+  assert.match(calloutDark.body, /rgba\(\s*139\s*,\s*92\s*,\s*246\s*,\s*0\.09\s*\)/);
+
+  const calloutLight = rules.find((r) =>
+    r.selectors.includes('[data-theme-mode="light"] .md-callout-important .md-callout-title')
+  );
+  assert.ok(calloutLight, 'Expected [data-theme-mode="light"] .md-callout-important .md-callout-title rule');
+  assert.match(calloutLight.body, /color\s*:\s*#7c3aed/i);
 });
