@@ -13,6 +13,7 @@ export const DESIGN_RUBRIC_STAGES = Object.freeze([
   'review',
   'review_fix',
   'plan_review',
+  'agent_research_plan',
   'agent_plan_review',
   'plan_revision',
   'project_agent',
@@ -66,12 +67,24 @@ Evaluate the proposed plan read-only against the 6-point design rubric, proporti
   - Over-engineering violating YAGNI when a simpler optimal option exists, missing failure modes/test plan, or unverified Tier 2/3 perf claims needing a non-mutating empirical probe.
 - **Non-blocking (\`APPROVE\`)** — do NOT block for wording tweaks, speculative future-proofing, or tiny-input micro-optimizations.`,
 
+  agent_research_plan: `### External Research & Solution Design Rubric
+Lead with **External State-of-the-Art Research**, then ground recommendations in our actual repositories:
+- **External Research First:** Research current methodologies, papers, RFCs/specs, official docs, and benchmarks via available read-only web search. Cite dates, versions, and verifiable URLs; if web tools are unavailable, disclose honestly and never fabricate citations or URLs.
+- **6-Point Design Lens (Tier 1 fix / Tier 2 feature / Tier 3 architecture):**
+  1. Reuse existing repo helpers/modules before adding new ones.
+  2. Keep clean data/state invariants and schema/store parity.
+  3. Avoid O(n^2), N+1 queries, and blocking hot-path I/O.
+  4. Prefer stdlib/repo deps over custom crypto/parsers; honor \`AGENTS.md\`.
+  5. Apply YAGNI: reject hype or over-engineering when a simpler option fits.
+  6. Cover failure modes, tests, and non-mutating empirical probes for non-obvious trade-offs.`,
+
   agent_plan_review: `### Objective Agent Research & Plan Review Rubric
-Evaluate the cross-repo research plan and Proposed Ticket Breakdown read-only against the 6-point design rubric:
-- **Blocking (\`CHANGES_REQUESTED\`)** — request revisions ONLY for concrete architecture or planning defects:
+Evaluate external research, cross-repo architecture, and Proposed Ticket Breakdown read-only against the 6-point design rubric:
+- **Blocking (\`CHANGES_REQUESTED\`)** — request revisions ONLY for concrete research, architecture, or planning defects:
+  - Unverified/fabricated external citations or URLs, stale or inaccurate versions/recency, or poor methodology fit for our stack.
   - Unverified cross-repo impacts, missed codebase reuse, broken state/schema invariants, or repo \`AGENTS.md\` violations.
-  - Overlapping or misordered ticket boundaries, missing dependencies, wrong \`branch_only\` vs \`pr_approval\` delivery ordering, or unverified Tier 2/3 perf claims needing a non-mutating empirical probe.
-  - Over-engineering violating YAGNI when a simpler optimal design or fewer tickets exist, or missing failure modes/verification steps.
+  - Overlapping/misordered ticket boundaries, missing dependencies, wrong \`branch_only\` vs \`pr_approval\` ordering, or unverified Tier 2/3 perf claims needing a non-mutating empirical probe.
+  - YAGNI over-engineering when a simpler design or fewer tickets exist, or missing failure modes/verification steps.
 - **Non-blocking (\`APPROVE\`)** — do NOT block for wording tweaks, speculative future-proofing, or tiny-input micro-optimizations.`,
 
   plan_revision: `### Plan Revision Guardrails

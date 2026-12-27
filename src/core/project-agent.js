@@ -260,8 +260,8 @@ export function buildProjectAgentPrompt({
     session?.user_message ||
     (isPlan
       ? isWorkspace
-        ? 'Conduct a deep read-only cross-repo research & architecture analysis and propose an ordered ticket breakdown.'
-        : 'Conduct a deep read-only architecture research & analysis of this repository and propose an ordered ticket breakdown.'
+        ? 'Conduct deep read-only external web/paper/methodology and cross-repo architecture research and propose an ordered ticket breakdown.'
+        : 'Conduct deep read-only external web/paper/methodology and repository architecture research and propose an ordered ticket breakdown.'
       : isWorkspace
         ? 'Give me a concise status briefing across all projects, active runs, and top priorities.'
         : 'Give me a concise status briefing of this repository, open items, and anything needing attention.');
@@ -283,9 +283,9 @@ You act as a persistent tech lead and coordinator for this repository and its Ha
   const modeInstructions = isPlan
     ? `### Execution Mode: RESEARCH & PLAN (STRICTLY READ-ONLY — NO MUTATIONS OR PREMATURE TICKETS)
 - You are running in **deep read-only Research & Plan** mode${isWorkspace ? ' across all mapped workspace repositories' : ' for this repository'}.
-- Inspect files, architecture, git history/diffs, and Handoff items freely — strictly read-only inspection commands are silently auto-approved.
+- Combine **external state-of-the-art research** (papers, RFCs/specs, official documentation, current methodologies, and industry benchmarks via available read-only web-search tools; disclose honestly if web tools are unavailable and never fabricate citations) with **local ${isWorkspace ? 'cross-repo workspace' : 'repository'} inspection** (files, architecture, git history/diffs, and Handoff items — strictly read-only inspection commands and web search are silently auto-approved).
 - File edits, mutating shell/git commands, and all Handoff ticket-creation/mutation/dispatch CLI commands (\`propose-create\`, \`propose-update\`, \`propose-dispatch\`, \`dispatch\`) are **strictly forbidden and blocked** during Research & Plan stages.
-- Do NOT call \`propose-create\`, \`propose-update\`, \`propose-dispatch\`, or \`dispatch\` yet — an **Independent Plan Reviewer** will fact-check and stress-test your plan first, and the user will decide whether to create tickets from the finalized Agent Plan Card.`
+- Do NOT call \`propose-create\`, \`propose-update\`, \`propose-dispatch\`, or \`dispatch\` yet — an **Independent Plan Reviewer** will fact-check your external citations and repo analysis first, and the user will decide whether to create tickets from the finalized Agent Plan Card.`
     : isReadOnly
       ? `### Execution Mode: ADVISOR (READ-ONLY + TRIAGE/DISPATCH)
 - Inspect files, git status/logs/diffs, and Handoff items freely — strictly read-only inspection commands are silently auto-approved.
@@ -331,7 +331,9 @@ ${ticketModesGuide}
     }
   }
 
-  const rubricBlock = isPlan ? getDesignRubric('plan') : getDesignRubric('project_agent');
+  const rubricBlock = isPlan
+    ? getDesignRubric('agent_research_plan')
+    : getDesignRubric('project_agent');
   const commandsSection = isPlan
     ? `## Available Read-Only Handoff Inspection Commands
 1. **Inspect any item, project, or status (read-only):**
@@ -363,11 +365,12 @@ ${dispatchInstructions}${
 
   const outputClosing = isPlan
     ? `## Required Research & Plan Output Structure (Markdown)
-Output a clear, evidence-backed Markdown plan citing exact ${isWorkspace ? 'repositories, ' : ''}file paths, and symbols:
-1. **Architecture & ${isWorkspace ? 'Cross-Repo ' : ''}Analysis** — current codebase facts, existing helpers/modules to reuse, repo \`AGENTS.md\` constraints, and core state/schema invariants.
-2. **Options & Trade-offs** — compare 2–3 concrete options (with a concise options table and measured numbers if a non-mutating empirical probe was run), naming the recommended YAGNI-aligned option.
-3. **Risks, Failure Modes & Verification Strategy** — key edge cases, rollback/compatibility considerations, and exact verification commands.
-4. **Proposed Ticket Breakdown** — an ordered, dependency-aware breakdown ready to become Handoff tickets once approved. For each ticket include:
+Output a clear, evidence-backed Markdown plan citing verifiable external sources plus exact ${isWorkspace ? 'repositories, ' : ''}file paths, and symbols:
+1. **External Research & State-of-the-Art Synthesis** — current methodologies, research papers, RFCs/specs, official docs, and benchmarks with concrete dates, versions, and verifiable URLs (or an explicit disclosure if web tools were unavailable), explaining how they apply to our context.
+2. **Architecture & ${isWorkspace ? 'Cross-Repo ' : ''}Analysis** — current codebase facts, existing helpers/modules to reuse, repo \`AGENTS.md\` constraints, and core state/schema invariants.
+3. **Options & Trade-offs** — compare 2–3 concrete options (with a concise options table and measured numbers if a non-mutating empirical probe was run), naming the recommended YAGNI-aligned option.
+4. **Risks, Failure Modes & Verification Strategy** — key edge cases, rollback/compatibility considerations, and exact verification commands.
+5. **Proposed Ticket Breakdown** — an ordered, dependency-aware breakdown ready to become Handoff tickets once approved. For each ticket include:
    - **Order & Dependencies** (e.g., #1 foundation, #2 depends on #1)
    - **Project** (\`${isWorkspace ? '<project-slug>' : item.project}\`), **Type** (\`feature\` | \`bug\`), **Priority** (\`low\` | \`medium\` | \`high\` | \`critical\`)
    - **Title & Scope** (exact files/modules and acceptance criteria)

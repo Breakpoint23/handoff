@@ -94,6 +94,10 @@ test('Composer mode helpers unify ticket and agent modes cleanly without inline 
   );
   assert.equal(getComposerModeMeta('message', true).label, 'Advisor');
   assert.equal(getComposerModeMeta('plan', true).label, 'Research & Plan');
+  assert.match(
+    getComposerModeMeta('plan', true).description,
+    /External web, papers & methodology \+ codebase research, independent plan review & ticket breakdown/i
+  );
   assert.equal(getComposerModeMeta('work', true).label, 'Hands-On');
   assert.equal(defaultActionLabel('plan', { isAgent: true }), 'Research & Plan');
   assert.equal(defaultActionLabel('message', { isAgent: true }), 'Advisor');
@@ -127,8 +131,12 @@ test('Composer mode helpers unify ticket and agent modes cleanly without inline 
   assert.ok(!agentHtml.includes('Manual fallback'));
   assert.ok(!/\son[a-z]+\s*=/i.test(agentHtml));
 
-  assert.ok(getChatInputPlaceholder({ action: 'plan', isAgent: true, isWorkspaceAgent: true }).includes('Workspace Agent (Research & Plan)'));
-  assert.ok(getChatInputPlaceholder({ action: 'plan', isAgent: true, isWorkspaceAgent: false }).includes('Project Agent (Research & Plan)'));
+  const wsPlanPlaceholder = getChatInputPlaceholder({ action: 'plan', isAgent: true, isWorkspaceAgent: true });
+  assert.ok(wsPlanPlaceholder.includes('Workspace Agent (Research & Plan)'));
+  assert.match(wsPlanPlaceholder, /external web\/papers\/methodology \+ cross-repo research/i);
+  const projPlanPlaceholder = getChatInputPlaceholder({ action: 'plan', isAgent: true, isWorkspaceAgent: false });
+  assert.ok(projPlanPlaceholder.includes('Project Agent (Research & Plan)'));
+  assert.match(projPlanPlaceholder, /external web\/papers\/methodology \+ codebase research/i);
   assert.ok(getChatInputPlaceholder({ action: 'work', isAgent: true, isWorkspaceAgent: true }).includes('Workspace Agent (Hands-On)'));
   assert.ok(getChatInputPlaceholder({ action: 'message', isAgent: true, isWorkspaceAgent: false }).includes('Project Agent (Advisor)'));
   assert.ok(getChatInputPlaceholder({ action: 'orchestrate', isAgent: false }).includes('Run Pipeline'));

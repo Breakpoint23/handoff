@@ -74,7 +74,7 @@ export const AGENT_CHAT_MODES = [
     icon: '🔬',
     label: 'Research & Plan',
     short: 'Research & Plan',
-    description: 'Deep read-only research, independent plan review & ticket breakdown',
+    description: 'External web, papers & methodology + codebase research, independent plan review & ticket breakdown',
   },
   {
     action: 'work',
@@ -164,8 +164,8 @@ export function getChatInputPlaceholder({
   if (isAgent) {
     if (normalized === 'plan') {
       return isWorkspaceAgent
-        ? 'Ask Workspace Agent (Research & Plan) for deep read-only cross-repo research, reviewed plan & ticket breakdown…'
-        : 'Ask Project Agent (Research & Plan) for deep read-only research, reviewed plan & ticket breakdown…';
+        ? 'Ask Workspace Agent (Research & Plan) for external web/papers/methodology + cross-repo research, reviewed plan & ticket breakdown…'
+        : 'Ask Project Agent (Research & Plan) for external web/papers/methodology + codebase research, reviewed plan & ticket breakdown…';
     }
     if (normalized === 'work') {
       return isWorkspaceAgent

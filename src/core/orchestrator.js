@@ -628,6 +628,31 @@ ${deliveryInstructions}`;
 }
 
 /**
+ * Truncate long plan text while preserving both the leading context (e.g. External Research)
+ * and the trailing section (e.g. Proposed Ticket Breakdown). Output never exceeds `maxChars`.
+ */
+export function truncateHeadTail(text, maxChars, { tailRatio = 0.35 } = {}) {
+  const raw = String(text ?? '');
+  const limit = Math.max(0, Math.floor(Number(maxChars) || 0));
+  if (limit === 0) return '';
+  if (raw.length <= limit) return raw;
+
+  const ratio = Number.isFinite(tailRatio) ? Math.min(0.8, Math.max(0.1, tailRatio)) : 0.35;
+  const formatMarker = (omitted) => `\n\n...[${omitted} chars omitted]...\n\n`;
+  const maxMarkerLen = formatMarker(raw.length).length;
+  if (limit <= maxMarkerLen + 16) {
+    return raw.slice(0, limit);
+  }
+
+  const budget = limit - maxMarkerLen;
+  const tailChars = Math.max(1, Math.floor(budget * ratio));
+  const headChars = Math.max(1, budget - tailChars);
+  const omitted = Math.max(0, raw.length - headChars - tailChars);
+  const marker = formatMarker(omitted);
+  return `${raw.slice(0, headChars)}${marker}${raw.slice(raw.length - tailChars)}`;
+}
+
+/**
  * Stage 2 (Independent Plan Review) prompt for ticket action=plan, orchestrate Stage 1b,
  * and Workspace/Project Agent Research & Plan (planScope='agent').
  * Runs read-only in a fresh session on the configured review harness/model.
@@ -641,7 +666,7 @@ export function buildPlanReviewStagePrompt({
 }) {
   const ctx = buildSharedItemContext({ item, project, session });
   const isAgentPlan = planScope ? planScope === 'agent' : item?.type === 'agent';
-  const planSnippet = String(proposedPlan || '(no plan output)').slice(0, 12000);
+  const planSnippet = truncateHeadTail(proposedPlan || '(no plan output)', 24000);
 
   if (isAgentPlan) {
     return `You are the **Independent Plan Reviewer** (Stage 2 of Handoff Agent Research & Plan Review, session: ${session?.id || 'local'}) for ${item.id}.
@@ -660,11 +685,12 @@ ${planSnippet}
 ---
 
 ### Agent Plan Review Instructions
-1. Fact-check the research and architecture plan across the actual repository (and any mapped workspace repositories) using strictly read-only commands and file reads: verify cited file paths, symbols, existing helpers/modules to reuse, cross-repo impacts, state/schema invariants, and repo \`AGENTS.md\` constraints.
-2. Audit the **Proposed Ticket Breakdown**: check ticket boundaries, overlaps, dependency ordering, project/type/priority accuracy, and \`branch_only\` vs \`pr_approval\` delivery ordering against the Objective Agent Research & Plan Review Rubric below.
-3. Start your final response with a single explicit verdict line:
+1. Audit external research claims, citations (dates, versions, verifiable URLs), recency/version accuracy, and methodology fit for our stack — use available read-only web search to verify contested external claims, and flag any unverified/fabricated citations or missing unavailability disclosures.
+2. Fact-check the architecture plan across the actual repository (and any mapped workspace repositories) using strictly read-only commands and file reads: verify cited file paths, symbols, existing helpers/modules to reuse, cross-repo impacts, state/schema invariants, and repo \`AGENTS.md\` constraints.
+3. Audit the **Proposed Ticket Breakdown**: check ticket boundaries, overlaps, dependency ordering, project/type/priority accuracy, and \`branch_only\` vs \`pr_approval\` delivery ordering against the Objective Agent Research & Plan Review Rubric below.
+4. Start your final response with a single explicit verdict line:
    \`VERDICT: APPROVE\` or \`VERDICT: CHANGES_REQUESTED\`
-4. Follow with a concise bulleted list of concrete findings (exact repos/file paths, symbols, cross-repo impacts, or ticket breakdown flaws).
+5. Follow with a concise bulleted list of concrete findings (external claim/citation flaws, exact repos/file paths, symbols, cross-repo impacts, or ticket breakdown flaws).
 
 ${getDesignRubric('agent_plan_review')}`;
   }
@@ -714,7 +740,7 @@ export function buildPlanRevisionStagePrompt({
   const isAgentPlan = planScope ? planScope === 'agent' : item?.type === 'agent';
   const originalPlanSection =
     !ctx.effectiveChatId && proposedPlan
-      ? `\n\n### Original Stage 1 Proposed Plan\n${String(proposedPlan).slice(0, 8000)}`
+      ? `\n\n### Original Stage 1 Proposed Plan\n${truncateHeadTail(proposedPlan, 16000)}`
       : '';
 
   if (isAgentPlan) {
@@ -729,8 +755,9 @@ ${String(planReviewOutput || '(no review output)').slice(0, 4000)}${originalPlan
 
 ### Revision Instructions
 1. Address every verified blocking finding above while keeping the architecture and ticket breakdown surgical and YAGNI-aligned.
-2. Output the **complete, finalized Markdown Research & Plan and Proposed Ticket Breakdown** (not just a diff or delta) so it can be presented directly to the user on the Agent Plan Card.
-3. If you decline any false-positive or speculative finding, include a concise note with file/line evidence explaining why.
+2. Preserve and strengthen verified external citations (dates, versions, verifiable URLs), removing or replacing any stale, inaccurate, or unverified citations flagged by the reviewer (or disclosing honestly when web tools were unavailable).
+3. Output the **complete, finalized Markdown Research & Plan and Proposed Ticket Breakdown** (not just a diff or delta) so it can be presented directly to the user on the Agent Plan Card.
+4. If you decline any false-positive or speculative finding, include a concise note with file/line or source evidence explaining why.
 
 ${getDesignRubric('plan_revision')}`;
   }

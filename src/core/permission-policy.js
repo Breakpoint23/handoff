@@ -97,6 +97,19 @@ const READ_ONLY_TOOL_NAMES = new Set([
   'cat',
   'grep',
   'ripgrep',
+  'search_web',
+  'web_search',
+  'google_web_search',
+  'websearch',
+]);
+
+// Fail-closed SSRF boundary: arbitrary URL-fetch tools must always ask interactively,
+// even if a harness tags them with kind='read' or kind='search'.
+const FETCH_TOOL_NAMES = new Set([
+  'web_fetch',
+  'fetch_url',
+  'read_url_content',
+  'webfetch',
 ]);
 
 function stripToolNamespace(toolName = '') {
@@ -172,7 +185,19 @@ export function classifyToolRequest(reqInfo = {}) {
     return { category: 'mutating_file', toolName, kind, command: '' };
   }
 
-  if (READ_ONLY_TOOL_KINDS.has(kind) || READ_ONLY_TOOL_NAMES.has(toolName)) {
+  if (FETCH_TOOL_NAMES.has(toolName)) {
+    return { category: 'other', toolName, kind, command: '' };
+  }
+
+  if (READ_ONLY_TOOL_NAMES.has(toolName)) {
+    return { category: 'read_only', toolName, kind, command: '' };
+  }
+
+  if (kind === 'fetch') {
+    return { category: 'other', toolName, kind, command: '' };
+  }
+
+  if (READ_ONLY_TOOL_KINDS.has(kind)) {
     return { category: 'read_only', toolName, kind, command: '' };
   }
 
