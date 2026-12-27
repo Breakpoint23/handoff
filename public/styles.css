@@ -56,6 +56,19 @@ html, body {
 .small { font-size: 12px; }
 .spacer { flex: 1; }
 
+.icon-btn {
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  border-radius: var(--radius-sm);
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.icon-btn:hover { background: var(--bg-hover); color: var(--text); }
+
 /* Layout */
 .app-shell {
   display: grid;
@@ -587,6 +600,7 @@ html, body {
   position: relative;
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
 }
 .topbar-filter-btn {
   position: relative;
@@ -597,6 +611,8 @@ html, body {
   width: auto;
   padding: 0 9px;
   font-size: 12px;
+  white-space: nowrap;
+  flex-shrink: 0;
   color: var(--text-muted);
   border: 1px solid var(--border);
   background: var(--bg);
@@ -716,19 +732,6 @@ textarea { resize: vertical; line-height: 1.5; }
 .btn-danger-ghost:hover:not(:disabled) { background: var(--bug-soft); }
 .btn-sm { padding: 5px 9px; font-size: 12px; }
 .btn-xs { padding: 3px 7px; font-size: 11px; }
-
-.icon-btn {
-  border: 1px solid var(--border);
-  background: transparent;
-  color: var(--text-muted);
-  border-radius: var(--radius-sm);
-  width: 28px;
-  height: 28px;
-  display: grid;
-  place-items: center;
-  cursor: pointer;
-}
-.icon-btn:hover { background: var(--bg-hover); color: var(--text); }
 
 kbd {
   font-family: var(--mono);
