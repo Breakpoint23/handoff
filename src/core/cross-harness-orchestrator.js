@@ -27,6 +27,8 @@ import {
   checkPrMergeReadiness,
   verifyCompletedMerge,
   parseRepoOwnerSlug,
+  buildGitChangeMap,
+  normalizeChangeMap,
 } from './git-delivery.js';
 import { isProtectedBranchName } from './permissions/delivery-validators.js';
 import { formatCompactNumber, formatDuration } from './stream-parser.js';
@@ -43,6 +45,8 @@ export {
   checkPrMergeReadiness,
   verifyCompletedMerge,
   parseRepoOwnerSlug,
+  buildGitChangeMap,
+  normalizeChangeMap,
 };
 
 function mergeUsage(acc, next) {
@@ -1420,6 +1424,7 @@ export async function runCrossHarnessOrchestration({
   onSubmitMergeProposal = null,
   inspectRepoStateFn = null,
   checkReadinessFn = null,
+  buildChangeMapFn = null,
   isCancelled = () => false,
   acpSpawnFn,
   streamSpawnFn,
@@ -1895,6 +1900,21 @@ export async function runCrossHarnessOrchestration({
             ? `CHANGES_REQUESTED (fixed in ${fixCyclesCompleted} cycle${fixCyclesCompleted > 1 ? 's' : ''})`
             : reviewVerdict;
 
+      let changeMap = normalizeChangeMap(
+        readinessCheck?.changeMap ?? readinessCheck?.change_map
+      );
+      if (!changeMap && (typeof buildChangeMapFn === 'function' || cwd)) {
+        try {
+          const rawMap =
+            typeof buildChangeMapFn === 'function'
+              ? await buildChangeMapFn({ cwd, targetBranch, branch: finalBranch })
+              : buildGitChangeMap({ cwd, targetBranch });
+          changeMap = normalizeChangeMap(rawMap);
+        } catch {
+          changeMap = null;
+        }
+      }
+
       const mergePayload = {
         mode: 'merge',
         itemId: item.id,
@@ -1907,6 +1927,7 @@ export async function runCrossHarnessOrchestration({
         verification: `Reviewer Verdict: ${verdictLabel}${readinessCheck.summary ? `; ${readinessCheck.summary}` : ''}`,
         reviewerVerdict: reviewVerdict,
         chatId: lastExternalSessionId || undefined,
+        ...(changeMap ? { changeMap } : {}),
         summary: `Orchestrated run completed on branch ${finalBranch || '(current)'}${finalHeadSha ? ` (${finalHeadSha})` : ''} targeting ${targetBranch}.${finalPrUrl ? ` PR: ${finalPrUrl}.` : ''} Reviewer Verdict: ${verdictLabel}.`,
         author: `agent:${sessionHarness}-orchestrator`,
       };

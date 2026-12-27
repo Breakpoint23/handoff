@@ -11,7 +11,14 @@ import { DbStore } from '../src/core/db-store.js';
 import { buildRunnerPrompt, startRunnerLoop } from '../src/core/runner.js';
 import { buildOrchestratorPrompt } from '../src/core/orchestrator.js';
 import { buildProjectAgentPrompt } from '../src/core/project-agent.js';
-import { verifyCompletedMerge } from '../src/core/git-delivery.js';
+import {
+  verifyCompletedMerge,
+  buildGitChangeMap,
+  normalizeChangeMap,
+  classifyChangeLayer,
+  expandNumstatRename,
+} from '../src/core/git-delivery.js';
+import { runCrossHarnessOrchestration } from '../src/core/cross-harness-orchestrator.js';
 import { createDefaultHarnessRegistry } from '../src/core/harnesses/index.js';
 import { MemoryDbStore, startTestServer } from './helpers/memory-db-store.js';
 import {
@@ -1263,4 +1270,530 @@ test('FEAT-040: DbStore SQL contract maintains parity with MemoryDbStore for aut
   // Idempotent second call closes 0 items because both are already done
   const res2 = await db.autoCloseMergedItems({ sessionId: 'sess-merge-sql', note: 'Duplicate call' });
   assert.equal(res2.closedItems.length, 0);
+});
+
+// ---- FEAT-047: Merge Visual Change Map, Orchestrator Wiring & Store Parity ----
+
+test('FEAT-047: buildGitChangeMap parses real temp git repo across all 5 layers with renames, binary, hunks, risks, and truncation', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-cm-repo-'));
+  try {
+    const git = (...args) =>
+      execFileSync('git', args, {
+        cwd: tmpDir,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+    git('init', '-b', 'v2');
+    git('config', 'user.email', 'test@handoff.local');
+    git('config', 'user.name', 'Test User');
+
+    fs.mkdirSync(path.join(tmpDir, 'src/core'), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'public/js'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpDir, 'src/core/old-auth.js'),
+      [
+        'export function checkAuth(user) {',
+        '  if (!user) return false;',
+        '  if (!user.id) return false;',
+        '  return Boolean(user.active);',
+        '}',
+        'export function getUserRole(user) {',
+        '  return user?.role || "viewer";',
+        '}',
+        'export function hasScope(user, scope) {',
+        '  return Array.isArray(user?.scopes) && user.scopes.includes(scope);',
+        '}',
+        '',
+      ].join('\n')
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, 'public/js/app.js'),
+      'export const version = 1;\nconsole.log(version);\n'
+    );
+    fs.writeFileSync(path.join(tmpDir, 'package.json'), '{\n  "name": "demo",\n  "version": "1.0.0"\n}\n');
+    git('add', '-A');
+    git('commit', '-m', 'base v2');
+
+    // Create feature branch with all 5 layers + rename + binary
+    git('checkout', '-b', 'feat/feat-047-demo');
+
+    // 1. Schema layer (SQL migration -> schema_migration high risk)
+    fs.mkdirSync(path.join(tmpDir, 'src/db/migrations'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpDir, 'src/db/migrations/004_demo.sql'),
+      'ALTER TABLE proposals ADD COLUMN IF NOT EXISTS audit_tag TEXT;\nCREATE INDEX IF NOT EXISTS idx_audit ON proposals(audit_tag);\n'
+    );
+
+    // 2. Backend layer (rename + modify auth file -> auth_security high risk)
+    git('mv', 'src/core/old-auth.js', 'src/core/auth-guard.js');
+    fs.writeFileSync(
+      path.join(tmpDir, 'src/core/auth-guard.js'),
+      [
+        'export function checkAuth(user) {',
+        '  if (!user) return false;',
+        '  if (!user.id) return false;',
+        '  return Boolean(user.active);',
+        '}',
+        'export function getUserRole(user) {',
+        '  return user?.role || "viewer";',
+        '}',
+        'export function hasScope(user, scope) {',
+        '  return Array.isArray(user?.scopes) && user.scopes.includes(scope);',
+        '}',
+        'export function isAdmin(user) {',
+        '  return user?.role === "admin";',
+        '}',
+        '',
+      ].join('\n')
+    );
+
+    // 3. Frontend layer (JS modification + binary PNG asset -> binary_files medium risk)
+    fs.writeFileSync(
+      path.join(tmpDir, 'public/js/app.js'),
+      'export const version = 2;\nexport const feature = "change-map";\nconsole.log(version, feature);\n'
+    );
+    fs.mkdirSync(path.join(tmpDir, 'public/img'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpDir, 'public/img/icon.png'),
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
+    );
+
+    // 4. Tests layer
+    fs.mkdirSync(path.join(tmpDir, 'test'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpDir, 'test/v2-demo.test.js'),
+      'import test from "node:test";\ntest("ok", () => {});\n'
+    );
+
+    // 5. Config layer
+    fs.writeFileSync(path.join(tmpDir, 'package.json'), '{\n  "name": "demo",\n  "version": "1.1.0"\n}\n');
+
+    git('add', '-A');
+    git('commit', '-m', 'feat: layered changes');
+
+    const cm = buildGitChangeMap({ cwd: tmpDir, targetBranch: 'v2' });
+    assert.ok(cm, 'buildGitChangeMap should return a normalized change map');
+    assert.equal(cm.baseRef, 'v2');
+    assert.ok(cm.headSha.length >= 6);
+    assert.equal(cm.totals.files, 6);
+    assert.equal(cm.totals.binaryFiles, 1);
+    assert.ok(cm.totals.additions > 0);
+    assert.ok(cm.totals.deletions > 0);
+    assert.equal(cm.truncatedCount, 0);
+
+    // Layer distribution checks
+    assert.equal(cm.layers.schema.files, 1);
+    assert.equal(cm.layers.backend.files, 1);
+    assert.equal(cm.layers.frontend.files, 2); // app.js + icon.png
+    assert.equal(cm.layers.tests.files, 1);
+    assert.equal(cm.layers.config.files, 1);
+
+    // Rename handling
+    const renamed = cm.files.find((f) => f.path === 'src/core/auth-guard.js');
+    assert.ok(renamed, 'renamed backend file should be present');
+    assert.equal(renamed.status, 'R');
+    assert.equal(renamed.oldPath, 'src/core/old-auth.js');
+    assert.equal(renamed.layer, 'backend');
+    assert.ok(renamed.patch && renamed.patch.includes('@@'));
+
+    // Binary handling
+    const binFile = cm.files.find((f) => f.path === 'public/img/icon.png');
+    assert.ok(binFile, 'binary file should be present');
+    assert.equal(binFile.binary, true);
+    assert.equal(binFile.additions, 0);
+    assert.equal(binFile.deletions, 0);
+    assert.equal(binFile.patch, undefined);
+
+    // Automated risk flags
+    const riskCodes = new Set(cm.risks.map((r) => r.code));
+    assert.ok(riskCodes.has('schema_migration'));
+    assert.ok(riskCodes.has('auth_security'));
+    assert.ok(riskCodes.has('binary_files'));
+    assert.equal(cm.risks.find((r) => r.code === 'schema_migration').severity, 'high');
+    assert.equal(cm.risks.find((r) => r.code === 'auth_security').severity, 'high');
+
+    // Truncation preserves exact pre-truncation aggregate totals & churn order
+    const capped = buildGitChangeMap({ cwd: tmpDir, targetBranch: 'v2', maxFiles: 2 });
+    assert.equal(capped.files.length, 2);
+    assert.equal(capped.truncatedCount, 4);
+    assert.deepEqual(capped.totals, cm.totals);
+    assert.deepEqual(capped.layers, cm.layers);
+    assert.ok(
+      capped.files[0].additions + capped.files[0].deletions >=
+        capped.files[1].additions + capped.files[1].deletions
+    );
+
+    // Non-fatal null on missing ref or invalid cwd
+    assert.equal(buildGitChangeMap({ cwd: tmpDir, targetBranch: 'nonexistent-branch-xyz' }), null);
+    assert.equal(buildGitChangeMap({ cwd: os.tmpdir(), targetBranch: 'v2' }), null);
+
+    // Pure helper checks
+    assert.deepEqual(expandNumstatRename('src/{old => new}/auth.js'), {
+      path: 'src/new/auth.js',
+      oldPath: 'src/old/auth.js',
+    });
+    assert.deepEqual(expandNumstatRename('src/{ => sub}/file.js'), {
+      path: 'src/sub/file.js',
+      oldPath: 'src/file.js',
+    });
+    assert.equal(classifyChangeLayer('test/v2-auth.test.js'), 'tests');
+    assert.equal(classifyChangeLayer('src/db/migrations/005_idx.sql'), 'schema');
+    assert.equal(classifyChangeLayer('public/styles.css'), 'frontend');
+    assert.equal(classifyChangeLayer('.github/workflows/ci.yml'), 'config');
+    assert.equal(classifyChangeLayer('src/server.js'), 'backend');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FEAT-047: runCrossHarnessOrchestration attaches changeMap across both default checkPrMergeReadiness and custom checkReadinessFn paths (non-fatal when git unavailable)', async () => {
+  const bareDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-cm-bare-'));
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-cm-work-'));
+  const logsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-cm-logs-'));
+  try {
+    const runGit = (cwd, ...args) =>
+      execFileSync('git', args, {
+        cwd,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+    runGit(bareDir, 'init', '--bare', '-b', 'v2');
+    runGit(workDir, 'init', '-b', 'v2');
+    runGit(workDir, 'config', 'user.email', 'test@handoff.local');
+    runGit(workDir, 'config', 'user.name', 'Test User');
+    runGit(workDir, 'remote', 'add', 'origin', bareDir);
+    fs.mkdirSync(path.join(workDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(workDir, 'src/index.js'), 'export const x = 1;\n');
+    runGit(workDir, 'add', '-A');
+    runGit(workDir, 'commit', '-m', 'init v2');
+    runGit(workDir, 'push', '-u', 'origin', 'v2');
+
+    runGit(workDir, 'checkout', '-b', 'feat/feat-047-orch');
+    fs.writeFileSync(path.join(workDir, 'src/index.js'), 'export const x = 2;\nexport const y = 3;\n');
+    runGit(workDir, 'add', '-A');
+    runGit(workDir, 'commit', '-m', 'feat: update index');
+    runGit(workDir, 'push', '-u', 'origin', 'feat/feat-047-orch');
+
+    const makeMockAdapter = (id, fn) => ({
+      id,
+      defaultTransport: 'stream-json',
+      defaultCommand: id,
+      runTurn: async (opts) => fn(opts),
+    });
+
+    const baseOpts = {
+      pipeline: {
+        engine: 'runner',
+        maxReviewCycles: 1,
+        stages: {
+          explore: { enabled: false, harness: 'claude', model: '', adapter: null },
+          implement: {
+            stage: 'implement',
+            enabled: true,
+            harness: 'claude',
+            model: 'claude-sonnet-4-5',
+            transport: 'stream-json',
+            command: 'claude',
+            adapter: makeMockAdapter('claude', async () => ({
+              ok: true,
+              code: 0,
+              externalSessionId: 'impl-cm-1',
+              response: 'Completed stage successfully.',
+              numTurns: 1,
+              durationMs: 20,
+            })),
+          },
+          review: {
+            stage: 'review',
+            enabled: true,
+            harness: 'codex',
+            model: 'gpt-5.1-codex-mini',
+            transport: 'stream-json',
+            command: 'codex',
+            adapter: makeMockAdapter('codex', async () => ({
+              ok: true,
+              code: 0,
+              externalSessionId: 'rev-cm-1',
+              response: 'VERDICT: APPROVE\nLooks clean.',
+              numTurns: 1,
+              durationMs: 15,
+            })),
+          },
+        },
+      },
+      session: {
+        id: 'sess-cm-1',
+        harness: 'claude',
+        action: 'orchestrate',
+        metadata: { target_branch: 'v2', delivery_policy: 'pr_approval' },
+      },
+      item: {
+        id: 'FEAT-047',
+        project: 'handoff',
+        title: 'Change Map',
+        type: 'feature',
+        status: 'todo',
+        priority: 'high',
+        body: '## Implementation Plan\nAlready planned.\n',
+      },
+      project: { slug: 'handoff', name: 'Handoff', default_branch: 'v2' },
+      logsDir,
+      cliPath: CLI_PATH,
+      ghAvailable: false,
+      logger: { log() {}, error() {}, warn() {} },
+    };
+
+    // Path 1: default checkPrMergeReadiness against real temp repo
+    const submittedDefault = [];
+    const res1 = await runCrossHarnessOrchestration({
+      ...baseOpts,
+      cwd: workDir,
+      onSubmitMergeProposal: async (payload) => {
+        submittedDefault.push(payload);
+        return { proposal: { id: 'prop-cm-1' } };
+      },
+    });
+    assert.equal(res1.ok, true);
+    assert.equal(submittedDefault.length, 1);
+    assert.ok(submittedDefault[0].changeMap, 'default readiness path must attach changeMap');
+    assert.equal(submittedDefault[0].changeMap.totals.files, 1);
+    assert.equal(submittedDefault[0].changeMap.files[0].path, 'src/index.js');
+
+    // Path 2: custom checkReadinessFn still computes changeMap from cwd
+    const submittedCustom = [];
+    const res2 = await runCrossHarnessOrchestration({
+      ...baseOpts,
+      cwd: workDir,
+      checkReadinessFn: async () => ({
+        ready: true,
+        branch: 'feat/feat-047-orch',
+        headSha: 'abc1234',
+        prUrl: 'https://github.com/Breakpoint23/handoff/pull/47',
+        summary: 'Readiness OK',
+      }),
+      onSubmitMergeProposal: async (payload) => {
+        submittedCustom.push(payload);
+        return { proposal: { id: 'prop-cm-2' } };
+      },
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(submittedCustom.length, 1);
+    assert.ok(submittedCustom[0].changeMap, 'custom checkReadinessFn path must attach changeMap');
+    assert.equal(submittedCustom[0].changeMap.files[0].path, 'src/index.js');
+
+    // Path 3: non-fatal when git diff is unavailable
+    const submittedNoGit = [];
+    const res3 = await runCrossHarnessOrchestration({
+      ...baseOpts,
+      cwd: logsDir, // not a git repo
+      checkReadinessFn: async () => ({
+        ready: true,
+        branch: 'feat/feat-047-orch',
+        headSha: 'abc1234',
+        summary: 'Readiness OK',
+      }),
+      onSubmitMergeProposal: async (payload) => {
+        submittedNoGit.push(payload);
+        return { proposal: { id: 'prop-cm-3' } };
+      },
+    });
+    assert.equal(res3.ok, true);
+    assert.equal(submittedNoGit.length, 1);
+    assert.equal(submittedNoGit[0].changeMap, undefined);
+  } finally {
+    fs.rmSync(bareDir, { recursive: true, force: true });
+    fs.rmSync(workDir, { recursive: true, force: true });
+    fs.rmSync(logsDir, { recursive: true, force: true });
+  }
+});
+
+test('FEAT-047: POST /api/proposals whitelists change_map and DbStore/MemoryDbStore normalize identically', async () => {
+  const store = new MemoryDbStore();
+  const { server, baseUrl } = await startTestServer(store, {
+    auth: { passwordHash: '', password: '' },
+    runnerToken: '',
+  });
+
+  const rawChangeMap = {
+    baseRef: 'v2',
+    headSha: 'deadbeef',
+    totals: { files: 3, additions: 120, deletions: 15, binaryFiles: 1 },
+    files: [
+      {
+        path: './src/db/migrations/004_test.sql',
+        status: 'a',
+        additions: 100,
+        deletions: 0,
+        binary: false,
+        patch: Array.from({ length: 80 }, (_, i) => `+line ${i + 1}`).join('\n'),
+      },
+      {
+        path: 'public/img/logo.png',
+        status: 'A',
+        additions: 99, // binary must clamp to 0
+        deletions: 5,
+        binary: true,
+        patch: 'should-be-dropped',
+      },
+      {
+        path: 'src/core/auth.js',
+        oldPath: './src/core/legacy-auth.js',
+        status: 'R',
+        additions: 20,
+        deletions: 15,
+        binary: false,
+        patch: '@@ -1,2 +1,2 @@\n-old\n+new',
+      },
+    ],
+  };
+
+  try {
+    await store.createProject({ name: 'Handoff', slug: 'handoff', default_branch: 'v2' });
+    const item = await store.createItem({
+      project: 'handoff',
+      type: 'feature',
+      title: 'Visual Change Map',
+      status: 'in_progress',
+    });
+
+    // 1. POST /api/proposals with camelCase changeMap
+    const res1 = await fetch(`${baseUrl}/api/proposals`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'merge',
+        itemId: item.id,
+        codeBranch: 'feat/feat-047',
+        targetBranch: 'v2',
+        changeMap: rawChangeMap,
+        summary: 'Merge with change map',
+      }),
+    });
+    assert.equal(res1.status, 201);
+    const data1 = await res1.json();
+    const memMap = data1.proposal.payload.change_map;
+    assert.ok(memMap, 'change_map should be persisted in proposal payload');
+    assert.equal(data1.proposal.payload.changeMap, undefined, 'camelCase changeMap must be stripped');
+    assert.equal(memMap.files[0].path, 'src/db/migrations/004_test.sql');
+    assert.equal(memMap.files[0].patchTruncated, true);
+    assert.equal(memMap.files[0].patch.split('\n').length, 60);
+    const binEntry = memMap.files.find((f) => f.path === 'public/img/logo.png');
+    assert.equal(binEntry.additions, 0);
+    assert.equal(binEntry.patch, undefined);
+
+    // 2. Invalid change_map payload is cleanly stripped
+    const resInvalid = await fetch(`${baseUrl}/api/proposals`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'merge',
+        itemId: item.id,
+        codeBranch: 'feat/feat-047',
+        targetBranch: 'v2',
+        change_map: 'not-a-valid-map',
+      }),
+    });
+    assert.equal(resInvalid.status, 201);
+    const dataInvalid = await resInvalid.json();
+    assert.equal(dataInvalid.proposal.payload.change_map, undefined);
+
+    // 3. DbStore parity check against MemoryDbStore using fake Postgres client
+    let persistedPayload = null;
+    const itemRow = {
+      id: item.id,
+      project_slug: 'handoff',
+      type: 'feature',
+      title: 'Visual Change Map',
+      status: 'in_progress',
+      priority: 'high',
+      labels: [],
+      code_branch: 'feat/feat-047',
+      code_pr: '',
+      chat_id: '',
+      body: '',
+      created_at: new Date(),
+      updated_at: new Date(),
+    };
+    const fakeClient = {
+      async query(sql, params = []) {
+        const norm = sql.replace(/\s+/g, ' ').trim();
+        if (norm === 'BEGIN' || norm === 'COMMIT' || norm === 'ROLLBACK') {
+          return { rows: [], rowCount: 0 };
+        }
+        if (norm.startsWith('SELECT * FROM items WHERE LOWER(id) = LOWER($1)')) {
+          return { rows: [itemRow], rowCount: 1 };
+        }
+        if (norm.startsWith('SELECT default_branch FROM projects WHERE slug = $1')) {
+          return { rows: [{ default_branch: 'v2' }], rowCount: 1 };
+        }
+        if (norm.startsWith('INSERT INTO proposals')) {
+          persistedPayload = JSON.parse(params[8]);
+          return {
+            rows: [
+              {
+                id: params[0],
+                item_id: params[1],
+                session_id: params[2],
+                message_id: params[3],
+                mode: params[4],
+                title: params[5],
+                summary: params[6],
+                author: params[7],
+                payload: persistedPayload,
+                status: 'pending',
+                decision_note: '',
+                created_at: new Date(),
+                resolved_at: null,
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        if (norm.startsWith('INSERT INTO messages')) {
+          return {
+            rows: [
+              {
+                id: 501,
+                item_id: params[0],
+                session_id: params[1],
+                sender_type: params[2],
+                sender_name: params[3],
+                kind: params[4],
+                content: params[5],
+                metadata: JSON.parse(params[6] || '{}'),
+                created_at: new Date(),
+              },
+            ],
+            rowCount: 1,
+          };
+        }
+        if (norm.startsWith('SELECT i.*') && norm.includes('FROM items i')) {
+          return { rows: [{ ...itemRow, messages_count: 1, pending_proposals_count: 1 }], rowCount: 1 };
+        }
+        return { rows: [], rowCount: 0 };
+      },
+      release() {},
+    };
+    const dbStore = new DbStore({ connect: async () => fakeClient, query: fakeClient.query });
+    const dbRes = await dbStore.createProposal({
+      mode: 'merge',
+      itemId: item.id,
+      title: 'Merge with change map',
+      summary: 'Merge with change map',
+      author: 'agent',
+      payload: {
+        codeBranch: 'feat/feat-047',
+        targetBranch: 'v2',
+        changeMap: rawChangeMap,
+      },
+    });
+
+    assert.equal(dbRes.proposal.payload.changeMap, undefined);
+    assert.deepEqual(dbRes.proposal.payload.change_map, memMap);
+    assert.deepEqual(dbRes.proposal.payload.change_map, normalizeChangeMap(rawChangeMap));
+  } finally {
+    server.close();
+  }
 });

@@ -10,6 +10,7 @@
  */
 
 import { escapeHtml } from './minimal-views.js';
+import { computePlanDrift, renderLayeredChangeMapHtml } from './change-map-ui.js';
 import {
   getSupportedEffortsForHarness,
   renderDispatchHarnessOptionsHtml,
@@ -91,7 +92,7 @@ export function isNonMainBaseBranch(branch) {
   return Boolean(clean && clean.toLowerCase() !== 'main');
 }
 
-export function renderMergeProposalMetaHtml(prop) {
+export function renderMergeProposalMetaHtml(prop, { planFlowFiles = null } = {}) {
   if (!prop || prop.mode !== 'merge') return '';
   const payload = prop.payload || {};
   const branch = String(payload.code_branch || payload.branch || '').trim();
@@ -100,6 +101,11 @@ export function renderMergeProposalMetaHtml(prop) {
   const safePrUrl = sanitizeExternalUrl(payload.code_pr || payload.pr || '');
   const batchItems = Array.isArray(payload.batch_items) ? payload.batch_items.filter(Boolean) : [];
   const verification = String(payload.verification || '').trim();
+  const changeMap = payload.change_map || payload.changeMap || null;
+  const drift =
+    changeMap && Array.isArray(planFlowFiles) && planFlowFiles.length > 0
+      ? computePlanDrift(changeMap, planFlowFiles)
+      : null;
 
   const branchPillClass = nonMainTarget ? 'merge-branch-pill is-non-main-target' : 'merge-branch-pill';
   const branchPill = `<span class="${branchPillClass}"><code>${escapeHtml(branch || 'feature-branch')}</code> <span class="merge-arrow" aria-hidden="true">→</span> <code>${escapeHtml(target)}</code></span>`;
@@ -116,12 +122,16 @@ export function renderMergeProposalMetaHtml(prop) {
   const verificationHtml = verification
     ? `<div class="merge-verification-note">✓ ${escapeHtml(verification)}</div>`
     : '';
+  const changeMapHtml = changeMap
+    ? renderLayeredChangeMapHtml(changeMap, { drift, proposalId: prop.id || '' })
+    : '';
 
   return `
     <div class="merge-proposal-meta">
       <div class="merge-proposal-pills">${branchPill}${prLink}${batchPill}</div>
       ${baseBranchCalloutHtml}
       ${verificationHtml}
+      ${changeMapHtml}
     </div>
   `;
 }

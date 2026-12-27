@@ -845,6 +845,7 @@ export function bindMarkdownEvents(
   {
     onOpenItem = null,
     onCopy = null,
+    onJumpToDiffFile = null,
     clipboard = null,
     resetDelayMs = 1400,
     theme = null,
@@ -853,7 +854,7 @@ export function bindMarkdownEvents(
 ) {
   if (!container || typeof container.addEventListener !== 'function') return;
 
-  const opts = { onOpenItem, onCopy, clipboard, resetDelayMs, theme, mermaidLoader };
+  const opts = { onOpenItem, onCopy, onJumpToDiffFile, clipboard, resetDelayMs, theme, mermaidLoader };
   if (boundMarkdownContainers.has(container)) {
     boundMarkdownContainers.set(container, opts);
     return;
@@ -914,6 +915,7 @@ export function bindMarkdownEvents(
     await handleVisualPreviewClick(event, container, {
       theme: currentOpts.theme,
       mermaidLoader: currentOpts.mermaidLoader,
+      onJumpToDiffFile: currentOpts.onJumpToDiffFile,
     });
   });
 }

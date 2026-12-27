@@ -501,7 +501,7 @@ function renderFlowInspectorHtml(spec, safeId) {
   const outgoing = spec.edges.filter((e) => e.fromSafeId === safeId);
 
   const filePillHtml = node.file
-    ? `<button type="button" class="md-file-pill" data-file-path="${escapeHtml(node.file)}" title="Copy path: ${escapeHtml(node.file)}"><span class="md-file-pill-label">${escapeHtml(node.file)}</span></button>`
+    ? `<button type="button" class="md-file-pill" data-file-path="${escapeHtml(node.file)}" title="Copy path: ${escapeHtml(node.file)}"><span class="md-file-pill-label">${escapeHtml(node.file)}</span></button><button type="button" class="vp-btn vp-btn-jump-diff" data-cm-jump-file="${escapeHtml(node.file)}" title="Jump to diff hunk for ${escapeHtml(node.file)}">Inspect Diff →</button>`
     : '';
   const symbolHtml = node.symbol
     ? `<code class="vp-inspector-symbol">${escapeHtml(node.symbol)}</code>`
@@ -911,6 +911,18 @@ function toggleFlowNodeInspector(block, safeId) {
 export async function handleVisualPreviewClick(event, _container, opts = {}) {
   const target = event?.target;
   if (!target || typeof target.closest !== 'function') return false;
+
+  const jumpDiffBtn = target.closest('[data-cm-jump-file]');
+  if (jumpDiffBtn) {
+    event.preventDefault?.();
+    event.stopPropagation?.();
+    const filePath = jumpDiffBtn.dataset?.cmJumpFile || '';
+    if (filePath && typeof opts.onJumpToDiffFile === 'function') {
+      opts.onJumpToDiffFile(filePath);
+      return true;
+    }
+    return false;
+  }
 
   const actionBtn = target.closest('[data-vp-action]');
   if (actionBtn) {
