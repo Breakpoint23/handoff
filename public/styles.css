@@ -1306,6 +1306,7 @@ kbd {
   min-width: 0;
   overflow-x: hidden;
   overflow-y: auto;
+  overflow-anchor: none;
   padding: 16px;
   display: flex;
   flex-direction: column;
