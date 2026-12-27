@@ -175,6 +175,7 @@ export function buildCspHeader({ isHttps = false } = {}) {
     "img-src 'self' data:",
     "font-src 'self'",
     `connect-src ${connectSrc}`,
+    "frame-src 'self'",
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",

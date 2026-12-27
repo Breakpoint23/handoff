@@ -82,6 +82,11 @@ test('plan and plan_revision rubrics include complexity tiers, 6-point lens, and
   assert.match(plan, /never mutate/i);
   assert.match(plan, /never install/i);
   assert.match(plan, /options table/i);
+  // Opt-in visual planning conventions
+  assert.match(plan, /flow-diff/);
+  assert.match(plan, /mermaid/);
+  assert.match(plan, /ui-preview/);
+  assert.match(plan, /omit for trivial Tier 1/i);
   // Must not trigger NEEDS APPROVAL marker in plan prompts
   assert.equal(plan.includes('NEEDS APPROVAL:'), false);
 
@@ -128,7 +133,16 @@ test('review, plan_review, and review_fix rubrics enforce two-bucket objectivity
   assert.match(agentResearchPlan, /YAGNI/i);
   assert.match(agentResearchPlan, /failure modes/i);
   assert.match(agentResearchPlan, /non-mutating empirical probes/i);
+  assert.match(agentResearchPlan, /flow-diff/);
+  assert.match(agentResearchPlan, /mermaid/);
+  assert.match(agentResearchPlan, /ui-preview/);
   assert.equal(agentResearchPlan.includes('NEEDS APPROVAL:'), false);
+
+  const projectAgent = getDesignRubric('project_agent');
+  assert.match(projectAgent, /flow-diff/);
+  assert.match(projectAgent, /mermaid/);
+  assert.match(projectAgent, /ui-preview/);
+  assert.match(projectAgent, /omit for trivial Tier 1/i);
 
   const agentPlanReview = getDesignRubric('agent_plan_review');
   assert.match(agentPlanReview, /Blocking.*CHANGES_REQUESTED/i);

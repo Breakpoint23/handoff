@@ -219,6 +219,7 @@ The user wants a clear, detailed implementation plan and options for approval be
    - What you found in the codebase (citing exact file paths)
    - 2-3 concrete options with pros/cons and your recommendation
    - A concise, file-exact step-by-step implementation plan
+   - Optional Visual Plan Previews (Tier 2/3 only — omit for trivial Tier 1 fixes): for non-trivial backend/data-flow or UI changes, optionally include \`flow-diff\` JSON (\`nodes\` + \`edges\`), \`mermaid\`, or static zero-JS \`ui-preview\` HTML+CSS blocks
    - Any open questions needing the user's approval before starting work (include them directly inside your plan instead of submitting a separate approval card).
 
 ${getDesignRubric('plan')}`;

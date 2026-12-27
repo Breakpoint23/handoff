@@ -8,6 +8,10 @@ import {
 } from './api.js';
 import { escapeHtml, renderMarkdown, bindMarkdownEvents } from './markdown-preview.js';
 import {
+  hydrateVisualPreviews,
+  rethemeVisualPreviews,
+} from './modules/visual-preview.js';
+import {
   getHarnessInfo,
   getFastModelForHarness,
   getDefaultModelForHarness,
@@ -1406,6 +1410,7 @@ function renderProposalsView() {
     renderCardHtml,
   });
   bindProposalActionButtons($('mainContent'));
+  hydrateVisualPreviews($('mainContent')).catch(() => {});
 }
 
 function pruneSelectedImportKeys() {
@@ -2491,6 +2496,7 @@ function renderApprovalDetailModal({ queueNavOnly = false } = {}) {
   if (bodyEl) {
     bodyEl.innerHTML = bodyHtml;
     bodyEl.scrollTop = 0;
+    hydrateVisualPreviews(bodyEl).catch(() => {});
   }
   if (footerEl) {
     footerEl.innerHTML = footerHtml;
@@ -2829,6 +2835,7 @@ function renderChatPane({ forceScroll = false, preserveScroll = false } = {}) {
       onSetDefaultHarness: (h, m) => handleSetDefaultHarness(h, m),
       onOpenUsageView: () => openUsageViewFromDrawer(),
     });
+    hydrateVisualPreviews(timeline).catch(() => {});
   }
 
   renderComposerQuotaBanner();
@@ -3542,6 +3549,7 @@ function populateDrawerFields(item) {
   }
   $('drawerBody').value = item.body || '';
   $('drawerBodyPreview').innerHTML = renderMarkdown(item.body || '');
+  hydrateVisualPreviews($('drawerBodyPreview')).catch(() => {});
   $('drawerUpdatedMeta').textContent = `Updated ${formatRelative(item.updated_at)}`;
   setChatAction(state.chatAction);
   renderDrawerSessionHistory();
@@ -4454,6 +4462,7 @@ function bindEvents() {
     document.documentElement.dataset.theme = next;
     localStorage.setItem('handoff_theme', next);
     terminalController?.syncTheme();
+    rethemeVisualPreviews(next).catch(() => {});
   });
 
   // Buttons
@@ -4615,6 +4624,9 @@ function bindEvents() {
     $('drawerBody').classList.toggle('hidden', state.previewMode);
     $('drawerBodyPreview').classList.toggle('hidden', !state.previewMode);
     $('btnTogglePreview').textContent = state.previewMode ? 'Edit' : 'Preview';
+    if (state.previewMode) {
+      hydrateVisualPreviews($('drawerBodyPreview')).catch(() => {});
+    }
   });
 
   $('btnCopyChatId').addEventListener('click', async () => {

@@ -21,15 +21,15 @@ export const DESIGN_RUBRIC_STAGES = Object.freeze([
 
 export const DESIGN_RUBRIC_BLOCKS = Object.freeze({
   plan: `### Engineering & Solution Design Rubric
-Scale rigor by tier: **Tier 1** (local fix — surgical), **Tier 2** (feature — 2-3 options), **Tier 3** (architecture/perf — full trade-offs).
-6-point lens:
-1. **Reuse first:** use existing repo helpers/modules before adding new ones.
+Scale rigor: **Tier 1** (local fix), **Tier 2** (feature — 2-3 options), **Tier 3** (architecture/perf — trade-offs).
+1. **Reuse first:** existing repo helpers/modules before new ones.
 2. **Data & invariants:** clean structures, single source of truth, schema/store parity.
-3. **Complexity & I/O:** avoid O(n^2), N+1 queries, unbounded growth, blocking hot-path I/O.
-4. **Stdlib/libs vs custom:** prefer stdlib/repo deps over hand-rolled crypto/parsers; defer to repo \`AGENTS.md\`.
-5. **Simplest optimal (YAGNI):** reject speculative abstractions and over-engineering.
-6. **Failure modes & tests:** edge cases, cleanup/error paths, deterministic tests.
-**Empirical Probes (Non-Mutating):** For Tier 2/3 non-obvious perf/algo/query choices, run fast non-mutating tests or inline/\`/tmp\` micro-benchmarks on bounded synthetic data. Keep \`git status\` clean, never mutate repo/prod DB, never install deps, and report measured numbers in the options table.`,
+3. **Complexity & I/O:** avoid O(n^2), N+1 queries, unbounded growth, blocking I/O.
+4. **Stdlib/libs:** prefer stdlib/repo deps over custom crypto/parsers; obey \`AGENTS.md\`.
+5. **YAGNI:** simplest optimal option; skip speculative abstractions.
+6. **Failure modes & tests:** edge cases, error/cleanup paths, deterministic tests.
+**Empirical Probes (Non-Mutating):** For Tier 2/3 perf/algo/query choices, run non-mutating tests or \`/tmp\` micro-benchmarks on synthetic data; keep \`git status\` clean, never mutate repo/DB, never install deps, report numbers in the options table.
+**Visual Previews (Opt-In):** For Tier 2/3 flow/UI changes, optionally include \`flow-diff\` JSON, \`mermaid\`, or static zero-JS \`ui-preview\` (omit for trivial Tier 1 fixes).`,
 
   explore: `### Exploration Design Lens
 Stay strictly read-only and surface the concrete engineering facts downstream stages need to avoid slop:
@@ -68,15 +68,16 @@ Evaluate the proposed plan read-only against the 6-point design rubric, proporti
 - **Non-blocking (\`APPROVE\`)** — do NOT block for wording tweaks, speculative future-proofing, or tiny-input micro-optimizations.`,
 
   agent_research_plan: `### External Research & Solution Design Rubric
-Lead with **External State-of-the-Art Research**, then ground recommendations in our actual repositories:
-- **External Research First:** Research current methodologies, papers, RFCs/specs, official docs, and benchmarks via available read-only web search. Cite dates, versions, and verifiable URLs; if web tools are unavailable, disclose honestly and never fabricate citations or URLs.
-- **6-Point Design Lens (Tier 1 fix / Tier 2 feature / Tier 3 architecture):**
-  1. Reuse existing repo helpers/modules before adding new ones.
-  2. Keep clean data/state invariants and schema/store parity.
+Lead with **External State-of-the-Art Research**, then ground recommendations in our repos:
+- **External Research First:** Survey methodologies, papers, RFCs/specs, official docs, and benchmarks via read-only web search. Cite dates, versions, and verifiable URLs; if web tools are unavailable, disclose honestly and never fabricate URLs.
+- **6-Point Lens (Tier 1 fix / Tier 2 feature / Tier 3 architecture):**
+  1. Reuse existing repo helpers/modules first.
+  2. Preserve clean data/state invariants and schema/store parity.
   3. Avoid O(n^2), N+1 queries, and blocking hot-path I/O.
   4. Prefer stdlib/repo deps over custom crypto/parsers; honor \`AGENTS.md\`.
-  5. Apply YAGNI: reject hype or over-engineering when a simpler option fits.
-  6. Cover failure modes, tests, and non-mutating empirical probes for non-obvious trade-offs.`,
+  5. Apply YAGNI: prefer simpler options over hype.
+  6. Cover failure modes, tests, and non-mutating empirical probes.
+- **Visual Previews (Opt-In):** For Tier 2/3 flow/UI plans, optionally include \`flow-diff\`, \`mermaid\`, or static zero-JS \`ui-preview\` (omit for Tier 1 fixes).`,
 
   agent_plan_review: `### Objective Agent Research & Plan Review Rubric
 Evaluate external research, cross-repo architecture, and Proposed Ticket Breakdown read-only against the 6-point design rubric:
@@ -94,7 +95,7 @@ Revise the plan to resolve every verified blocking finding while keeping the des
 - Decline false-positive or speculative review items concisely with file/line evidence instead of over-engineering the plan.`,
 
   project_agent: `### Engineering Design Lens
-Apply proportionate rigor (**Tier 1** surgical fix / **Tier 2** feature / **Tier 3** architecture) when advising, triaging, or drafting dispatch instructions. Favor codebase reuse, clean data/state invariants, sound complexity/I/O, repo \`AGENTS.md\` compliance, YAGNI simplicity, and testable failure modes. For non-trivial architecture, schema, or performance work, recommend a read-only \`plan\` run (with non-mutating empirical probes where trade-offs are non-obvious) before dispatching \`work\` or \`orchestrate\`.`,
+Apply proportionate rigor (**Tier 1** fix / **Tier 2** feature / **Tier 3** architecture) when advising or drafting dispatch plans. Favor reuse, clean invariants, sound complexity/I/O, \`AGENTS.md\` compliance, YAGNI, and testable failure modes. Recommend read-only \`plan\` runs (with non-mutating probes when needed) before \`work\`/\`orchestrate\`. For Tier 2/3 flow or UI concepts, optionally include \`flow-diff\`, \`mermaid\`, or static zero-JS \`ui-preview\` (omit for trivial Tier 1 fixes).`,
 });
 
 /**
