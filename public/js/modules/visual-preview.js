@@ -345,8 +345,8 @@ function stripUnsafeUiTags(html) {
 function buildUiPreviewBaseStyles(theme) {
   const isLight = theme === 'light';
   const vars = isLight
-    ? '--bg:#f5f7fb;--bg-elev:#ffffff;--bg-card:#ffffff;--border:#dfe4ee;--text:#111827;--text-muted:#64748b;--accent:#4f46e5;--accent-soft:rgba(79,70,229,0.1);'
-    : '--bg:#0c0e14;--bg-elev:#131620;--bg-card:#181c28;--border:#252b3d;--text:#e8ecf4;--text-muted:#8b95ad;--accent:#6366f1;--accent-soft:rgba(99,102,241,0.16);';
+    ? '--bg:#f5f7fb;--bg-elev:#ffffff;--bg-card:#ffffff;--border:#dfe4ee;--text:#111827;--text-muted:#57667a;--accent:#4f46e5;--accent-soft:rgba(79,70,229,0.1);'
+    : '--bg:#0c0e14;--bg-elev:#131620;--bg-card:#181c28;--border:#252b3d;--text:#e8ecf4;--text-muted:#8b95ad;--accent:#5b5ef0;--accent-soft:rgba(91,94,240,0.16);';
 
   return `<style data-vp-base="1">
 :root{${vars}}

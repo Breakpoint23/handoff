@@ -32,7 +32,7 @@ export const THEMES = Object.freeze([
       background: '#f8fafc',
       foreground: '#0f172a',
       cursor: '#4f46e5',
-      selectionBackground: 'rgba(99, 102, 241, 0.25)',
+      selectionBackground: 'rgba(79, 70, 229, 0.22)',
     },
   }),
   freezeTheme({
@@ -41,15 +41,15 @@ export const THEMES = Object.freeze([
     shortName: 'Sage Linen',
     polarity: 'light',
     swatch: {
-      bg: '#f4f6f2',
-      surface: '#ffffff',
-      accent: '#2f6f55',
+      bg: '#f3f1ea',
+      surface: '#faf9f5',
+      accent: '#3a6b58',
     },
     xterm: {
-      background: '#f2f5ef',
-      foreground: '#1c2820',
-      cursor: '#2f6f55',
-      selectionBackground: 'rgba(47, 111, 85, 0.22)',
+      background: '#f0ede4',
+      foreground: '#1f2621',
+      cursor: '#3a6b58',
+      selectionBackground: 'rgba(58, 107, 88, 0.22)',
     },
   }),
   freezeTheme({
@@ -58,15 +58,15 @@ export const THEMES = Object.freeze([
     shortName: 'Gruvbox Light',
     polarity: 'light',
     swatch: {
-      bg: '#fbf1c7',
-      surface: '#f9f5d7',
-      accent: '#af3a03',
+      bg: '#f2ead7',
+      surface: '#faf5e8',
+      accent: '#a65a2a',
     },
     xterm: {
-      background: '#f9f5d7',
+      background: '#f6efe0',
       foreground: '#3c3836',
-      cursor: '#af3a03',
-      selectionBackground: 'rgba(175, 58, 3, 0.22)',
+      cursor: '#a65a2a',
+      selectionBackground: 'rgba(166, 90, 42, 0.22)',
     },
   }),
   freezeTheme({
@@ -77,13 +77,13 @@ export const THEMES = Object.freeze([
     swatch: {
       bg: '#0c0e14',
       surface: '#181c28',
-      accent: '#6366f1',
+      accent: '#5b5ef0',
     },
     xterm: {
       background: '#0b0e14',
-      foreground: '#e5e7eb',
+      foreground: '#e8ecf4',
       cursor: '#818cf8',
-      selectionBackground: 'rgba(99, 102, 241, 0.35)',
+      selectionBackground: 'rgba(91, 94, 240, 0.35)',
     },
   }),
   freezeTheme({
@@ -109,15 +109,15 @@ export const THEMES = Object.freeze([
     shortName: 'Gruvbox Dark',
     polarity: 'dark',
     swatch: {
-      bg: '#282828',
-      surface: '#3c3836',
-      accent: '#fe8019',
+      bg: '#1d2021',
+      surface: '#2c2a28',
+      accent: '#d8a657',
     },
     xterm: {
-      background: '#1d2021',
-      foreground: '#ebdbb2',
-      cursor: '#fe8019',
-      selectionBackground: 'rgba(254, 128, 25, 0.28)',
+      background: '#181a1b',
+      foreground: '#d4be98',
+      cursor: '#d8a657',
+      selectionBackground: 'rgba(216, 166, 87, 0.28)',
     },
   }),
 ]);
