@@ -38,6 +38,17 @@ import {
   resolveEffectiveEffort,
   resolveOrchestratorSubagentModels,
 } from './model-policy.js';
+import {
+  DEFAULT_ACP_IDLE_TIMEOUT_SECONDS,
+  DEFAULT_ACP_MAX_STALL_RETRIES,
+  parseNonNegativeNumber,
+  mergeUsage,
+  mergeStallAttemptResults,
+  canAutoResumeStall,
+  buildStallRecoveryPrompt,
+  buildStallStatusEvent,
+  formatStallFailureMessage,
+} from './stall-recovery.js';
 
 export {
   extractPrUrlFromText,
@@ -48,26 +59,6 @@ export {
   buildGitChangeMap,
   normalizeChangeMap,
 };
-
-function mergeUsage(acc, next) {
-  if (!next || typeof next !== 'object') return acc;
-  if (!acc) {
-    return {
-      input_tokens: Number(next.input_tokens || 0),
-      output_tokens: Number(next.output_tokens || 0),
-      thinking_tokens: Number(next.thinking_tokens || 0),
-      cache_read_tokens: Number(next.cache_read_tokens || 0),
-      total_tokens: Number(next.total_tokens || 0),
-    };
-  }
-  return {
-    input_tokens: acc.input_tokens + Number(next.input_tokens || 0),
-    output_tokens: acc.output_tokens + Number(next.output_tokens || 0),
-    thinking_tokens: acc.thinking_tokens + Number(next.thinking_tokens || 0),
-    cache_read_tokens: acc.cache_read_tokens + Number(next.cache_read_tokens || 0),
-    total_tokens: acc.total_tokens + Number(next.total_tokens || 0),
-  };
-}
 
 function mergeOrchestrationLayers(...layers) {
   let merged = normalizeOrchestrationConfig({});
@@ -306,10 +297,13 @@ export function resolveOrchestrationPipeline({
 
 function createStageExecutor({
   session,
+  item = null,
   cwd,
   logsDir,
   env = {},
   timeoutSeconds = 0,
+  idleTimeoutSeconds = DEFAULT_ACP_IDLE_TIMEOUT_SECONDS,
+  maxStallRetries = DEFAULT_ACP_MAX_STALL_RETRIES,
   sessionHarness,
   primaryStageKeys,
   logPrefix = '[runner][orchestrate]',
@@ -322,6 +316,11 @@ function createStageExecutor({
   streamSpawnFn,
   logger = console,
 }) {
+  const effectiveMaxStallRetries = parseNonNegativeNumber(
+    maxStallRetries,
+    DEFAULT_ACP_MAX_STALL_RETRIES,
+    { integer: true }
+  );
   const state = {
     stageRecords: [],
     totalUsage: null,
@@ -416,68 +415,136 @@ function createStageExecutor({
             })
         : undefined;
 
-    let rawRes;
-    try {
-      rawRes = await target.adapter.runTurn({
-        command: target.command,
-        transport: target.transport,
-        cwd,
-        logFile: stageLogFile,
-        env: {
-          ...env,
-          HANDOFF_ORCHESTRATE_STAGE: stageKey,
-        },
-        prompt,
-        mode: stageMode,
-        model: target.model,
-        reasoningEffort: target.reasoningEffort || '',
-        effort: target.reasoningEffort || '',
-        resumeSessionId: stageResumeId,
-        resumeChatId: stageResumeId,
-        addDir: stageAddDir,
-        addDirs: stageAddDirs,
-        sandbox: stageSandbox,
-        timeoutSeconds,
-        onSpawn,
-        onEvents: (evList) => {
-          // Tag streamed deltas with subagentKey so the UI distinguishes stage output cleanly
-          const tagged = (Array.isArray(evList) ? evList : [])
-            .map((ev) => {
-              if (ev.type === 'delta' || ev.type === 'thought_delta') {
-                return { ...ev, subagentKey: stageKey, senderName: `${role} (${target.harness})` };
-              }
-              if (
-                ev.type === 'conversation_id' ||
-                ev.type === 'model_resolved' ||
-                ev.type === 'effort_resolved'
-              ) {
-                if (primaryStageKeys.has(stageKey) && target.harness === sessionHarness) {
-                  return ev;
+    let attemptPrompt = prompt;
+    let attemptResumeId = stageResumeId;
+    let retriesUsed = 0;
+    let res = null;
+
+    while (true) {
+      let rawRes;
+      try {
+        rawRes = await target.adapter.runTurn({
+          command: target.command,
+          transport: target.transport,
+          cwd,
+          logFile: stageLogFile,
+          env: {
+            ...env,
+            HANDOFF_ORCHESTRATE_STAGE: stageKey,
+          },
+          prompt: attemptPrompt,
+          mode: stageMode,
+          model: target.model,
+          reasoningEffort: target.reasoningEffort || '',
+          effort: target.reasoningEffort || '',
+          resumeSessionId: attemptResumeId,
+          resumeChatId: attemptResumeId,
+          addDir: stageAddDir,
+          addDirs: stageAddDirs,
+          sandbox: stageSandbox,
+          timeoutSeconds,
+          idleTimeoutSeconds,
+          onSpawn,
+          onEvents: (evList) => {
+            // Tag streamed deltas with subagentKey so the UI distinguishes stage output cleanly
+            const tagged = (Array.isArray(evList) ? evList : [])
+              .map((ev) => {
+                if (ev.type === 'delta' || ev.type === 'thought_delta') {
+                  return { ...ev, subagentKey: stageKey, senderName: `${role} (${target.harness})` };
                 }
-                return null;
-              }
-              return ev;
-            })
-            .filter(Boolean);
-          if (tagged.length > 0) emitEvents(tagged);
-        },
-        onPermissionRequest: stagePermissionHandler,
-        onDiscoveredConfig,
-        acpSpawnFn,
-        streamSpawnFn,
+                if (
+                  ev.type === 'conversation_id' ||
+                  ev.type === 'model_resolved' ||
+                  ev.type === 'effort_resolved'
+                ) {
+                  if (primaryStageKeys.has(stageKey) && target.harness === sessionHarness) {
+                    return ev;
+                  }
+                  return null;
+                }
+                return ev;
+              })
+              .filter(Boolean);
+            if (tagged.length > 0) emitEvents(tagged);
+          },
+          onPermissionRequest: stagePermissionHandler,
+          onDiscoveredConfig,
+          acpSpawnFn,
+          streamSpawnFn,
+        });
+      } catch (err) {
+        rawRes = {
+          ok: false,
+          code: 1,
+          error: err?.message || `Stage ${stageKey} threw an error`,
+          response: '',
+          stderr: '',
+          durationMs: 0,
+        };
+      }
+
+      const attemptRes = normalizeTurnResult(rawRes, target.harness);
+      res = res ? mergeStallAttemptResults(res, attemptRes) : attemptRes;
+
+      const cancelledNowCheck = Boolean(isCancelled());
+      const stallCheck = canAutoResumeStall({
+        result: attemptRes,
+        cancelled: cancelledNowCheck,
+        action: session?.action || '',
+        isEphemeralAsk: false,
+        retriesUsed,
+        maxStallRetries: effectiveMaxStallRetries,
       });
-    } catch (err) {
-      rawRes = {
-        ok: false,
-        code: 1,
-        error: err?.message || `Stage ${stageKey} threw an error`,
-        response: '',
-        stderr: '',
-        durationMs: 0,
-      };
+
+      if (!stallCheck.allowed) {
+        if (attemptRes.stalled && !cancelledNowCheck) {
+          res = {
+            ...res,
+            ok: false,
+            code: res.code || 1,
+            stalled: true,
+            error: formatStallFailureMessage({
+              idleDurationMs: attemptRes.idleDurationMs,
+              lastToolCallTitle: attemptRes.lastToolCallTitle,
+              retriesUsed,
+              maxRetries: effectiveMaxStallRetries,
+              skipReason: stallCheck.reason,
+              stageRole: role,
+            }),
+          };
+        }
+        break;
+      }
+
+      retriesUsed += 1;
+      const resumeExternalId = String(
+        res.externalSessionId || attemptRes.externalSessionId || attemptResumeId || ''
+      ).trim();
+      const statusEv = buildStallStatusEvent({
+        attempt: retriesUsed,
+        maxRetries: effectiveMaxStallRetries,
+        idleDurationMs: attemptRes.idleDurationMs,
+        lastToolCallTitle: attemptRes.lastToolCallTitle,
+        externalSessionId: resumeExternalId,
+        stageKey,
+        stageRole: role,
+        harness: target.harness,
+      });
+      logger.log(`${logPrefix} ${statusEv.content}`);
+      emitEvents([statusEv]);
+
+      attemptResumeId = resumeExternalId;
+      attemptPrompt = buildStallRecoveryPrompt({
+        itemId: item?.id || session?.item_id || '',
+        stageRole: role,
+        idleDurationMs: attemptRes.idleDurationMs,
+        lastToolCallTitle: attemptRes.lastToolCallTitle,
+        readOnly: Boolean(stageSandbox || String(stageMode || '').toLowerCase() === 'plan'),
+        hasResumeSession: Boolean(resumeExternalId),
+        originalPrompt: prompt,
+      });
     }
 
-    const res = normalizeTurnResult(rawRes, target.harness);
     state.totalUsage = mergeUsage(state.totalUsage, res.usage);
     state.totalTurns += Number(res.numTurns || 0);
     if (!ignoreDeniedActions && Array.isArray(res.deniedActions) && res.deniedActions.length > 0) {
@@ -533,6 +600,8 @@ function createStageExecutor({
       tokens: res.usage?.total_tokens || 0,
       externalSessionId: res.externalSessionId || '',
       fallbackReason: target.fallbackReason || '',
+      ...(retriesUsed > 0 ? { stallRetries: retriesUsed } : {}),
+      ...(res.stalled ? { stalled: true } : {}),
     });
 
     emitEvents([
@@ -942,6 +1011,8 @@ export async function runPlanWithReview({
   mode = 'auto',
   sandbox = false,
   timeoutSeconds = 0,
+  idleTimeoutSeconds = DEFAULT_ACP_IDLE_TIMEOUT_SECONDS,
+  maxStallRetries = DEFAULT_ACP_MAX_STALL_RETRIES,
   resumeChatId = '',
   addDir = '',
   addDirs = [],
@@ -971,10 +1042,13 @@ export async function runPlanWithReview({
 
   const { state, runStage } = createStageExecutor({
     session,
+    item,
     cwd,
     logsDir,
     env,
     timeoutSeconds,
+    idleTimeoutSeconds,
+    maxStallRetries,
     sessionHarness,
     primaryStageKeys: new Set(['stage-plan', 'stage-plan-retry', 'stage-plan-revise']),
     logPrefix: isAgentPlan ? '[runner][agent-plan-review]' : '[runner][plan-review]',
@@ -1112,6 +1186,8 @@ export async function runQuickWorkWithReview({
   mode = 'auto',
   sandbox = false,
   timeoutSeconds = 0,
+  idleTimeoutSeconds = DEFAULT_ACP_IDLE_TIMEOUT_SECONDS,
+  maxStallRetries = DEFAULT_ACP_MAX_STALL_RETRIES,
   resumeChatId = '',
   addDir = '',
   addDirs = [],
@@ -1140,10 +1216,13 @@ export async function runQuickWorkWithReview({
 
   const { state, runStage } = createStageExecutor({
     session,
+    item,
     cwd,
     logsDir,
     env,
     timeoutSeconds,
+    idleTimeoutSeconds,
+    maxStallRetries,
     sessionHarness,
     primaryStageKeys: new Set(['stage-implement', 'stage-implement-fix-1']),
     logPrefix: '[runner][quick-work]',
@@ -1414,6 +1493,8 @@ export async function runCrossHarnessOrchestration({
   cliPath,
   mode = 'auto',
   timeoutSeconds = 0,
+  idleTimeoutSeconds = DEFAULT_ACP_IDLE_TIMEOUT_SECONDS,
+  maxStallRetries = DEFAULT_ACP_MAX_STALL_RETRIES,
   resumeChatId = '',
   addDir = '',
   addDirs = [],
@@ -1443,10 +1524,13 @@ export async function runCrossHarnessOrchestration({
 
   const { state, runStage } = createStageExecutor({
     session,
+    item,
     cwd,
     logsDir,
     env,
     timeoutSeconds,
+    idleTimeoutSeconds,
+    maxStallRetries,
     sessionHarness,
     primaryStageKeys: new Set([
       'stage-implement',

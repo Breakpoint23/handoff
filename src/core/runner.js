@@ -61,6 +61,16 @@ import {
   resolveEffectiveEffort,
   resolveOrchestratorSubagentModels,
 } from './model-policy.js';
+import {
+  DEFAULT_ACP_IDLE_TIMEOUT_SECONDS,
+  DEFAULT_ACP_MAX_STALL_RETRIES,
+  parseNonNegativeNumber,
+  mergeStallAttemptResults,
+  canAutoResumeStall,
+  buildStallRecoveryPrompt,
+  buildStallStatusEvent,
+  formatStallFailureMessage,
+} from './stall-recovery.js';
 
 export { buildAgyAcpArgs, spawnAcpAgent, buildAgyStreamArgs, spawnStreamingAgent };
 
@@ -394,6 +404,8 @@ export async function startRunnerLoop({
   mode,
   model,
   timeoutSeconds,
+  idleTimeoutSeconds,
+  maxStallRetries,
   permissionWaitMs = 20000,
   agentCommand = 'agy',
   harnessRegistry = null,
@@ -473,6 +485,15 @@ export async function startRunnerLoop({
   const effectiveModel = model !== undefined ? model : config.runner?.model || '';
   const effectiveTimeout =
     timeoutSeconds !== undefined ? timeoutSeconds : config.runner?.timeoutSeconds || 0;
+  const effectiveIdleTimeout = parseNonNegativeNumber(
+    idleTimeoutSeconds !== undefined ? idleTimeoutSeconds : config.runner?.idleTimeoutSeconds,
+    DEFAULT_ACP_IDLE_TIMEOUT_SECONDS
+  );
+  const effectiveMaxStallRetries = parseNonNegativeNumber(
+    maxStallRetries !== undefined ? maxStallRetries : config.runner?.maxStallRetries,
+    DEFAULT_ACP_MAX_STALL_RETRIES,
+    { integer: true }
+  );
 
   const explicitTransportArg = transport ? String(transport).trim().toLowerCase() : '';
   const harnessOverrides = {
@@ -1565,8 +1586,23 @@ export async function startRunnerLoop({
         completeRetryOptions
       );
 
+    const sessionIdleTimeout = parseNonNegativeNumber(
+      idleTimeoutSeconds !== undefined
+        ? idleTimeoutSeconds
+        : liveCfg?.runner?.idleTimeoutSeconds ?? effectiveIdleTimeout,
+      DEFAULT_ACP_IDLE_TIMEOUT_SECONDS
+    );
+    const sessionMaxStallRetries = parseNonNegativeNumber(
+      maxStallRetries !== undefined
+        ? maxStallRetries
+        : liveCfg?.runner?.maxStallRetries ?? effectiveMaxStallRetries,
+      DEFAULT_ACP_MAX_STALL_RETRIES,
+      { integer: true }
+    );
+
     let runRes;
     let wasCancelled = false;
+    let stallRecoveryMeta = null;
     try {
       try {
         if (
@@ -1587,6 +1623,8 @@ export async function startRunnerLoop({
             cliPath,
             mode: sessionMode,
             timeoutSeconds: effectiveTimeout,
+            idleTimeoutSeconds: sessionIdleTimeout,
+            maxStallRetries: sessionMaxStallRetries,
             resumeChatId,
             addDir: sessionAddDir,
             addDirs: sessionAddDirs,
@@ -1629,6 +1667,8 @@ export async function startRunnerLoop({
             mode: isAgentPlan ? 'plan' : sessionMode,
             sandbox: isAgentPlan ? true : sessionSandbox,
             timeoutSeconds: effectiveTimeout,
+            idleTimeoutSeconds: sessionIdleTimeout,
+            maxStallRetries: sessionMaxStallRetries,
             resumeChatId,
             addDir: sessionAddDir,
             addDirs: sessionAddDirs,
@@ -1668,6 +1708,8 @@ export async function startRunnerLoop({
             mode: sessionMode,
             sandbox: sessionSandbox,
             timeoutSeconds: effectiveTimeout,
+            idleTimeoutSeconds: sessionIdleTimeout,
+            maxStallRetries: sessionMaxStallRetries,
             resumeChatId,
             addDir: sessionAddDir,
             addDirs: sessionAddDirs,
@@ -1682,32 +1724,119 @@ export async function startRunnerLoop({
             logger,
           });
         } else {
-          runRes = await adapter.runTurn({
-            command: sessionCommand,
-            transport: sessionTransport,
-            cwd,
-            logFile,
-            env: runEnv,
-            prompt,
-            mode: sessionMode,
-            model: sessionModel,
-            reasoningEffort: sessionEffort,
-            effort: sessionEffort,
-            resumeSessionId: resumeChatId,
-            resumeChatId,
-            addDir: sessionAddDir,
-            addDirs: sessionAddDirs,
-            sandbox: sessionSandbox,
-            timeoutSeconds: effectiveTimeout,
-            onSpawn: handleSpawn,
-            onEvents: handleEvents,
-            onPermissionRequest: handlePermissionRequest,
-            onDiscoveredConfig: handleDiscoveredConfig,
-            acpSpawnFn,
-            streamSpawnFn: effectiveSpawnFn,
-          });
-          if (runRes?.discoveredConfig) {
-            handleDiscoveredConfig({ harness: sessionHarness, ...runRes.discoveredConfig });
+          let attemptPrompt = prompt;
+          let attemptResumeId = resumeChatId;
+          let stallRetriesUsed = 0;
+
+          while (true) {
+            const attemptRes = await adapter.runTurn({
+              command: sessionCommand,
+              transport: sessionTransport,
+              cwd,
+              logFile,
+              env: runEnv,
+              prompt: attemptPrompt,
+              mode: sessionMode,
+              model: sessionModel,
+              reasoningEffort: sessionEffort,
+              effort: sessionEffort,
+              resumeSessionId: attemptResumeId,
+              resumeChatId: attemptResumeId,
+              addDir: sessionAddDir,
+              addDirs: sessionAddDirs,
+              sandbox: sessionSandbox,
+              timeoutSeconds: effectiveTimeout,
+              idleTimeoutSeconds: sessionIdleTimeout,
+              onSpawn: handleSpawn,
+              onEvents: handleEvents,
+              onPermissionRequest: handlePermissionRequest,
+              onDiscoveredConfig: handleDiscoveredConfig,
+              acpSpawnFn,
+              streamSpawnFn: effectiveSpawnFn,
+            });
+            if (attemptRes?.discoveredConfig) {
+              handleDiscoveredConfig({ harness: sessionHarness, ...attemptRes.discoveredConfig });
+            }
+            runRes = runRes ? mergeStallAttemptResults(runRes, attemptRes) : attemptRes;
+
+            const cancelledNow = Boolean(activeChildren.get(session.id)?.cancelled);
+            const stallDecision = canAutoResumeStall({
+              result: attemptRes,
+              cancelled: cancelledNow,
+              action: session.action,
+              isEphemeralAsk,
+              retriesUsed: stallRetriesUsed,
+              maxStallRetries: sessionMaxStallRetries,
+            });
+
+            if (!stallDecision.allowed) {
+              if (attemptRes?.stalled && !cancelledNow) {
+                const stallErr = formatStallFailureMessage({
+                  idleDurationMs: attemptRes.idleDurationMs,
+                  lastToolCallTitle: attemptRes.lastToolCallTitle,
+                  retriesUsed: stallRetriesUsed,
+                  maxRetries: sessionMaxStallRetries,
+                  skipReason: stallDecision.reason,
+                });
+                runRes = {
+                  ...runRes,
+                  ok: false,
+                  code: runRes.code || 1,
+                  stalled: true,
+                  error: stallErr,
+                };
+                stallRecoveryMeta = {
+                  stalled: true,
+                  retries: stallRetriesUsed,
+                  recovered: false,
+                  reason: stallDecision.reason,
+                  idle_duration_ms: Number(attemptRes.idleDurationMs || 0),
+                  ...(attemptRes.lastToolCallTitle
+                    ? { last_tool_call: attemptRes.lastToolCallTitle }
+                    : {}),
+                };
+              } else if (stallRetriesUsed > 0) {
+                stallRecoveryMeta = {
+                  stalled: false,
+                  retries: stallRetriesUsed,
+                  recovered: Boolean(runRes.ok),
+                };
+              }
+              break;
+            }
+
+            stallRetriesUsed += 1;
+            const resumeExtId = String(
+              runRes.externalSessionId ||
+                runRes.conversationId ||
+                attemptRes.externalSessionId ||
+                attemptRes.conversationId ||
+                attemptResumeId ||
+                ''
+            ).trim();
+            const statusEv = buildStallStatusEvent({
+              attempt: stallRetriesUsed,
+              maxRetries: sessionMaxStallRetries,
+              idleDurationMs: attemptRes.idleDurationMs,
+              lastToolCallTitle: attemptRes.lastToolCallTitle,
+              externalSessionId: resumeExtId,
+              harness: sessionHarness,
+            });
+            logger.log(`[runner] ${statusEv.content}`);
+            handleEvents([statusEv]);
+            await flushEvents();
+
+            attemptResumeId = resumeExtId;
+            attemptPrompt = buildStallRecoveryPrompt({
+              itemId: item.id,
+              idleDurationMs: attemptRes.idleDurationMs,
+              lastToolCallTitle: attemptRes.lastToolCallTitle,
+              readOnly: Boolean(
+                sessionSandbox || isReadOnlySession || String(sessionMode || '').toLowerCase() === 'plan'
+              ),
+              hasResumeSession: Boolean(resumeExtId),
+              originalPrompt: prompt,
+            });
           }
         }
       } catch (err) {
@@ -1795,6 +1924,11 @@ export async function startRunnerLoop({
       }
     } else if (deniedList.length > 0) {
       responseText += `\n\n> **Blocked Actions:** \`${deniedNames}\` was denied during headless execution.`;
+    }
+    if (hasRealResponse && !wasCancelled && !quotaAlert && !runRes.ok && runRes.stalled && runRes.error) {
+      if (!responseText.includes(runRes.error)) {
+        responseText += `\n\n> **ACP Stall Error:** ${runRes.error}`;
+      }
     }
     if (isEphemeralAsk) {
       messageKind = 'agent_answer';
@@ -1951,6 +2085,7 @@ export async function startRunnerLoop({
               ...(quotaAlert ? { quota_alert: quotaAlert } : {}),
               ...(runRes.orchestrationMeta ? { orchestration: runRes.orchestrationMeta } : {}),
               ...(mergeVerification ? { merge_verification: mergeVerification } : {}),
+              ...(stallRecoveryMeta ? { stall_recovery: stallRecoveryMeta } : {}),
             },
             finalMessage: responseText,
             messageKind,

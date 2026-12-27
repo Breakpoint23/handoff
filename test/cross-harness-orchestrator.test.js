@@ -2140,3 +2140,364 @@ test('runPlanWithReview(planScope=agent): forwards Workspace addDirs to Stage 1 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('FEAT-052 orchestrator stage stall: auto-resumes once with externalSessionId, emits status_change, and aggregates usage', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-orch-stall-recover-'));
+  const implCalls = [];
+  const emittedEvents = [];
+
+  try {
+    const { plannerTarget: implTarget, reviewTarget } = makeBaseTargets({
+      implementHandler: async (opts) => {
+        implCalls.push({
+          stage: opts.env.HANDOFF_ORCHESTRATE_STAGE,
+          resume: opts.resumeSessionId,
+          prompt: opts.prompt,
+          idleTimeoutSeconds: opts.idleTimeoutSeconds,
+        });
+        if (implCalls.length === 1) {
+          return {
+            ok: false,
+            code: 1,
+            stalled: true,
+            idleDurationMs: 600_000,
+            lastToolCallTitle: 'Run npm test',
+            externalSessionId: 'impl-stall-sess-1',
+            error: 'ACP session stalled after 10m without updates (last tool: Run npm test)',
+            response: '',
+            usage: { input_tokens: 400, output_tokens: 100, total_tokens: 500 },
+            numTurns: 1,
+            durationMs: 600_000,
+          };
+        }
+        return {
+          ok: true,
+          code: 0,
+          stalled: false,
+          externalSessionId: 'impl-stall-sess-1',
+          response: 'Recovered and completed local commits cleanly.',
+          usage: { input_tokens: 200, output_tokens: 100, total_tokens: 300 },
+          numTurns: 1,
+          durationMs: 4_000,
+        };
+      },
+      reviewHandler: async () => ({
+        ok: true,
+        code: 0,
+        externalSessionId: 'rev-ok-1',
+        response: 'VERDICT: APPROVE\n- All checks verified.',
+        usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150 },
+        numTurns: 1,
+        durationMs: 1_000,
+      }),
+    });
+
+    const res = await runQuickWorkWithReview({
+      implementTarget: implTarget,
+      reviewTarget,
+      implementPrompt: 'Implement FEAT-052',
+      session: { id: 'sess-orch-stall-1', harness: 'claude', action: 'work' },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      idleTimeoutSeconds: 45,
+      maxStallRetries: 1,
+      onEvents: (evs) => emittedEvents.push(...evs),
+      inspectRepoStateFn: () => ({ branch: 'feat/feat-052', headSha: 'abc1234' }),
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.code, 0);
+    assert.equal(implCalls.length, 2, 'Stalled stage must auto-resume exactly once');
+    assert.equal(implCalls[0].idleTimeoutSeconds, 45);
+    assert.equal(implCalls[1].resume, 'impl-stall-sess-1');
+    assert.match(implCalls[1].prompt, /git status/i);
+    assert.match(implCalls[1].prompt, /Run npm test/);
+    assert.equal(res.usage.total_tokens, 950, 'Usage must aggregate initial stalled attempt + retry + review');
+    assert.equal(res.orchestrationMeta.stages[0].stallRetries, 1);
+
+    const statusEvents = emittedEvents.filter((e) => e.type === 'message' && e.kind === 'status_change');
+    assert.equal(statusEvents.length, 1);
+    assert.equal(statusEvents[0].senderType, 'system');
+    assert.equal(statusEvents[0].metadata.stall_recovery, true);
+    assert.equal(statusEvents[0].metadata.attempt, 1);
+    assert.equal(statusEvents[0].metadata.external_session_id, 'impl-stall-sess-1');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FEAT-052 orchestrator stage stall: 2nd consecutive stall fails cleanly with actionable error and never loops', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-orch-stall-twice-'));
+  let attempts = 0;
+  const emittedEvents = [];
+
+  try {
+    const { plannerTarget: implTarget, reviewTarget } = makeBaseTargets({
+      implementHandler: async () => {
+        attempts += 1;
+        return {
+          ok: false,
+          code: 1,
+          stalled: true,
+          idleDurationMs: 600_000,
+          lastToolCallTitle: 'Run integration suite',
+          externalSessionId: 'impl-stall-twice',
+          error: 'ACP session stalled',
+          response: '',
+          usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 },
+          numTurns: 1,
+          durationMs: 600_000,
+        };
+      },
+      reviewHandler: async () => {
+        throw new Error('Reviewer must not run when implementer fails');
+      },
+    });
+
+    const res = await runQuickWorkWithReview({
+      implementTarget: implTarget,
+      reviewTarget,
+      implementPrompt: 'Implement FEAT-052',
+      session: { id: 'sess-orch-stall-2', harness: 'claude', action: 'work' },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      maxStallRetries: 1,
+      onEvents: (evs) => emittedEvents.push(...evs),
+      inspectRepoStateFn: () => ({ branch: 'feat/feat-052', headSha: 'abc1234' }),
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(res.ok, false);
+    assert.notEqual(res.code, 0);
+    assert.equal(attempts, 2, 'Must stop after 1 initial attempt + 1 bounded retry');
+    assert.match(res.error, /stalled again after 1 automatic recovery attempt/i);
+    assert.match(res.error, /Run integration suite/);
+    const statusEvents = emittedEvents.filter((e) => e.type === 'message' && e.kind === 'status_change');
+    assert.equal(statusEvents.length, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FEAT-052 runner single-turn stall recovery: auto-resumes once with externalSessionId and enforces merge/ephemeral-ask/cancelled safety guards', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-runner-stall-guards-'));
+  const store = new MemoryDbStore();
+  await store.createProject({ slug: 'handoff', name: 'Handoff', default_branch: 'v2' });
+  const featItem = await store.createItem({
+    project: 'handoff',
+    type: 'feature',
+    status: 'todo',
+    priority: 'high',
+    title: 'ACP Idle-Stall Watchdog',
+    body: 'Verify runner stall recovery and safety guards.',
+  });
+
+  const runnerToken = 'test-stall-token';
+  const { server, baseUrl } = await startTestServer(store, { runnerToken });
+
+  const mockDetect = async () => ({
+    defaultHarness: 'agy',
+    installedIds: ['agy'],
+    harnesses: createDefaultHarnessRegistry()
+      .getStaticCatalog()
+      .map((h) => ({ ...h, installed: h.id === 'agy', authenticated: h.id === 'agy' })),
+  });
+  const mockGh = async () => ({ installed: false, authenticated: false, version: '' });
+  const baseRunnerOpts = {
+    config: {
+      serverUrl: baseUrl,
+      runnerToken,
+      runnerId: 'runner-stall-test',
+      runnerName: 'runner-stall-test',
+      projectPaths: { handoff: tmpDir },
+      runner: { harness: 'agy', transport: 'acp', idleTimeoutSeconds: 30, maxStallRetries: 1 },
+    },
+    once: true,
+    enableTerminal: false,
+    detectHarnessesFn: mockDetect,
+    detectGhFn: mockGh,
+    probeQuotasFn: async () => [],
+    discoverReposFn: async () => [],
+    logsDir: tmpDir,
+    logger: { log() {}, error() {} },
+  };
+
+  try {
+    // 1. Direct non-merge, non-ephemeral run (`action: 'message'`) stalls once -> auto-resumes with externalSessionId and succeeds
+    const recoverCalls = [];
+    const { session: sRecover } = await store.enqueueSession({
+      itemId: 'AGENT-HANDOFF',
+      action: 'message',
+      harness: 'agy',
+      message: 'Check repo health',
+    });
+
+    await startRunnerLoop({
+      ...baseRunnerOpts,
+      acpSpawnFn: async (opts) => {
+        recoverCalls.push({
+          resume: opts.resumeSessionId,
+          prompt: opts.prompt,
+          idleTimeoutSeconds: opts.idleTimeoutSeconds,
+        });
+        if (recoverCalls.length === 1) {
+          return {
+            ok: false,
+            code: 1,
+            stalled: true,
+            idleDurationMs: 30_000,
+            lastToolCallTitle: 'Inspect git status',
+            externalSessionId: 'direct-ext-42',
+            error: 'ACP session stalled after 30s',
+            response: '',
+            usage: { input_tokens: 100, output_tokens: 40, total_tokens: 140 },
+            numTurns: 1,
+            durationMs: 30_000,
+          };
+        }
+        return {
+          ok: true,
+          code: 0,
+          stalled: false,
+          externalSessionId: 'direct-ext-42',
+          response: 'Repo health verified after auto-resume.',
+          usage: { input_tokens: 80, output_tokens: 20, total_tokens: 100 },
+          numTurns: 1,
+          durationMs: 2_000,
+        };
+      },
+    });
+
+    assert.equal(recoverCalls.length, 2);
+    assert.equal(recoverCalls[0].idleTimeoutSeconds, 30);
+    assert.equal(recoverCalls[1].resume, 'direct-ext-42');
+    assert.match(recoverCalls[1].prompt, /Inspect git status/);
+    const doneRecover = await store.getSession(sRecover.id);
+    assert.equal(doneRecover.status, 'completed');
+    assert.equal(doneRecover.external_session_id, 'direct-ext-42');
+    assert.equal(doneRecover.usage.total_tokens, 240);
+    const recoverMsgs = await store.listMessages('AGENT-HANDOFF');
+    assert.ok(
+      recoverMsgs.some((m) => m.kind === 'status_change' && /Auto-recovering/i.test(m.content)),
+      'Chat must record a status_change notice when auto-resume triggers'
+    );
+
+    // 2. action=merge with partial output before stall: NEVER auto-retried, fails cleanly with diagnostic in finalMessage
+    let mergeAttempts = 0;
+    const { session: sMerge } = await store.enqueueSession({
+      itemId: featItem.id,
+      action: 'merge',
+      harness: 'agy',
+      message: 'Merge PR #99',
+      metadata: { source_branch: 'feat/feat-052', target_branch: 'v2' },
+    });
+
+    await startRunnerLoop({
+      ...baseRunnerOpts,
+      acpSpawnFn: async () => {
+        mergeAttempts += 1;
+        return {
+          ok: false,
+          code: 1,
+          stalled: true,
+          idleDurationMs: 600_000,
+          lastToolCallTitle: 'gh pr merge',
+          externalSessionId: 'merge-ext-99',
+          error: 'ACP session stalled after 10m',
+          response: 'Started merging branch feat/feat-052...',
+          durationMs: 600_000,
+        };
+      },
+    });
+
+    assert.equal(mergeAttempts, 1, 'action=merge MUST NEVER auto-retry on stall');
+    const doneMerge = await store.getSession(sMerge.id);
+    assert.equal(doneMerge.status, 'failed');
+    const featMsgs = await store.listMessages(featItem.id);
+    assert.equal(
+      featMsgs.some((m) => m.kind === 'status_change' && /Auto-recovering/i.test(m.content)),
+      false,
+      'action=merge must not emit auto-recovery status_change'
+    );
+    const mergeFinalMsg = featMsgs.filter((m) => m.sender_type === 'agent').pop();
+    assert.ok(mergeFinalMsg, 'Merge stall must post final diagnostic message');
+    assert.match(mergeFinalMsg.content, /Started merging branch feat\/feat-052/);
+    assert.match(mergeFinalMsg.content, /Auto-retry is disabled for `action=merge`/);
+
+    // 3. Ephemeral ask session: NEVER auto-retried on stall
+    let askAttempts = 0;
+    const { session: sAsk } = await store.enqueueSession({
+      itemId: 'AGENT-HANDOFF',
+      action: 'message',
+      harness: 'agy',
+      message: 'Quick read-only question',
+      metadata: { ephemeral: true },
+    });
+
+    await startRunnerLoop({
+      ...baseRunnerOpts,
+      acpSpawnFn: async () => {
+        askAttempts += 1;
+        return {
+          ok: false,
+          code: 1,
+          stalled: true,
+          idleDurationMs: 600_000,
+          lastToolCallTitle: 'read_file',
+          externalSessionId: 'ask-ext-7',
+          error: 'ACP session stalled after 10m',
+          response: '',
+          durationMs: 600_000,
+        };
+      },
+    });
+
+    assert.equal(askAttempts, 1, 'Ephemeral ask sessions MUST NEVER auto-retry on stall');
+    const doneAsk = await store.getSession(sAsk.id);
+    assert.equal(doneAsk.status, 'failed');
+
+    // 4. User-cancelled session: NEVER auto-retried even if adapter returned stalled: true
+    let cancelAttempts = 0;
+    const { session: sCancel } = await store.enqueueSession({
+      itemId: 'AGENT-HANDOFF',
+      action: 'message',
+      harness: 'agy',
+      message: 'Cancel mid-flight',
+    });
+
+    await startRunnerLoop({
+      ...baseRunnerOpts,
+      acpSpawnFn: async (opts) => {
+        cancelAttempts += 1;
+        opts.onSpawn?.({ pid: 999, kill() {} }, { cancel() {} });
+        await store.requestCancelSession(sCancel.id);
+        // Trigger event flush so runner observes cancel_requested = true
+        opts.onEvents?.([
+          { type: 'message', senderType: 'agent', senderName: 'tool', kind: 'tool_call', content: 'working' },
+        ]);
+        await new Promise((r) => setTimeout(r, 50));
+        return {
+          ok: false,
+          code: 1,
+          stalled: true,
+          idleDurationMs: 30_000,
+          externalSessionId: 'cancel-ext-1',
+          response: '',
+          durationMs: 50,
+        };
+      },
+    });
+
+    assert.equal(cancelAttempts, 1, 'User-cancelled sessions MUST NEVER auto-retry');
+    const doneCancel = await store.getSession(sCancel.id);
+    assert.equal(doneCancel.status, 'cancelled');
+  } finally {
+    server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

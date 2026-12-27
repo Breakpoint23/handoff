@@ -4,6 +4,11 @@ import { spawn } from 'node:child_process';
 import { normalizeUsage } from './stream-parser.js';
 import { cleanReasoningEffort } from './model-policy.js';
 import { normalizeModelEntry, normalizeSupportedEfforts } from './harnesses/base.js';
+import {
+  DEFAULT_ACP_IDLE_TIMEOUT_SECONDS,
+  parseNonNegativeNumber,
+  formatIdleDuration,
+} from './stall-recovery.js';
 
 const SUBAGENT_TOOL_NAMES = new Set([
   'invoke_subagent',
@@ -626,6 +631,7 @@ export class AcpUpdateTranslator {
     this.usage = null;
     this.resolvedModel = '';
     this.resolvedEffort = '';
+    this.lastToolCallTitle = '';
     this.toolCalls = new Map(); // toolCallId -> { toolName, title, kind, rawInput, locations, startedAt, emittedStart, emittedEnd }
     this.subagentCalls = new Map(); // toolCallId -> { subagentKey, role, model, startedAt }
     this.subagentCounter = 0;
@@ -790,6 +796,7 @@ export class AcpUpdateTranslator {
         {};
       const toolName = inferToolName(update);
       const title = String(update.title || toolName).trim();
+      if (title) this.lastToolCallTitle = title;
       const toolKind = String(update.kind || '').trim();
       const existing = this.toolCalls.get(toolCallId);
 
@@ -873,6 +880,7 @@ export class AcpUpdateTranslator {
         emittedEnd: false,
       };
       if (update.title) existing.title = String(update.title).trim();
+      if (existing.title) this.lastToolCallTitle = existing.title;
       if (update.kind) existing.kind = String(update.kind).trim();
       if (update.rawInput && typeof update.rawInput === 'object' && Object.keys(update.rawInput).length) {
         existing.rawInput = update.rawInput;
@@ -974,21 +982,49 @@ export async function spawnAcpAgent({
   sandbox = false,
   dangerouslySkipPermissions = false,
   timeoutSeconds = 0,
+  idleTimeoutSeconds = DEFAULT_ACP_IDLE_TIMEOUT_SECONDS,
+  stallCancelGraceMs = 2000,
+  stallSigkillGraceMs = 2000,
   onSpawn,
   onEvents,
   onPermissionRequest,
   onDiscoveredConfig,
   spawnProcess = spawn,
+  nowFn = () => Date.now(),
+  setTimeoutFn = setTimeout,
+  clearTimeoutFn = clearTimeout,
+  killProcessFn = (proc, sig) => proc.kill(sig),
 }) {
-  const startedAt = Date.now();
+  const startedAt = nowFn();
   const effectiveResumeId = String(resumeSessionId || resumeChatId || '').trim();
   const effectiveArgs =
     Array.isArray(args) && args.length > 0
       ? args
       : buildAgyAcpArgs({ addDir, addDirs, sandbox, dangerouslySkipPermissions });
+  const effectiveIdleTimeoutSeconds = parseNonNegativeNumber(
+    idleTimeoutSeconds,
+    DEFAULT_ACP_IDLE_TIMEOUT_SECONDS
+  );
+  const idleTimeoutMs =
+    effectiveIdleTimeoutSeconds > 0 ? Math.round(effectiveIdleTimeoutSeconds * 1000) : 0;
+  const effectiveCancelGraceMs = parseNonNegativeNumber(stallCancelGraceMs, 2000);
+  const effectiveSigkillGraceMs = parseNonNegativeNumber(stallSigkillGraceMs, 2000);
+
+  const scheduleTimer = (fn, ms) => {
+    const t = setTimeoutFn(fn, ms);
+    if (t && typeof t.unref === 'function') t.unref();
+    return t;
+  };
+  const cancelTimer = (t) => {
+    if (t !== null && t !== undefined) {
+      clearTimeoutFn(t);
+    }
+    return null;
+  };
 
   fs.mkdirSync(path.dirname(logFile), { recursive: true });
   const logStream = fs.createWriteStream(logFile, { flags: 'a' });
+  logStream.on('error', () => {});
   logStream.write(
     `# Handoff v2 ACP Runner Session (harness=${harness})\n# Time: ${new Date(startedAt).toISOString()}\n# CWD: ${cwd}\n# Command: ${command} ${effectiveArgs.join(' ')}\n\n`
   );
@@ -1001,7 +1037,7 @@ export async function spawnAcpAgent({
   // Prevent unhandled EPIPE / broken-pipe errors on stdin from crashing the runner process
   child.stdin?.on('error', () => {});
 
-  const translator = new AcpUpdateTranslator();
+  const translator = new AcpUpdateTranslator({ now: nowFn });
   let nextRpcId = 1;
   const pendingRpc = new Map(); // id -> { resolve, reject, method }
   const activePermissionAborts = new Set();
@@ -1015,6 +1051,32 @@ export async function spawnAcpAgent({
   let stdoutBuf = '';
   let timedOut = false;
   let cancelKillTimer = null;
+  let promptInFlight = false;
+  let stalled = false;
+  let idleDurationMs = 0;
+  let lastActivityAt = startedAt;
+  let pendingPermissionCount = 0;
+  let idleTimer = null;
+  let stallTermTimer = null;
+  let stallKillTimer = null;
+
+  const safeKill = (sig) => {
+    if (closed) return;
+    try {
+      killProcessFn(child, sig);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const clearIdleTimer = () => {
+    idleTimer = cancelTimer(idleTimer);
+  };
+
+  const clearStallTimers = () => {
+    stallTermTimer = cancelTimer(stallTermTimer);
+    stallKillTimer = cancelTimer(stallKillTimer);
+  };
 
   const writeJsonRpc = (obj) => {
     if (closed || !child.stdin || child.stdin.destroyed || !child.stdin.writable) return false;
@@ -1033,26 +1095,25 @@ export async function spawnAcpAgent({
       const id = nextRpcId++;
       let timer = null;
       if (requestTimeoutMs > 0) {
-        timer = setTimeout(() => {
+        timer = scheduleTimer(() => {
           pendingRpc.delete(id);
           reject(new Error(`ACP request "${method}" timed out after ${requestTimeoutMs}ms`));
         }, requestTimeoutMs);
-        if (timer.unref) timer.unref();
       }
       pendingRpc.set(id, {
         method,
         resolve: (val) => {
-          if (timer) clearTimeout(timer);
+          timer = cancelTimer(timer);
           resolve(val);
         },
         reject: (err) => {
-          if (timer) clearTimeout(timer);
+          timer = cancelTimer(timer);
           reject(err);
         },
       });
       if (!writeJsonRpc({ jsonrpc: '2.0', id, method, params })) {
         pendingRpc.delete(id);
-        if (timer) clearTimeout(timer);
+        timer = cancelTimer(timer);
         reject(new Error(`Failed to write ACP request "${method}" to stdin`));
       }
     });
@@ -1069,9 +1130,11 @@ export async function spawnAcpAgent({
     writeJsonRpc({ jsonrpc: '2.0', id, error: { code, message } });
   };
 
-  const cancelTurn = () => {
-    if (cancelled) return;
-    cancelled = true;
+  const triggerIdleStall = (elapsedMs) => {
+    if (stalled || cancelled || closed) return;
+    stalled = true;
+    idleDurationMs = Math.max(idleTimeoutMs, Math.round(elapsedMs));
+    clearIdleTimer();
     for (const ac of activePermissionAborts) {
       try {
         ac.abort();
@@ -1079,20 +1142,88 @@ export async function spawnAcpAgent({
         // Ignore
       }
     }
+    const lastTool = translator.lastToolCallTitle;
+    logStream.write(
+      `[runner watchdog] ACP idle stall detected after ${idleDurationMs}ms${lastTool ? ` (last tool: ${lastTool})` : ''}; cancelling session...\n`
+    );
     if (activeSessionId) {
       sendNotification('session/cancel', { sessionId: activeSessionId });
     }
-    if (!cancelKillTimer) {
-      cancelKillTimer = setTimeout(() => {
-        if (!closed) {
-          try {
-            child.kill('SIGTERM');
-          } catch {
-            // Ignore
-          }
-        }
+    stallTermTimer = scheduleTimer(() => {
+      stallTermTimer = null;
+      if (closed) return;
+      logStream.write(
+        `[runner watchdog] ACP process still alive after cancel grace (${effectiveCancelGraceMs}ms); sending SIGTERM...\n`
+      );
+      safeKill('SIGTERM');
+      stallKillTimer = scheduleTimer(() => {
+        stallKillTimer = null;
+        if (closed) return;
+        logStream.write(
+          `[runner watchdog] ACP process still alive after SIGTERM grace (${effectiveSigkillGraceMs}ms); sending SIGKILL...\n`
+        );
+        safeKill('SIGKILL');
+      }, effectiveSigkillGraceMs);
+    }, effectiveCancelGraceMs);
+  };
+
+  const armIdleWatchdog = () => {
+    clearIdleTimer();
+    if (
+      idleTimeoutMs <= 0 ||
+      !promptInFlight ||
+      pendingPermissionCount > 0 ||
+      cancelled ||
+      stalled ||
+      closed
+    ) {
+      return;
+    }
+    const elapsed = Math.max(0, nowFn() - lastActivityAt);
+    const remaining = idleTimeoutMs - elapsed;
+    if (remaining <= 0) {
+      triggerIdleStall(elapsed);
+      return;
+    }
+    idleTimer = scheduleTimer(() => {
+      idleTimer = null;
+      if (
+        !promptInFlight ||
+        pendingPermissionCount > 0 ||
+        cancelled ||
+        stalled ||
+        closed
+      ) {
+        return;
+      }
+      const idleNow = Math.max(0, nowFn() - lastActivityAt);
+      if (idleNow >= idleTimeoutMs) {
+        triggerIdleStall(idleNow);
+      } else {
+        armIdleWatchdog();
+      }
+    }, remaining);
+  };
+
+  const cancelTurn = () => {
+    if (cancelled) return;
+    cancelled = true;
+    clearIdleTimer();
+    for (const ac of activePermissionAborts) {
+      try {
+        ac.abort();
+      } catch {
+        // Ignore
+      }
+    }
+    if (activeSessionId && !stalled) {
+      sendNotification('session/cancel', { sessionId: activeSessionId });
+    }
+    if (!cancelKillTimer && !stalled) {
+      cancelKillTimer = scheduleTimer(() => {
+        cancelKillTimer = null;
+        safeKill('SIGTERM');
       }, 3000);
-      if (cancelKillTimer.unref) cancelKillTimer.unref();
     }
   };
 
@@ -1105,16 +1236,18 @@ export async function spawnAcpAgent({
   }
 
   const handlePermissionRpc = async (rpcId, params) => {
+    pendingPermissionCount += 1;
+    clearIdleTimer();
     const reqInfo = normalizePermissionRequest(params, translator.toolCalls);
     const ac = new AbortController();
     activePermissionAborts.add(ac);
     try {
-      if (cancelled || !onPermissionRequest) {
+      if (cancelled || stalled || !onPermissionRequest) {
         sendResponse(rpcId, { outcome: { outcome: 'cancelled' } });
         return;
       }
       const decision = await onPermissionRequest(reqInfo, { signal: ac.signal });
-      if (cancelled || !decision || decision.outcome === 'cancelled' || !decision.optionId) {
+      if (cancelled || stalled || !decision || decision.outcome === 'cancelled' || !decision.optionId) {
         sendResponse(rpcId, { outcome: { outcome: 'cancelled' } });
       } else {
         sendResponse(rpcId, {
@@ -1129,6 +1262,11 @@ export async function spawnAcpAgent({
       sendResponse(rpcId, { outcome: { outcome: 'cancelled' } });
     } finally {
       activePermissionAborts.delete(ac);
+      pendingPermissionCount = Math.max(0, pendingPermissionCount - 1);
+      if (pendingPermissionCount === 0 && promptInFlight && !cancelled && !stalled && !closed) {
+        lastActivityAt = nowFn();
+        armIdleWatchdog();
+      }
     }
   };
 
@@ -1173,6 +1311,9 @@ export async function spawnAcpAgent({
     // 3. Agent->client notification (no id)
     if (typeof msg.method === 'string') {
       if (msg.method === 'session/update') {
+        if (!translator.suppressUpdates) {
+          lastActivityAt = nowFn();
+        }
         const events = translator.handleUpdate(msg.params || {});
         if (events.length > 0 && onEvents) {
           onEvents(events);
@@ -1182,16 +1323,15 @@ export async function spawnAcpAgent({
   };
 
   const processClosedPromise = new Promise((resolve) => {
-    const clearCancelTimer = () => {
-      if (cancelKillTimer) {
-        clearTimeout(cancelKillTimer);
-        cancelKillTimer = null;
-      }
+    const clearAllLifecycleTimers = () => {
+      clearIdleTimer();
+      clearStallTimers();
+      cancelKillTimer = cancelTimer(cancelKillTimer);
     };
 
     child.on('error', (err) => {
       closed = true;
-      clearCancelTimer();
+      clearAllLifecycleTimers();
       for (const ac of activePermissionAborts) {
         try {
           ac.abort();
@@ -1208,7 +1348,7 @@ export async function spawnAcpAgent({
 
     child.on('close', (code, signal) => {
       closed = true;
-      clearCancelTimer();
+      clearAllLifecycleTimers();
       exitCode = code ?? -1;
       exitSignal = signal || null;
       if (stdoutBuf.trim()) {
@@ -1250,11 +1390,11 @@ export async function spawnAcpAgent({
 
   let timeoutTimer = null;
   if (timeoutSeconds && Number(timeoutSeconds) > 0) {
-    timeoutTimer = setTimeout(() => {
+    timeoutTimer = scheduleTimer(() => {
+      timeoutTimer = null;
       timedOut = true;
       cancelTurn();
     }, Number(timeoutSeconds) * 1000);
-    if (timeoutTimer.unref) timeoutTimer.unref();
   }
 
   let runError = '';
@@ -1440,10 +1580,19 @@ export async function spawnAcpAgent({
 
     // 4. Execute the prompt turn (blocks until agent finishes turn; permission callbacks fire concurrently)
     if (!cancelled) {
-      const promptRes = await sendRequest('session/prompt', {
-        sessionId: activeSessionId,
-        prompt: [{ type: 'text', text: String(prompt || '') }],
-      });
+      promptInFlight = true;
+      lastActivityAt = nowFn();
+      armIdleWatchdog();
+      let promptRes;
+      try {
+        promptRes = await sendRequest('session/prompt', {
+          sessionId: activeSessionId,
+          prompt: [{ type: 'text', text: String(prompt || '') }],
+        });
+      } finally {
+        promptInFlight = false;
+        clearIdleTimer();
+      }
       stopReason = String(promptRes?.stopReason || '');
       const promptModel = sanitizeResolvedModel(
         String(
@@ -1499,7 +1648,7 @@ export async function spawnAcpAgent({
     }
 
     // 5. Best-effort session/close before shutting down the ACP subprocess
-    if (activeSessionId && sessCaps.close !== undefined && !closed) {
+    if (activeSessionId && sessCaps.close !== undefined && !closed && !stalled && !cancelled) {
       try {
         await sendRequest('session/close', { sessionId: activeSessionId }, 3000);
       } catch {
@@ -1507,12 +1656,18 @@ export async function spawnAcpAgent({
       }
     }
   } catch (err) {
-    runError = timedOut
-      ? `ACP session timed out after ${timeoutSeconds}s`
-      : err?.message || String(err);
+    if (stalled) {
+      const lastTool = translator.lastToolCallTitle;
+      runError = `ACP session stalled after ${formatIdleDuration(idleDurationMs)} without updates${lastTool ? ` (last tool: ${lastTool})` : ''}`;
+    } else if (timedOut) {
+      runError = `ACP session timed out after ${timeoutSeconds}s`;
+    } else {
+      runError = err?.message || String(err);
+    }
     logStream.write(`[runner error] ${runError}\n`);
   } finally {
-    if (timeoutTimer) clearTimeout(timeoutTimer);
+    clearIdleTimer();
+    timeoutTimer = cancelTimer(timeoutTimer);
     const remainingThoughts = translator.flushThought();
     if (remainingThoughts.length > 0 && onEvents) {
       try {
@@ -1527,41 +1682,57 @@ export async function spawnAcpAgent({
       } catch {
         // Ignore
       }
-      const exitWait = setTimeout(() => {
-        if (!closed) {
-          try {
-            child.kill('SIGTERM');
-          } catch {
-            // Ignore
-          }
-        }
-      }, 2000);
-      if (exitWait.unref) exitWait.unref();
+      const exitWait =
+        !stalled && !cancelled
+          ? scheduleTimer(() => {
+              safeKill('SIGTERM');
+            }, 2000)
+          : null;
       await processClosedPromise;
-      clearTimeout(exitWait);
+      cancelTimer(exitWait);
     }
+    clearStallTimers();
+    cancelKillTimer = cancelTimer(cancelKillTimer);
   }
 
-  const durationMs = Date.now() - startedAt;
+  const durationMs = Math.max(0, nowFn() - startedAt);
   const finalUsage = promptUsage || translator.usage || null;
   const response = translator.accumulatedText.trim();
+  const lastToolCallTitle = translator.lastToolCallTitle || '';
   const ok =
     !cancelled &&
     !timedOut &&
+    !stalled &&
     !runError &&
     stopReason !== 'error' &&
     stopReason !== 'cancelled';
+  const finalError =
+    runError ||
+    (stalled
+      ? `ACP session stalled after ${formatIdleDuration(idleDurationMs)} without updates${lastToolCallTitle ? ` (last tool: ${lastToolCallTitle})` : ''}`
+      : stopReason === 'error'
+        ? 'ACP turn ended with error'
+        : '');
 
   logStream.write(
-    `\n# Finished ACP session: ok=${ok} stopReason=${stopReason || 'none'} code=${exitCode ?? 0} (${durationMs}ms)${activeSessionId ? ` | chat_id: ${activeSessionId}` : ''}\n`
+    `\n# Finished ACP session: ok=${ok} stopReason=${stopReason || 'none'} stalled=${stalled} code=${ok ? 0 : exitCode || 1} (${durationMs}ms)${activeSessionId ? ` | chat_id: ${activeSessionId}` : ''}\n`
   );
-  logStream.end();
+  await new Promise((resolve) => {
+    if (logStream.destroyed || logStream.writableEnded) {
+      resolve();
+      return;
+    }
+    logStream.once('finish', resolve);
+    logStream.once('close', resolve);
+    logStream.once('error', resolve);
+    logStream.end();
+  });
 
   return {
     ok,
-    code: ok ? 0 : exitCode ?? 1,
+    code: ok ? 0 : exitCode || 1,
     signal: exitSignal,
-    error: runError || (stopReason === 'error' ? 'ACP turn ended with error' : ''),
+    error: finalError,
     stderr: stderrBuf.trim(),
     harness,
     model: resolvedModel || translator.resolvedModel || '',
@@ -1578,6 +1749,9 @@ export async function spawnAcpAgent({
     stopReason,
     durationMs,
     logFile,
+    stalled,
+    idleDurationMs,
+    lastToolCallTitle,
     ...(discoveredConfig ? { discoveredConfig } : {}),
   };
 }
