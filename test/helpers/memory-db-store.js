@@ -21,6 +21,7 @@ import { DEFAULT_HARNESS_ID, normalizeHarnessId } from '../../src/core/harnesses
 import { normalizeOrchestrationConfig } from '../../src/core/orchestrator.js';
 import { buildCreateTicketsFromPlanPrompt } from '../../src/core/project-agent.js';
 import { normalizeChangeMap } from '../../src/core/git-delivery.js';
+import { truncateBusAnswer, MAX_BUS_ANSWER_CHARS } from '../../src/core/agent-bus.js';
 import { aggregateUsageSessions } from '../../src/core/quota.js';
 import {
   RUNNER_CONTROL_SETTING_KEY,
@@ -1336,6 +1337,7 @@ export class MemoryDbStore {
       numTurns = 0,
       durationMs = 0,
       metadata = {},
+      busAnswer = '',
     }
   ) {
     const s = this.sessions.get(sessionId);
@@ -1366,6 +1368,12 @@ export class MemoryDbStore {
     if (usage) s.usage = usage;
     if (metadata && typeof metadata === 'object') {
       s.metadata = { ...(s.metadata || {}), ...metadata };
+    }
+    if (isEphemeral && typeof busAnswer === 'string' && busAnswer.trim()) {
+      s.metadata = {
+        ...(s.metadata || {}),
+        bus_answer: truncateBusAnswer(busAnswer, MAX_BUS_ANSWER_CHARS),
+      };
     }
     s.num_turns = numTurns || 0;
     s.duration_ms = durationMs || 0;

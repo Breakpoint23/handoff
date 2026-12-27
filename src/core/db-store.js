@@ -17,6 +17,7 @@ import { DEFAULT_HARNESS_ID, normalizeHarnessId } from './harnesses/base.js';
 import { normalizeOrchestrationConfig } from './orchestrator.js';
 import { buildCreateTicketsFromPlanPrompt } from './project-agent.js';
 import { normalizeChangeMap } from './git-delivery.js';
+import { truncateBusAnswer, MAX_BUS_ANSWER_CHARS } from './agent-bus.js';
 import { aggregateUsageSessions } from './quota.js';
 import {
   RUNNER_CONTROL_SETTING_KEY,
@@ -2525,6 +2526,7 @@ export class DbStore {
       numTurns = 0,
       durationMs = 0,
       metadata = {},
+      busAnswer = '',
     } = {}
   ) {
     const safeStatus = VALID_SESSION_STATUSES.includes(status) ? status : 'completed';
@@ -2551,7 +2553,11 @@ export class DbStore {
       const agyId = effectiveHarness === DEFAULT_HARNESS_ID ? extId : String(agyConversationId || '').trim();
       const resolvedModel = String(model || '').trim();
       const resolvedEffort = cleanReasoningEffort(reasoningEffort || effort);
+      const isEphemeral = prev.metadata?.ephemeral === true;
       const nextMeta = { ...(prev.metadata || {}), ...(metadata || {}) };
+      if (isEphemeral && typeof busAnswer === 'string' && busAnswer.trim()) {
+        nextMeta.bus_answer = truncateBusAnswer(busAnswer, MAX_BUS_ANSWER_CHARS);
+      }
       const updRes = await client.query(
         `UPDATE agent_sessions
          SET status = $2,
@@ -2640,7 +2646,6 @@ export class DbStore {
         }
       }
 
-      const isEphemeral = prev.metadata?.ephemeral === true;
       if (extId && !isEphemeral) {
         await client.query(
           'UPDATE items SET chat_id = $2, chat_harness = $3, updated_at = NOW() WHERE id = $1',

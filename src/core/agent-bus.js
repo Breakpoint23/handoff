@@ -348,7 +348,7 @@ export async function runBusAskCli({
     try {
       await api.request(`/api/sessions/${encodeURIComponent(askSessionId)}/cancel`, {
         method: 'POST',
-        body: { force: true },
+        body: { force: false },
       });
     } catch {
       // Best-effort cancellation on timeout/signal

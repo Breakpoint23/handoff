@@ -55,6 +55,13 @@ export function createAgentBusHandlers({
         });
         return true;
       }
+      if (provenance.sourceItemType !== ITEM_AGENT_TYPE && provenance.sourceSandbox) {
+        sendJson(res, 403, {
+          error: 'handoff notify is blocked during read-only ticket runs.',
+          code: 'BUS_NOTIFY_BLOCKED_IN_READONLY',
+        });
+        return true;
+      }
 
       const rawTargetId = String(body?.targetItemId ?? body?.target_item_id ?? '').trim();
       if (!rawTargetId) {
@@ -321,10 +328,15 @@ export function createAgentBusHandlers({
       const done = TERMINAL_SESSION_STATUSES.includes(session.status);
       let answerMessage = null;
       let answer = '';
-      if (done && typeof store.getSessionAnswerMessage === 'function') {
-        answerMessage = await store.getSessionAnswerMessage(session.id);
-        if (answerMessage?.content) {
-          answer = truncateBusAnswer(answerMessage.content, MAX_BUS_ANSWER_CHARS);
+      if (done) {
+        if (typeof store.getSessionAnswerMessage === 'function') {
+          answerMessage = await store.getSessionAnswerMessage(session.id);
+        }
+        const rawAnswer =
+          answerMessage?.content ||
+          (typeof session.metadata?.bus_answer === 'string' ? session.metadata.bus_answer : '');
+        if (rawAnswer) {
+          answer = truncateBusAnswer(rawAnswer, MAX_BUS_ANSWER_CHARS);
         }
       }
 

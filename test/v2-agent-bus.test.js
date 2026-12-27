@@ -677,16 +677,23 @@ test('FEAT-050 DbStore SQL contract: all ephemeral ask chat_id guards, bidirecti
     'updateSessionRuntime must not touch items.chat_id on ephemeral ask'
   );
 
-  // Path 3: completeSession must NOT update items.chat_id for ephemeral ask
+  // Path 3: completeSession must NOT update items.chat_id for ephemeral ask,
+  // AND must atomically persist truncated bus_answer in metadata in the same UPDATE.
+  queries.length = 0;
   await dbStore.completeSession(ephemeralSessRow.id, {
     status: 'completed',
     externalSessionId: 'ext-ephem-99',
+    busAnswer: 'Z'.repeat(MAX_BUS_ANSWER_CHARS + 500),
   });
   assert.equal(
     queries.some((q) => /^UPDATE items SET chat_id/i.test(q.sql)),
     false,
     'completeSession must not touch items.chat_id on ephemeral ask'
   );
+  const completeUpdate = queries.find((q) => /^UPDATE agent_sessions SET status = \$2/i.test(q.sql));
+  assert.ok(completeUpdate, 'completeSession must update agent_sessions');
+  const persistedMeta = JSON.parse(completeUpdate.params[12]);
+  assert.equal(persistedMeta.bus_answer.length, MAX_BUS_ANSWER_CHARS);
 
   // claimNextSession SQL contract: askOnly, excludeAsk, bidirectional active_same exemption
   queries.length = 0;
@@ -1169,5 +1176,238 @@ test('FEAT-050 CLI handoff notify & handoff ask: timeout/SIGINT auto-cancel and 
     assert.equal(parsed.provenance.source_item_id, alphaTicket.id);
   } finally {
     await new Promise((r) => server.close(r));
+  }
+});
+
+test('FEAT-050 Review fixes: running ask timeout kills hung runner child & frees ask slot, force-cancel heartbeat still signals kill, atomic bus_answer avoids TOCTOU empty answer, and read-only ticket notify returns 403', async () => {
+  const store = new MemoryDbStore();
+  await store.updateHarnessSettings({ defaultHarness: 'claude' });
+  await store.createProject({ name: 'Alpha', slug: 'alpha' });
+  await store.createProject({ name: 'Beta', slug: 'beta' });
+  const alphaTicket = await store.createItem({ project: 'alpha', type: 'feature', title: 'Review fix ticket' });
+  const readonlyTicket = await store.createItem({ project: 'alpha', type: 'feature', title: 'Readonly ticket' });
+  const betaAgent = await store.ensureProjectAgent('beta');
+
+  const { server, baseUrl } = await startTestServer(store, {
+    auth: { passwordHash: '', password: '' },
+    runnerToken: 'tok-review-fix',
+  });
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-bus-review-fix-'));
+  const alphaDir = path.join(tmpRoot, 'alpha');
+  const betaDir = path.join(tmpRoot, 'beta');
+  fs.mkdirSync(alphaDir, { recursive: true });
+  fs.mkdirSync(betaDir, { recursive: true });
+
+  const api = new HandoffApiClient({ serverUrl: baseUrl, runnerToken: 'tok-review-fix' });
+
+  try {
+    // 1. Server-side parity: sandboxed non-agent ticket cannot call notify (403)
+    const roEnq = await store.enqueueSession({
+      itemId: readonlyTicket.id,
+      action: 'plan',
+      sandbox: true,
+      message: 'Sandboxed plan',
+    });
+    await store.claimNextSession({ runnerId: 'r-ro', projects: ['alpha'] });
+    const roNotify = await apiJson(baseUrl, '/api/agent-bus/notify', {
+      method: 'POST',
+      token: 'tok-review-fix',
+      body: { sourceSessionId: roEnq.session.id, targetItemId: betaAgent.id, note: 'From sandboxed ticket' },
+    });
+    assert.equal(roNotify.status, 403);
+    assert.equal(roNotify.data.code, 'BUS_NOTIFY_BLOCKED_IN_READONLY');
+    await store.completeSession(roEnq.session.id, { status: 'completed' });
+
+    // 2. Atomic bus_answer TOCTOU test: completeSession commits status='completed' + metadata.bus_answer
+    //    BEFORE addMessage('agent_answer') runs; GET /api/agent-bus/ask/:id must NEVER return empty answer!
+    await seedOnlineRunner(store, { id: 'runner-fix', projects: ['general', 'alpha', 'beta'] });
+    const rootEnq = await store.enqueueSession({
+      itemId: alphaTicket.id,
+      action: 'work',
+      harness: 'claude',
+      message: 'Root caller',
+    });
+    await store.claimNextSession({ runnerId: 'r-caller', projects: ['alpha'], excludeAsk: true });
+
+    const toctouAsk = await apiJson(baseUrl, '/api/agent-bus/ask', {
+      method: 'POST',
+      token: 'tok-review-fix',
+      body: { sourceSessionId: rootEnq.session.id, targetItemId: betaAgent.id, question: 'TOCTOU check?' },
+    });
+    assert.equal(toctouAsk.status, 201);
+    const toctouSid = toctouAsk.data.session.id;
+    await store.claimNextSession({ runnerId: 'runner-fix', projects: ['beta'], askOnly: true });
+    // Simulate exact TOCTOU window: completeSession committed WITHOUT addMessage('agent_answer') yet
+    await store.completeSession(toctouSid, {
+      status: 'completed',
+      busAnswer: 'Atomic answer visible immediately on commit',
+    });
+    assert.equal(await store.getSessionAnswerMessage(toctouSid), null);
+    const toctouGet = await apiJson(baseUrl, `/api/agent-bus/ask/${toctouSid}?waitMs=0`, {
+      token: 'tok-review-fix',
+      headers: { 'x-handoff-session-id': rootEnq.session.id },
+    });
+    assert.equal(toctouGet.status, 200);
+    assert.equal(toctouGet.data.done, true);
+    assert.equal(toctouGet.data.status, 'completed');
+    assert.equal(toctouGet.data.answer, 'Atomic answer visible immediately on commit');
+
+    // 3. Defense-in-depth heartbeat: force-cancelled session still reported in activeSessionIds
+    //    MUST be returned in cancelSessionIds so the runner kills the child!
+    const forceAsk = await apiJson(baseUrl, '/api/agent-bus/ask', {
+      method: 'POST',
+      token: 'tok-review-fix',
+      body: { sourceSessionId: rootEnq.session.id, targetItemId: betaAgent.id, question: 'Force cancel heartbeat test' },
+    });
+    assert.equal(forceAsk.status, 201);
+    const forceSid = forceAsk.data.session.id;
+    await store.claimNextSession({ runnerId: 'runner-fix', projects: ['beta'], askOnly: true });
+    await store.requestCancelSession(forceSid, { force: true });
+    assert.equal((await store.getSession(forceSid)).status, 'cancelled');
+    const hbRes = await apiJson(baseUrl, '/api/runner/heartbeat', {
+      method: 'POST',
+      token: 'tok-review-fix',
+      body: {
+        id: 'runner-fix',
+        name: 'runner-fix',
+        hostname: 'test-host',
+        activeSessionIds: [forceSid],
+        capabilities: { projects: ['general', 'alpha', 'beta'] },
+      },
+    });
+    assert.equal(hbRes.status, 200);
+    assert.ok(
+      hbRes.data.cancelSessionIds.includes(forceSid),
+      'Heartbeat must include already-cancelled sessions that runner still reports as active'
+    );
+
+    // 4. End-to-end running ask timeout on runner with maxAskConcurrency=1:
+    //    - hung ask starts running on runner (filling the sole 1/1 ask slot)
+    //    - runBusAskCli times out and sends soft cancel (force: false)
+    //    - heartbeat delivers cancelSessionIds -> runner kills hung child -> slot is freed
+    //    - a second ask succeeds immediately in the freed ask slot!
+    let hungStartedResolve = null;
+    const hungStarted = new Promise((r) => {
+      hungStartedResolve = r;
+    });
+    let hungKilled = false;
+    let askAttempt = 0;
+
+    // Fresh caller session so we have fresh per-session ask budget (3)
+    await store.completeSession(rootEnq.session.id, { status: 'completed' });
+    const caller2 = await store.enqueueSession({
+      itemId: alphaTicket.id,
+      action: 'work',
+      harness: 'claude',
+      message: 'Caller 2',
+    });
+    await store.claimNextSession({ runnerId: 'r-caller-2', projects: ['alpha'], excludeAsk: true });
+
+    const loopPromise = startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerToken: 'tok-review-fix',
+        runnerId: 'runner-kill-test',
+        projectPaths: { alpha: alphaDir, beta: betaDir },
+        runner: {
+          maxConcurrency: 1,
+          maxAskConcurrency: 1,
+          heartbeatIntervalMs: 5000,
+          harness: 'claude',
+        },
+      },
+      pollIntervalMs: 1000,
+      logsDir: path.join(tmpRoot, 'logs'),
+      detectHarnessesFn: async () => ({
+        defaultHarness: 'claude',
+        installedIds: ['claude'],
+        harnesses: createDefaultHarnessRegistry()
+          .getStaticCatalog()
+          .map((h) => ({ ...h, installed: true, authenticated: true })),
+      }),
+      detectGhFn: async () => ({ installed: true, authenticated: true, version: '2.50' }),
+      spawnFn: async (opts) => {
+        askAttempt += 1;
+        if (askAttempt === 1) {
+          return await new Promise((resolve) => {
+            const fakeChild = {
+              pid: 42424,
+              kill() {
+                hungKilled = true;
+                resolve({
+                  ok: false,
+                  code: 143,
+                  response: '',
+                  numTurns: 0,
+                  durationMs: 100,
+                });
+              },
+            };
+            opts.onSpawn?.(fakeChild);
+            hungStartedResolve?.();
+          });
+        }
+        return {
+          ok: true,
+          code: 0,
+          response: 'Second ask succeeded after freed slot!',
+          numTurns: 1,
+          durationMs: 15,
+        };
+      },
+      logger: { log() {}, error() {} },
+    });
+
+    // Wait for runner-kill-test to heartbeat and register online
+    const regDeadline = Date.now() + 4000;
+    while (Date.now() < regDeadline) {
+      const r = await store.getRunner('runner-kill-test');
+      if (r?.is_online) break;
+      await new Promise((res) => setTimeout(res, 30));
+    }
+
+    // Launch ask #1 which will be claimed by runner-kill-test, hang silently, and time out!
+    const timedOutPromise = runBusAskCli({
+      api,
+      targetItemId: betaAgent.id,
+      question: 'Hang forever until timeout',
+      sourceSessionId: caller2.session.id,
+      timeoutSeconds: 1.4,
+      pollWaitMs: 5000,
+    });
+    // Wait until runner actually spawned the hung child
+    await hungStarted;
+    await assert.rejects(
+      () => timedOutPromise,
+      (err) => {
+        assert.equal(err.code, 'BUS_ASK_TIMEOUT');
+        return true;
+      }
+    );
+
+    // Wait for heartbeat to signal cancellation and runner to kill the hung child + free the 1/1 ask slot
+    const killDeadline = Date.now() + 7500;
+    while (Date.now() < killDeadline && !hungKilled) {
+      await new Promise((res) => setTimeout(res, 50));
+    }
+    assert.equal(hungKilled, true, 'Runner must kill hung ask child after timeout soft-cancel');
+
+    // Now issue ask #2: proves the 1/1 askInFlightPromises slot was released cleanly!
+    const followUpAsk = await runBusAskCli({
+      api,
+      targetItemId: betaAgent.id,
+      question: 'Confirm ask slot is free',
+      sourceSessionId: caller2.session.id,
+      timeoutSeconds: 8,
+      pollWaitMs: 5000,
+    });
+    assert.equal(followUpAsk.ok, true);
+    assert.equal(followUpAsk.answer, 'Second ask succeeded after freed slot!');
+
+    process.emit('SIGTERM');
+    await loopPromise;
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

@@ -1645,9 +1645,33 @@ export function createAppServer({
             }
           }
 
-          const cancelSessionIds = [...running, ...waiting]
-            .filter((s) => s.runner_id === runner.id && s.cancel_requested && !reconciledIds.has(s.id))
-            .map((s) => s.id);
+          const cancelSessionIdSet = new Set(
+            [...running, ...waiting]
+              .filter((s) => s.runner_id === runner.id && s.cancel_requested && !reconciledIds.has(s.id))
+              .map((s) => s.id)
+          );
+          // Defense-in-depth: if the runner still reports an active child for a session that was
+          // already force-cancelled in DB, include it in cancelSessionIds so the runner kills it
+          // and frees its concurrency/ask slot.
+          if (reportedActiveIds && reportedActiveIds.size > 0 && typeof store.getSession === 'function') {
+            const activeDbIds = new Set([...running, ...waiting].map((s) => String(s.id)));
+            for (const activeId of reportedActiveIds) {
+              if (activeDbIds.has(activeId) || reconciledIds.has(activeId)) continue;
+              try {
+                const activeSess = await store.getSession(activeId);
+                if (
+                  activeSess &&
+                  activeSess.runner_id === runner.id &&
+                  (activeSess.status === 'cancelled' || activeSess.cancel_requested)
+                ) {
+                  cancelSessionIdSet.add(activeSess.id);
+                }
+              } catch {
+                // Ignore unknown or malformed activeId
+              }
+            }
+          }
+          const cancelSessionIds = Array.from(cancelSessionIdSet);
           hub.emitGlobal('runner_updated', {
             runnerId: runner.id,
             restartState: controlRes?.command || null,
@@ -2051,6 +2075,7 @@ export function createAppServer({
             numTurns: body.numTurns || 0,
             durationMs: body.durationMs || 0,
             metadata: completeMeta,
+            busAnswer: typeof body.finalMessage === 'string' ? body.finalMessage : '',
           });
           if (!session) {
             return sendJson(res, 404, { error: 'Session not found.' });
