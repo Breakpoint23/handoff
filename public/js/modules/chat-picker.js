@@ -99,8 +99,20 @@ export function buildChatPickerEntries({
   partitionCtx = {},
   getActivityTime = defaultActivityTime,
   activeItemId = null,
+  disabledItemIds = null,
+  disabledLabel = 'Open in Pane 1',
+  secondaryItemId = null,
 } = {}) {
   const propMap = normalizeProposalsByItem(proposalsByItem);
+  const disabledSet = new Set();
+  if (disabledItemIds instanceof Set || Array.isArray(disabledItemIds)) {
+    for (const rawId of disabledItemIds) {
+      const clean = String(rawId || '').trim().toUpperCase();
+      if (clean) disabledSet.add(clean);
+    }
+  }
+  const cleanDisabledLabel = String(disabledLabel || 'Open in Pane 1').trim() || 'Open in Pane 1';
+  const secondaryKey = secondaryItemId ? String(secondaryItemId).trim().toUpperCase() : '';
   const projBySlug = new Map();
   const projectOrder = new Map();
   let orderIdx = 0;
@@ -125,7 +137,14 @@ export function buildChatPickerEntries({
   const pushEntry = (entry) => {
     if (!entry?.id || seenIds.has(entry.id)) return;
     seenIds.add(entry.id);
-    entries.push(entry);
+    const upperId = String(entry.id).trim().toUpperCase();
+    const isDisabled = disabledSet.has(upperId);
+    entries.push({
+      ...entry,
+      isDisabled,
+      disabledLabel: isDisabled ? cleanDisabledLabel : '',
+      isSecondaryActive: Boolean(secondaryKey && upperId === secondaryKey),
+    });
   };
 
   // 1. Workspace Agent
@@ -351,7 +370,29 @@ export function filterAndGroupChatPickerEntries(
   };
 }
 
+/**
+ * Bounded O(n) helper to find the first non-disabled entry index starting at `startIndex`
+ * moving in direction `step` (+1 or -1). Returns -1 when empty or all entries are disabled.
+ */
+export function findSelectableIndex(flatEntries = [], startIndex = 0, step = 1) {
+  if (!Array.isArray(flatEntries) || flatEntries.length === 0) return -1;
+  const len = flatEntries.length;
+  const dir = Number(step) < 0 ? -1 : 1;
+  const rawStart = Number.isInteger(Number(startIndex)) ? Number(startIndex) : 0;
+  const base = ((rawStart % len) + len) % len;
+  for (let offset = 0; offset < len; offset += 1) {
+    const idx = (((base + offset * dir) % len) + len) % len;
+    if (!flatEntries[idx]?.isDisabled) {
+      return idx;
+    }
+  }
+  return -1;
+}
+
 function renderPickerOptionBadgeHtml(entry) {
+  if (entry.isDisabled) {
+    return `<span class="chat-picker-pill is-pane-locked">${escapeHtml(entry.disabledLabel || 'Open in Pane 1')}</span>`;
+  }
   if (entry.isBlocker) {
     return `<span class="chat-picker-pill is-waiting">${renderIcon('hand', { size: 11 })} Approval</span>`;
   }
@@ -360,6 +401,9 @@ function renderPickerOptionBadgeHtml(entry) {
   }
   if (entry.isSuggestion) {
     return `<span class="chat-picker-pill is-suggestion">Review</span>`;
+  }
+  if (entry.isSecondaryActive) {
+    return `<span class="chat-picker-pill is-current">Pane 2</span>`;
   }
   if (entry.isActive) {
     return `<span class="chat-picker-pill is-current">Current</span>`;
@@ -384,10 +428,14 @@ export function renderChatPickerListHtml({
     return `<div class="chat-picker-empty muted small">${escapeHtml(msg)}</div>`;
   }
 
-  const clampedSelected = Math.min(
-    Math.max(0, Number(selectedIndex) || 0),
-    flatEntries.length - 1
-  );
+  const rawSelected = Number(selectedIndex);
+  const validSelectedIndex =
+    Number.isInteger(rawSelected) &&
+    rawSelected >= 0 &&
+    rawSelected < flatEntries.length &&
+    !flatEntries[rawSelected]?.isDisabled
+      ? rawSelected
+      : -1;
   let flatIdx = 0;
 
   return groups
@@ -395,10 +443,12 @@ export function renderChatPickerListHtml({
       const optionsHtml = (group.entries || [])
         .map((entry) => {
           const idx = flatIdx++;
-          const isSelected = idx === clampedSelected;
+          const isDisabled = Boolean(entry.isDisabled);
+          const isSelected = !isDisabled && idx === validSelectedIndex;
           const rowClasses = [
             'chat-picker-option',
             isSelected ? 'is-selected' : '',
+            isDisabled ? 'is-disabled' : '',
             entry.isAgent ? 'is-agent' : '',
             entry.isActive ? 'is-active-thread' : '',
             entry.isBlocker ? 'is-waiting' : entry.isLive ? 'is-live' : '',
@@ -416,6 +466,7 @@ export function renderChatPickerListHtml({
             : `<span class="chat-picker-item-id">${escapeHtml(entry.id)}</span>`;
 
           const badgeHtml = renderPickerOptionBadgeHtml(entry);
+          const disabledAttrs = isDisabled ? ' disabled aria-disabled="true"' : '';
 
           return `
             <button
@@ -425,7 +476,7 @@ export function renderChatPickerListHtml({
               aria-selected="${isSelected ? 'true' : 'false'}"
               data-picker-select-thread="${escapeHtml(entry.id)}"
               data-picker-project="${escapeHtml(entry.projectSlug)}"
-              data-picker-index="${idx}"
+              data-picker-index="${idx}"${disabledAttrs}
             >
               ${leadingHtml}
               ${idChipHtml}
@@ -472,11 +523,16 @@ export function createChatPickerController({
       activeProject: data.activeProject || 'all',
     });
     if (lastResult.flatEntries.length === 0) {
-      selectedIndex = 0;
-    } else if (selectedIndex >= lastResult.flatEntries.length) {
-      selectedIndex = lastResult.flatEntries.length - 1;
-    } else if (selectedIndex < 0) {
-      selectedIndex = 0;
+      selectedIndex = -1;
+    } else if (
+      selectedIndex < 0 ||
+      selectedIndex >= lastResult.flatEntries.length ||
+      lastResult.flatEntries[selectedIndex]?.isDisabled
+    ) {
+      const start = selectedIndex >= 0 && selectedIndex < lastResult.flatEntries.length
+        ? selectedIndex
+        : 0;
+      selectedIndex = findSelectableIndex(lastResult.flatEntries, start, 1);
     }
     if (listEl) {
       listEl.innerHTML = renderChatPickerListHtml({
@@ -492,8 +548,9 @@ export function createChatPickerController({
   };
 
   const selectEntryAt = (idx) => {
+    if (!Number.isInteger(idx) || idx < 0) return false;
     const entry = lastResult.flatEntries[idx];
-    if (!entry) return false;
+    if (!entry || entry.isDisabled) return false;
     onSelect?.(entry);
     return true;
   };
@@ -515,7 +572,9 @@ export function createChatPickerController({
     if (e.key === 'ArrowDown') {
       e.preventDefault?.();
       if (lastResult.flatEntries.length > 0) {
-        selectedIndex = (selectedIndex + 1) % lastResult.flatEntries.length;
+        const nextStart =
+          selectedIndex < 0 ? 0 : (selectedIndex + 1) % lastResult.flatEntries.length;
+        selectedIndex = findSelectableIndex(lastResult.flatEntries, nextStart, 1);
         render();
       }
       return;
@@ -523,9 +582,12 @@ export function createChatPickerController({
     if (e.key === 'ArrowUp') {
       e.preventDefault?.();
       if (lastResult.flatEntries.length > 0) {
-        selectedIndex =
-          (selectedIndex - 1 + lastResult.flatEntries.length) %
-          lastResult.flatEntries.length;
+        const nextStart =
+          selectedIndex < 0
+            ? lastResult.flatEntries.length - 1
+            : (selectedIndex - 1 + lastResult.flatEntries.length) %
+              lastResult.flatEntries.length;
+        selectedIndex = findSelectableIndex(lastResult.flatEntries, nextStart, -1);
         render();
       }
       return;
@@ -539,6 +601,7 @@ export function createChatPickerController({
   const handleListClick = (e) => {
     const btn = e?.target?.closest?.('[data-picker-select-thread]');
     if (!btn) return;
+    if (btn.disabled || btn.getAttribute?.('aria-disabled') === 'true') return;
     const idx = Number(btn.dataset?.pickerIndex);
     if (Number.isInteger(idx) && lastResult.flatEntries[idx]) {
       selectEntryAt(idx);
@@ -546,7 +609,7 @@ export function createChatPickerController({
     }
     const id = btn.dataset?.pickerSelectThread || '';
     const found = lastResult.flatEntries.find((entry) => entry.id === id);
-    if (found) onSelect?.(found);
+    if (found && !found.isDisabled) onSelect?.(found);
   };
 
   const bindEvents = () => {

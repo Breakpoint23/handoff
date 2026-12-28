@@ -30,6 +30,8 @@ export const ICONS = Object.freeze({
     '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>',
   'panel-right':
     '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M15 3v18"/>',
+  'columns-2':
+    '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/>',
   'panel-bottom':
     '<rect width="18" height="18" x="3" y="3" rx="2"/><path d="M3 15h18"/>',
   gauge:

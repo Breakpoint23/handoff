@@ -21,20 +21,40 @@ export class SseHub {
   }
 
   subscribeItem(itemId, req, res) {
-    const key = String(itemId || '').toUpperCase();
-    this._initHeaders(res);
-    if (!this.itemClients.has(key)) {
-      this.itemClients.set(key, new Set());
+    return this.subscribeItems([itemId], req, res);
+  }
+
+  subscribeItems(itemIds, req, res) {
+    const keys = [];
+    const seen = new Set();
+    for (const rawId of Array.isArray(itemIds) ? itemIds : []) {
+      const key = String(rawId || '').trim().toUpperCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      keys.push(key);
     }
-    const set = this.itemClients.get(key);
-    set.add(res);
+
+    this._initHeaders(res);
+    const subscribedSets = [];
+    for (const key of keys) {
+      if (!this.itemClients.has(key)) {
+        this.itemClients.set(key, new Set());
+      }
+      const set = this.itemClients.get(key);
+      set.add(res);
+      subscribedSets.push([key, set]);
+    }
 
     let cleaned = false;
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true;
-      set.delete(res);
-      if (set.size === 0) this.itemClients.delete(key);
+      for (const [key, set] of subscribedSets) {
+        set.delete(res);
+        if (set.size === 0 && this.itemClients.get(key) === set) {
+          this.itemClients.delete(key);
+        }
+      }
     };
     req.on('close', cleanup);
     req.on('error', cleanup);
@@ -78,13 +98,19 @@ export class SseHub {
   }
 
   emitItem(itemId, event, data) {
-    const key = String(itemId || '').toUpperCase();
+    const key = String(itemId || '').trim().toUpperCase();
     const set = this.itemClients.get(key);
     if (!set) return;
+    const payload =
+      data && typeof data === 'object' && !Array.isArray(data)
+        ? { itemId: key, ...data }
+        : data;
     for (const res of Array.from(set)) {
-      this._writeEvent(res, event, data, () => {
+      this._writeEvent(res, event, payload, () => {
         set.delete(res);
-        if (set.size === 0) this.itemClients.delete(key);
+        if (set.size === 0 && this.itemClients.get(key) === set) {
+          this.itemClients.delete(key);
+        }
       });
     }
   }
@@ -98,28 +124,57 @@ export class SseHub {
   }
 
   sendKeepalive() {
+    const pinged = new Set();
+    const dead = new Set();
+
     for (const [key, set] of Array.from(this.itemClients.entries())) {
       for (const res of Array.from(set)) {
-        if (this._isDead(res)) {
+        if (dead.has(res) || this._isDead(res)) {
+          dead.add(res);
           set.delete(res);
+          continue;
+        }
+        if (pinged.has(res)) {
           continue;
         }
         try {
           res.write(': ping\n\n');
+          pinged.add(res);
         } catch {
+          dead.add(res);
           set.delete(res);
         }
       }
-      if (set.size === 0) this.itemClients.delete(key);
+      if (set.size === 0 && this.itemClients.get(key) === set) {
+        this.itemClients.delete(key);
+      }
     }
+
+    if (dead.size > 0) {
+      for (const [key, set] of Array.from(this.itemClients.entries())) {
+        for (const res of dead) {
+          set.delete(res);
+        }
+        if (set.size === 0 && this.itemClients.get(key) === set) {
+          this.itemClients.delete(key);
+        }
+      }
+    }
+
     for (const res of Array.from(this.globalClients)) {
-      if (this._isDead(res)) {
+      if (dead.has(res) || this._isDead(res)) {
+        dead.add(res);
         this.globalClients.delete(res);
+        continue;
+      }
+      if (pinged.has(res)) {
         continue;
       }
       try {
         res.write(': ping\n\n');
+        pinged.add(res);
       } catch {
+        dead.add(res);
         this.globalClients.delete(res);
       }
     }
@@ -127,22 +182,24 @@ export class SseHub {
 
   closeAll() {
     clearInterval(this.keepaliveTimer);
-    for (const set of this.itemClients.values()) {
-      for (const res of set) {
-        try {
-          res.end();
-        } catch {
-          // Ignore
-        }
-      }
-    }
-    this.itemClients.clear();
-    for (const res of this.globalClients) {
+    const ended = new Set();
+    const safeEnd = (res) => {
+      if (!res || ended.has(res)) return;
+      ended.add(res);
       try {
         res.end();
       } catch {
         // Ignore
       }
+    };
+    for (const set of this.itemClients.values()) {
+      for (const res of set) {
+        safeEnd(res);
+      }
+    }
+    this.itemClients.clear();
+    for (const res of this.globalClients) {
+      safeEnd(res);
     }
     this.globalClients.clear();
   }

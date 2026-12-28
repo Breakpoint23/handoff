@@ -260,3 +260,25 @@ export function connectGlobalStream(handlers = {}) {
 export function connectItemStream(itemId, handlers = {}) {
   return createResilientEventSource(`./api/items/${encodeURIComponent(itemId)}/stream`, handlers);
 }
+
+export function connectMultiItemStream(itemIds = [], handlers = {}) {
+  const ids = [];
+  const seen = new Set();
+  for (const rawId of Array.isArray(itemIds) ? itemIds : []) {
+    const clean = String(rawId || '').trim().toUpperCase();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    ids.push(clean);
+  }
+  if (ids.length === 0) {
+    return {
+      close() {},
+      isClosed() {
+        return true;
+      },
+      reconnect() {},
+    };
+  }
+  const qs = ids.map((id) => encodeURIComponent(id)).join(',');
+  return createResilientEventSource(`./api/items/stream?ids=${qs}`, handlers);
+}

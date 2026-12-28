@@ -443,6 +443,17 @@
       <div class="drawer-actions">
         <button
           type="button"
+          class="btn btn-ghost btn-sm drawer-split-toggle hidden"
+          id="btnToggleSplitChat"
+          aria-pressed="false"
+          aria-controls="chatSplitHost"
+          title="Split chat side-by-side"
+        >
+          <span class="split-toggle-icon" aria-hidden="true"><svg class="ui-icon ui-icon-columns-2" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/></svg></span>
+          <span>Split</span>
+        </button>
+        <button
+          type="button"
           class="btn btn-ghost btn-sm drawer-inspector-toggle"
           id="btnToggleInspector"
           aria-expanded="false"
@@ -556,6 +567,9 @@
           </div>
         </div>
       </section>
+
+      <!-- Secondary Split Chat Pane Host (FEAT-067 — Desktop > 960px) -->
+      <div class="chat-split-host hidden" id="chatSplitHost" aria-hidden="true"></div>
 
       <!-- Collapsible Side Inspector (Ticket Details / Agent Overview) -->
       <div class="workbench-inspector" id="drawerInspector" aria-hidden="true">
@@ -1453,6 +1467,102 @@
       </div>
     </div>
   </div>
+
+  <!-- Reusable Split Chat Pane Template (FEAT-067 — zero duplicate DOM IDs) -->
+  <template id="chatPaneTemplate">
+    <section class="split-chat-pane" data-pane-role="root" aria-label="Split chat pane">
+      <div class="split-chat-header" data-pane-role="header">
+        <div class="split-chat-header-info">
+          <div class="split-chat-id-line">
+            <span class="item-id-chip is-picker-chip" data-pane-role="threadId">Split</span>
+            <span class="split-chat-title" data-pane-role="title">Pick a second chat</span>
+          </div>
+          <div class="drawer-header-summary split-chat-summary" data-pane-role="summary"></div>
+        </div>
+        <div class="split-chat-header-actions">
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs split-chat-swap-btn hidden"
+            data-pane-role="swapBtn"
+            aria-expanded="false"
+            title="Switch thread in Pane 2"
+          >
+            <svg class="ui-icon ui-icon-search" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            <span>Switch</span>
+          </button>
+          <button
+            type="button"
+            class="icon-btn split-chat-close-btn"
+            data-pane-role="closeBtn"
+            title="Close split view"
+            aria-label="Close split view"
+          ><svg class="ui-icon ui-icon-x" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+        </div>
+      </div>
+
+      <div class="split-chat-picker-view" data-pane-role="pickerView">
+        <div class="split-chat-picker-head">
+          <div class="split-chat-picker-input-wrap">
+            <span class="chat-switcher-search-icon" aria-hidden="true"><svg class="ui-icon ui-icon-search" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span>
+            <input
+              type="search"
+              class="split-chat-picker-input"
+              data-pane-role="pickerInput"
+              placeholder="Choose a project agent or ticket to open side-by-side…"
+              aria-label="Search chats for Pane 2"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button type="button" class="btn btn-ghost btn-xs hidden" data-pane-role="pickerCancelBtn">Back</button>
+          </div>
+          <p class="split-chat-picker-hint muted small">Threads open in Pane 1 are marked to prevent dual-composer conflicts.</p>
+        </div>
+        <div class="split-chat-picker-list" data-pane-role="pickerList" role="listbox" aria-label="Chats for Pane 2"></div>
+      </div>
+
+      <div class="split-chat-view hidden" data-pane-role="chatView">
+        <div class="chat-subagents-bar hidden" data-pane-role="subagentsBar" role="status" aria-live="polite">
+          <div class="chat-subagents-list" data-pane-role="subagentsList"></div>
+        </div>
+
+        <div class="chat-pending-strip hidden" data-pane-role="pendingStrip" role="region" aria-label="Pending approvals in Pane 2"></div>
+
+        <div class="chat-timeline-wrap">
+          <div class="chat-timeline" data-pane-role="timeline"></div>
+          <button type="button" class="chat-scroll-bottom-btn hidden" data-pane-role="scrollBottomBtn" title="Jump to latest"><svg class="ui-icon ui-icon-arrow-down" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg> Latest</button>
+        </div>
+
+        <div class="chat-streaming-bubble hidden" data-pane-role="streamingBubble">
+          <div class="chat-msg-header">
+            <span class="chat-sender" data-pane-role="streamingSender"><svg class="ui-icon ui-icon-sparkles" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/></svg> agy</span>
+            <span class="streaming-dot">Streaming live…</span>
+          </div>
+          <div class="chat-msg-body md-preview" data-pane-role="streamingContent"></div>
+        </div>
+
+        <div class="chat-composer split-chat-composer" data-pane-role="composer">
+          <div class="chat-composer-popover chat-mode-popover hidden" data-pane-role="modePopover" role="menu" aria-label="Select Pane 2 agent mode"></div>
+
+          <div class="chat-composer-box">
+            <textarea rows="2" data-pane-role="input" placeholder="Message Pane 2… (Ctrl/⌘+Enter to send)"></textarea>
+            <div class="chat-composer-toolbar">
+              <div class="chat-composer-toolbar-left">
+                <button type="button" class="composer-pill chat-mode-pill" data-pane-role="modePill" aria-haspopup="menu" aria-expanded="false" title="Switch Pane 2 agent mode">
+                  <span data-pane-role="modePillIcon" aria-hidden="true"><svg class="ui-icon ui-icon-zap" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg></span>
+                  <span data-pane-role="modePillLabel">Run Pipeline</span>
+                  <span class="composer-pill-caret" aria-hidden="true">▾</span>
+                </button>
+              </div>
+              <div class="chat-composer-toolbar-right">
+                <button type="button" class="btn btn-danger-ghost btn-xs composer-stop-btn hidden" data-pane-role="stopBtn" title="Stop active Pane 2 agent run"><svg class="ui-icon ui-icon-square" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/></svg> Stop</button>
+                <button type="button" class="btn btn-primary btn-xs composer-send-btn" data-pane-role="sendBtn">Send</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </template>
 
   <div id="toastContainer" class="toast-container"></div>
 

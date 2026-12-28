@@ -393,6 +393,46 @@ export function createBoardHandlers({
     }
 
     // ---- Item Chat & Live Stream ----
+    const MAX_MULTI_STREAM_ITEMS = 8;
+    if (method === 'GET' && pathname === '/api/items/stream') {
+      const rawIds = String(urlObj.searchParams.get('ids') || '');
+      const seenIds = new Set();
+      const requestedIds = [];
+      for (const part of rawIds.split(',')) {
+        const clean = part.trim().toUpperCase();
+        if (!clean || seenIds.has(clean)) continue;
+        seenIds.add(clean);
+        requestedIds.push(clean);
+      }
+      if (requestedIds.length === 0) {
+        sendJson(res, 400, {
+          error: 'At least one item id is required in the "ids" query parameter.',
+        });
+        return true;
+      }
+      if (requestedIds.length > MAX_MULTI_STREAM_ITEMS) {
+        sendJson(res, 400, {
+          error: `At most ${MAX_MULTI_STREAM_ITEMS} item ids may be streamed at once.`,
+        });
+        return true;
+      }
+      const foundItems = await Promise.all(requestedIds.map((id) => store.getItem(id)));
+      const missingIds = requestedIds.filter((_, idx) => !foundItems[idx]);
+      if (missingIds.length > 0) {
+        sendJson(res, 404, {
+          error: `Item(s) not found: ${missingIds.join(', ')}`,
+          missingIds,
+        });
+        return true;
+      }
+      hub.subscribeItems(
+        foundItems.map((it) => it.id),
+        req,
+        res
+      );
+      return true;
+    }
+
     const itemStreamMatch = pathname.match(/^\/api\/items\/([^/]+)\/stream$/);
     if (itemStreamMatch && method === 'GET') {
       const itemId = itemStreamMatch[1];
