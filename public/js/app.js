@@ -162,6 +162,20 @@ import {
   renderThemePickerHtml,
   syncThemePickerSelection,
 } from './modules/themes.js';
+import {
+  DEFAULT_VISIBLE_THREADS_PER_PROJECT,
+  isDesktopChatSplit,
+  normalizeSidebarChatFilter,
+  readCollapsedProjectGroups,
+  writeCollapsedProjectGroups,
+  readLastThreadByScope,
+  writeLastThreadForScope,
+  groupSidebarChatsByProject,
+  resolveDefaultChatThread,
+  flattenVisibleSidebarThreadIds,
+  resolveAdjacentThreadId,
+  renderProjectGroupedSidebarHtml,
+} from './modules/chat-workspace.js';
 
 const ONBOARDING_DISMISSED_KEY = 'handoff.onboarding.dismissed';
 
@@ -255,12 +269,17 @@ const AGENT_QUICK_PROMPTS = {
 };
 
 const state = {
-  view: isMobileViewport() ? 'inbox' : 'board', // inbox | board | list | proposals | runners
+  view: 'inbox', // inbox | board | list | proposals | runners | usage
   project: 'all',
   type: 'all',
   priority: 'all',
   q: '',
   inboxFilter: 'all', // all | attention | chats | open
+  sidebarChatFilter: 'all', // all | needs_you | live
+  sidebarChatQuery: '',
+  collapsedProjectGroups: readCollapsedProjectGroups(),
+  expandedOlderProjects: new Set(),
+  lastThreadByScope: readLastThreadByScope(),
   mobileBoardStatus: 'todo',
   mobileFiltersOpen: false,
   sidebarCollapsed: readSidebarCollapsedPreference(),
@@ -890,6 +909,156 @@ function getFilteredItems() {
 
 // ---- Render Sidebar & Topbar ----
 
+let lastSidebarChatModel = null;
+
+function buildProposalsByItemMap(proposalCtx) {
+  const proposalsByItem = new Map();
+  for (const p of state.proposals || []) {
+    if (!p.item_id) continue;
+    if (!proposalsByItem.has(p.item_id)) proposalsByItem.set(p.item_id, []);
+    proposalsByItem.get(p.item_id).push(p);
+  }
+  for (const [id, list] of proposalsByItem.entries()) {
+    const { liveBlockers, suggestedChanges } = partitionProposals(list, proposalCtx);
+    proposalsByItem.set(id, [...liveBlockers, ...suggestedChanges]);
+  }
+  return proposalsByItem;
+}
+
+function buildSidebarChatModel(proposalCtx, approvalCounts) {
+  const proposalsByItem = buildProposalsByItemMap(proposalCtx);
+  return groupSidebarChatsByProject({
+    projects: state.projects,
+    items: state.items,
+    agents: state.agents,
+    proposalsByItem,
+    approvalCounts,
+    activeProject: state.project,
+    activeItemId: state.activeItemId,
+    filter: state.sidebarChatFilter,
+    query: state.sidebarChatQuery,
+    collapsedProjects: state.collapsedProjectGroups,
+    expandedOlderProjects: state.expandedOlderProjects,
+    partitionCtx: proposalCtx,
+    getActivityTime: getItemActivityTime,
+    visibleLimit: DEFAULT_VISIBLE_THREADS_PER_PROJECT,
+    getVpsStatus: getProjectVpsStatus,
+  });
+}
+
+function syncSidebarActiveThreadHighlight() {
+  const projectList = $('projectList');
+  if (!projectList) return;
+  projectList.querySelectorAll('[data-open-chat-thread]').forEach((btn) => {
+    btn.classList.toggle('active', Boolean(state.activeItemId && btn.dataset.openChatThread === state.activeItemId));
+  });
+}
+
+function isChatDrawerDocked() {
+  const drawer = $('itemDrawer');
+  const stage = $('chatWorkspaceStage');
+  return Boolean(drawer && stage && drawer.classList.contains('is-docked') && stage.contains(drawer));
+}
+
+function renderChatStageEmptyHtml() {
+  return `
+    <div class="chat-stage-empty hidden" id="chatStageEmpty">
+      <div class="chat-stage-empty-card">
+        <div class="chat-stage-empty-icon" aria-hidden="true">${renderIcon('message-square', { size: 22 })}</div>
+        <h3>Select a conversation</h3>
+        <p class="muted small">Pick a project agent or ticket chat from the sidebar, or create a new item.</p>
+        <div class="chat-stage-empty-actions">
+          <button type="button" class="btn btn-agent btn-sm" data-stage-open-agent="1">${renderIcon('sparkles', { size: 13 })} Workspace Agent</button>
+          <button type="button" class="btn btn-primary btn-sm" data-stage-new-item="1">+ New Item</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function syncDockedChatStageVisibility() {
+  if (!isChatDrawerDocked()) return;
+  const hasActive = Boolean(state.activeItemId);
+  const drawer = $('itemDrawer');
+  const empty = $('chatStageEmpty');
+  if (empty) empty.classList.toggle('hidden', hasActive);
+  if (drawer) {
+    drawer.classList.toggle('hidden', !hasActive);
+    drawer.setAttribute('aria-hidden', hasActive ? 'false' : 'true');
+  }
+  $('drawerBackdrop')?.classList.add('hidden');
+}
+
+function dockItemDrawer() {
+  const mainContent = $('mainContent');
+  const drawer = $('itemDrawer');
+  if (!mainContent || !drawer) return false;
+  mainContent.classList.add('is-chat-split');
+  let stage = $('chatWorkspaceStage');
+  if (!stage || !mainContent.contains(stage)) {
+    mainContent.innerHTML = `<div class="chat-workspace-stage" id="chatWorkspaceStage">${renderChatStageEmptyHtml()}</div>`;
+    stage = $('chatWorkspaceStage');
+    stage?.addEventListener('click', (e) => {
+      if (e.target.closest('[data-stage-open-agent]')) {
+        openProjectAgent(state.project === 'all' ? 'general' : state.project);
+      } else if (e.target.closest('[data-stage-new-item]')) {
+        openCreateItemModal();
+      }
+    });
+  }
+  if (stage && !stage.contains(drawer)) {
+    stage.appendChild(drawer);
+  }
+  drawer.classList.add('is-docked');
+  $('drawerBackdrop')?.classList.add('hidden');
+  syncDockedChatStageVisibility();
+  return true;
+}
+
+function undockItemDrawer({ closeIfDocked = true } = {}) {
+  const mainContent = $('mainContent');
+  const drawer = $('itemDrawer');
+  const host = $('drawerOverlayHost');
+  mainContent?.classList.remove('is-chat-split');
+  const wasDocked = Boolean(
+    drawer &&
+      (drawer.classList.contains('is-docked') || (host && drawer.parentElement !== host))
+  );
+  if (!wasDocked) return false;
+  drawer.classList.remove('is-docked');
+  if (host && drawer.parentElement !== host) {
+    host.appendChild(drawer);
+  }
+  if (closeIfDocked) {
+    closeItemDrawer();
+  }
+  return true;
+}
+
+function ensureDesktopChatSplit() {
+  dockItemDrawer();
+  const proposalCtx = getProposalPartitionContext();
+  const approvalCounts = computeProjectApprovalCounts(
+    state.proposals,
+    proposalCtx.itemMap,
+    proposalCtx
+  );
+  const model = lastSidebarChatModel || buildSidebarChatModel(proposalCtx, approvalCounts);
+  const targetThreadId = resolveDefaultChatThread({
+    groups: model.groups,
+    activeProject: state.project,
+    activeItemId: state.activeItemId,
+    lastThreadByScope: state.lastThreadByScope,
+    agents: state.agents,
+  });
+
+  if (targetThreadId && targetThreadId !== state.activeItemId) {
+    openItemDrawer(targetThreadId, 'chat').catch(() => {});
+  } else {
+    syncDockedChatStageVisibility();
+  }
+}
+
 function renderSidebar() {
   applySidebarCollapsedState();
   const projectList = $('projectList');
@@ -927,6 +1096,19 @@ function renderSidebar() {
         : '';
   }
 
+  // Render upgraded Project-Grouped Chat Sidebar into #projectList
+  const sidebarModel = buildSidebarChatModel(proposalCtx, approvalCounts);
+  lastSidebarChatModel = sidebarModel;
+  projectList.innerHTML = renderProjectGroupedSidebarHtml(sidebarModel);
+
+  // Sync sidebar filter pill active states
+  document.querySelectorAll('[data-sidebar-chat-filter]').forEach((btn) => {
+    const isActive = btn.dataset.sidebarChatFilter === state.sidebarChatFilter;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+  });
+
+  // Preserve flat project list inside #mobileProjectList sheet
   const allHtml = `
     <button class="project-item ${state.project === 'all' ? 'active' : ''}" data-project="all">
       <span class="project-dot" style="background: var(--accent)"></span>
@@ -944,7 +1126,7 @@ function renderSidebar() {
     });
   });
 
-  const projectsHtml = visibleProjects
+  const mobileProjectsHtml = visibleProjects
     .map((p) => {
       const ag = getAgentForProject(p.slug);
       const agBusy = ag && (isItemWaitingApproval(ag) || isItemLiveSession(ag));
@@ -985,9 +1167,8 @@ function renderSidebar() {
     })
     .join('');
 
-  projectList.innerHTML = projectsHtml;
   const mobileProjectList = $('mobileProjectList');
-  if (mobileProjectList) mobileProjectList.innerHTML = allHtml + projectsHtml;
+  if (mobileProjectList) mobileProjectList.innerHTML = allHtml + mobileProjectsHtml;
 
   const wsAgent = getAgentForProject('general');
   const wsBadge = $('workspaceAgentBadge');
@@ -1011,10 +1192,15 @@ function renderSidebar() {
     quotaBadge.textContent = String(quotaAlerts);
     quotaBadge.classList.toggle('hidden', quotaAlerts <= 0);
   }
+  const quotaOverall = formatQuotaStatusMeta(state.quota?.overallStatus || 'unknown');
   const quotaStatusText = $('quotaStatusText');
   if (quotaStatusText) {
-    const overall = formatQuotaStatusMeta(state.quota?.overallStatus || 'unknown');
-    quotaStatusText.textContent = state.quota ? overall.label : '—';
+    quotaStatusText.textContent = state.quota ? quotaOverall.label : '—';
+  }
+  if ($('navUsage')) {
+    $('navUsage').title = state.quota
+      ? `Quota & Usage Dashboard — ${quotaOverall.label}`
+      : 'Quota & Usage Dashboard';
   }
 
   // Sync mobile bottom nav badges (project-scoped for Inbox/Board/Approvals, global for Runners)
@@ -1048,10 +1234,16 @@ function renderSidebar() {
   }
 
   document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.view === state.view);
+    const isActive =
+      btn.dataset.view === state.view ||
+      (btn.dataset.view === 'board' && state.view === 'list');
+    btn.classList.toggle('active', isActive);
   });
   document.querySelectorAll('.bottom-nav-item[data-view]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.view === state.view);
+    const isActive =
+      btn.dataset.view === state.view ||
+      (btn.dataset.view === 'board' && state.view === 'list');
+    btn.classList.toggle('active', isActive);
   });
   const moreBtn = $('btnMobileMore');
   if (moreBtn) moreBtn.classList.toggle('active', state.view === 'list' || state.view === 'usage');
@@ -1073,6 +1265,7 @@ function renderSidebar() {
     const mobileLabel = `${restartingCount} runner${restartingCount === 1 ? '' : 's'} restarting…`;
     if (txt) txt.textContent = 'Restarting…';
     if (mTxt) mTxt.textContent = mobileLabel;
+    if ($('navRunners')) $('navRunners').title = `Activity — ${mobileLabel}`;
   } else if (online > 0) {
     if (restartingCount > 0) {
       dot?.classList.add('warn');
@@ -1084,11 +1277,13 @@ function renderSidebar() {
         : `${online} runner${online === 1 ? '' : 's'} online`;
     if (txt) txt.textContent = restartingCount > 0 ? `${online} online · …` : `${online} online`;
     if (mTxt) mTxt.textContent = mobileLabel;
+    if ($('navRunners')) $('navRunners').title = `Activity — ${mobileLabel}`;
   } else {
     dot?.classList.add('offline');
     if (mDot) mDot.classList.add('offline');
     if (txt) txt.textContent = 'Offline';
     if (mTxt) mTxt.textContent = 'No runners online';
+    if ($('navRunners')) $('navRunners').title = 'Activity — No runners online';
   }
 
   const hideAuthControls = !state.config.authEnabled;
@@ -1109,13 +1304,29 @@ function renderTopbar() {
 
   const viewTabs = $('viewTabs');
   if (viewTabs) {
-    viewTabs.classList.toggle('hidden', !scoped);
     viewTabs.querySelectorAll('[role="tab"]').forEach((tab) => {
-      const isActive = tab.dataset.view === state.view;
+      const isActive =
+        tab.dataset.view === state.view ||
+        (tab.dataset.view === 'board' && state.view === 'list');
       tab.classList.toggle('active', isActive);
       tab.setAttribute('aria-selected', isActive ? 'true' : 'false');
       tab.setAttribute('tabindex', isActive ? '0' : '-1');
     });
+  }
+
+  const isTasksView = state.view === 'board' || state.view === 'list';
+  $('tasksViewModeBar')?.classList.toggle('hidden', !isTasksView);
+  const btnTasksBoard = $('btnTasksBoard');
+  const navListBtn = $('navList');
+  if (btnTasksBoard) {
+    const activeBoard = state.view === 'board';
+    btnTasksBoard.classList.toggle('active', activeBoard);
+    btnTasksBoard.setAttribute('aria-pressed', activeBoard ? 'true' : 'false');
+  }
+  if (navListBtn) {
+    const activeList = state.view === 'list';
+    navListBtn.classList.toggle('active', activeList);
+    navListBtn.setAttribute('aria-pressed', activeList ? 'true' : 'false');
   }
 
   const proposalCtx = getProposalPartitionContext();
@@ -1443,19 +1654,16 @@ function renderMobilePinnedAgentCard(pinnedAgent, projMap) {
 }
 
 function renderInboxView() {
+  if (isDesktopChatSplit({ view: state.view, isCompactViewport: isCompactWorkbenchViewport() })) {
+    ensureDesktopChatSplit();
+    return;
+  }
+  undockItemDrawer({ closeIfDocked: true });
+
   const allFiltered = getFilteredItems();
   const projMap = getProjectMap();
   const proposalCtx = getProposalPartitionContext();
-  const proposalsByItem = new Map();
-  for (const p of state.proposals) {
-    if (!p.item_id) continue;
-    if (!proposalsByItem.has(p.item_id)) proposalsByItem.set(p.item_id, []);
-    proposalsByItem.get(p.item_id).push(p);
-  }
-  for (const [id, list] of proposalsByItem.entries()) {
-    const { liveBlockers, suggestedChanges } = partitionProposals(list, proposalCtx);
-    proposalsByItem.set(id, [...liveBlockers, ...suggestedChanges]);
-  }
+  const proposalsByItem = buildProposalsByItemMap(proposalCtx);
 
   const liveNowEntries = collectLiveNowEntries({
     items: allFiltered,
@@ -1518,7 +1726,7 @@ function renderInboxView() {
           </div>
         </div>
       `;
-      bindInboxListeners();
+      bindInboxListeners($('mainContent').querySelector('.inbox-view'));
       return;
     }
 
@@ -1591,7 +1799,7 @@ function renderInboxView() {
         ${mobileSectionsHtml}
       </div>
     `;
-    bindInboxListeners();
+    bindInboxListeners($('mainContent').querySelector('.inbox-view'));
     return;
   }
 
@@ -1609,7 +1817,7 @@ function renderInboxView() {
         </div>
       </div>
     `;
-    bindInboxListeners();
+    bindInboxListeners($('mainContent').querySelector('.inbox-view'));
     return;
   }
 
@@ -1668,11 +1876,18 @@ function renderInboxView() {
       ${sectionsHtml}
     </div>
   `;
-  bindInboxListeners();
+  bindInboxListeners($('mainContent').querySelector('.inbox-view'));
 }
 
-function bindInboxListeners() {
-  const container = $('mainContent');
+function bindInboxListeners(container = $('mainContent')) {
+  if (
+    !container ||
+    container.id === 'chatWorkspaceStage' ||
+    container.closest?.('#chatWorkspaceStage') ||
+    container.querySelector?.('#chatWorkspaceStage')
+  ) {
+    return;
+  }
   container.querySelectorAll('[data-open-agent-id]').forEach((btn) => {
     btn.addEventListener('click', () => openItemDrawer(btn.dataset.openAgentId, 'chat'));
   });
@@ -2467,9 +2682,13 @@ function renderMain() {
       dismissed: state.onboardingDismissed,
     });
     if (onboardingState.shouldShow) {
+      undockItemDrawer({ closeIfDocked: true });
       renderOnboardingView(onboardingState);
       return;
     }
+  }
+  if (!isDesktopChatSplit({ view: state.view, isCompactViewport: isCompactWorkbenchViewport() })) {
+    undockItemDrawer({ closeIfDocked: true });
   }
   if (state.view === 'inbox') renderInboxView();
   else if (state.view === 'board') renderBoardView();
@@ -4460,6 +4679,22 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
     ? isAgentChannel(cached)
     : /^AGENT-/i.test(String(itemId || ''));
   state.activeItemId = itemId;
+  if (
+    isChatDrawerDocked() &&
+    state.project !== 'all' &&
+    cached?.project &&
+    cached.project !== state.project
+  ) {
+    state.project = cached.project === 'general' ? 'all' : cached.project;
+    renderSidebar();
+    renderTopbar();
+  }
+  if (state.project === 'all' || !cached?.project || cached.project === state.project) {
+    state.lastThreadByScope = writeLastThreadForScope(state.project, itemId);
+  }
+  if (cached?.project && cached.project !== 'general') {
+    state.lastThreadByScope = writeLastThreadForScope(cached.project, itemId);
+  }
   state.chatAction = getDefaultChatAction(isInitiallyAgent);
   state.chatSelectionInitializedFor = null;
   state.activeChat = {
@@ -4494,9 +4729,15 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
   $('drawerBody').classList.remove('hidden');
   $('drawerBodyPreview').classList.add('hidden');
 
-  $('drawerBackdrop').classList.remove('hidden');
+  if (!isChatDrawerDocked()) {
+    $('drawerBackdrop').classList.remove('hidden');
+  } else {
+    $('drawerBackdrop').classList.add('hidden');
+    $('chatStageEmpty')?.classList.add('hidden');
+  }
   $('itemDrawer').classList.remove('hidden');
   $('itemDrawer').setAttribute('aria-hidden', 'false');
+  syncSidebarActiveThreadHighlight();
 
   if (cached) populateDrawerFields(cached);
 
@@ -4673,6 +4914,10 @@ function closeItemDrawer() {
   $('drawerBackdrop').classList.add('hidden');
   $('itemDrawer').classList.add('hidden');
   $('itemDrawer').setAttribute('aria-hidden', 'true');
+  if (isChatDrawerDocked()) {
+    syncDockedChatStageVisibility();
+  }
+  syncSidebarActiveThreadHighlight();
 }
 
 // ---- Data Loading & Global SSE ----
@@ -5116,6 +5361,11 @@ function bindEvents() {
     e.stopPropagation();
     $('sidebar').classList.remove('open');
     $('sidebarBackdrop').classList.add('hidden');
+    if (isDesktopChatSplit({ view: state.view, isCompactViewport: isCompactWorkbenchViewport() }) && state.project !== 'all') {
+      state.project = 'all';
+      renderSidebar();
+      renderTopbar();
+    }
     openProjectAgent('general');
   });
   $('btnSheetWorkspaceAgent')?.addEventListener('click', () => {
@@ -5129,6 +5379,19 @@ function bindEvents() {
   });
   document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
     btn.addEventListener('click', () => switchView(btn.dataset.view));
+  });
+  document.querySelectorAll('#tasksViewModeBar [data-view]').forEach((btn) => {
+    btn.addEventListener('click', () => switchView(btn.dataset.view));
+  });
+  $('sidebarChatSearch')?.addEventListener('input', (e) => {
+    state.sidebarChatQuery = e.target.value || '';
+    renderSidebar();
+  });
+  document.querySelectorAll('[data-sidebar-chat-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.sidebarChatFilter = normalizeSidebarChatFilter(btn.dataset.sidebarChatFilter);
+      renderSidebar();
+    });
   });
   $('viewTabs')?.addEventListener('keydown', (e) => {
     const tabs = Array.from(document.querySelectorAll('#viewTabs [role="tab"]'));
@@ -5149,6 +5412,74 @@ function bindEvents() {
 
   // Project list clicks (shared for sidebar, global scope card & mobile project sheet)
   const handleProjectListClick = (e) => {
+    const toggleGroupBtn = e.target.closest('[data-toggle-project-group]');
+    if (toggleGroupBtn) {
+      e.stopPropagation();
+      const slug = toggleGroupBtn.dataset.toggleProjectGroup;
+      if (slug) {
+        if (state.collapsedProjectGroups.has(slug)) {
+          state.collapsedProjectGroups.delete(slug);
+        } else {
+          state.collapsedProjectGroups.add(slug);
+        }
+        writeCollapsedProjectGroups(state.collapsedProjectGroups);
+        renderSidebar();
+      }
+      return;
+    }
+    const olderBtn = e.target.closest('[data-toggle-older-chats]');
+    if (olderBtn) {
+      e.stopPropagation();
+      const slug = olderBtn.dataset.toggleOlderChats;
+      if (slug) {
+        if (state.expandedOlderProjects.has(slug)) {
+          state.expandedOlderProjects.delete(slug);
+        } else {
+          state.expandedOlderProjects.add(slug);
+        }
+        renderSidebar();
+      }
+      return;
+    }
+    const tasksBtn = e.target.closest('[data-project-tasks]');
+    if (tasksBtn) {
+      e.stopPropagation();
+      const slug = tasksBtn.dataset.projectTasks;
+      if (slug) {
+        state.project = slug;
+        switchView('board');
+      }
+      return;
+    }
+    const newItemBtn = e.target.closest('[data-project-new-item]');
+    if (newItemBtn) {
+      e.stopPropagation();
+      const slug = newItemBtn.dataset.projectNewItem;
+      if (slug) state.project = slug;
+      closeMobileSidebar();
+      closeModal('projectSheetModal');
+      openCreateItemModal();
+      return;
+    }
+    const threadBtn = e.target.closest('[data-open-chat-thread]');
+    if (threadBtn) {
+      e.stopPropagation();
+      const threadId = threadBtn.dataset.openChatThread;
+      const threadProject = threadBtn.dataset.projectSlug || '';
+      if (!threadId) return;
+      if (state.project !== 'all' && threadProject && state.project !== threadProject) {
+        state.project = threadProject;
+      }
+      closeMobileSidebar();
+      closeModal('projectSheetModal');
+      if (!isCompactWorkbenchViewport() && state.view !== 'inbox') {
+        state.view = 'inbox';
+        state.activeItemId = threadId;
+        renderMain();
+      }
+      openItemDrawer(threadId, 'chat');
+      return;
+    }
     const agentBtn = e.target.closest('[data-open-project-agent]');
     if (agentBtn) {
       e.stopPropagation();
@@ -5169,7 +5500,7 @@ function bindEvents() {
     if (item) {
       state.project = item.dataset.project;
       if (!isScopedView(state.view)) {
-        state.view = isMobileViewport() ? 'inbox' : 'board';
+        state.view = 'inbox';
       }
       $('sidebar').classList.remove('open');
       $('sidebarBackdrop').classList.add('hidden');
@@ -5199,7 +5530,7 @@ function bindEvents() {
     if (!nextProject) return;
     state.project = nextProject;
     if (!isScopedView(state.view)) {
-      state.view = isMobileViewport() ? 'inbox' : 'board';
+      state.view = 'inbox';
     }
     closeModal('projectSheetModal');
     renderMain();
@@ -5217,6 +5548,21 @@ function bindEvents() {
       mobileMql.addEventListener('change', onMobileBreakpointChange);
     } else if (typeof mobileMql.addListener === 'function') {
       mobileMql.addListener(onMobileBreakpointChange);
+    }
+
+    const compactMql = window.matchMedia('(max-width: 960px)');
+    const onCompactBreakpointChange = () => {
+      if (isCompactWorkbenchViewport()) {
+        undockItemDrawer({ closeIfDocked: true });
+      }
+      if (state.view === 'inbox') {
+        renderMain();
+      }
+    };
+    if (typeof compactMql.addEventListener === 'function') {
+      compactMql.addEventListener('change', onCompactBreakpointChange);
+    } else if (typeof compactMql.addListener === 'function') {
+      compactMql.addListener(onCompactBreakpointChange);
     }
   }
 
@@ -5613,9 +5959,14 @@ function bindEvents() {
 
   const handleDeleteActiveItem = async () => {
     if (!state.activeItemId || !confirm(`Delete ${state.activeItemId} and its chat history?`)) return;
+    const deletedId = state.activeItemId;
+    const wasDocked = isChatDrawerDocked();
     try {
-      await api.deleteItem(state.activeItemId);
+      await api.deleteItem(deletedId);
       closeItemDrawer();
+      if (wasDocked) {
+        syncDockedChatStageVisibility();
+      }
       showToast('Item deleted', 'info');
       await refreshData();
     } catch (err) {
@@ -6024,10 +6375,19 @@ function bindEvents() {
         if (wasInsideFilters) $('btnMobileFilters')?.focus();
         return;
       }
-      closeItemDrawer();
-      ['itemModal', 'projectModal', 'agentModal', 'pairRunnerModal', 'settingsModal', 'modelSettingsModal', 'projectSheetModal'].forEach(
-        closeModal
-      );
+      if (isAnyModalOpen()) {
+        ['itemModal', 'projectModal', 'agentModal', 'pairRunnerModal', 'settingsModal', 'modelSettingsModal', 'projectSheetModal'].forEach(
+          closeModal
+        );
+        return;
+      }
+      if (state.activeItemId && state.inspectorOpen) {
+        setInspectorOpen(false);
+        return;
+      }
+      if (state.activeItemId && !isChatDrawerDocked()) {
+        closeItemDrawer();
+      }
       return;
     }
     if (
@@ -6050,7 +6410,26 @@ function bindEvents() {
     ) {
       return;
     }
-    if (e.key === 'n' || e.key === 'N') {
+    if (e.key === '[' && !isAnyModalOpen()) {
+      e.preventDefault();
+      state.sidebarCollapsed = !state.sidebarCollapsed;
+      writeSidebarCollapsedPreference(state.sidebarCollapsed);
+      applySidebarCollapsedState();
+    } else if ((e.key === 'j' || e.key === 'J' || e.key === 'k' || e.key === 'K') && !isAnyModalOpen() && state.view === 'inbox') {
+      const model = lastSidebarChatModel;
+      const visibleIds = flattenVisibleSidebarThreadIds(model?.groups || [], {
+        includeWorkspaceAgent: state.project === 'all',
+      });
+      const nextId = resolveAdjacentThreadId(
+        visibleIds,
+        state.activeItemId,
+        e.key.toLowerCase() === 'j' ? 'next' : 'prev'
+      );
+      if (nextId && nextId !== state.activeItemId) {
+        e.preventDefault();
+        openItemDrawer(nextId, 'chat');
+      }
+    } else if (e.key === 'n' || e.key === 'N') {
       e.preventDefault();
       openCreateItemModal();
     } else if (e.key === '/') {
@@ -6082,11 +6461,12 @@ function startLiveSyncLoop() {
 }
 
 async function bootWorkspace() {
+  const prevActiveId = state.activeItemId;
   await refreshData();
   startGlobalEvents();
   startLiveSyncLoop();
-  if (state.activeItemId) {
-    openItemDrawer(state.activeItemId, state.inspectorOpen ? 'details' : 'chat').catch(() => {});
+  if (prevActiveId && !isChatDrawerDocked()) {
+    openItemDrawer(prevActiveId, state.inspectorOpen ? 'details' : 'chat').catch(() => {});
   }
 }
 

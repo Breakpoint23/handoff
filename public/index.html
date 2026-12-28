@@ -109,37 +109,24 @@
           <span class="nav-label">Projects</span>
           <button type="button" class="icon-btn sidebar-add-project-btn" id="btnNewProject" title="Add project" aria-label="Add project">+</button>
         </div>
+        <div class="sidebar-chat-controls" id="sidebarChatControls">
+          <input
+            type="search"
+            class="sidebar-chat-search"
+            id="sidebarChatSearch"
+            placeholder="Find chats…"
+            aria-label="Find chats"
+          />
+          <div class="sidebar-chat-filter-pills" role="group" aria-label="Filter chats">
+            <button type="button" class="sidebar-filter-pill active" data-sidebar-chat-filter="all" aria-pressed="true">All</button>
+            <button type="button" class="sidebar-filter-pill" data-sidebar-chat-filter="needs_you" aria-pressed="false">Needs You</button>
+            <button type="button" class="sidebar-filter-pill" data-sidebar-chat-filter="live" aria-pressed="false">Live</button>
+          </div>
+        </div>
         <div id="projectList" class="project-list"></div>
       </div>
 
       <div class="sidebar-footer">
-        <nav class="sidebar-system-nav" aria-label="System">
-          <button
-            type="button"
-            class="nav-item sidebar-system-row"
-            data-view="runners"
-            id="navRunners"
-            title="Host Runners &amp; Live Sessions"
-          >
-            <span class="dot offline" id="runnerStatusDot" aria-hidden="true"></span>
-            <span class="system-row-label">Runners</span>
-            <span class="system-row-meta" id="runnerStatusText">Checking…</span>
-            <span class="badge badge-accent hidden" id="runnerActiveBadge">0</span>
-          </button>
-          <button
-            type="button"
-            class="nav-item sidebar-system-row"
-            data-view="usage"
-            id="navUsage"
-            title="Quota &amp; Usage Dashboard"
-          >
-            <span class="nav-icon" aria-hidden="true"><svg class="ui-icon ui-icon-gauge" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg></span>
-            <span class="system-row-label">Quota</span>
-            <span class="system-row-meta" id="quotaStatusText">—</span>
-            <span class="badge badge-warn hidden" id="quotaAlertBadge">!</span>
-          </button>
-        </nav>
-
         <div class="sidebar-footer-bar">
           <button
             type="button"
@@ -188,33 +175,22 @@
                 role="tab"
                 aria-selected="true"
                 tabindex="0"
-                data-view="board"
-                id="navBoard"
-              >
-                <span class="view-tab-label">Board</span>
-              </button>
-              <button
-                type="button"
-                class="nav-item view-tab"
-                role="tab"
-                aria-selected="false"
-                tabindex="-1"
-                data-view="list"
-                id="navList"
-              >
-                <span class="view-tab-label">List</span>
-              </button>
-              <button
-                type="button"
-                class="nav-item view-tab"
-                role="tab"
-                aria-selected="false"
-                tabindex="-1"
                 data-view="inbox"
                 id="navInbox"
               >
-                <span class="view-tab-label">Inbox</span>
+                <span class="view-tab-label">Chats</span>
                 <span class="badge badge-accent hidden" id="inboxBadge">0</span>
+              </button>
+              <button
+                type="button"
+                class="nav-item view-tab"
+                role="tab"
+                aria-selected="false"
+                tabindex="-1"
+                data-view="board"
+                id="navBoard"
+              >
+                <span class="view-tab-label">Tasks</span>
               </button>
               <button
                 type="button"
@@ -226,8 +202,35 @@
                 id="navProposals"
                 title="Live Blockers &amp; Suggested Changes"
               >
-                <span class="view-tab-label">Approvals</span>
+                <span class="view-tab-label">Reviews</span>
                 <span class="badge badge-accent hidden" id="proposalsBadge">0</span>
+              </button>
+              <button
+                type="button"
+                class="nav-item view-tab"
+                role="tab"
+                aria-selected="false"
+                tabindex="-1"
+                data-view="runners"
+                id="navRunners"
+                title="Host Runners &amp; Live Sessions"
+              >
+                <span class="dot offline" id="runnerStatusDot" aria-hidden="true"></span>
+                <span class="view-tab-label">Activity</span>
+                <span class="badge badge-accent hidden" id="runnerActiveBadge">0</span>
+              </button>
+              <button
+                type="button"
+                class="nav-item view-tab"
+                role="tab"
+                aria-selected="false"
+                tabindex="-1"
+                data-view="usage"
+                id="navUsage"
+                title="Quota &amp; Usage Dashboard"
+              >
+                <span class="view-tab-label">Usage</span>
+                <span class="badge badge-warn hidden" id="quotaAlertBadge">!</span>
               </button>
             </div>
           </div>
@@ -288,6 +291,13 @@
         <div class="mobile-project-strip-track" id="mobileProjectStripTrack"></div>
       </nav>
 
+      <div class="tasks-view-mode-bar hidden" id="tasksViewModeBar" role="group" aria-label="Tasks view mode">
+        <div class="tasks-view-mode-segmented">
+          <button type="button" class="tasks-mode-btn active" data-view="board" id="btnTasksBoard" aria-pressed="true">Board</button>
+          <button type="button" class="tasks-mode-btn" data-view="list" id="navList" aria-pressed="false">Table</button>
+        </div>
+      </div>
+
       <section class="content" id="mainContent"></section>
 
       <!-- Mobile Bottom Navigation Bar -->
@@ -297,7 +307,7 @@
             <span class="bottom-nav-icon"><svg class="ui-icon ui-icon-message-square" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
             <span class="bottom-nav-badge hidden" id="mobileInboxBadge">0</span>
           </span>
-          <span class="bottom-nav-label">Inbox</span>
+          <span class="bottom-nav-label">Chats</span>
         </button>
         <button type="button" class="bottom-nav-item" data-view="board" id="bottomNavBoard">
           <span class="bottom-nav-icon-wrap">
@@ -392,6 +402,7 @@
 
   <!-- Minimal Chat Workbench Drawer (Full-Width Chat + Collapsible Inspector) -->
   <div class="drawer-backdrop hidden" id="drawerBackdrop"></div>
+  <div id="drawerOverlayHost">
   <aside class="drawer drawer-workbench hidden" id="itemDrawer" aria-hidden="true">
     <div class="drawer-header">
       <div class="drawer-id-row">
@@ -652,6 +663,7 @@
       </div>
     </div>
   </aside>
+  </div>
 
   <!-- Create Item Modal -->
   <div class="modal-backdrop hidden" id="itemModal">
