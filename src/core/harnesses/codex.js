@@ -13,7 +13,7 @@ import {
 import { probeCodexModels } from './model-discovery.js';
 import { cleanReasoningEffort } from '../model-policy.js';
 
-export const CODEX_DEFAULT_SUPPORTED_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh'];
+const CODEX_DEFAULT_SUPPORTED_EFFORTS = ['none', 'low', 'medium', 'high', 'xhigh'];
 
 export const CODEX_DEFAULT_MODELS = [
   {

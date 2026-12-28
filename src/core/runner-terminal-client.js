@@ -7,9 +7,9 @@ import {
   DEFAULT_TERMINAL_MAX_SESSIONS,
 } from './pty-bridge.js';
 
-export const DEFAULT_RUNNER_TERMINAL_KEEPALIVE_MS = 25_000;
+const DEFAULT_RUNNER_TERMINAL_KEEPALIVE_MS = 25_000;
 
-export function buildRunnerTerminalWsUrl(serverUrl, runnerId) {
+function buildRunnerTerminalWsUrl(serverUrl, runnerId) {
   const base = String(serverUrl || 'http://127.0.0.1:3456').replace(/\/+$/, '');
   const wsBase = base.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
   return `${wsBase}/api/runner/terminal/ws?runnerId=${encodeURIComponent(String(runnerId || ''))}`;

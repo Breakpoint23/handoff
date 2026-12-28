@@ -9,25 +9,7 @@ export const MODEL_ACTION_KEYS = [
   'agent_chat',
 ];
 
-export const MODEL_ACTION_LABELS = {
-  message: 'Chat / Message',
-  plan: 'Plan',
-  work: 'Work',
-  orchestrate: 'Orchestrate',
-  merge: 'Merge',
-  agent_chat: 'Agent Chat',
-};
-
 export const REASONING_EFFORT_LEVELS = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
-
-export const REASONING_EFFORT_LABELS = {
-  none: 'None',
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  xhigh: 'Extra High',
-  max: 'Max',
-};
 
 const EFFORT_ALIASES = {
   off: 'none',
@@ -92,7 +74,7 @@ export function cleanReasoningEffort(value, { strict = false, allowInherit = tru
   return '';
 }
 
-export function createEmptyActionMap() {
+function createEmptyActionMap() {
   return {
     message: '',
     plan: '',
@@ -205,7 +187,7 @@ function isHarnessPolicyEmpty(entry) {
   return true;
 }
 
-export function createDefaultModelSettings() {
+function createDefaultModelSettings() {
   return {
     defaultModel: '',
     byAction: createEmptyActionMap(),
@@ -555,7 +537,7 @@ export function applyModelSettingsUpdate(
 /**
  * Resolve which action key(s) to consult for per-action model defaults.
  */
-export function resolveModelActionKeys(action = 'message', { isAgent = false } = {}) {
+function resolveModelActionKeys(action = 'message', { isAgent = false } = {}) {
   const clean = String(action || 'message').trim().toLowerCase();
   const normalized = MODEL_ACTION_KEYS.includes(clean) ? clean : 'message';
   if (isAgent) {

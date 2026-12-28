@@ -23,18 +23,18 @@ import {
  *   syncs skills, and optionally installs systemd service.
  */
 
-export const VALID_SETUP_MODES = ['all-in-one', 'connect-runner'];
-export const VALID_TLS_MODES = ['caddy', 'tailscale', 'local'];
+const VALID_SETUP_MODES = ['all-in-one', 'connect-runner'];
+const VALID_TLS_MODES = ['caddy', 'tailscale', 'local'];
 
-export function generateStrongSecret(bytes = 32) {
+function generateStrongSecret(bytes = 32) {
   return crypto.randomBytes(bytes).toString('hex');
 }
 
-export function generateUrlSafePassword(bytes = 24) {
+function generateUrlSafePassword(bytes = 24) {
   return crypto.randomBytes(bytes).toString('base64url');
 }
 
-export function sanitizeDomain(rawDomain) {
+function sanitizeDomain(rawDomain) {
   const cleaned = String(rawDomain || '')
     .trim()
     .replace(/^https?:\/\//i, '')
@@ -220,7 +220,7 @@ WantedBy=${wantedBy}
 `;
 }
 
-export async function installSystemdRunnerService({
+async function installSystemdRunnerService({
   toolRoot = TOOL_ROOT,
   homeDir = os.homedir(),
   nodeBin = process.execPath,
@@ -310,7 +310,7 @@ export async function installSystemdRunnerService({
   };
 }
 
-export function createPromptIo({ input = process.stdin, output = process.stdout, silent = false } = {}) {
+function createPromptIo({ input = process.stdin, output = process.stdout, silent = false } = {}) {
   const rl = readline.createInterface({ input, output });
   return {
     async ask(question, defaultValue = '') {

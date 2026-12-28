@@ -516,7 +516,7 @@ export function verifyCompletedMerge({
 
 /* ---------------- Visual Change Map (FEAT-047) ---------------- */
 
-export const CHANGE_MAP_LAYERS = Object.freeze(['schema', 'backend', 'frontend', 'tests', 'config']);
+const CHANGE_MAP_LAYERS = Object.freeze(['schema', 'backend', 'frontend', 'tests', 'config']);
 const CHANGE_MAP_LAYER_SET = new Set(CHANGE_MAP_LAYERS);
 const VALID_DIFF_STATUSES = new Set(['A', 'M', 'D', 'R', 'C', 'T']);
 const VALID_RISK_SEVERITIES = new Set(['high', 'medium', 'low']);
@@ -634,7 +634,7 @@ function truncatePatchText(rawPatch, { maxLines = DEFAULT_MAX_PATCH_LINES, maxCh
   return { patch: out, truncated };
 }
 
-export function detectChangeMapRisks(allFiles = [], totals = null) {
+function detectChangeMapRisks(allFiles = [], totals = null) {
   const list = Array.isArray(allFiles) ? allFiles : [];
   const totalFiles = totals ? clampNonNegInt(totals.files, list.length) : list.length;
   const totalAdd = totals

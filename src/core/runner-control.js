@@ -6,12 +6,12 @@ import { TOOL_ROOT } from './config.js';
 const execFileAsync = promisify(execFile);
 
 export const RUNNER_CONTROL_SETTING_KEY = 'runner_control';
-export const DEFAULT_COMMAND_TTL_MS = 5 * 60 * 1000; // 5 minutes for pending pickup
+const DEFAULT_COMMAND_TTL_MS = 5 * 60 * 1000; // 5 minutes for pending pickup
 export const DEFAULT_RESTARTING_TTL_MS = 2 * 60 * 1000; // 2 minutes for process exit + boot back online
-export const DEFAULT_DRAINING_TTL_MS = 30 * 60 * 1000; // 30 minutes max graceful drain
-export const VALID_RESTART_MODES = ['graceful', 'force'];
+const DEFAULT_DRAINING_TTL_MS = 30 * 60 * 1000; // 30 minutes max graceful drain
+const VALID_RESTART_MODES = ['graceful', 'force'];
 
-export function normalizeRestartMode(mode) {
+function normalizeRestartMode(mode) {
   const clean = String(mode || 'graceful').trim().toLowerCase();
   return VALID_RESTART_MODES.includes(clean) ? clean : 'graceful';
 }
@@ -53,7 +53,7 @@ export function createRestartCommand({
   };
 }
 
-export function isCommandExpired(cmd, now = Date.now(), ttlMs = DEFAULT_COMMAND_TTL_MS) {
+function isCommandExpired(cmd, now = Date.now(), ttlMs = DEFAULT_COMMAND_TTL_MS) {
   if (!cmd) return false;
   if (cmd.status === 'pending') {
     const reqMs = Date.parse(cmd.requestedAt || '');

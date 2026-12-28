@@ -51,7 +51,7 @@ export function defaultActionLabel(action, { isAgent = false } = {}) {
   return 'Chat';
 }
 
-export function isItemWaitingApproval(item) {
+function isItemWaitingApproval(item) {
   return (
     Number(item?.pending_proposals_count || 0) > 0 ||
     item?.active_session?.status === 'waiting_approval'

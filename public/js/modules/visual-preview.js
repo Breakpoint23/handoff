@@ -18,9 +18,9 @@ export const UI_VIEWPORTS = Object.freeze({
   mobile: 375,
 });
 
-export const FLOW_NODE_KINDS = Object.freeze(['endpoint', 'process', 'decision', 'db', 'event']);
-export const FLOW_STATUSES = Object.freeze(['unchanged', 'added', 'modified', 'removed']);
-export const FLOW_DIRECTIONS = Object.freeze(['LR', 'TD', 'TB', 'RL', 'BT']);
+const FLOW_NODE_KINDS = Object.freeze(['endpoint', 'process', 'decision', 'db', 'event']);
+const FLOW_STATUSES = Object.freeze(['unchanged', 'added', 'modified', 'removed']);
+const FLOW_DIRECTIONS = Object.freeze(['LR', 'TD', 'TB', 'RL', 'BT']);
 
 const FLOW_NODE_KIND_SET = new Set(FLOW_NODE_KINDS);
 const FLOW_STATUS_SET = new Set(FLOW_STATUSES);

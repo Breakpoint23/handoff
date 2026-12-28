@@ -255,15 +255,15 @@ function formatShortModelLabel(modelId) {
   return idx >= 0 && idx < raw.length - 1 ? raw.slice(idx + 1) : raw;
 }
 
-export function isToolActivityMessage(msg) {
+function isToolActivityMessage(msg) {
   return Boolean(msg && (msg.kind === 'tool_call' || msg.kind === 'tool_result'));
 }
 
-export function isThoughtMessage(msg) {
+function isThoughtMessage(msg) {
   return Boolean(msg && msg.kind === 'thought');
 }
 
-export function isActivityMessage(msg) {
+function isActivityMessage(msg) {
   return Boolean(isToolActivityMessage(msg) || isThoughtMessage(msg));
 }
 
@@ -467,7 +467,7 @@ function collectMessageSessionIds(msg, targetSet) {
   if (parentSid) targetSet.add(parentSid);
 }
 
-export function extractThoughtPreview(text, max = 96, { preferLatest = false } = {}) {
+function extractThoughtPreview(text, max = 96, { preferLatest = false } = {}) {
   const lines = String(text ?? '')
     .replace(/\r\n/g, '\n')
     .split('\n')
@@ -610,7 +610,7 @@ export function extractFilePath(input = {}, content = '') {
   return '';
 }
 
-export function shortenDisplayPath(rawPath) {
+function shortenDisplayPath(rawPath) {
   const cleaned = String(rawPath || '').trim();
   if (!cleaned) return '';
   if (cleaned.length <= 44) return cleaned;
@@ -644,7 +644,7 @@ export function extractLineRange(input = {}) {
   return '';
 }
 
-export function extractCommandInfo(input = {}, content = '') {
+function extractCommandInfo(input = {}, content = '') {
   let command = '';
   let summary = '';
   let cwd = '';
@@ -1578,7 +1578,7 @@ export function pairToolMessages(
   });
 }
 
-export function computeGroupStats(steps) {
+function computeGroupStats(steps) {
   const counts = {
     thought: 0,
     read: 0,
@@ -1609,7 +1609,7 @@ export function computeGroupStats(steps) {
   };
 }
 
-export function formatCategoryBreakdown(stats) {
+function formatCategoryBreakdown(stats) {
   if (!stats || !stats.counts) return '';
   const order = [
     'thought',

@@ -11,7 +11,7 @@ import { escapeHtml } from './minimal-views.js';
 import { highlightDiffCode } from '../markdown-preview.js';
 import { parseFlowDiffSpec } from './visual-preview.js';
 
-export const CHANGE_MAP_LAYER_META = Object.freeze([
+const CHANGE_MAP_LAYER_META = Object.freeze([
   { key: 'schema', label: 'Schema', short: 'SQL' },
   { key: 'backend', label: 'Backend', short: 'API' },
   { key: 'frontend', label: 'Frontend', short: 'UI' },
@@ -21,7 +21,7 @@ export const CHANGE_MAP_LAYER_META = Object.freeze([
 
 const boundChangeMapContainers = new WeakSet();
 
-export function normalizeDriftPath(rawPath) {
+function normalizeDriftPath(rawPath) {
   let clean = String(rawPath ?? '').trim();
   if (!clean) return '';
   // Strip optional line anchor suffixes like :42 or #L10-L20
@@ -37,7 +37,7 @@ export function normalizeDriftPath(rawPath) {
  * from markdown text and returns normalized `{ path, status, label, kind }` entries
  * for nodes declaring a `file` path.
  */
-export function extractFlowDiffFilesFromMarkdown(markdownText) {
+function extractFlowDiffFilesFromMarkdown(markdownText) {
   const text = String(markdownText || '');
   if (!text || !text.includes('flow-diff')) return [];
 

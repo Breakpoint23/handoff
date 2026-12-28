@@ -9,8 +9,8 @@ import {
 } from './harnesses/base.js';
 
 export const DEFAULT_QUOTA_PROBE_INTERVAL_MS = 5 * 60 * 1000;
-export const DEFAULT_QUOTA_STALE_MS = 15 * 60 * 1000;
-export const DEFAULT_RUNTIME_SIGNAL_TTL_MS = 30 * 60 * 1000;
+const DEFAULT_QUOTA_STALE_MS = 15 * 60 * 1000;
+const DEFAULT_RUNTIME_SIGNAL_TTL_MS = 30 * 60 * 1000;
 
 const HARNESS_DISPLAY_NAMES = {
   agy: 'Antigravity (agy)',
@@ -58,7 +58,7 @@ function toIsoString(value) {
   return Number.isFinite(ts) ? new Date(ts).toISOString() : '';
 }
 
-export function formatRelativeReset(resetAt, nowMs = Date.now()) {
+function formatRelativeReset(resetAt, nowMs = Date.now()) {
   const iso = toIsoString(resetAt);
   if (!iso) return '';
   const diffSec = Math.max(0, Math.round((Date.parse(iso) - nowMs) / 1000));
@@ -121,7 +121,7 @@ export function parseRetryAfterSeconds(text = '', nowMs = Date.now()) {
   return null;
 }
 
-export function extractResetIso(text = '', nowMs = Date.now()) {
+function extractResetIso(text = '', nowMs = Date.now()) {
   const raw = String(text || '');
   const isoMatch = raw.match(/\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\b/);
   if (isoMatch) {
@@ -181,7 +181,7 @@ function deriveBucketStatus(percentUsed, fallback = 'ok') {
   return 'ok';
 }
 
-export function normalizeQuotaBucket(raw, { nowMs = Date.now(), fallbackId = 'quota', fallbackLabel = 'Quota' } = {}) {
+function normalizeQuotaBucket(raw, { nowMs = Date.now(), fallbackId = 'quota', fallbackLabel = 'Quota' } = {}) {
   if (!raw || typeof raw !== 'object') return null;
   const id = String(raw.id || raw.key || raw.window || raw.model || raw.modelId || raw.name || fallbackId)
     .trim()

@@ -5,7 +5,7 @@ import crypto from 'node:crypto';
  * authenticated Web Terminal sessions.
  */
 
-export const DEFAULT_TERMINAL_TICKET_TTL_MS = 30_000;
+const DEFAULT_TERMINAL_TICKET_TTL_MS = 30_000;
 const DEFAULT_MAX_TICKETS = 1000;
 
 function digestTicket(rawTicket) {

@@ -14,7 +14,7 @@ import {
 import { probeGeminiModels } from './model-discovery.js';
 import { cleanReasoningEffort } from '../model-policy.js';
 
-export const GEMINI_DEFAULT_SUPPORTED_EFFORTS = ['low', 'medium', 'high'];
+const GEMINI_DEFAULT_SUPPORTED_EFFORTS = ['low', 'medium', 'high'];
 
 export const GEMINI_CLI_DEFAULT_MODELS = [
   {

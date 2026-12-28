@@ -19,7 +19,7 @@ import {
   renderDispatchEffortOptionsHtml,
 } from './harness-picker.js';
 
-export const DEFAULT_STALE_HOURS = 24;
+const DEFAULT_STALE_HOURS = 24;
 const CLOSED_STATUSES = new Set(['done', 'wont_fix']);
 const AUTO_SUPERSEDE_MODES = new Set(['plan', 'approval']);
 
@@ -224,12 +224,6 @@ export function partitionProposals(
   suggestedChanges.sort(byNewest);
 
   return { liveBlockers, suggestedChanges, staleProposals };
-}
-
-export function pickPrimaryProposalForItem(proposals = [], ctx = {}) {
-  if (!Array.isArray(proposals) || proposals.length === 0) return null;
-  const { liveBlockers, suggestedChanges } = partitionProposals(proposals, ctx);
-  return liveBlockers[0] || suggestedChanges[0] || proposals[0];
 }
 
 export function classifyInboxItemAttention(item, proposalsByItem = new Map(), ctx = {}) {

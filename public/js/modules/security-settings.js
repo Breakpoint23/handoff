@@ -123,7 +123,7 @@ export function renderRecoveryCodesHtml(codes = []) {
   `;
 }
 
-export function mountSafeQrSvg(container, qrSvgString) {
+function mountSafeQrSvg(container, qrSvgString) {
   if (!container) return false;
   container.textContent = '';
   if (!qrSvgString || typeof qrSvgString !== 'string') return false;

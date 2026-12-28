@@ -12,11 +12,11 @@ import os from 'node:os';
  */
 
 export const PAIRING_TOKEN_PREFIX = 'hpt_';
-export const DEFAULT_PAIRING_TTL_MINUTES = 15;
-export const MIN_PAIRING_TTL_MINUTES = 5;
-export const MAX_PAIRING_TTL_MINUTES = 60;
-export const DEFAULT_REPO_URL = 'https://github.com/Breakpoint23/handoff.git';
-export const DEFAULT_REPO_BRANCH = 'v2';
+const DEFAULT_PAIRING_TTL_MINUTES = 15;
+const MIN_PAIRING_TTL_MINUTES = 5;
+const MAX_PAIRING_TTL_MINUTES = 60;
+const DEFAULT_REPO_URL = 'https://github.com/Breakpoint23/handoff.git';
+const DEFAULT_REPO_BRANCH = 'v2';
 
 export function normalizePairingTtlMinutes(value, fallback = DEFAULT_PAIRING_TTL_MINUTES) {
   const n = Number(value);

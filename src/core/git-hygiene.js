@@ -22,7 +22,7 @@ export { DEFAULT_LOG_RETENTION_DAYS, DEFAULT_LOG_MAX_FILES };
 
 export const DEFAULT_HYGIENE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
-export const DAEMON_LOG_FILES = Object.freeze(
+const DAEMON_LOG_FILES = Object.freeze(
   new Set(['runner.log', 'server.log', 'watcher.log'])
 );
 
@@ -87,7 +87,7 @@ export async function listCheckedOutWorktreeBranches(
 /**
  * Resolve the effective target/default branch for a repository.
  */
-export async function resolveTargetBranch({
+async function resolveTargetBranch({
   cwd,
   targetBranch = '',
   execFn = defaultExecCommand,

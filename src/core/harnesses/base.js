@@ -347,7 +347,7 @@ export function normalizeModelEntry(raw, fallbackProvider = '') {
   return null;
 }
 
-export function inferModelTier(modelId) {
+function inferModelTier(modelId) {
   const clean = String(modelId || '').trim();
   if (FAST_MODEL_PATTERN.test(clean)) return 'fast';
   if (PRO_MODEL_PATTERN.test(clean)) return 'pro';

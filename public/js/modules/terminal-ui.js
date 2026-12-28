@@ -62,11 +62,11 @@ const KEY_SEQ_MAP = new Map(MOBILE_TERMINAL_KEYS.map((k) => [k.id, k.seq]));
 const SNIPPET_MAP = new Map(TERMINAL_QUICK_SNIPPETS.map((s) => [s.id, s]));
 
 export const TERMINAL_HEIGHT_STORAGE_KEY = 'handoff_terminal_height_px';
-export const TERMINAL_WIDTH_STORAGE_KEY = 'handoff_terminal_width_px';
-export const TERMINAL_DOCK_STORAGE_KEY = 'handoff_terminal_dock';
-export const TERMINAL_FONT_SIZE_KEY = 'handoff_terminal_font_size';
+const TERMINAL_WIDTH_STORAGE_KEY = 'handoff_terminal_width_px';
+const TERMINAL_DOCK_STORAGE_KEY = 'handoff_terminal_dock';
+const TERMINAL_FONT_SIZE_KEY = 'handoff_terminal_font_size';
 export const TERMINAL_RIGHT_DOCK_MIN_VIEWPORT = 1024;
-export const MIN_TERMINAL_RIGHT_WIDTH = 340;
+const MIN_TERMINAL_RIGHT_WIDTH = 340;
 export const MIN_TERMINAL_FONT_SIZE = 10;
 export const MAX_TERMINAL_FONT_SIZE = 22;
 

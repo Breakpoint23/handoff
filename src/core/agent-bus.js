@@ -18,8 +18,8 @@ export const MAX_BUS_INPUT_CHARS = 2000;
 export const MAX_BUS_ANSWER_CHARS = 4000;
 export const DEFAULT_ASK_TIMEOUT_SECONDS = 90;
 export const MAX_ASK_TIMEOUT_SECONDS = 180;
-export const BUS_MESSAGE_KINDS = Object.freeze(['agent_note', 'agent_ask', 'agent_answer']);
-export const ACTIVE_CALLER_SESSION_STATUSES = Object.freeze(['running', 'waiting_approval']);
+const BUS_MESSAGE_KINDS = Object.freeze(['agent_note', 'agent_ask', 'agent_answer']);
+const ACTIVE_CALLER_SESSION_STATUSES = Object.freeze(['running', 'waiting_approval']);
 export const TERMINAL_SESSION_STATUSES = Object.freeze(['completed', 'failed', 'cancelled']);
 
 export const UNTRUSTED_PEER_FENCE_START = '<<<UNTRUSTED_PEER_AGENT_NOTE>>>';
@@ -42,14 +42,6 @@ export function resolveMaxInterAgentHops(env = process.env) {
 
 export function isEphemeralAskSession(session) {
   return Boolean(session && session.metadata && session.metadata.ephemeral === true);
-}
-
-export function isEphemeralReadOnlyAsk(session, item) {
-  return Boolean(
-    isEphemeralAskSession(session) &&
-      session?.sandbox === true &&
-      item?.type === ITEM_AGENT_TYPE
-  );
 }
 
 export function isBusMessageKind(kind) {
@@ -126,7 +118,7 @@ export function truncateBusAnswer(text, maxChars = MAX_BUS_ANSWER_CHARS) {
 /**
  * Create a structured HTTP-status error for bus validation failures.
  */
-export function createBusError(status, message, code = '') {
+function createBusError(status, message, code = '') {
   const err = new Error(message);
   err.status = status;
   if (code) err.code = code;
