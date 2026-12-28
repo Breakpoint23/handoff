@@ -5,6 +5,7 @@ import {
   setUnauthorizedHandler,
   connectGlobalStream,
   connectItemStream,
+  connectMultiItemStream,
 } from './api.js';
 import { escapeHtml, renderMarkdown, bindMarkdownEvents } from './markdown-preview.js';
 import { renderIcon } from './modules/icons.js';
@@ -139,10 +140,12 @@ import {
   openApprovalModalState,
   stepApprovalQueue,
   syncApprovalModalAfterUpdate,
+  shouldInspectApprovalCardTarget,
   shouldHandleApprovalModalKeydown,
 } from './modules/chat-approvals-ui.js';
 import {
   isScopedView,
+  canonicalAgentIdForProject,
   filterProposalsByProject,
   computeProjectApprovalCounts,
   shouldShowGeneralProject,
@@ -154,6 +157,25 @@ import {
   buildMobileProjectStripItems,
   groupInboxItemsByProject,
 } from './modules/workspace-nav.js';
+import {
+  createCanvasSheetState,
+  isCanvasSheetEligible,
+  openCanvasSheetState,
+  setCanvasSheetTabState,
+  closeCanvasSheetState,
+  extractCanvasArtifactFromBlock,
+  renderCanvasArtifactHtml,
+  syncCanvasSheetDom,
+  undockCanvasSheet,
+} from './modules/canvas-sheet.js';
+import { createChatPickerController } from './modules/chat-picker.js';
+import {
+  SPLIT_CANVAS_TUCK_BREAKPOINT_PX,
+  isSplitChatEligible,
+  computeSplitCanvasMode,
+  resolveSidebarClickForSplit,
+  createChatPaneController,
+} from './modules/chat-pane.js';
 import { createSidebarMenuController } from './modules/sidebar-menu.js';
 import {
   THEME_STORAGE_KEY,
@@ -162,6 +184,20 @@ import {
   renderThemePickerHtml,
   syncThemePickerSelection,
 } from './modules/themes.js';
+import {
+  DEFAULT_VISIBLE_THREADS_PER_PROJECT,
+  isDesktopChatSplit,
+  normalizeSidebarChatFilter,
+  readCollapsedProjectGroups,
+  writeCollapsedProjectGroups,
+  readLastThreadByScope,
+  writeLastThreadForScope,
+  groupSidebarChatsByProject,
+  resolveDefaultChatThread,
+  flattenVisibleSidebarThreadIds,
+  resolveAdjacentThreadId,
+  renderProjectGroupedSidebarHtml,
+} from './modules/chat-workspace.js';
 
 const ONBOARDING_DISMISSED_KEY = 'handoff.onboarding.dismissed';
 
@@ -255,15 +291,28 @@ const AGENT_QUICK_PROMPTS = {
 };
 
 const state = {
-  view: isMobileViewport() ? 'inbox' : 'board', // inbox | board | list | proposals | runners
+  view: 'inbox', // inbox | board | list | proposals | runners | usage
   project: 'all',
   type: 'all',
   priority: 'all',
   q: '',
   inboxFilter: 'all', // all | attention | chats | open
+  sidebarChatFilter: 'all', // all | needs_you | live
+  sidebarChatQuery: '',
+  collapsedProjectGroups: readCollapsedProjectGroups(),
+  expandedOlderProjects: new Set(),
+  lastThreadByScope: readLastThreadByScope(),
   mobileBoardStatus: 'todo',
   mobileFiltersOpen: false,
   sidebarCollapsed: readSidebarCollapsedPreference(),
+  canvasSheet: createCanvasSheetState(),
+  splitChat: {
+    open: false,
+    itemId: null,
+    priorSidebarCollapsed: null,
+    autoCollapsedSidebar: false,
+  },
+  returnOrigin: null,
   chatAutoScroll: true,
   config: {},
   projects: [],
@@ -324,6 +373,8 @@ const state = {
 
 let globalStream = null;
 let itemStream = null;
+let currentStreamKey = '';
+let pane2Controller = null;
 let terminalController = null;
 let runnerPairingController = null;
 let modelSettingsController = null;
@@ -604,7 +655,15 @@ function applyTheme(themeId, { persist = true, syncSubsystems = true } = {}) {
   syncThemeIndicators(theme.id);
   if (syncSubsystems) {
     terminalController?.syncTheme();
-    rethemeVisualPreviews(theme.id).catch(() => {});
+    const previewRoots = [
+      $('chatTimeline'),
+      $('chatSplitHost'),
+      $('approvalDetailBody'),
+      $('chatCanvasArtifactSlot'),
+      $('drawerBodyPreview'),
+      ...(isChatDrawerDocked() ? [] : [$('mainContent')]),
+    ].filter(Boolean);
+    rethemeVisualPreviews(theme.id, previewRoots).catch(() => {});
   }
   return theme;
 }
@@ -657,8 +716,340 @@ function isAnyModalOpen() {
   return Boolean(document.querySelector('.modal-backdrop:not(.hidden), #loginScreen:not(.hidden)'));
 }
 
+function isAnyPopoverOpen() {
+  const modeOpen = Boolean($('chatModePopover') && !$('chatModePopover').classList.contains('hidden'));
+  const harnessOpen = Boolean($('chatHarnessPopover') && !$('chatHarnessPopover').classList.contains('hidden'));
+  return Boolean(
+    modeOpen ||
+      harnessOpen ||
+      sidebarMenuController?.isOpen?.() ||
+      terminalController?.isSearchOpen?.() ||
+      terminalController?.hasOpenPopover?.() ||
+      state.mobileFiltersOpen
+  );
+}
+
+function isCanvasSheetEligibleNow() {
+  return isCanvasSheetEligible({
+    view: state.view,
+    isCompactViewport: isCompactWorkbenchViewport(),
+    isDocked: isChatDrawerDocked(),
+    hasActiveItem: Boolean(state.activeItemId),
+  });
+}
+
+function isSplitChatEligibleNow() {
+  return isSplitChatEligible({
+    view: state.view,
+    isCompactViewport: isCompactWorkbenchViewport(),
+    isDocked: isChatDrawerDocked(),
+    hasActiveItem: Boolean(state.activeItemId),
+  });
+}
+
+function syncSplitCanvasCoordination() {
+  const wbBody = $('workbenchBody');
+  const splitBtn = $('btnToggleSplitChat');
+  const eligible = isSplitChatEligibleNow();
+  const splitOpen = Boolean(eligible && state.splitChat.open);
+  const canvasOpen = Boolean(isCanvasSheetEligibleNow() && state.canvasSheet.open);
+  const viewportWidth =
+    typeof window !== 'undefined' && Number.isFinite(window.innerWidth)
+      ? window.innerWidth
+      : SPLIT_CANVAS_TUCK_BREAKPOINT_PX;
+  const { tuckSplitPane } = computeSplitCanvasMode({
+    splitOpen,
+    canvasOpen,
+    viewportWidth,
+  });
+
+  if (wbBody) {
+    wbBody.classList.toggle('is-split-chat', splitOpen);
+    wbBody.classList.toggle('is-canvas-over-split', tuckSplitPane);
+  }
+  if (splitBtn) {
+    splitBtn.classList.toggle('hidden', !eligible);
+    splitBtn.classList.toggle('active', splitOpen);
+    splitBtn.setAttribute('aria-pressed', splitOpen ? 'true' : 'false');
+    splitBtn.title = splitOpen ? 'Close split chat view' : 'Split chat side-by-side';
+  }
+}
+
+function getPane2WorkspaceContext() {
+  const proposalCtx = getProposalPartitionContext();
+  return {
+    projects: state.projects,
+    items: state.items,
+    agents: state.agents,
+    proposals: state.proposals,
+    runners: state.runners,
+    harnesses: state.harnesses,
+    quota: state.quota,
+    chatTraceMode: state.chatTraceMode,
+    defaultHarness: state.harnessSettings?.defaultHarness || 'agy',
+    activeProject: state.project,
+    pane1ItemId: state.activeItemId,
+    partitionCtx: proposalCtx,
+    proposalsByItem: buildProposalsByItemMap(proposalCtx),
+    getActivityTime: getItemActivityTime,
+  };
+}
+
+function ensurePane2Controller() {
+  if (pane2Controller) return pane2Controller;
+  pane2Controller = createChatPaneController({
+    hostEl: $('chatSplitHost'),
+    templateEl: $('chatPaneTemplate'),
+    api,
+    getWorkspaceContext: getPane2WorkspaceContext,
+    resolveEntryBeforeOpen: async (entry) => {
+      if (entry?.isAgent && entry?.projectSlug) {
+        const materialized = await ensureProjectAgentMaterialized(entry.projectSlug);
+        if (materialized?.id) return materialized.id;
+      }
+      return entry?.id || '';
+    },
+    renderMarkdown,
+    hydrateVisualPreviews,
+    bindMarkdownEvents,
+    bindProposalActions: (node) => bindProposalActionButtons(node),
+    onOpenApprovalDetail: ({ proposalId = '', messageId = '', queueMode = false } = {}) => {
+      openApprovalDetailModal({ proposalId, messageId, queueMode, sourcePane: 'pane2' });
+    },
+    onOpenArtifact: (artifact) => openCanvasArtifact(artifact),
+    onOpenItem: (targetId) => {
+      if (!targetId) return;
+      openItemDrawer(targetId, 'chat');
+    },
+    onThreadChanged: (nextItemId) => {
+      state.splitChat.itemId = nextItemId || null;
+      if (
+        state.approvalModal.open &&
+        state.approvalModal.sourcePane === 'pane2'
+      ) {
+        closeApprovalDetailModal();
+      }
+      syncSidebarActiveThreadHighlight();
+      syncActiveChatStream();
+    },
+    onChatUpdated: () => {
+      if (state.approvalModal.open && state.approvalModal.sourcePane === 'pane2') {
+        syncOpenApprovalModal();
+      }
+    },
+    onCloseSplit: () => closeSplitChat({ restoreSidebar: true }),
+    showToast,
+    formatRelative,
+    formatDuration,
+    formatCompact,
+    actionLabel,
+  });
+  return pane2Controller;
+}
+
+function openSplitChat() {
+  if (!isSplitChatEligibleNow()) return false;
+  if (state.splitChat.open) {
+    pane2Controller?.focus();
+    return true;
+  }
+  state.splitChat.priorSidebarCollapsed = Boolean(state.sidebarCollapsed);
+  if (!state.sidebarCollapsed) {
+    state.sidebarCollapsed = true;
+    state.splitChat.autoCollapsedSidebar = true;
+    applySidebarCollapsedState();
+  } else {
+    state.splitChat.autoCollapsedSidebar = false;
+  }
+  state.splitChat.open = true;
+  state.splitChat.itemId = null;
+  const host = $('chatSplitHost');
+  if (host) {
+    host.classList.remove('hidden');
+    host.setAttribute('aria-hidden', 'false');
+  }
+  const ctrl = ensurePane2Controller();
+  ctrl.mount();
+  ctrl.showPicker();
+  syncSplitCanvasCoordination();
+  syncSidebarActiveThreadHighlight();
+  return true;
+}
+
+function closeSplitChat({ restoreSidebar = true } = {}) {
+  const wasOpen = Boolean(state.splitChat.open || pane2Controller?.isMounted?.());
+  if (state.approvalModal.open && state.approvalModal.sourcePane === 'pane2') {
+    closeApprovalDetailModal();
+  }
+  const shouldRestoreSidebar = Boolean(
+    restoreSidebar &&
+      state.splitChat.autoCollapsedSidebar &&
+      state.splitChat.priorSidebarCollapsed === false
+  );
+  state.splitChat = {
+    open: false,
+    itemId: null,
+    priorSidebarCollapsed: null,
+    autoCollapsedSidebar: false,
+  };
+  pane2Controller?.unmount();
+  const host = $('chatSplitHost');
+  if (host) {
+    host.classList.add('hidden');
+    host.setAttribute('aria-hidden', 'true');
+  }
+  if (shouldRestoreSidebar) {
+    state.sidebarCollapsed = false;
+    applySidebarCollapsedState();
+  }
+  syncSplitCanvasCoordination();
+  syncSidebarActiveThreadHighlight();
+  if (wasOpen) {
+    syncActiveChatStream();
+  }
+}
+
+function isApprovalModalOverlayOpen() {
+  return Boolean(
+    state.approvalModal.open &&
+      $('approvalDetailModal') &&
+      !$('approvalDetailModal').classList.contains('hidden')
+  );
+}
+
+function getCanvasSheetRefs() {
+  return {
+    sheetEl: $('chatCanvasSheet'),
+    drawerEl: $('itemDrawer'),
+    workbenchBodyEl: $('workbenchBody'),
+    reviewSlotEl: $('chatCanvasReviewSlot'),
+    artifactSlotEl: $('chatCanvasArtifactSlot'),
+    detailsSlotEl: $('chatCanvasDetailsSlot'),
+    approvalModalEl: $('approvalDetailModal'),
+    approvalCardEl: $('approvalDetailCard'),
+    inspectorEl: $('drawerInspector'),
+    inspectorToggleBtnEl: $('btnToggleInspector'),
+    tabButtons: $('chatCanvasSheet')?.querySelectorAll?.('[data-canvas-tab]') || [],
+    reviewCountBadgeEl: $('canvasReviewCountBadge'),
+    approvalOpen: Boolean(state.approvalModal.open),
+    pendingCount: getActiveChatPendingProposals(
+      state.approvalModal.open && state.approvalModal.sourcePane === 'pane2' ? 'pane2' : 'pane1'
+    ).length,
+    eligible: isCanvasSheetEligibleNow(),
+    inspectorOpenFallback: Boolean(state.inspectorOpen),
+  };
+}
+
+function renderCanvasArtifactSlot() {
+  const slot = $('chatCanvasArtifactSlot');
+  if (!slot) return;
+  const artifact = state.canvasSheet.artifact;
+  slot.innerHTML = renderCanvasArtifactHtml(artifact, { renderMarkdown });
+  slot.scrollTop = 0;
+  if (!artifact) return;
+
+  const visualBlock = slot.querySelector('.md-visual-block');
+  if (visualBlock) {
+    if (artifact.kind === 'ui-preview') {
+      visualBlock.dataset.vpViewport = artifact.viewport || 'desktop';
+      if (artifact.uiTheme) {
+        visualBlock.dataset.vpUiTheme = artifact.uiTheme;
+        visualBlock.dataset.vpUiThemeManual = '1';
+        visualBlock.querySelectorAll('[data-vp-action="ui-theme"]').forEach((btn) => {
+          const active = btn.dataset.vpValue === artifact.uiTheme;
+          btn.classList.toggle('active', active);
+          btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
+      }
+      visualBlock.querySelectorAll('[data-vp-action="viewport"]').forEach((btn) => {
+        const active = btn.dataset.vpValue === visualBlock.dataset.vpViewport;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+    } else if (artifact.kind === 'flow-diff') {
+      visualBlock.dataset.vpFlowMode = artifact.flowMode || 'diff';
+      visualBlock.querySelectorAll('[data-vp-action="flow-mode"]').forEach((btn) => {
+        const active = btn.dataset.vpValue === visualBlock.dataset.vpFlowMode;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+    }
+  }
+  hydrateVisualPreviews(slot).catch(() => {});
+}
+
+function syncCanvasSheetUi() {
+  const res = syncCanvasSheetDom(state.canvasSheet, getCanvasSheetRefs());
+  if (isCanvasSheetEligibleNow()) {
+    state.inspectorOpen = Boolean(res.detailsActive);
+    const artifactSlot = $('chatCanvasArtifactSlot');
+    if (
+      state.canvasSheet.open &&
+      state.canvasSheet.tab === 'artifact' &&
+      artifactSlot &&
+      !artifactSlot.firstElementChild
+    ) {
+      renderCanvasArtifactSlot();
+    }
+  }
+  syncSplitCanvasCoordination();
+  return res;
+}
+
+function openCanvasArtifact(artifact) {
+  if (!artifact || !isCanvasSheetEligibleNow()) return false;
+  state.canvasSheet = openCanvasSheetState(state.canvasSheet, {
+    tab: 'artifact',
+    artifact,
+  });
+  renderCanvasArtifactSlot();
+  syncCanvasSheetUi();
+  return true;
+}
+
+function closeCanvasSheet({ closeApproval = false, keepArtifact = false } = {}) {
+  state.canvasSheet = closeCanvasSheetState(state.canvasSheet, { keepArtifact });
+  if (closeApproval && state.approvalModal.open) {
+    state.approvalModal = createApprovalModalState();
+  }
+  if (isCanvasSheetEligibleNow()) {
+    syncCanvasSheetUi();
+  } else {
+    undockCanvasSheet({
+      ...getCanvasSheetRefs(),
+      inspectorOpen: Boolean(state.inspectorOpen),
+    });
+  }
+}
+
+function syncChatReturnOriginPill() {
+  const btn = $('btnChatReturnOrigin');
+  const labelEl = $('chatReturnOriginLabel');
+  if (!btn) return;
+  const show = Boolean(
+    state.returnOrigin?.view && isChatDrawerDocked() && state.activeItemId
+  );
+  btn.classList.toggle('hidden', !show);
+  if (show && labelEl) {
+    labelEl.textContent = state.returnOrigin.label || 'Back';
+  }
+}
+
 function setInspectorOpen(open, { persist = !isCompactWorkbenchViewport() } = {}) {
   const next = Boolean(open);
+  if (isCanvasSheetEligibleNow()) {
+    if (next) {
+      state.canvasSheet = openCanvasSheetState(state.canvasSheet, { tab: 'details' });
+    } else if (state.canvasSheet.open && state.canvasSheet.tab === 'details') {
+      state.canvasSheet = closeCanvasSheetState(state.canvasSheet, { keepArtifact: true });
+    }
+    state.inspectorOpen = next;
+    syncCanvasSheetUi();
+    if (persist) {
+      writeInspectorOpenPreference(next);
+    }
+    return;
+  }
   state.inspectorOpen = next;
   const drawer = $('itemDrawer');
   const inspector = $('drawerInspector');
@@ -678,6 +1069,11 @@ function setInspectorOpen(open, { persist = !isCompactWorkbenchViewport() } = {}
 }
 
 function toggleDrawerInspector() {
+  if (isCanvasSheetEligibleNow()) {
+    const detailsOpen = Boolean(state.canvasSheet.open && state.canvasSheet.tab === 'details');
+    setInspectorOpen(!detailsOpen);
+    return;
+  }
   setInspectorOpen(!state.inspectorOpen);
 }
 
@@ -702,6 +1098,9 @@ function setChatTraceMode(mode, { persist = true, rerender = true } = {}) {
   syncChatTraceModeToggle();
   if (rerender && changed && state.activeItemId) {
     renderChatPane({ preserveScroll: true });
+    if (state.splitChat.open && state.splitChat.itemId) {
+      pane2Controller?.reloadThread({ preserveScroll: true }).catch(() => {});
+    }
   }
 }
 
@@ -890,6 +1289,175 @@ function getFilteredItems() {
 
 // ---- Render Sidebar & Topbar ----
 
+let lastSidebarChatModel = null;
+let chatPickerController = null;
+let itemOpenSeq = 0;
+
+function buildProposalsByItemMap(proposalCtx) {
+  const proposalsByItem = new Map();
+  for (const p of state.proposals || []) {
+    if (!p.item_id) continue;
+    if (!proposalsByItem.has(p.item_id)) proposalsByItem.set(p.item_id, []);
+    proposalsByItem.get(p.item_id).push(p);
+  }
+  for (const [id, list] of proposalsByItem.entries()) {
+    const { liveBlockers, suggestedChanges } = partitionProposals(list, proposalCtx);
+    proposalsByItem.set(id, [...liveBlockers, ...suggestedChanges]);
+  }
+  return proposalsByItem;
+}
+
+function buildSidebarChatModel(proposalCtx, approvalCounts) {
+  const proposalsByItem = buildProposalsByItemMap(proposalCtx);
+  return groupSidebarChatsByProject({
+    projects: state.projects,
+    items: state.items,
+    agents: state.agents,
+    proposalsByItem,
+    approvalCounts,
+    activeProject: state.project,
+    activeItemId: state.activeItemId,
+    filter: state.sidebarChatFilter,
+    query: state.sidebarChatQuery,
+    collapsedProjects: state.collapsedProjectGroups,
+    expandedOlderProjects: state.expandedOlderProjects,
+    partitionCtx: proposalCtx,
+    getActivityTime: getItemActivityTime,
+    visibleLimit: DEFAULT_VISIBLE_THREADS_PER_PROJECT,
+    getVpsStatus: getProjectVpsStatus,
+  });
+}
+
+function syncSidebarActiveThreadHighlight() {
+  const projectList = $('projectList');
+  if (!projectList) return;
+  const pane2Id = state.splitChat.open ? state.splitChat.itemId : null;
+  projectList.querySelectorAll('[data-open-chat-thread]').forEach((btn) => {
+    const id = btn.dataset.openChatThread;
+    btn.classList.toggle('active', Boolean(state.activeItemId && id === state.activeItemId));
+    btn.classList.toggle('active-pane2', Boolean(pane2Id && id === pane2Id));
+  });
+}
+
+function isChatDrawerDocked() {
+  const drawer = $('itemDrawer');
+  const stage = $('chatWorkspaceStage');
+  return Boolean(drawer && stage && drawer.classList.contains('is-docked') && stage.contains(drawer));
+}
+
+function renderChatStageEmptyHtml() {
+  return `
+    <div class="chat-stage-empty hidden" id="chatStageEmpty">
+      <div class="chat-stage-empty-card">
+        <div class="chat-stage-empty-icon" aria-hidden="true">${renderIcon('message-square', { size: 22 })}</div>
+        <h3>Select a conversation</h3>
+        <p class="muted small">Pick a project agent or ticket chat from the sidebar, or create a new item.</p>
+        <div class="chat-stage-empty-actions">
+          <button type="button" class="btn btn-agent btn-sm" data-stage-open-agent="1">${renderIcon('sparkles', { size: 13 })} Workspace Agent</button>
+          <button type="button" class="btn btn-primary btn-sm" data-stage-new-item="1">+ New Item</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function syncDockedChatStageVisibility() {
+  if (!isChatDrawerDocked()) return;
+  const hasActive = Boolean(state.activeItemId);
+  const drawer = $('itemDrawer');
+  const empty = $('chatStageEmpty');
+  if (empty) empty.classList.toggle('hidden', hasActive);
+  if (drawer) {
+    drawer.classList.toggle('hidden', !hasActive);
+    drawer.setAttribute('aria-hidden', hasActive ? 'false' : 'true');
+  }
+  $('drawerBackdrop')?.classList.add('hidden');
+}
+
+function dockItemDrawer() {
+  const mainContent = $('mainContent');
+  const drawer = $('itemDrawer');
+  if (!mainContent || !drawer) return false;
+  mainContent.classList.add('is-chat-split');
+  let stage = $('chatWorkspaceStage');
+  if (!stage || !mainContent.contains(stage)) {
+    mainContent.innerHTML = `<div class="chat-workspace-stage" id="chatWorkspaceStage">${renderChatStageEmptyHtml()}</div>`;
+    stage = $('chatWorkspaceStage');
+    stage?.addEventListener('click', (e) => {
+      if (e.target.closest('[data-stage-open-agent]')) {
+        openProjectAgent(state.project === 'all' ? 'general' : state.project);
+      } else if (e.target.closest('[data-stage-new-item]')) {
+        openCreateItemModal();
+      }
+    });
+  }
+  if (stage && !stage.contains(drawer)) {
+    stage.appendChild(drawer);
+  }
+  drawer.classList.add('is-docked');
+  $('drawerBackdrop')?.classList.add('hidden');
+  syncDockedChatStageVisibility();
+  syncSplitCanvasCoordination();
+  return true;
+}
+
+function undockItemDrawer({ closeIfDocked = true } = {}) {
+  undockCanvasSheet({
+    ...getCanvasSheetRefs(),
+    inspectorOpen: closeIfDocked ? false : Boolean(state.inspectorOpen),
+  });
+  state.canvasSheet = closeCanvasSheetState(state.canvasSheet);
+  closeSplitChat({ restoreSidebar: false });
+  const mainContent = $('mainContent');
+  const drawer = $('itemDrawer');
+  const host = $('drawerOverlayHost');
+  mainContent?.classList.remove('is-chat-split');
+  const wasDocked = Boolean(
+    drawer &&
+      (drawer.classList.contains('is-docked') || (host && drawer.parentElement !== host))
+  );
+  if (!wasDocked) return false;
+  drawer.classList.remove('is-docked');
+  if (host && drawer.parentElement !== host) {
+    host.appendChild(drawer);
+  }
+  if (closeIfDocked) {
+    closeItemDrawer();
+  }
+  syncChatReturnOriginPill();
+  return true;
+}
+
+function ensureDesktopChatSplit({ skipAutoOpen = false } = {}) {
+  dockItemDrawer();
+  if (skipAutoOpen) {
+    syncDockedChatStageVisibility();
+    syncChatReturnOriginPill();
+    return;
+  }
+  const proposalCtx = getProposalPartitionContext();
+  const approvalCounts = computeProjectApprovalCounts(
+    state.proposals,
+    proposalCtx.itemMap,
+    proposalCtx
+  );
+  const model = lastSidebarChatModel || buildSidebarChatModel(proposalCtx, approvalCounts);
+  const targetThreadId = resolveDefaultChatThread({
+    groups: model.groups,
+    activeProject: state.project,
+    activeItemId: state.activeItemId,
+    lastThreadByScope: state.lastThreadByScope,
+    agents: state.agents,
+  });
+
+  if (targetThreadId && targetThreadId !== state.activeItemId) {
+    openItemDrawer(targetThreadId, 'chat').catch(() => {});
+  } else {
+    syncDockedChatStageVisibility();
+    syncChatReturnOriginPill();
+  }
+}
+
 function renderSidebar() {
   applySidebarCollapsedState();
   const projectList = $('projectList');
@@ -927,6 +1495,19 @@ function renderSidebar() {
         : '';
   }
 
+  // Render upgraded Project-Grouped Chat Sidebar into #projectList
+  const sidebarModel = buildSidebarChatModel(proposalCtx, approvalCounts);
+  lastSidebarChatModel = sidebarModel;
+  projectList.innerHTML = renderProjectGroupedSidebarHtml(sidebarModel);
+
+  // Sync sidebar filter pill active states
+  document.querySelectorAll('[data-sidebar-chat-filter]').forEach((btn) => {
+    const isActive = btn.dataset.sidebarChatFilter === state.sidebarChatFilter;
+    btn.classList.toggle('active', isActive);
+    btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+  });
+
+  // Preserve flat project list inside #mobileProjectList sheet
   const allHtml = `
     <button class="project-item ${state.project === 'all' ? 'active' : ''}" data-project="all">
       <span class="project-dot" style="background: var(--accent)"></span>
@@ -944,7 +1525,7 @@ function renderSidebar() {
     });
   });
 
-  const projectsHtml = visibleProjects
+  const mobileProjectsHtml = visibleProjects
     .map((p) => {
       const ag = getAgentForProject(p.slug);
       const agBusy = ag && (isItemWaitingApproval(ag) || isItemLiveSession(ag));
@@ -985,9 +1566,8 @@ function renderSidebar() {
     })
     .join('');
 
-  projectList.innerHTML = projectsHtml;
   const mobileProjectList = $('mobileProjectList');
-  if (mobileProjectList) mobileProjectList.innerHTML = allHtml + projectsHtml;
+  if (mobileProjectList) mobileProjectList.innerHTML = allHtml + mobileProjectsHtml;
 
   const wsAgent = getAgentForProject('general');
   const wsBadge = $('workspaceAgentBadge');
@@ -1011,10 +1591,15 @@ function renderSidebar() {
     quotaBadge.textContent = String(quotaAlerts);
     quotaBadge.classList.toggle('hidden', quotaAlerts <= 0);
   }
+  const quotaOverall = formatQuotaStatusMeta(state.quota?.overallStatus || 'unknown');
   const quotaStatusText = $('quotaStatusText');
   if (quotaStatusText) {
-    const overall = formatQuotaStatusMeta(state.quota?.overallStatus || 'unknown');
-    quotaStatusText.textContent = state.quota ? overall.label : '—';
+    quotaStatusText.textContent = state.quota ? quotaOverall.label : '—';
+  }
+  if ($('navUsage')) {
+    $('navUsage').title = state.quota
+      ? `Quota & Usage Dashboard — ${quotaOverall.label}`
+      : 'Quota & Usage Dashboard';
   }
 
   // Sync mobile bottom nav badges (project-scoped for Inbox/Board/Approvals, global for Runners)
@@ -1048,10 +1633,16 @@ function renderSidebar() {
   }
 
   document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.view === state.view);
+    const isActive =
+      btn.dataset.view === state.view ||
+      (btn.dataset.view === 'board' && state.view === 'list');
+    btn.classList.toggle('active', isActive);
   });
   document.querySelectorAll('.bottom-nav-item[data-view]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.view === state.view);
+    const isActive =
+      btn.dataset.view === state.view ||
+      (btn.dataset.view === 'board' && state.view === 'list');
+    btn.classList.toggle('active', isActive);
   });
   const moreBtn = $('btnMobileMore');
   if (moreBtn) moreBtn.classList.toggle('active', state.view === 'list' || state.view === 'usage');
@@ -1073,6 +1664,7 @@ function renderSidebar() {
     const mobileLabel = `${restartingCount} runner${restartingCount === 1 ? '' : 's'} restarting…`;
     if (txt) txt.textContent = 'Restarting…';
     if (mTxt) mTxt.textContent = mobileLabel;
+    if ($('navRunners')) $('navRunners').title = `Activity — ${mobileLabel}`;
   } else if (online > 0) {
     if (restartingCount > 0) {
       dot?.classList.add('warn');
@@ -1084,11 +1676,13 @@ function renderSidebar() {
         : `${online} runner${online === 1 ? '' : 's'} online`;
     if (txt) txt.textContent = restartingCount > 0 ? `${online} online · …` : `${online} online`;
     if (mTxt) mTxt.textContent = mobileLabel;
+    if ($('navRunners')) $('navRunners').title = `Activity — ${mobileLabel}`;
   } else {
     dot?.classList.add('offline');
     if (mDot) mDot.classList.add('offline');
     if (txt) txt.textContent = 'Offline';
     if (mTxt) mTxt.textContent = 'No runners online';
+    if ($('navRunners')) $('navRunners').title = 'Activity — No runners online';
   }
 
   const hideAuthControls = !state.config.authEnabled;
@@ -1109,13 +1703,29 @@ function renderTopbar() {
 
   const viewTabs = $('viewTabs');
   if (viewTabs) {
-    viewTabs.classList.toggle('hidden', !scoped);
     viewTabs.querySelectorAll('[role="tab"]').forEach((tab) => {
-      const isActive = tab.dataset.view === state.view;
+      const isActive =
+        tab.dataset.view === state.view ||
+        (tab.dataset.view === 'board' && state.view === 'list');
       tab.classList.toggle('active', isActive);
       tab.setAttribute('aria-selected', isActive ? 'true' : 'false');
       tab.setAttribute('tabindex', isActive ? '0' : '-1');
     });
+  }
+
+  const isTasksView = state.view === 'board' || state.view === 'list';
+  $('tasksViewModeBar')?.classList.toggle('hidden', !isTasksView);
+  const btnTasksBoard = $('btnTasksBoard');
+  const navListBtn = $('navList');
+  if (btnTasksBoard) {
+    const activeBoard = state.view === 'board';
+    btnTasksBoard.classList.toggle('active', activeBoard);
+    btnTasksBoard.setAttribute('aria-pressed', activeBoard ? 'true' : 'false');
+  }
+  if (navListBtn) {
+    const activeList = state.view === 'list';
+    navListBtn.classList.toggle('active', activeList);
+    navListBtn.setAttribute('aria-pressed', activeList ? 'true' : 'false');
   }
 
   const proposalCtx = getProposalPartitionContext();
@@ -1442,20 +2052,17 @@ function renderMobilePinnedAgentCard(pinnedAgent, projMap) {
   `;
 }
 
-function renderInboxView() {
+function renderInboxView({ skipAutoOpenThread = false } = {}) {
+  if (isDesktopChatSplit({ view: state.view, isCompactViewport: isCompactWorkbenchViewport() })) {
+    ensureDesktopChatSplit({ skipAutoOpen: skipAutoOpenThread });
+    return;
+  }
+  undockItemDrawer({ closeIfDocked: true });
+
   const allFiltered = getFilteredItems();
   const projMap = getProjectMap();
   const proposalCtx = getProposalPartitionContext();
-  const proposalsByItem = new Map();
-  for (const p of state.proposals) {
-    if (!p.item_id) continue;
-    if (!proposalsByItem.has(p.item_id)) proposalsByItem.set(p.item_id, []);
-    proposalsByItem.get(p.item_id).push(p);
-  }
-  for (const [id, list] of proposalsByItem.entries()) {
-    const { liveBlockers, suggestedChanges } = partitionProposals(list, proposalCtx);
-    proposalsByItem.set(id, [...liveBlockers, ...suggestedChanges]);
-  }
+  const proposalsByItem = buildProposalsByItemMap(proposalCtx);
 
   const liveNowEntries = collectLiveNowEntries({
     items: allFiltered,
@@ -1518,7 +2125,7 @@ function renderInboxView() {
           </div>
         </div>
       `;
-      bindInboxListeners();
+      bindInboxListeners($('mainContent').querySelector('.inbox-view'));
       return;
     }
 
@@ -1591,7 +2198,7 @@ function renderInboxView() {
         ${mobileSectionsHtml}
       </div>
     `;
-    bindInboxListeners();
+    bindInboxListeners($('mainContent').querySelector('.inbox-view'));
     return;
   }
 
@@ -1609,7 +2216,7 @@ function renderInboxView() {
         </div>
       </div>
     `;
-    bindInboxListeners();
+    bindInboxListeners($('mainContent').querySelector('.inbox-view'));
     return;
   }
 
@@ -1668,11 +2275,18 @@ function renderInboxView() {
       ${sectionsHtml}
     </div>
   `;
-  bindInboxListeners();
+  bindInboxListeners($('mainContent').querySelector('.inbox-view'));
 }
 
-function bindInboxListeners() {
-  const container = $('mainContent');
+function bindInboxListeners(container = $('mainContent')) {
+  if (
+    !container ||
+    container.id === 'chatWorkspaceStage' ||
+    container.closest?.('#chatWorkspaceStage') ||
+    container.querySelector?.('#chatWorkspaceStage')
+  ) {
+    return;
+  }
   container.querySelectorAll('[data-open-agent-id]').forEach((btn) => {
     btn.addEventListener('click', () => openItemDrawer(btn.dataset.openAgentId, 'chat'));
   });
@@ -1849,7 +2463,9 @@ function renderListView() {
     <div class="mobile-list-cards">${mobileCards}</div>
   `;
   $('mainContent').querySelectorAll('[data-item-id]').forEach((el) => {
-    el.addEventListener('click', () => openItemDrawer(el.dataset.itemId, 'chat'));
+    el.addEventListener('click', () =>
+      openItemFromView(el.dataset.itemId, { fromView: 'list', initialPane: 'chat' })
+    );
   });
 }
 
@@ -1917,8 +2533,14 @@ function renderProposalsView() {
       })
       .join('');
 
+    const targetThreadId =
+      p.item_id ||
+      canonicalAgentIdForProject(
+        p.payload?.project || (state.project !== 'all' ? state.project : 'general')
+      );
+
     return `
-      <article class="proposal-card ${isBlocker ? 'is-blocker' : 'is-suggestion'} ${isMerge ? 'is-merge-proposal' : ''} ${isStale ? 'is-stale' : ''}" data-proposal-id="${escapeHtml(p.id)}">
+      <article class="proposal-card is-jumpable ${isBlocker ? 'is-blocker' : 'is-suggestion'} ${isMerge ? 'is-merge-proposal' : ''} ${isStale ? 'is-stale' : ''}" data-proposal-id="${escapeHtml(p.id)}" data-review-target-item="${escapeHtml(targetThreadId)}">
         <div class="proposal-header">
           <div>
             <span class="item-id-chip">${escapeHtml(p.item_id || 'NEW')}</span>
@@ -1951,6 +2573,26 @@ function renderProposalsView() {
   bindProposalActionButtons($('mainContent'), {
     staleProposalIds: state.project !== 'all' ? staleProposals.map((p) => p.id) : null,
   });
+  $('mainContent')
+    .querySelectorAll('.proposal-card[data-review-target-item]')
+    .forEach((card) => {
+      card.addEventListener('click', (e) => {
+        if (
+          e.target.closest(
+            'button, a, input, select, textarea, summary, details, .md-code-copy-btn, .md-file-pill, .md-item-pill, .vp-btn, .vp-seg-btn'
+          )
+        ) {
+          return;
+        }
+        const targetId = card.dataset.reviewTargetItem;
+        if (!targetId) return;
+        openItemFromView(targetId, {
+          fromView: 'proposals',
+          initialPane: 'chat',
+          openProposalId: card.dataset.proposalId || '',
+        });
+      });
+    });
   hydrateVisualPreviews($('mainContent')).catch(() => {});
 }
 
@@ -2453,7 +3095,7 @@ function renderUsageView() {
   });
 }
 
-function renderMain() {
+function renderMain({ skipAutoOpenThread = false } = {}) {
   renderSidebar();
   renderTopbar();
   const isDefaultWorkspaceView =
@@ -2467,11 +3109,15 @@ function renderMain() {
       dismissed: state.onboardingDismissed,
     });
     if (onboardingState.shouldShow) {
+      undockItemDrawer({ closeIfDocked: true });
       renderOnboardingView(onboardingState);
       return;
     }
   }
-  if (state.view === 'inbox') renderInboxView();
+  if (!isDesktopChatSplit({ view: state.view, isCompactViewport: isCompactWorkbenchViewport() })) {
+    undockItemDrawer({ closeIfDocked: true });
+  }
+  if (state.view === 'inbox') renderInboxView({ skipAutoOpenThread });
   else if (state.view === 'board') renderBoardView();
   else if (state.view === 'list') renderListView();
   else if (state.view === 'proposals') renderProposalsView();
@@ -2506,7 +3152,7 @@ function attachCardListeners() {
   document.querySelectorAll('.card').forEach((card) => {
     card.addEventListener('click', (e) => {
       if (e.target.closest('select, button, a')) return;
-      openItemDrawer(card.dataset.itemId, 'chat');
+      openItemFromView(card.dataset.itemId, { fromView: 'board', initialPane: 'chat' });
     });
     card.addEventListener('dragstart', () => {
       state.dragItemId = card.dataset.itemId;
@@ -2537,6 +3183,19 @@ function attachCardListeners() {
   });
 }
 
+async function reloadOpenChatsAfterMutation() {
+  const tasks = [];
+  if (state.activeItemId) {
+    tasks.push(loadItemChat(state.activeItemId, { preserveScroll: true }));
+  }
+  if (state.splitChat.open && state.splitChat.itemId && pane2Controller) {
+    tasks.push(pane2Controller.reloadThread({ preserveScroll: true }));
+  }
+  if (tasks.length > 0) {
+    await Promise.all(tasks);
+  }
+}
+
 function bindProposalActionButtons(container, { staleProposalIds = null } = {}) {
   const setGroupDisabled = (btn, disabled) => {
     const group = btn.closest('.chat-approval-actions, .inbox-card-actions, .proposal-actions');
@@ -2550,7 +3209,18 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
   };
 
   container.querySelectorAll('[data-open-item]').forEach((btn) => {
-    btn.addEventListener('click', () => openItemDrawer(btn.dataset.openItem));
+    btn.addEventListener('click', () => {
+      if (state.view === 'proposals') {
+        const propId = btn.closest('[data-proposal-id]')?.dataset?.proposalId || '';
+        openItemFromView(btn.dataset.openItem, {
+          fromView: 'proposals',
+          initialPane: 'chat',
+          openProposalId: propId,
+        });
+      } else {
+        openItemDrawer(btn.dataset.openItem);
+      }
+    });
   });
   container.querySelectorAll('[data-dispatch-override]').forEach((selectEl) => {
     selectEl.addEventListener('change', () => {
@@ -2596,7 +3266,7 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
                 : 'Changes applied';
         showToast(toastMsg, 'success');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
+        await reloadOpenChatsAfterMutation();
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2619,7 +3289,7 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
         const targetId = res?.targetItem?.id || res?.item?.id || 'item';
         showToast(`Merge approved — merge agent dispatched on ${targetId}!`, 'success');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
+        await reloadOpenChatsAfterMutation();
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2653,7 +3323,7 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
           'info'
         );
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
+        await reloadOpenChatsAfterMutation();
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2675,7 +3345,7 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
         await api.approveProposal(propId, opts);
         showToast('Approved — agent continuing!', 'success');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
+        await reloadOpenChatsAfterMutation();
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2691,7 +3361,7 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
         await api.approveProposal(propId, { continueAgent: false, note });
         showToast('Approval note saved (agent not resumed)', 'info');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
+        await reloadOpenChatsAfterMutation();
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2725,7 +3395,7 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
           .join(' · ');
         showToast(`Dispatched ${targetId} (${metaTag})`, 'success');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
+        await reloadOpenChatsAfterMutation();
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2748,7 +3418,7 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
         await api.approveProposal(propId, opts);
         showToast('Plan approved — Advisor creating ticket proposals!', 'success');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
+        await reloadOpenChatsAfterMutation();
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2776,7 +3446,7 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
         await api.approveProposal(propId, opts);
         showToast('Plan approved — Run Pipeline dispatched!', 'success');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
+        await reloadOpenChatsAfterMutation();
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2793,7 +3463,7 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
         await api.approveProposal(propId, { optionId });
         showToast(`Sent "${optionName}" to agent`, 'success');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
+        await reloadOpenChatsAfterMutation();
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2810,7 +3480,7 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
         await api.rejectProposal(propId, { optionId });
         showToast(`Sent "${optionName}" to agent`, 'info');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
+        await reloadOpenChatsAfterMutation();
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2826,7 +3496,7 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
         await api.rejectProposal(propId, { dismiss: true, note });
         showToast('Proposal dismissed', 'info');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
+        await reloadOpenChatsAfterMutation();
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2847,7 +3517,7 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
           'info'
         );
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
+        await reloadOpenChatsAfterMutation();
       } catch (err) {
         btn.disabled = false;
         showToast(err.message, 'error');
@@ -2862,7 +3532,7 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
         showToast('Stop signal sent', 'info');
         await refreshRunners();
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
+        await reloadOpenChatsAfterMutation();
       } catch (err) {
         showToast(err.message, 'error');
       }
@@ -2878,7 +3548,7 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
         await api.rejectProposal(propId, { note });
         showToast('Proposal rejected', 'info');
         await refreshData();
-        if (state.activeItemId) await loadItemChat(state.activeItemId, { preserveScroll: true });
+        await reloadOpenChatsAfterMutation();
       } catch (err) {
         setGroupDisabled(btn, false);
         showToast(err.message, 'error');
@@ -2927,11 +3597,30 @@ function mergeFetchedMessages(existing, fetched) {
   return Array.from(map.values()).sort((a, b) => a.id - b.id);
 }
 
-function findProposalActiveSession(prop, msg = null) {
+function findProposalActiveSession(prop, msg = null, extraSessions = null) {
   const payload = prop?.payload || msg?.metadata?.payload || {};
   const resolution = payload.resolution || msg?.metadata?.resolution || null;
   if (!resolution?.dispatched_session_id) return null;
-  return findActiveSessionById(resolution.dispatched_session_id);
+  const live = findActiveSessionById(resolution.dispatched_session_id);
+  if (live) return live;
+  if (Array.isArray(extraSessions)) {
+    return (
+      extraSessions.find(
+        (s) =>
+          s &&
+          s.id === resolution.dispatched_session_id &&
+          (s.status === 'running' || s.status === 'queued' || s.status === 'waiting_approval')
+      ) || null
+    );
+  }
+  return null;
+}
+
+function getApprovalSourceChat(modalState = state.approvalModal) {
+  if (modalState?.sourcePane === 'pane2' && state.splitChat.open && pane2Controller?.getItemId?.()) {
+    return pane2Controller.getChatState();
+  }
+  return state.activeChat;
 }
 
 function renderApprovalCardHtml(prop, msg = null) {
@@ -2943,12 +3632,19 @@ function renderApprovalCardHtml(prop, msg = null) {
   });
 }
 
-function getActiveChatPendingProposals() {
-  return orderPendingProposals(state.activeChat.proposals, getProposalPartitionContext());
+function getActiveChatPendingProposals(sourcePane = 'pane1') {
+  const sourceChat = getApprovalSourceChat({ sourcePane });
+  return orderPendingProposals(sourceChat.proposals || [], getProposalPartitionContext());
 }
 
 function renderChatPendingStrip() {
   const stripEl = $('chatPendingApprovalsStrip');
+  const pendingCount = getActiveChatPendingProposals().length;
+  const badge = $('canvasReviewCountBadge');
+  if (badge) {
+    badge.textContent = String(pendingCount);
+    badge.classList.toggle('hidden', pendingCount === 0);
+  }
   if (!stripEl) return;
   const html = renderPendingApprovalsStripHtml(
     state.activeChat.proposals,
@@ -2957,15 +3653,22 @@ function renderChatPendingStrip() {
   if (!html) {
     stripEl.innerHTML = '';
     stripEl.classList.add('hidden');
+    if (isCanvasSheetEligibleNow() && state.canvasSheet.open && state.canvasSheet.tab === 'review' && !state.approvalModal.open) {
+      syncCanvasSheetUi();
+    }
     return;
   }
   stripEl.innerHTML = html;
   stripEl.classList.remove('hidden');
+  if (isCanvasSheetEligibleNow() && state.canvasSheet.open && state.canvasSheet.tab === 'review' && !state.approvalModal.open) {
+    syncCanvasSheetUi();
+  }
 }
 
 function resolveModalProposalAndMessage(modalState) {
-  const proposals = state.activeChat.proposals || [];
-  const messages = state.activeChat.messages || [];
+  const sourceChat = getApprovalSourceChat(modalState);
+  const proposals = sourceChat.proposals || [];
+  const messages = sourceChat.messages || [];
   let prop = modalState.activeProposalId
     ? proposals.find((p) => p.id === modalState.activeProposalId) || null
     : null;
@@ -2992,6 +3695,17 @@ function closeApprovalDetailModal() {
     backdrop.classList.add('hidden');
     backdrop.setAttribute('aria-hidden', 'true');
   }
+  if (isCanvasSheetEligibleNow()) {
+    if (state.canvasSheet.open && state.canvasSheet.tab === 'review') {
+      state.canvasSheet = closeCanvasSheetState(state.canvasSheet, { keepArtifact: true });
+    }
+    syncCanvasSheetUi();
+  } else {
+    undockCanvasSheet({
+      ...getCanvasSheetRefs(),
+      inspectorOpen: Boolean(state.inspectorOpen),
+    });
+  }
 }
 
 function renderApprovalDetailModal({ queueNavOnly = false } = {}) {
@@ -3000,19 +3714,23 @@ function renderApprovalDetailModal({ queueNavOnly = false } = {}) {
   if (!state.approvalModal.open) {
     backdrop.classList.add('hidden');
     backdrop.setAttribute('aria-hidden', 'true');
+    if (isCanvasSheetEligibleNow()) {
+      syncCanvasSheetUi();
+    }
     return;
   }
 
+  const sourceChat = getApprovalSourceChat(state.approvalModal);
   const { prop, msg } = resolveModalProposalAndMessage(state.approvalModal);
   if (!prop && !msg) {
     closeApprovalDetailModal();
     return;
   }
 
-  const activeSession = findProposalActiveSession(prop, msg);
+  const activeSession = findProposalActiveSession(prop, msg, sourceChat.sessions);
   const planFlowFiles =
     prop?.mode === 'merge'
-      ? extractPlanFlowDiffFiles(state.activeChat.messages, state.activeChat.proposals)
+      ? extractPlanFlowDiffFiles(sourceChat.messages || [], sourceChat.proposals || [])
       : null;
   const { headerHtml, queueNavHtml, bodyHtml, footerHtml } = renderApprovalDetailModalHtml({
     prop,
@@ -3033,8 +3751,22 @@ function renderApprovalDetailModal({ queueNavOnly = false } = {}) {
     queueNavEl.classList.toggle('hidden', !queueNavHtml);
   }
 
-  backdrop.classList.remove('hidden');
-  backdrop.setAttribute('aria-hidden', 'false');
+  // Reconcile Canvas dock vs overlay modal BEFORE queueNavOnly return so zero backdrop ever leaks
+  if (isCanvasSheetEligibleNow()) {
+    backdrop.classList.add('hidden');
+    backdrop.setAttribute('aria-hidden', 'true');
+    if (!queueNavOnly) {
+      state.canvasSheet = openCanvasSheetState(state.canvasSheet, { tab: 'review' });
+    }
+    syncCanvasSheetUi();
+  } else {
+    undockCanvasSheet({
+      ...getCanvasSheetRefs(),
+      inspectorOpen: Boolean(state.inspectorOpen),
+    });
+    backdrop.classList.remove('hidden');
+    backdrop.setAttribute('aria-hidden', 'false');
+  }
 
   if (queueNavOnly) return;
 
@@ -3054,8 +3786,14 @@ function renderApprovalDetailModal({ queueNavOnly = false } = {}) {
   state.approvalModal.activeRenderKey = getApprovalRenderKey(prop, msg, activeSession);
 }
 
-function openApprovalDetailModal({ proposalId = '', messageId = '', queueMode = false } = {}) {
-  const pendingIds = getActiveChatPendingProposals().map((p) => p.id);
+function openApprovalDetailModal({
+  proposalId = '',
+  messageId = '',
+  queueMode = false,
+  sourcePane = 'pane1',
+} = {}) {
+  const resolvedSourcePane = sourcePane === 'pane2' ? 'pane2' : 'pane1';
+  const pendingIds = getActiveChatPendingProposals(resolvedSourcePane).map((p) => p.id);
   const next = openApprovalModalState(state.approvalModal, {
     proposalId,
     messageId,
@@ -3066,17 +3804,19 @@ function openApprovalDetailModal({ proposalId = '', messageId = '', queueMode = 
     if (queueMode) showToast('No pending approvals to review', 'info');
     return;
   }
-  state.approvalModal = next;
+  state.approvalModal = { ...next, sourcePane: resolvedSourcePane };
   renderApprovalDetailModal({ queueNavOnly: false });
 }
 
 function syncOpenApprovalModal() {
   if (!state.approvalModal.open) return;
+  const sourcePane = state.approvalModal.sourcePane === 'pane2' ? 'pane2' : 'pane1';
+  const sourceChat = getApprovalSourceChat(state.approvalModal);
   const prevProposalId = state.approvalModal.activeProposalId;
   const prevRenderKey = state.approvalModal.activeRenderKey;
   const { state: nextState, shouldClose, advanced } = syncApprovalModalAfterUpdate(
     state.approvalModal,
-    state.activeChat.proposals,
+    sourceChat.proposals || [],
     getProposalPartitionContext()
   );
 
@@ -3086,9 +3826,9 @@ function syncOpenApprovalModal() {
     return;
   }
 
-  state.approvalModal = nextState;
+  state.approvalModal = { ...nextState, sourcePane };
   const { prop, msg } = resolveModalProposalAndMessage(state.approvalModal);
-  const activeSession = findProposalActiveSession(prop, msg);
+  const activeSession = findProposalActiveSession(prop, msg, sourceChat.sessions);
   const nextRenderKey = getApprovalRenderKey(prop, msg, activeSession);
   const activeChanged =
     advanced ||
@@ -4398,19 +5138,25 @@ async function handleResetActiveChat() {
   }
 }
 
-async function openProjectAgent(slug) {
+async function ensureProjectAgentMaterialized(slug) {
   const targetSlug = !slug || slug === 'all' ? 'general' : slug;
   const cached = getAgentForProject(targetSlug);
-  if (cached) {
-    return openItemDrawer(cached.id, 'chat');
+  if (cached) return cached;
+  const data = await api.getProjectAgent(targetSlug);
+  if (data?.item) {
+    if (!state.agents.some((a) => a.id === data.item.id)) {
+      state.agents.push(data.item);
+    }
+    return data.item;
   }
+  return null;
+}
+
+async function openProjectAgent(slug) {
   try {
-    const data = await api.getProjectAgent(targetSlug);
-    if (data?.item) {
-      if (!state.agents.some((a) => a.id === data.item.id)) {
-        state.agents.push(data.item);
-      }
-      return openItemDrawer(data.item.id, 'chat');
+    const agentItem = await ensureProjectAgentMaterialized(slug);
+    if (agentItem?.id) {
+      return openItemDrawer(agentItem.id, 'chat');
     }
   } catch (err) {
     showToast(err.message, 'error');
@@ -4445,21 +5191,331 @@ async function loadItemChat(itemId, { forceScroll = false, preserveScroll = fals
 }
 
 function disconnectItemStream() {
+  currentStreamKey = '';
   if (itemStream) {
     itemStream.close();
     itemStream = null;
   }
 }
 
-async function openItemDrawer(itemId, initialPane = 'chat') {
-  closeApprovalDetailModal();
+function handlePane1StreamEvent(eventType, data) {
+  const activeId = state.activeItemId;
+  if (!activeId) return;
+  if (
+    data?.itemId &&
+    String(data.itemId).trim().toUpperCase() !== String(activeId).trim().toUpperCase()
+  ) {
+    return;
+  }
+
+  if (eventType === 'thought_delta') {
+    const chunk = data.text || '';
+    if (!chunk) return;
+    const incomingId = String(data.thoughtId || '');
+    const incomingSessionId = String(data.sessionId || '');
+    if (
+      !state.liveThought ||
+      (incomingId && state.liveThought.thoughtId && state.liveThought.thoughtId !== incomingId) ||
+      (incomingSessionId &&
+        state.liveThought.sessionId &&
+        state.liveThought.sessionId !== incomingSessionId)
+    ) {
+      state.liveThought = {
+        sessionId: incomingSessionId,
+        thoughtId: incomingId,
+        text: chunk,
+        startedAt: Date.now(),
+      };
+    } else {
+      state.liveThought.text += chunk;
+      if (incomingId && !state.liveThought.thoughtId) state.liveThought.thoughtId = incomingId;
+    }
+    state.streamingAfterTool = false;
+
+    const tl = $('chatTimeline');
+    const previewEl = tl?.querySelector('[data-live-thought-preview]');
+    const bodyEl = tl?.querySelector('[data-live-thought-body]');
+    if (previewEl) {
+      chatScrollController.withProgrammaticUpdate(tl, () => {
+        previewEl.textContent = extractLiveThoughtExcerpt(state.liveThought.text);
+        if (bodyEl) {
+          bodyEl.textContent = state.liveThought.text;
+        }
+        chatScrollController.followIfLatched(tl);
+      });
+    } else {
+      renderChatPane();
+    }
+    return;
+  }
+
+  if (eventType === 'delta') {
+    const hadLiveThought = Boolean(state.liveThought);
+    const wasStreamingAfterTool = Boolean(state.streamingAfterTool);
+    const chunk = data.text || '';
+    state.streamingText += chunk;
+    if (chunk) {
+      state.liveThought = null;
+      state.streamingAfterTool = true;
+    }
+    if (
+      (hadLiveThought || !wasStreamingAfterTool) &&
+      state.streamingAfterTool &&
+      $('chatTimeline')?.querySelector('.chat-activity-drawer.is-live')
+    ) {
+      renderChatPane();
+      return;
+    }
+    const streamBox = $('chatStreamingBubble');
+    const tl = $('chatTimeline');
+    const isJumping = chatScrollController.getSmoothIntent() === 'jump';
+    const anchor =
+      !chatScrollController.isAutoScroll() && !isJumping ? captureScrollAnchor(tl) : null;
+    chatScrollController.withProgrammaticUpdate(tl, () => {
+      streamBox.classList.remove('hidden');
+      $('chatStreamingContent').innerHTML = renderMarkdown(state.streamingText);
+      if (chatScrollController.isAutoScroll()) {
+        chatScrollController.followIfLatched(tl);
+      } else {
+        if (chatScrollController.getSmoothIntent() !== 'jump') {
+          restoreScrollAnchor(tl, anchor);
+        }
+        chatScrollController.syncScrollButton(tl, $('btnChatScrollBottom'));
+      }
+    });
+    return;
+  }
+
+  if (eventType === 'message') {
+    if (!data.message) return;
+    if (
+      data.message.sender_type === 'agent' &&
+      (data.message.kind === 'text' || data.message.kind === 'plan')
+    ) {
+      state.streamingText = '';
+      state.streamingAfterTool = false;
+      state.liveThought = null;
+    } else if (
+      data.message.kind === 'tool_call' ||
+      data.message.kind === 'tool_result' ||
+      data.message.kind === 'thought' ||
+      data.message.kind === 'subagent_event'
+    ) {
+      state.streamingAfterTool = false;
+      state.liveThought = null;
+    }
+    upsertChatMessage(data.message);
+    renderChatPane();
+    if (data.message.kind === 'approval_request') {
+      syncOpenApprovalModal();
+    }
+    return;
+  }
+
+  if (eventType === 'session_update') {
+    if (!data.session) return;
+    const idx = state.activeChat.sessions.findIndex((s) => s.id === data.session.id);
+    if (idx >= 0) state.activeChat.sessions[idx] = data.session;
+    else state.activeChat.sessions.unshift(data.session);
+    if (
+      data.session.status === 'completed' ||
+      data.session.status === 'failed' ||
+      data.session.status === 'cancelled'
+    ) {
+      state.streamingText = '';
+      state.streamingAfterTool = false;
+      state.liveThought = null;
+    }
+    renderChatPane();
+    return;
+  }
+
+  if (eventType === 'subagent_update') {
+    if (!data.session) return;
+    const idx = state.activeChat.sessions.findIndex((s) => s.id === data.session.id);
+    if (idx >= 0) state.activeChat.sessions[idx] = data.session;
+    else state.activeChat.sessions.push(data.session);
+    renderChatPane();
+    return;
+  }
+
+  if (eventType === 'proposal_update') {
+    if (!data.proposal) return;
+    const idx = state.activeChat.proposals.findIndex((p) => p.id === data.proposal.id);
+    if (idx >= 0) state.activeChat.proposals[idx] = data.proposal;
+    else state.activeChat.proposals.unshift(data.proposal);
+    renderChatPane();
+    syncOpenApprovalModal();
+    return;
+  }
+
+  if (eventType === 'quota_alert') {
+    if (data?.alert?.title) {
+      showToast(data.alert.title, 'error');
+    }
+    refreshQuotaAndUsage().catch(() => {});
+  }
+}
+
+function syncActiveChatStream({ force = false, excludePane1 = false } = {}) {
+  const rawIds = [
+    excludePane1 ? null : state.activeItemId,
+    state.splitChat.open ? state.splitChat.itemId : null,
+  ];
+  const ids = [];
+  const seen = new Set();
+  for (const id of rawIds) {
+    const clean = String(id || '').trim().toUpperCase();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    ids.push(clean);
+  }
+  const nextKey = ids.join(',');
+  if (!force && nextKey === currentStreamKey && itemStream && !itemStream.isClosed?.()) {
+    return;
+  }
+
   disconnectItemStream();
+  if (ids.length === 0) return;
+
+  currentStreamKey = nextKey;
+  const dispatch = (eventType) => (data) => {
+    handlePane1StreamEvent(eventType, data);
+    if (state.splitChat.open && state.splitChat.itemId && pane2Controller) {
+      pane2Controller.handleStreamEvent(eventType, data);
+    }
+  };
+  const handlers = {
+    onReconnect: () => {
+      if (state.activeItemId) {
+        loadItemChat(state.activeItemId).catch(() => {});
+      }
+      if (state.splitChat.open && state.splitChat.itemId && pane2Controller) {
+        pane2Controller.reloadThread({ preserveScroll: true }).catch(() => {});
+      }
+    },
+    thought_delta: dispatch('thought_delta'),
+    delta: dispatch('delta'),
+    message: dispatch('message'),
+    session_update: dispatch('session_update'),
+    subagent_update: dispatch('subagent_update'),
+    proposal_update: dispatch('proposal_update'),
+    quota_alert: (data) => {
+      handlePane1StreamEvent('quota_alert', data);
+      if (state.splitChat.open && state.splitChat.itemId && pane2Controller) {
+        const isPane2Target =
+          data?.itemId &&
+          String(data.itemId).trim().toUpperCase() ===
+            String(state.splitChat.itemId).trim().toUpperCase();
+        if (isPane2Target) {
+          pane2Controller.handleStreamEvent('quota_alert', data);
+          refreshQuotaAndUsage().catch(() => {});
+        }
+      }
+    },
+  };
+
+  if (ids.length === 1) {
+    itemStream = connectItemStream(ids[0], handlers);
+  } else {
+    itemStream = connectMultiItemStream(ids, handlers);
+  }
+}
+
+async function openItemFromView(
+  itemId,
+  { fromView = '', initialPane = 'chat', openProposalId = '' } = {}
+) {
+  if (!itemId) return;
+  if (fromView === 'board' || fromView === 'list' || fromView === 'proposals') {
+    state.returnOrigin = {
+      view: fromView,
+      label: fromView === 'proposals' ? 'Back to Reviews' : 'Back to Tasks',
+    };
+  } else {
+    state.returnOrigin = null;
+  }
+
+  if (!isCompactWorkbenchViewport()) {
+    const targetItem =
+      state.items.find((i) => i.id === itemId) ||
+      state.agents.find((a) => a.id === itemId);
+    if (
+      state.project !== 'all' &&
+      targetItem?.project &&
+      targetItem.project !== state.project
+    ) {
+      state.project = targetItem.project === 'general' ? 'all' : targetItem.project;
+    }
+    if (state.view !== 'inbox') {
+      state.view = 'inbox';
+    }
+    renderMain({ skipAutoOpenThread: true });
+  }
+
+  await openItemDrawer(itemId, initialPane);
+  syncChatReturnOriginPill();
+
+  if (openProposalId && state.activeItemId === itemId) {
+    openApprovalDetailModal({ proposalId: openProposalId, queueMode: false });
+  }
+}
+
+async function jumpToThreadInChats(itemId, { projectSlug = '', isAgent = false } = {}) {
+  if (!itemId) return;
+  state.returnOrigin = null;
+  if (state.project !== 'all' && projectSlug && state.project !== projectSlug) {
+    state.project = projectSlug === 'general' ? 'all' : projectSlug;
+  }
+  if (!isCompactWorkbenchViewport() && state.view !== 'inbox') {
+    state.view = 'inbox';
+    renderMain({ skipAutoOpenThread: true });
+  }
+  if (isAgent && projectSlug) {
+    await openProjectAgent(projectSlug);
+  } else {
+    await openItemDrawer(itemId, 'chat');
+  }
+  syncChatReturnOriginPill();
+}
+
+async function openItemDrawer(itemId, initialPane = 'chat') {
+  const openSeq = ++itemOpenSeq;
+  const prevPane1Id = state.activeItemId;
+  const openingPane2Thread = Boolean(
+    state.splitChat.open &&
+      state.splitChat.itemId &&
+      String(state.splitChat.itemId).trim().toUpperCase() ===
+        String(itemId || '').trim().toUpperCase()
+  );
+  if (openingPane2Thread) {
+    // Prevent duplicate dual-composer race: swap Pane 2 away from the incoming Pane 1 thread
+    state.splitChat.itemId = null;
+  }
+  closeApprovalDetailModal();
+  state.canvasSheet = closeCanvasSheetState(state.canvasSheet);
   const cached =
     state.items.find((i) => i.id === itemId) || state.agents.find((a) => a.id === itemId);
   const isInitiallyAgent = cached
     ? isAgentChannel(cached)
     : /^AGENT-/i.test(String(itemId || ''));
   state.activeItemId = itemId;
+  if (
+    isChatDrawerDocked() &&
+    state.project !== 'all' &&
+    cached?.project &&
+    cached.project !== state.project
+  ) {
+    state.project = cached.project === 'general' ? 'all' : cached.project;
+    renderSidebar();
+    renderTopbar();
+  }
+  if (state.project === 'all' || !cached?.project || cached.project === state.project) {
+    state.lastThreadByScope = writeLastThreadForScope(state.project, itemId);
+  }
+  if (cached?.project && cached.project !== 'general') {
+    state.lastThreadByScope = writeLastThreadForScope(cached.project, itemId);
+  }
   state.chatAction = getDefaultChatAction(isInitiallyAgent);
   state.chatSelectionInitializedFor = null;
   state.activeChat = {
@@ -4487,6 +5543,11 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
     isCompactViewport: isCompactWorkbenchViewport(),
   });
   setInspectorOpen(initialInspectorOpen, { persist: false });
+  if (isCanvasSheetEligibleNow()) {
+    const slot = $('chatCanvasArtifactSlot');
+    if (slot) slot.innerHTML = '';
+    syncCanvasSheetUi();
+  }
   closeComposerPopovers();
   $('chatSubagentsBar')?.classList.add('hidden');
   const subList = $('chatSubagentsList');
@@ -4494,171 +5555,59 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
   $('drawerBody').classList.remove('hidden');
   $('drawerBodyPreview').classList.add('hidden');
 
-  $('drawerBackdrop').classList.remove('hidden');
+  if (!isChatDrawerDocked()) {
+    $('drawerBackdrop').classList.remove('hidden');
+  } else {
+    $('drawerBackdrop').classList.add('hidden');
+    $('chatStageEmpty')?.classList.add('hidden');
+  }
   $('itemDrawer').classList.remove('hidden');
   $('itemDrawer').setAttribute('aria-hidden', 'false');
+  syncSplitCanvasCoordination();
+  syncSidebarActiveThreadHighlight();
+  syncChatReturnOriginPill();
+
+  if (openingPane2Thread && pane2Controller) {
+    if (
+      prevPane1Id &&
+      String(prevPane1Id).trim().toUpperCase() !== String(itemId || '').trim().toUpperCase()
+    ) {
+      pane2Controller.openThread(prevPane1Id, { forceScroll: true }).catch(() => {});
+    } else {
+      pane2Controller.showPicker();
+    }
+  } else if (state.splitChat.open) {
+    pane2Controller?.refreshPicker();
+  }
 
   if (cached) populateDrawerFields(cached);
 
   // Connect SSE stream before fetching initial chat so events emitted mid-fetch are never missed
-  itemStream = connectItemStream(itemId, {
-    onReconnect: () => {
-      if (state.activeItemId === itemId) {
-        loadItemChat(itemId).catch(() => {});
-      }
-    },
-    thought_delta: (data) => {
-      if (state.activeItemId !== itemId) return;
-      const chunk = data.text || '';
-      if (!chunk) return;
-      const incomingId = String(data.thoughtId || '');
-      const incomingSessionId = String(data.sessionId || '');
-      if (
-        !state.liveThought ||
-        (incomingId && state.liveThought.thoughtId && state.liveThought.thoughtId !== incomingId) ||
-        (incomingSessionId && state.liveThought.sessionId && state.liveThought.sessionId !== incomingSessionId)
-      ) {
-        state.liveThought = {
-          sessionId: incomingSessionId,
-          thoughtId: incomingId,
-          text: chunk,
-          startedAt: Date.now(),
-        };
-      } else {
-        state.liveThought.text += chunk;
-        if (incomingId && !state.liveThought.thoughtId) state.liveThought.thoughtId = incomingId;
-      }
-      state.streamingAfterTool = false;
-
-      const tl = $('chatTimeline');
-      const previewEl = tl?.querySelector('[data-live-thought-preview]');
-      const bodyEl = tl?.querySelector('[data-live-thought-body]');
-      if (previewEl) {
-        chatScrollController.withProgrammaticUpdate(tl, () => {
-          previewEl.textContent = extractLiveThoughtExcerpt(state.liveThought.text);
-          if (bodyEl) {
-            bodyEl.textContent = state.liveThought.text;
-          }
-          chatScrollController.followIfLatched(tl);
-        });
-      } else {
-        renderChatPane();
-      }
-    },
-    delta: (data) => {
-      if (state.activeItemId !== itemId) return;
-      const hadLiveThought = Boolean(state.liveThought);
-      const wasStreamingAfterTool = Boolean(state.streamingAfterTool);
-      const chunk = data.text || '';
-      state.streamingText += chunk;
-      if (chunk) {
-        state.liveThought = null;
-        state.streamingAfterTool = true;
-      }
-      if (
-        (hadLiveThought || !wasStreamingAfterTool) &&
-        state.streamingAfterTool &&
-        $('chatTimeline')?.querySelector('.chat-activity-drawer.is-live')
-      ) {
-        renderChatPane();
-        return;
-      }
-      const streamBox = $('chatStreamingBubble');
-      const tl = $('chatTimeline');
-      const isJumping = chatScrollController.getSmoothIntent() === 'jump';
-      const anchor = !chatScrollController.isAutoScroll() && !isJumping ? captureScrollAnchor(tl) : null;
-      chatScrollController.withProgrammaticUpdate(tl, () => {
-        streamBox.classList.remove('hidden');
-        $('chatStreamingContent').innerHTML = renderMarkdown(state.streamingText);
-        if (chatScrollController.isAutoScroll()) {
-          chatScrollController.followIfLatched(tl);
-        } else {
-          if (chatScrollController.getSmoothIntent() !== 'jump') {
-            restoreScrollAnchor(tl, anchor);
-          }
-          chatScrollController.syncScrollButton(tl, $('btnChatScrollBottom'));
-        }
-      });
-    },
-    message: (data) => {
-      if (state.activeItemId !== itemId || !data.message) return;
-      if (
-        data.message.sender_type === 'agent' &&
-        (data.message.kind === 'text' || data.message.kind === 'plan')
-      ) {
-        state.streamingText = '';
-        state.streamingAfterTool = false;
-        state.liveThought = null;
-      } else if (
-        data.message.kind === 'tool_call' ||
-        data.message.kind === 'tool_result' ||
-        data.message.kind === 'thought' ||
-        data.message.kind === 'subagent_event'
-      ) {
-        state.streamingAfterTool = false;
-        state.liveThought = null;
-      }
-      upsertChatMessage(data.message);
-      renderChatPane();
-      if (data.message.kind === 'approval_request') {
-        syncOpenApprovalModal();
-      }
-    },
-    session_update: (data) => {
-      if (state.activeItemId !== itemId || !data.session) return;
-      const idx = state.activeChat.sessions.findIndex((s) => s.id === data.session.id);
-      if (idx >= 0) state.activeChat.sessions[idx] = data.session;
-      else state.activeChat.sessions.unshift(data.session);
-      if (
-        data.session.status === 'completed' ||
-        data.session.status === 'failed' ||
-        data.session.status === 'cancelled'
-      ) {
-        state.streamingText = '';
-        state.streamingAfterTool = false;
-        state.liveThought = null;
-      }
-      renderChatPane();
-    },
-    subagent_update: (data) => {
-      if (state.activeItemId !== itemId || !data.session) return;
-      const idx = state.activeChat.sessions.findIndex((s) => s.id === data.session.id);
-      if (idx >= 0) state.activeChat.sessions[idx] = data.session;
-      else state.activeChat.sessions.push(data.session);
-      renderChatPane();
-    },
-    proposal_update: (data) => {
-      if (state.activeItemId !== itemId || !data.proposal) return;
-      const idx = state.activeChat.proposals.findIndex((p) => p.id === data.proposal.id);
-      if (idx >= 0) state.activeChat.proposals[idx] = data.proposal;
-      else state.activeChat.proposals.unshift(data.proposal);
-      renderChatPane();
-      syncOpenApprovalModal();
-    },
-    quota_alert: (data) => {
-      if (state.activeItemId !== itemId) return;
-      if (data?.alert?.title) {
-        showToast(data.alert.title, 'error');
-      }
-      refreshQuotaAndUsage().catch(() => {});
-    },
-  });
+  syncActiveChatStream();
 
   try {
     await loadItemChat(itemId, { forceScroll: true });
+    if (openSeq !== itemOpenSeq || state.activeItemId !== itemId) return;
   } catch (err) {
-    if (state.activeItemId === itemId) {
-      disconnectItemStream();
+    if (openSeq === itemOpenSeq && state.activeItemId === itemId) {
+      syncActiveChatStream({ excludePane1: true });
       showToast(err.message, 'error');
     }
   }
 }
 
 function closeItemDrawer() {
+  closeSplitChat({ restoreSidebar: true });
   closeApprovalDetailModal();
+  state.canvasSheet = closeCanvasSheetState(state.canvasSheet);
+  undockCanvasSheet({
+    ...getCanvasSheetRefs(),
+    inspectorOpen: false,
+  });
   disconnectItemStream();
   state.activeItemId = null;
   state.activeItem = null;
+  state.returnOrigin = null;
   state.chatSelectionInitializedFor = null;
   state.chatHarness = state.harnessSettings?.defaultHarness || 'agy';
   state.chatModel = '';
@@ -4673,6 +5622,12 @@ function closeItemDrawer() {
   $('drawerBackdrop').classList.add('hidden');
   $('itemDrawer').classList.add('hidden');
   $('itemDrawer').setAttribute('aria-hidden', 'true');
+  if (isChatDrawerDocked()) {
+    syncDockedChatStageVisibility();
+  }
+  syncSplitCanvasCoordination();
+  syncChatReturnOriginPill();
+  syncSidebarActiveThreadHighlight();
 }
 
 // ---- Data Loading & Global SSE ----
@@ -4845,6 +5800,27 @@ async function refreshData() {
       renderDrawerSessionHistory();
     }
   }
+  if (state.splitChat.open && pane2Controller) {
+    if (state.splitChat.itemId) {
+      const p2Id = state.splitChat.itemId;
+      const freshP2 =
+        state.agents.find((a) => a.id === p2Id) ||
+        state.items.find((i) => i.id === p2Id) ||
+        null;
+      if (!freshP2) {
+        state.splitChat.itemId = null;
+        if (state.approvalModal.open && state.approvalModal.sourcePane === 'pane2') {
+          closeApprovalDetailModal();
+        }
+        pane2Controller.showPicker();
+        syncActiveChatStream();
+        syncSidebarActiveThreadHighlight();
+      } else {
+        pane2Controller.syncItemMeta(freshP2);
+      }
+    }
+    pane2Controller.refreshPicker();
+  }
 }
 
 function startGlobalEvents() {
@@ -4853,6 +5829,9 @@ function startGlobalEvents() {
     onReconnect: () => {
       refreshData().catch(() => {});
       if (state.activeItemId) loadItemChat(state.activeItemId).catch(() => {});
+      if (state.splitChat.open && state.splitChat.itemId) {
+        pane2Controller?.reloadThread({ preserveScroll: true }).catch(() => {});
+      }
     },
     item_updated: () => refreshData().catch(() => {}),
     item_deleted: () => refreshData().catch(() => {}),
@@ -4872,7 +5851,13 @@ function openModal(id) {
   $(id).classList.remove('hidden');
 }
 function closeModal(id) {
-  $(id).classList.add('hidden');
+  const el = $(id);
+  if (!el) return;
+  el.classList.add('hidden');
+  if (id === 'chatSwitcherModal') {
+    el.setAttribute('aria-hidden', 'true');
+    chatPickerController?.reset();
+  }
 }
 
 function openCreateItemModal() {
@@ -5060,6 +6045,22 @@ function openProjectModal(slug = null) {
   openModal('projectModal');
 }
 
+function openChatSwitcher() {
+  const loginVisible = $('loginScreen') && !$('loginScreen').classList.contains('hidden');
+  if (loginVisible) return;
+  sidebarMenuController?.close();
+  closeComposerPopovers();
+  openModal('chatSwitcherModal');
+  $('chatSwitcherModal')?.setAttribute('aria-hidden', 'false');
+  chatPickerController?.open();
+}
+
+function closeChatSwitcher() {
+  closeModal('chatSwitcherModal');
+  $('chatSwitcherModal')?.setAttribute('aria-hidden', 'true');
+  chatPickerController?.reset();
+}
+
 function bindEvents() {
   const mdEventOpts = {
     onOpenItem: (targetItemId) => openItemDrawer(targetItemId, 'chat'),
@@ -5074,11 +6075,15 @@ function bindEvents() {
   bindMarkdownEvents($('chatStreamingContent'), mdEventOpts);
   bindMarkdownEvents($('drawerBodyPreview'), mdEventOpts);
   bindMarkdownEvents($('mainContent'), mdEventOpts);
+  bindMarkdownEvents($('chatCanvasArtifactSlot'), mdEventOpts);
   bindChangeMapEvents($('mainContent'));
   bindChangeMapEvents($('approvalDetailBody'));
+  bindChangeMapEvents($('chatCanvasArtifactSlot'));
 
   const switchView = (view) => {
     state.view = view;
+    state.returnOrigin = null;
+    syncChatReturnOriginPill();
     closeMobileSidebar();
     closeModal('projectSheetModal');
     renderMain();
@@ -5089,6 +6094,52 @@ function bindEvents() {
     }
     $('mainContent').scrollTop = 0;
   };
+
+  // Cmd/Ctrl+K Quick Chat Switcher (FEAT-066)
+  chatPickerController = createChatPickerController({
+    inputEl: $('chatSwitcherInput'),
+    listEl: $('chatSwitcherList'),
+    getData: () => {
+      const proposalCtx = getProposalPartitionContext();
+      return {
+        projects: state.projects,
+        items: state.items,
+        agents: state.agents,
+        proposalsByItem: buildProposalsByItemMap(proposalCtx),
+        partitionCtx: proposalCtx,
+        getActivityTime: getItemActivityTime,
+        activeItemId: state.activeItemId,
+        secondaryItemId: state.splitChat.open ? state.splitChat.itemId : null,
+        activeProject: state.project,
+      };
+    },
+    onSelect: (entry) => {
+      closeChatSwitcher();
+      if (!entry?.id) return;
+      jumpToThreadInChats(entry.id, {
+        projectSlug: entry.projectSlug || '',
+        isAgent: Boolean(entry.isAgent),
+      });
+    },
+    onClose: () => closeChatSwitcher(),
+  });
+  chatPickerController.bindEvents();
+  $('btnQuickChatSwitcher')?.addEventListener('click', () => openChatSwitcher());
+  $('btnSidebarQuickSwitcher')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openChatSwitcher();
+  });
+  $('chatSwitcherModal')?.addEventListener('click', (e) => {
+    if (e.target === $('chatSwitcherModal')) closeChatSwitcher();
+  });
+  $('btnChatReturnOrigin')?.addEventListener('click', () => {
+    const targetView = state.returnOrigin?.view;
+    state.returnOrigin = null;
+    syncChatReturnOriginPill();
+    if (targetView) {
+      switchView(targetView);
+    }
+  });
 
   // Sidebar Settings & Tools Disclosure Popover (FEAT-056)
   sidebarMenuController = createSidebarMenuController({
@@ -5107,6 +6158,7 @@ function bindEvents() {
   // Navigation (desktop sidebar + topbar tabs + mobile bottom bar)
   applySidebarCollapsedState();
   $('btnToggleSidebar')?.addEventListener('click', () => {
+    state.splitChat.autoCollapsedSidebar = false;
     state.sidebarCollapsed = !state.sidebarCollapsed;
     writeSidebarCollapsedPreference(state.sidebarCollapsed);
     applySidebarCollapsedState();
@@ -5116,6 +6168,11 @@ function bindEvents() {
     e.stopPropagation();
     $('sidebar').classList.remove('open');
     $('sidebarBackdrop').classList.add('hidden');
+    if (isDesktopChatSplit({ view: state.view, isCompactViewport: isCompactWorkbenchViewport() }) && state.project !== 'all') {
+      state.project = 'all';
+      renderSidebar();
+      renderTopbar();
+    }
     openProjectAgent('general');
   });
   $('btnSheetWorkspaceAgent')?.addEventListener('click', () => {
@@ -5129,6 +6186,19 @@ function bindEvents() {
   });
   document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
     btn.addEventListener('click', () => switchView(btn.dataset.view));
+  });
+  document.querySelectorAll('#tasksViewModeBar [data-view]').forEach((btn) => {
+    btn.addEventListener('click', () => switchView(btn.dataset.view));
+  });
+  $('sidebarChatSearch')?.addEventListener('input', (e) => {
+    state.sidebarChatQuery = e.target.value || '';
+    renderSidebar();
+  });
+  document.querySelectorAll('[data-sidebar-chat-filter]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.sidebarChatFilter = normalizeSidebarChatFilter(btn.dataset.sidebarChatFilter);
+      renderSidebar();
+    });
   });
   $('viewTabs')?.addEventListener('keydown', (e) => {
     const tabs = Array.from(document.querySelectorAll('#viewTabs [role="tab"]'));
@@ -5149,13 +6219,104 @@ function bindEvents() {
 
   // Project list clicks (shared for sidebar, global scope card & mobile project sheet)
   const handleProjectListClick = (e) => {
+    const toggleGroupBtn = e.target.closest('[data-toggle-project-group]');
+    if (toggleGroupBtn) {
+      e.stopPropagation();
+      const slug = toggleGroupBtn.dataset.toggleProjectGroup;
+      if (slug) {
+        if (state.collapsedProjectGroups.has(slug)) {
+          state.collapsedProjectGroups.delete(slug);
+        } else {
+          state.collapsedProjectGroups.add(slug);
+        }
+        writeCollapsedProjectGroups(state.collapsedProjectGroups);
+        renderSidebar();
+      }
+      return;
+    }
+    const olderBtn = e.target.closest('[data-toggle-older-chats]');
+    if (olderBtn) {
+      e.stopPropagation();
+      const slug = olderBtn.dataset.toggleOlderChats;
+      if (slug) {
+        if (state.expandedOlderProjects.has(slug)) {
+          state.expandedOlderProjects.delete(slug);
+        } else {
+          state.expandedOlderProjects.add(slug);
+        }
+        renderSidebar();
+      }
+      return;
+    }
+    const tasksBtn = e.target.closest('[data-project-tasks]');
+    if (tasksBtn) {
+      e.stopPropagation();
+      const slug = tasksBtn.dataset.projectTasks;
+      if (slug) {
+        state.project = slug;
+        switchView('board');
+      }
+      return;
+    }
+    const newItemBtn = e.target.closest('[data-project-new-item]');
+    if (newItemBtn) {
+      e.stopPropagation();
+      const slug = newItemBtn.dataset.projectNewItem;
+      if (slug) state.project = slug;
+      closeMobileSidebar();
+      closeModal('projectSheetModal');
+      openCreateItemModal();
+      return;
+    }
+    const threadBtn = e.target.closest('[data-open-chat-thread]');
+    if (threadBtn) {
+      e.stopPropagation();
+      const threadId = threadBtn.dataset.openChatThread;
+      const threadProject = threadBtn.dataset.projectSlug || '';
+      if (!threadId) return;
+      closeMobileSidebar();
+      closeModal('projectSheetModal');
+      const splitDecision = resolveSidebarClickForSplit({
+        clickedId: threadId,
+        pane1Id: state.activeItemId,
+        pane2Id: state.splitChat.itemId,
+        splitOpen: state.splitChat.open,
+      });
+      if (splitDecision.action === 'focus-pane2') {
+        pane2Controller?.focus();
+        return;
+      }
+      if (splitDecision.action === 'focus-pane1') {
+        $('chatInput')?.focus();
+        return;
+      }
+      jumpToThreadInChats(threadId, { projectSlug: threadProject });
+      return;
+    }
     const agentBtn = e.target.closest('[data-open-project-agent]');
     if (agentBtn) {
       e.stopPropagation();
       $('sidebar').classList.remove('open');
       $('sidebarBackdrop').classList.add('hidden');
       closeModal('projectSheetModal');
-      openProjectAgent(agentBtn.dataset.openProjectAgent);
+      const agentSlug = agentBtn.dataset.openProjectAgent;
+      const expectedAgentId =
+        getAgentForProject(agentSlug)?.id || canonicalAgentIdForProject(agentSlug);
+      const splitDecision = resolveSidebarClickForSplit({
+        clickedId: expectedAgentId,
+        pane1Id: state.activeItemId,
+        pane2Id: state.splitChat.itemId,
+        splitOpen: state.splitChat.open,
+      });
+      if (splitDecision.action === 'focus-pane2') {
+        pane2Controller?.focus();
+        return;
+      }
+      if (splitDecision.action === 'focus-pane1') {
+        $('chatInput')?.focus();
+        return;
+      }
+      openProjectAgent(agentSlug);
       return;
     }
     const editBtn = e.target.closest('[data-edit-project]');
@@ -5169,7 +6330,7 @@ function bindEvents() {
     if (item) {
       state.project = item.dataset.project;
       if (!isScopedView(state.view)) {
-        state.view = isMobileViewport() ? 'inbox' : 'board';
+        state.view = 'inbox';
       }
       $('sidebar').classList.remove('open');
       $('sidebarBackdrop').classList.add('hidden');
@@ -5199,7 +6360,7 @@ function bindEvents() {
     if (!nextProject) return;
     state.project = nextProject;
     if (!isScopedView(state.view)) {
-      state.view = isMobileViewport() ? 'inbox' : 'board';
+      state.view = 'inbox';
     }
     closeModal('projectSheetModal');
     renderMain();
@@ -5217,6 +6378,57 @@ function bindEvents() {
       mobileMql.addEventListener('change', onMobileBreakpointChange);
     } else if (typeof mobileMql.addListener === 'function') {
       mobileMql.addListener(onMobileBreakpointChange);
+    }
+
+    const compactMql = window.matchMedia('(max-width: 960px)');
+    const onCompactBreakpointChange = () => {
+      if (isCompactWorkbenchViewport()) {
+        const hadOpenApproval = Boolean(state.approvalModal.open);
+        const hadActiveItem = Boolean(state.activeItemId);
+        closeSplitChat({ restoreSidebar: false });
+        undockCanvasSheet({
+          ...getCanvasSheetRefs(),
+          inspectorOpen: false,
+        });
+        state.canvasSheet = closeCanvasSheetState(state.canvasSheet);
+        undockItemDrawer({ closeIfDocked: !hadActiveItem });
+        if (hadActiveItem && state.activeItemId) {
+          $('drawerBackdrop')?.classList.remove('hidden');
+          $('itemDrawer')?.classList.remove('hidden');
+          $('itemDrawer')?.setAttribute('aria-hidden', 'false');
+        }
+        if (hadOpenApproval) {
+          closeApprovalDetailModal();
+        }
+      } else if (state.view === 'inbox') {
+        renderMain();
+        if (state.approvalModal.open) {
+          renderApprovalDetailModal({ queueNavOnly: false });
+        } else {
+          syncCanvasSheetUi();
+        }
+        syncSplitCanvasCoordination();
+        return;
+      }
+      if (state.view === 'inbox') {
+        renderMain();
+      }
+      syncSplitCanvasCoordination();
+    };
+    if (typeof compactMql.addEventListener === 'function') {
+      compactMql.addEventListener('change', onCompactBreakpointChange);
+    } else if (typeof compactMql.addListener === 'function') {
+      compactMql.addListener(onCompactBreakpointChange);
+    }
+
+    const wideSplitMql = window.matchMedia('(max-width: 1499px)');
+    const onWideSplitBreakpointChange = () => {
+      syncSplitCanvasCoordination();
+    };
+    if (typeof wideSplitMql.addEventListener === 'function') {
+      wideSplitMql.addEventListener('change', onWideSplitBreakpointChange);
+    } else if (typeof wideSplitMql.addListener === 'function') {
+      wideSplitMql.addListener(onWideSplitBreakpointChange);
     }
   }
 
@@ -5548,6 +6760,13 @@ function bindEvents() {
   });
 
   // Drawer Controls
+  $('btnToggleSplitChat')?.addEventListener('click', () => {
+    if (state.splitChat.open) {
+      closeSplitChat({ restoreSidebar: true });
+    } else {
+      openSplitChat();
+    }
+  });
   $('btnCloseDrawer').addEventListener('click', closeItemDrawer);
   $('btnDrawerBack').addEventListener('click', closeItemDrawer);
   $('drawerBackdrop').addEventListener('click', closeItemDrawer);
@@ -5613,9 +6832,14 @@ function bindEvents() {
 
   const handleDeleteActiveItem = async () => {
     if (!state.activeItemId || !confirm(`Delete ${state.activeItemId} and its chat history?`)) return;
+    const deletedId = state.activeItemId;
+    const wasDocked = isChatDrawerDocked();
     try {
-      await api.deleteItem(state.activeItemId);
+      await api.deleteItem(deletedId);
       closeItemDrawer();
+      if (wasDocked) {
+        syncDockedChatStageVisibility();
+      }
       showToast('Item deleted', 'info');
       await refreshData();
     } catch (err) {
@@ -5746,6 +6970,66 @@ function bindEvents() {
     chatScrollController.jumpToBottom($('chatTimeline'));
   });
 
+  // Capture-phase hook on #chatTimeline to open visual previews & code/diff blocks in Canvas Artifact tab on desktop
+  $('chatTimeline')?.addEventListener(
+    'click',
+    (e) => {
+      if (!isCanvasSheetEligibleNow()) return;
+      const expandBtn = e.target.closest('[data-vp-action="expand"]');
+      if (expandBtn) {
+        const block = expandBtn.closest('.md-visual-block');
+        if (block && !block.closest('#chatStreamingBubble')) {
+          const artifact = extractCanvasArtifactFromBlock(block);
+          if (artifact) {
+            e.preventDefault();
+            e.stopPropagation();
+            openCanvasArtifact(artifact);
+            return;
+          }
+        }
+      }
+      const codeHeader = e.target.closest('.md-code-block:not(.md-visual-block) .md-code-header');
+      if (codeHeader && !e.target.closest('.md-code-copy-btn')) {
+        const block = codeHeader.closest('.md-code-block');
+        if (block && !block.closest('#chatStreamingBubble')) {
+          const artifact = extractCanvasArtifactFromBlock(block);
+          if (artifact) {
+            e.preventDefault();
+            e.stopPropagation();
+            openCanvasArtifact(artifact);
+          }
+        }
+      }
+    },
+    true
+  );
+
+  // Canvas Side-Sheet tab switching & close (FEAT-066)
+  $('chatCanvasSheet')?.addEventListener('click', (e) => {
+    if (e.target.closest('[data-close-canvas-sheet]')) {
+      closeCanvasSheet({ closeApproval: true });
+      return;
+    }
+    const reviewQueueBtn = e.target.closest('[data-canvas-open-review-queue]');
+    if (reviewQueueBtn) {
+      openApprovalDetailModal({ queueMode: true });
+      return;
+    }
+    const tabBtn = e.target.closest('[data-canvas-tab]');
+    if (!tabBtn) return;
+    const nextTab = tabBtn.dataset.canvasTab;
+    if (!nextTab) return;
+    if (nextTab === 'review' && !state.approvalModal.open && getActiveChatPendingProposals().length > 0) {
+      openApprovalDetailModal({ queueMode: true });
+      return;
+    }
+    state.canvasSheet = setCanvasSheetTabState(state.canvasSheet, nextTab);
+    if (nextTab === 'artifact') {
+      renderCanvasArtifactSlot();
+    }
+    syncCanvasSheetUi();
+  });
+
   // Delegated listeners for compact in-chat approval cards, pending strip & detail modal (bound once)
   $('chatPane')?.addEventListener('click', (e) => {
     const reviewAllBtn = e.target.closest('[data-review-all-approvals]');
@@ -5765,11 +7049,32 @@ function bindEvents() {
         messageId: detailBtn.dataset.approvalMsgId || '',
         queueMode: false,
       });
+      return;
+    }
+    if (shouldInspectApprovalCardTarget(e.target)) {
+      const card = e.target.closest('.chat-approval-card');
+      const propId = card?.dataset?.proposalId || '';
+      const msgId = card?.dataset?.approvalMsgId || '';
+      if (propId || msgId) {
+        openApprovalDetailModal({
+          proposalId: propId,
+          messageId: msgId,
+          queueMode: false,
+        });
+      }
     }
   });
 
+  // Backdrop-only close stays on #approvalDetailModal; card delegation lives on #approvalDetailCard
+  // so moving #approvalDetailCard intact into #chatCanvasReviewSlot preserves all handlers.
   $('approvalDetailModal')?.addEventListener('click', (e) => {
-    if (e.target === $('approvalDetailModal') || e.target.closest('[data-close-approval-detail]')) {
+    if (e.target === $('approvalDetailModal')) {
+      closeApprovalDetailModal();
+    }
+  });
+
+  $('approvalDetailCard')?.addEventListener('click', (e) => {
+    if (e.target.closest('[data-close-approval-detail]')) {
       closeApprovalDetailModal();
       return;
     }
@@ -5956,6 +7261,9 @@ function bindEvents() {
     if (state.activeItemId) {
       loadItemChat(state.activeItemId).catch(() => {});
     }
+    if (state.splitChat.open && state.splitChat.itemId) {
+      pane2Controller?.reloadThread({ preserveScroll: true }).catch(() => {});
+    }
   };
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) syncOnResume();
@@ -5964,27 +7272,41 @@ function bindEvents() {
 
   // Keyboard shortcuts
   document.addEventListener('keydown', (e) => {
-    const approvalModalAction = shouldHandleApprovalModalKeydown(
-      e,
-      state.approvalModal,
-      document.activeElement
-    );
-    if (approvalModalAction === 'close') {
-      e.preventDefault();
-      closeApprovalDetailModal();
-      return;
-    }
-    if (approvalModalAction === 'prev' || approvalModalAction === 'next') {
-      e.preventDefault();
-      const next = stepApprovalQueue(
-        state.approvalModal,
-        approvalModalAction === 'next' ? 1 : -1
-      );
-      if (next !== state.approvalModal) {
-        state.approvalModal = next;
-        renderApprovalDetailModal({ queueNavOnly: false });
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && String(e.key || '').toLowerCase() === 'k') {
+      const loginVisible = $('loginScreen') && !$('loginScreen').classList.contains('hidden');
+      if (!loginVisible) {
+        e.preventDefault();
+        if ($('chatSwitcherModal') && !$('chatSwitcherModal').classList.contains('hidden')) {
+          closeChatSwitcher();
+        } else {
+          openChatSwitcher();
+        }
       }
       return;
+    }
+    if (isApprovalModalOverlayOpen()) {
+      const approvalModalAction = shouldHandleApprovalModalKeydown(
+        e,
+        state.approvalModal,
+        document.activeElement
+      );
+      if (approvalModalAction === 'close') {
+        e.preventDefault();
+        closeApprovalDetailModal();
+        return;
+      }
+      if (approvalModalAction === 'prev' || approvalModalAction === 'next') {
+        e.preventDefault();
+        const next = stepApprovalQueue(
+          state.approvalModal,
+          approvalModalAction === 'next' ? 1 : -1
+        );
+        if (next !== state.approvalModal) {
+          state.approvalModal = next;
+          renderApprovalDetailModal({ queueNavOnly: false });
+        }
+        return;
+      }
     }
     if (isTerminalToggleShortcut(e)) {
       const loginVisible = $('loginScreen') && !$('loginScreen').classList.contains('hidden');
@@ -6024,11 +7346,51 @@ function bindEvents() {
         if (wasInsideFilters) $('btnMobileFilters')?.focus();
         return;
       }
-      closeItemDrawer();
-      ['itemModal', 'projectModal', 'agentModal', 'pairRunnerModal', 'settingsModal', 'modelSettingsModal', 'projectSheetModal'].forEach(
-        closeModal
-      );
+      if (isAnyModalOpen()) {
+        closeChatSwitcher();
+        ['itemModal', 'projectModal', 'agentModal', 'pairRunnerModal', 'settingsModal', 'modelSettingsModal', 'projectSheetModal'].forEach(
+          closeModal
+        );
+        return;
+      }
+      if (state.canvasSheet.open) {
+        closeCanvasSheet({ closeApproval: true });
+        return;
+      }
+      if (state.activeItemId && state.inspectorOpen) {
+        setInspectorOpen(false);
+        return;
+      }
+      if (state.activeItemId && !isChatDrawerDocked()) {
+        closeItemDrawer();
+      }
       return;
+    }
+    if (
+      !isAnyModalOpen() &&
+      !isAnyPopoverOpen() &&
+      !document.activeElement?.closest?.('#terminalDrawer') &&
+      state.canvasSheet.open &&
+      state.canvasSheet.tab === 'review' &&
+      state.approvalModal.open
+    ) {
+      const canvasStepAction = shouldHandleApprovalModalKeydown(
+        e,
+        state.approvalModal,
+        document.activeElement
+      );
+      if (canvasStepAction === 'prev' || canvasStepAction === 'next') {
+        e.preventDefault();
+        const next = stepApprovalQueue(
+          state.approvalModal,
+          canvasStepAction === 'next' ? 1 : -1
+        );
+        if (next !== state.approvalModal) {
+          state.approvalModal = next;
+          renderApprovalDetailModal({ queueNavOnly: false });
+        }
+        return;
+      }
     }
     if (
       shouldHandleInspectorShortcut(e, {
@@ -6050,7 +7412,27 @@ function bindEvents() {
     ) {
       return;
     }
-    if (e.key === 'n' || e.key === 'N') {
+    if (e.key === '[' && !isAnyModalOpen()) {
+      e.preventDefault();
+      state.splitChat.autoCollapsedSidebar = false;
+      state.sidebarCollapsed = !state.sidebarCollapsed;
+      writeSidebarCollapsedPreference(state.sidebarCollapsed);
+      applySidebarCollapsedState();
+    } else if ((e.key === 'j' || e.key === 'J' || e.key === 'k' || e.key === 'K') && !isAnyModalOpen() && state.view === 'inbox') {
+      const model = lastSidebarChatModel;
+      const visibleIds = flattenVisibleSidebarThreadIds(model?.groups || [], {
+        includeWorkspaceAgent: state.project === 'all',
+      });
+      const nextId = resolveAdjacentThreadId(
+        visibleIds,
+        state.activeItemId,
+        e.key.toLowerCase() === 'j' ? 'next' : 'prev'
+      );
+      if (nextId && nextId !== state.activeItemId) {
+        e.preventDefault();
+        openItemDrawer(nextId, 'chat');
+      }
+    } else if (e.key === 'n' || e.key === 'N') {
       e.preventDefault();
       openCreateItemModal();
     } else if (e.key === '/') {
@@ -6082,11 +7464,12 @@ function startLiveSyncLoop() {
 }
 
 async function bootWorkspace() {
+  const prevActiveId = state.activeItemId;
   await refreshData();
   startGlobalEvents();
   startLiveSyncLoop();
-  if (state.activeItemId) {
-    openItemDrawer(state.activeItemId, state.inspectorOpen ? 'details' : 'chat').catch(() => {});
+  if (prevActiveId && !isChatDrawerDocked()) {
+    openItemDrawer(prevActiveId, state.inspectorOpen ? 'details' : 'chat').catch(() => {});
   }
 }
 

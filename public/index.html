@@ -109,37 +109,33 @@
           <span class="nav-label">Projects</span>
           <button type="button" class="icon-btn sidebar-add-project-btn" id="btnNewProject" title="Add project" aria-label="Add project">+</button>
         </div>
+        <div class="sidebar-chat-controls" id="sidebarChatControls">
+          <div class="sidebar-chat-search-wrap">
+            <input
+              type="search"
+              class="sidebar-chat-search"
+              id="sidebarChatSearch"
+              placeholder="Find chats…"
+              aria-label="Find chats"
+            />
+            <button
+              type="button"
+              class="sidebar-switcher-kbd"
+              id="btnSidebarQuickSwitcher"
+              title="Quick switch chat (⌘K / Ctrl+K)"
+              aria-label="Quick switch chat"
+            >⌘K</button>
+          </div>
+          <div class="sidebar-chat-filter-pills" role="group" aria-label="Filter chats">
+            <button type="button" class="sidebar-filter-pill active" data-sidebar-chat-filter="all" aria-pressed="true">All</button>
+            <button type="button" class="sidebar-filter-pill" data-sidebar-chat-filter="needs_you" aria-pressed="false">Needs You</button>
+            <button type="button" class="sidebar-filter-pill" data-sidebar-chat-filter="live" aria-pressed="false">Live</button>
+          </div>
+        </div>
         <div id="projectList" class="project-list"></div>
       </div>
 
       <div class="sidebar-footer">
-        <nav class="sidebar-system-nav" aria-label="System">
-          <button
-            type="button"
-            class="nav-item sidebar-system-row"
-            data-view="runners"
-            id="navRunners"
-            title="Host Runners &amp; Live Sessions"
-          >
-            <span class="dot offline" id="runnerStatusDot" aria-hidden="true"></span>
-            <span class="system-row-label">Runners</span>
-            <span class="system-row-meta" id="runnerStatusText">Checking…</span>
-            <span class="badge badge-accent hidden" id="runnerActiveBadge">0</span>
-          </button>
-          <button
-            type="button"
-            class="nav-item sidebar-system-row"
-            data-view="usage"
-            id="navUsage"
-            title="Quota &amp; Usage Dashboard"
-          >
-            <span class="nav-icon" aria-hidden="true"><svg class="ui-icon ui-icon-gauge" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg></span>
-            <span class="system-row-label">Quota</span>
-            <span class="system-row-meta" id="quotaStatusText">—</span>
-            <span class="badge badge-warn hidden" id="quotaAlertBadge">!</span>
-          </button>
-        </nav>
-
         <div class="sidebar-footer-bar">
           <button
             type="button"
@@ -188,33 +184,22 @@
                 role="tab"
                 aria-selected="true"
                 tabindex="0"
-                data-view="board"
-                id="navBoard"
-              >
-                <span class="view-tab-label">Board</span>
-              </button>
-              <button
-                type="button"
-                class="nav-item view-tab"
-                role="tab"
-                aria-selected="false"
-                tabindex="-1"
-                data-view="list"
-                id="navList"
-              >
-                <span class="view-tab-label">List</span>
-              </button>
-              <button
-                type="button"
-                class="nav-item view-tab"
-                role="tab"
-                aria-selected="false"
-                tabindex="-1"
                 data-view="inbox"
                 id="navInbox"
               >
-                <span class="view-tab-label">Inbox</span>
+                <span class="view-tab-label">Chats</span>
                 <span class="badge badge-accent hidden" id="inboxBadge">0</span>
+              </button>
+              <button
+                type="button"
+                class="nav-item view-tab"
+                role="tab"
+                aria-selected="false"
+                tabindex="-1"
+                data-view="board"
+                id="navBoard"
+              >
+                <span class="view-tab-label">Tasks</span>
               </button>
               <button
                 type="button"
@@ -226,8 +211,35 @@
                 id="navProposals"
                 title="Live Blockers &amp; Suggested Changes"
               >
-                <span class="view-tab-label">Approvals</span>
+                <span class="view-tab-label">Reviews</span>
                 <span class="badge badge-accent hidden" id="proposalsBadge">0</span>
+              </button>
+              <button
+                type="button"
+                class="nav-item view-tab"
+                role="tab"
+                aria-selected="false"
+                tabindex="-1"
+                data-view="runners"
+                id="navRunners"
+                title="Host Runners &amp; Live Sessions"
+              >
+                <span class="dot offline" id="runnerStatusDot" aria-hidden="true"></span>
+                <span class="view-tab-label">Activity</span>
+                <span class="badge badge-accent hidden" id="runnerActiveBadge">0</span>
+              </button>
+              <button
+                type="button"
+                class="nav-item view-tab"
+                role="tab"
+                aria-selected="false"
+                tabindex="-1"
+                data-view="usage"
+                id="navUsage"
+                title="Quota &amp; Usage Dashboard"
+              >
+                <span class="view-tab-label">Usage</span>
+                <span class="badge badge-warn hidden" id="quotaAlertBadge">!</span>
               </button>
             </div>
           </div>
@@ -268,6 +280,17 @@
               </div>
             </div>
             <div class="topbar-actions">
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm topbar-switcher-btn"
+                id="btnQuickChatSwitcher"
+                title="Switch chat (⌘K / Ctrl+K)"
+                aria-label="Switch chat"
+              >
+                <span aria-hidden="true"><svg class="ui-icon ui-icon-search" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span>
+                <span class="topbar-switcher-label">Switch</span>
+                <kbd>⌘K</kbd>
+              </button>
               <button type="button" class="btn btn-agent btn-sm" id="btnOpenProjectAgent" title="Chat with Project or Workspace Agent">
                 <span class="agent-btn-icon" aria-hidden="true"><svg class="ui-icon ui-icon-sparkles" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/></svg></span>
                 <span class="agent-btn-full" id="topbarAgentLabel">Workspace Agent</span>
@@ -288,6 +311,13 @@
         <div class="mobile-project-strip-track" id="mobileProjectStripTrack"></div>
       </nav>
 
+      <div class="tasks-view-mode-bar hidden" id="tasksViewModeBar" role="group" aria-label="Tasks view mode">
+        <div class="tasks-view-mode-segmented">
+          <button type="button" class="tasks-mode-btn active" data-view="board" id="btnTasksBoard" aria-pressed="true">Board</button>
+          <button type="button" class="tasks-mode-btn" data-view="list" id="navList" aria-pressed="false">Table</button>
+        </div>
+      </div>
+
       <section class="content" id="mainContent"></section>
 
       <!-- Mobile Bottom Navigation Bar -->
@@ -297,7 +327,7 @@
             <span class="bottom-nav-icon"><svg class="ui-icon ui-icon-message-square" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg></span>
             <span class="bottom-nav-badge hidden" id="mobileInboxBadge">0</span>
           </span>
-          <span class="bottom-nav-label">Inbox</span>
+          <span class="bottom-nav-label">Chats</span>
         </button>
         <button type="button" class="bottom-nav-item" data-view="board" id="bottomNavBoard">
           <span class="bottom-nav-icon-wrap">
@@ -392,10 +422,15 @@
 
   <!-- Minimal Chat Workbench Drawer (Full-Width Chat + Collapsible Inspector) -->
   <div class="drawer-backdrop hidden" id="drawerBackdrop"></div>
+  <div id="drawerOverlayHost">
   <aside class="drawer drawer-workbench hidden" id="itemDrawer" aria-hidden="true">
     <div class="drawer-header">
       <div class="drawer-id-row">
         <button type="button" class="icon-btn drawer-back-btn" id="btnDrawerBack" title="Back" aria-label="Back"><svg class="ui-icon ui-icon-arrow-left" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></button>
+        <button type="button" class="btn btn-ghost btn-xs chat-return-pill hidden" id="btnChatReturnOrigin" title="Return to previous view">
+          <span aria-hidden="true"><svg class="ui-icon ui-icon-arrow-left" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></span>
+          <span id="chatReturnOriginLabel">Back to Tasks</span>
+        </button>
         <div class="drawer-title-group">
           <div class="drawer-id-line">
             <span class="item-id-chip" id="drawerItemId"></span>
@@ -406,6 +441,17 @@
         </div>
       </div>
       <div class="drawer-actions">
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm drawer-split-toggle hidden"
+          id="btnToggleSplitChat"
+          aria-pressed="false"
+          aria-controls="chatSplitHost"
+          title="Split chat side-by-side"
+        >
+          <span class="split-toggle-icon" aria-hidden="true"><svg class="ui-icon ui-icon-columns-2" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/></svg></span>
+          <span>Split</span>
+        </button>
         <button
           type="button"
           class="btn btn-ghost btn-sm drawer-inspector-toggle"
@@ -521,6 +567,9 @@
           </div>
         </div>
       </section>
+
+      <!-- Secondary Split Chat Pane Host (FEAT-067 — Desktop > 960px) -->
+      <div class="chat-split-host hidden" id="chatSplitHost" aria-hidden="true"></div>
 
       <!-- Collapsible Side Inspector (Ticket Details / Agent Overview) -->
       <div class="workbench-inspector" id="drawerInspector" aria-hidden="true">
@@ -650,8 +699,64 @@
         <!-- Agent Mode Overview & Controls -->
         <section class="workbench-agent-overview hidden" id="agentOverviewPane"></section>
       </div>
+
+      <!-- Unified ChatGPT Canvas-Style Side-Sheet (FEAT-066) -->
+      <aside class="chat-canvas-sheet hidden" id="chatCanvasSheet" aria-hidden="true" aria-label="Canvas side sheet">
+        <div class="chat-canvas-header">
+          <div class="chat-canvas-tabs" role="tablist" aria-label="Canvas views">
+            <button
+              type="button"
+              class="chat-canvas-tab"
+              id="btnCanvasTabReview"
+              role="tab"
+              aria-selected="false"
+              aria-controls="chatCanvasReviewSlot"
+              data-canvas-tab="review"
+            >
+              <span>Review</span>
+              <span class="badge badge-accent hidden" id="canvasReviewCountBadge">0</span>
+            </button>
+            <button
+              type="button"
+              class="chat-canvas-tab"
+              id="btnCanvasTabArtifact"
+              role="tab"
+              aria-selected="false"
+              aria-controls="chatCanvasArtifactSlot"
+              data-canvas-tab="artifact"
+            >
+              <span>Artifact</span>
+            </button>
+            <button
+              type="button"
+              class="chat-canvas-tab"
+              id="btnCanvasTabDetails"
+              role="tab"
+              aria-selected="false"
+              aria-controls="chatCanvasDetailsSlot"
+              data-canvas-tab="details"
+            >
+              <span>Details</span>
+            </button>
+          </div>
+          <button
+            type="button"
+            class="icon-btn chat-canvas-close-btn"
+            id="btnCloseCanvasSheet"
+            data-close-canvas-sheet="true"
+            title="Close side sheet (Esc)"
+            aria-label="Close side sheet"
+          ><svg class="ui-icon ui-icon-x" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+        </div>
+        <div class="chat-canvas-body">
+          <div class="chat-canvas-slot chat-canvas-review-slot hidden" id="chatCanvasReviewSlot" role="tabpanel" aria-labelledby="btnCanvasTabReview"></div>
+          <div class="chat-canvas-slot chat-canvas-artifact-slot hidden" id="chatCanvasArtifactSlot" role="tabpanel" aria-labelledby="btnCanvasTabArtifact"></div>
+          <div class="chat-canvas-slot chat-canvas-details-slot hidden" id="chatCanvasDetailsSlot" role="tabpanel" aria-labelledby="btnCanvasTabDetails"></div>
+        </div>
+      </aside>
     </div>
   </aside>
+  </div>
 
   <!-- Create Item Modal -->
   <div class="modal-backdrop hidden" id="itemModal">
@@ -1327,7 +1432,7 @@
 
   <!-- Approval Detail & Queue Modal (FEAT-042) -->
   <div class="modal-backdrop hidden" id="approvalDetailModal" aria-hidden="true">
-    <div class="modal modal-lg approval-detail-modal" role="dialog" aria-modal="true" aria-labelledby="approvalDetailTitle">
+    <div class="modal modal-lg approval-detail-modal" id="approvalDetailCard" role="dialog" aria-modal="true" aria-labelledby="approvalDetailTitle">
       <div class="modal-header approval-detail-modal-header">
         <div class="approval-detail-header-slot" id="approvalDetailHeader"></div>
         <button type="button" class="icon-btn" id="btnCloseApprovalDetail" data-close-approval-detail="true" title="Close (Esc)" aria-label="Close approval details"><svg class="ui-icon ui-icon-x" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
@@ -1337,6 +1442,127 @@
       <div class="approval-detail-footer" id="approvalDetailFooter"></div>
     </div>
   </div>
+
+  <!-- Cmd/Ctrl+K Quick Chat Switcher Modal (FEAT-066) -->
+  <div class="modal-backdrop hidden" id="chatSwitcherModal" aria-hidden="true">
+    <div class="modal chat-switcher-modal" role="dialog" aria-modal="true" aria-label="Quick chat switcher">
+      <div class="chat-switcher-input-row">
+        <span class="chat-switcher-search-icon" aria-hidden="true"><svg class="ui-icon ui-icon-search" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span>
+        <input
+          type="search"
+          class="chat-switcher-input"
+          id="chatSwitcherInput"
+          placeholder="Jump to project agent, blocker, or ticket…"
+          aria-label="Search chats and agents"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <button type="button" class="icon-btn" id="btnCloseChatSwitcher" data-close-modal="chatSwitcherModal" title="Close (Esc)" aria-label="Close switcher"><svg class="ui-icon ui-icon-x" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+      </div>
+      <div class="chat-switcher-list" id="chatSwitcherList" role="listbox" aria-label="Matching chats"></div>
+      <div class="chat-switcher-footer muted small">
+        <span><kbd>↑</kbd><kbd>↓</kbd> navigate</span>
+        <span><kbd>↵</kbd> open</span>
+        <span><kbd>Esc</kbd> close</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Reusable Split Chat Pane Template (FEAT-067 — zero duplicate DOM IDs) -->
+  <template id="chatPaneTemplate">
+    <section class="split-chat-pane" data-pane-role="root" aria-label="Split chat pane">
+      <div class="split-chat-header" data-pane-role="header">
+        <div class="split-chat-header-info">
+          <div class="split-chat-id-line">
+            <span class="item-id-chip is-picker-chip" data-pane-role="threadId">Split</span>
+            <span class="split-chat-title" data-pane-role="title">Pick a second chat</span>
+          </div>
+          <div class="drawer-header-summary split-chat-summary" data-pane-role="summary"></div>
+        </div>
+        <div class="split-chat-header-actions">
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs split-chat-swap-btn hidden"
+            data-pane-role="swapBtn"
+            aria-expanded="false"
+            title="Switch thread in Pane 2"
+          >
+            <svg class="ui-icon ui-icon-search" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            <span>Switch</span>
+          </button>
+          <button
+            type="button"
+            class="icon-btn split-chat-close-btn"
+            data-pane-role="closeBtn"
+            title="Close split view"
+            aria-label="Close split view"
+          ><svg class="ui-icon ui-icon-x" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+        </div>
+      </div>
+
+      <div class="split-chat-picker-view" data-pane-role="pickerView">
+        <div class="split-chat-picker-head">
+          <div class="split-chat-picker-input-wrap">
+            <span class="chat-switcher-search-icon" aria-hidden="true"><svg class="ui-icon ui-icon-search" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span>
+            <input
+              type="search"
+              class="split-chat-picker-input"
+              data-pane-role="pickerInput"
+              placeholder="Choose a project agent or ticket to open side-by-side…"
+              aria-label="Search chats for Pane 2"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button type="button" class="btn btn-ghost btn-xs hidden" data-pane-role="pickerCancelBtn">Back</button>
+          </div>
+          <p class="split-chat-picker-hint muted small">Threads open in Pane 1 are marked to prevent dual-composer conflicts.</p>
+        </div>
+        <div class="split-chat-picker-list" data-pane-role="pickerList" role="listbox" aria-label="Chats for Pane 2"></div>
+      </div>
+
+      <div class="split-chat-view hidden" data-pane-role="chatView">
+        <div class="chat-subagents-bar hidden" data-pane-role="subagentsBar" role="status" aria-live="polite">
+          <div class="chat-subagents-list" data-pane-role="subagentsList"></div>
+        </div>
+
+        <div class="chat-pending-strip hidden" data-pane-role="pendingStrip" role="region" aria-label="Pending approvals in Pane 2"></div>
+
+        <div class="chat-timeline-wrap">
+          <div class="chat-timeline" data-pane-role="timeline"></div>
+          <button type="button" class="chat-scroll-bottom-btn hidden" data-pane-role="scrollBottomBtn" title="Jump to latest"><svg class="ui-icon ui-icon-arrow-down" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></svg> Latest</button>
+        </div>
+
+        <div class="chat-streaming-bubble hidden" data-pane-role="streamingBubble">
+          <div class="chat-msg-header">
+            <span class="chat-sender" data-pane-role="streamingSender"><svg class="ui-icon ui-icon-sparkles" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/></svg> agy</span>
+            <span class="streaming-dot">Streaming live…</span>
+          </div>
+          <div class="chat-msg-body md-preview" data-pane-role="streamingContent"></div>
+        </div>
+
+        <div class="chat-composer split-chat-composer" data-pane-role="composer">
+          <div class="chat-composer-popover chat-mode-popover hidden" data-pane-role="modePopover" role="menu" aria-label="Select Pane 2 agent mode"></div>
+
+          <div class="chat-composer-box">
+            <textarea rows="2" data-pane-role="input" placeholder="Message Pane 2… (Ctrl/⌘+Enter to send)"></textarea>
+            <div class="chat-composer-toolbar">
+              <div class="chat-composer-toolbar-left">
+                <button type="button" class="composer-pill chat-mode-pill" data-pane-role="modePill" aria-haspopup="menu" aria-expanded="false" title="Switch Pane 2 agent mode">
+                  <span data-pane-role="modePillIcon" aria-hidden="true"><svg class="ui-icon ui-icon-zap" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/></svg></span>
+                  <span data-pane-role="modePillLabel">Run Pipeline</span>
+                  <span class="composer-pill-caret" aria-hidden="true">▾</span>
+                </button>
+              </div>
+              <div class="chat-composer-toolbar-right">
+                <button type="button" class="btn btn-danger-ghost btn-xs composer-stop-btn hidden" data-pane-role="stopBtn" title="Stop active Pane 2 agent run"><svg class="ui-icon ui-icon-square" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2"/></svg> Stop</button>
+                <button type="button" class="btn btn-primary btn-xs composer-send-btn" data-pane-role="sendBtn">Send</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </template>
 
   <div id="toastContainer" class="toast-container"></div>
 

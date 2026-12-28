@@ -392,6 +392,7 @@ export function renderCompactApprovalCardHtml(
 
   const baseClasses = [
     'chat-approval-card',
+    'is-inspectable',
     statusClass,
     isAcpPerm ? 'is-acp-permission' : '',
     isBlocker ? 'is-live-blocker' : '',
@@ -1075,6 +1076,12 @@ function isEditableElement(el) {
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
   if (el.isContentEditable) return true;
   return false;
+}
+
+export function shouldInspectApprovalCardTarget(target) {
+  if (!target || typeof target.closest !== 'function') return false;
+  if (target.closest('button, a, input, select, textarea, label')) return false;
+  return Boolean(target.closest('.chat-approval-card'));
 }
 
 export function shouldHandleApprovalModalKeydown(event, modalState, activeElement = null) {
