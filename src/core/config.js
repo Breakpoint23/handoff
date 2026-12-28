@@ -7,6 +7,7 @@ import {
   DEFAULT_ACP_MAX_STALL_RETRIES,
   parseNonNegativeNumber,
 } from './stall-recovery.js';
+import { DEFAULT_LOG_RETENTION_DAYS, DEFAULT_LOG_MAX_FILES } from './git-hygiene.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const TOOL_ROOT = path.resolve(__dirname, '../..');
@@ -149,6 +150,15 @@ export function getDefaultConfig() {
       maxStallRetries: parseNonNegativeNumber(
         process.env.HANDOFF_ACP_MAX_STALL_RETRIES,
         DEFAULT_ACP_MAX_STALL_RETRIES,
+        { integer: true }
+      ),
+      logRetentionDays: parseNonNegativeNumber(
+        process.env.HANDOFF_LOG_RETENTION_DAYS,
+        DEFAULT_LOG_RETENTION_DAYS
+      ),
+      logMaxFiles: parseNonNegativeNumber(
+        process.env.HANDOFF_LOG_MAX_FILES,
+        DEFAULT_LOG_MAX_FILES,
         { integer: true }
       ),
       harnesses: {},
@@ -313,6 +323,28 @@ export function loadConfig() {
       { integer: true }
     );
   }
+  merged.runner.logRetentionDays = parseNonNegativeNumber(
+    merged.runner.logRetentionDays,
+    DEFAULT_LOG_RETENTION_DAYS
+  );
+  merged.runner.logMaxFiles = parseNonNegativeNumber(
+    merged.runner.logMaxFiles,
+    DEFAULT_LOG_MAX_FILES,
+    { integer: true }
+  );
+  if (process.env.HANDOFF_LOG_RETENTION_DAYS !== undefined) {
+    merged.runner.logRetentionDays = parseNonNegativeNumber(
+      process.env.HANDOFF_LOG_RETENTION_DAYS,
+      DEFAULT_LOG_RETENTION_DAYS
+    );
+  }
+  if (process.env.HANDOFF_LOG_MAX_FILES !== undefined) {
+    merged.runner.logMaxFiles = parseNonNegativeNumber(
+      process.env.HANDOFF_LOG_MAX_FILES,
+      DEFAULT_LOG_MAX_FILES,
+      { integer: true }
+    );
+  }
   if (
     process.env.HANDOFF_ORCHESTRATE_ENGINE ||
     process.env.HANDOFF_ORCHESTRATE_MAX_REVIEW_CYCLES !== undefined ||
@@ -433,6 +465,15 @@ export function sanitizeConfigForClient(cfg) {
       maxStallRetries: parseNonNegativeNumber(
         cfg.runner?.maxStallRetries,
         DEFAULT_ACP_MAX_STALL_RETRIES,
+        { integer: true }
+      ),
+      logRetentionDays: parseNonNegativeNumber(
+        cfg.runner?.logRetentionDays,
+        DEFAULT_LOG_RETENTION_DAYS
+      ),
+      logMaxFiles: parseNonNegativeNumber(
+        cfg.runner?.logMaxFiles,
+        DEFAULT_LOG_MAX_FILES,
         { integer: true }
       ),
       orchestration: cfg.runner?.orchestration || null,

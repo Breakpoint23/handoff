@@ -386,12 +386,16 @@ ${getDesignRubric('plan')}`;
     const itemsToClose = batchItems.length > 0 ? batchItems : [item.id];
     const itemsLabel =
       itemsToClose.length > 1 ? `all batch items (${itemsToClose.join(', ')})` : item.id;
+    const localDeleteHint = sourceBranch
+      ? `\`git branch -d ${sourceBranch}\``
+      : '`git branch -d <sourceBranch>`';
     actionInstructions = `Action requested: APPROVE & MERGE CODE
 1. Inspect git status, fetch origin, and check out the source branch (${mergeBranchLabel})${effectivePr ? ` for PR ${effectivePr}` : ''}.
 2. Ensure the branch is up to date with origin/${targetBranch} and resolve any merge conflicts cleanly if needed.
 3. Verify all tests, syntax checks, and builds pass with no unintended uncommitted changes.
-4. Merge the approved branch/PR into \`${targetBranch}\` (e.g. via \`gh pr merge\` when a PR exists, or \`git merge\` into \`${targetBranch}\` and push to \`origin/${targetBranch}\`; NEVER force-push \`${targetBranch}\` or \`main\`).
-5. Ensure the git working tree is clean (\`git status --porcelain\` empty) after the merge completes. Do **NOT** call \`propose-update --status done\` — once your run exits cleanly and the Handoff runner verifies the merge into \`${targetBranch}\` with clean git state, Handoff will automatically mark ${itemsLabel} \`done\` with a completion note. If you hit unresolved conflicts, failing tests, or blockers, STOP cleanly and report \`NEEDS APPROVAL: <details>\`.`;
+4. Merge the approved branch/PR into \`${targetBranch}\` (when a PR exists, pass \`gh pr merge --delete-branch\` to remove the merged remote head branch; otherwise \`git merge\` into \`${targetBranch}\` and push to \`origin/${targetBranch}\`; NEVER force-push \`${targetBranch}\` or \`main\`).
+5. Post-merge branch hygiene: switch back to \`${targetBranch}\`, run \`git pull --ff-only origin ${targetBranch} && git fetch --prune origin\`, and delete the merged local branch with strictly non-force ${localDeleteHint} (NEVER \`-D\`; if \`-d\` declines on a squash-merged PR, leave it and do not force-delete).
+6. Ensure the git working tree is clean (\`git status --porcelain\` empty) after the merge completes. Do **NOT** call \`propose-update --status done\` — once your run exits cleanly and the Handoff runner verifies the merge into \`${targetBranch}\` with clean git state, Handoff will automatically mark ${itemsLabel} \`done\` with a completion note. If you hit unresolved conflicts, failing tests, or blockers, STOP cleanly and report \`NEEDS APPROVAL: <details>\`.`;
   } else if (action === 'message') {
     actionInstructions = mcpEnabled
       ? `Action requested: CHAT MESSAGE / FOLLOW-UP
