@@ -5,8 +5,8 @@ import { isRequestHttps } from './auth.js';
  * readiness checks, step-up grace normalization, and strict CSP / HTTP security headers.
  */
 
-export const DEFAULT_TERMINAL_STEPUP_GRACE_MINUTES = 20;
-export const MAX_TERMINAL_STEPUP_GRACE_MINUTES = 60;
+const DEFAULT_TERMINAL_STEPUP_GRACE_MINUTES = 20;
+const MAX_TERMINAL_STEPUP_GRACE_MINUTES = 60;
 
 export function normalizeStepUpGraceMinutes(
   value,

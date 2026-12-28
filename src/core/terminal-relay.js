@@ -13,14 +13,14 @@ import { clampTerminalDimension } from './pty-bridge.js';
  * - Concurrent session caps and Postgres audit log recording
  */
 
-export const DEFAULT_KEEPALIVE_MS = 25_000;
-export const DEFAULT_MAX_BROWSER_PAYLOAD_BYTES = 64 * 1024;
-export const DEFAULT_MAX_RUNNER_PAYLOAD_BYTES = 256 * 1024;
-export const DEFAULT_MAX_INPUT_BYTES = 16 * 1024;
-export const DEFAULT_MAX_INPUT_MSGS_PER_SEC = 200;
-export const DEFAULT_MAX_INPUT_BYTES_PER_SEC = 64 * 1024;
-export const DEFAULT_MAX_SESSIONS_PER_RUNNER = 2;
-export const DEFAULT_OPEN_TIMEOUT_MS = 10_000;
+const DEFAULT_KEEPALIVE_MS = 25_000;
+const DEFAULT_MAX_BROWSER_PAYLOAD_BYTES = 64 * 1024;
+const DEFAULT_MAX_RUNNER_PAYLOAD_BYTES = 256 * 1024;
+const DEFAULT_MAX_INPUT_BYTES = 16 * 1024;
+const DEFAULT_MAX_INPUT_MSGS_PER_SEC = 200;
+const DEFAULT_MAX_INPUT_BYTES_PER_SEC = 64 * 1024;
+const DEFAULT_MAX_SESSIONS_PER_RUNNER = 2;
+const DEFAULT_OPEN_TIMEOUT_MS = 10_000;
 
 const WS_OPEN = 1;
 

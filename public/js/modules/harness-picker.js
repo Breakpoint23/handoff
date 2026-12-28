@@ -405,7 +405,7 @@ export function getModelCapabilityHint(modelOrId) {
 /**
  * Clean human-readable display name for a model without duplicate raw ID suffixes.
  */
-export function getModelDisplayName(modelOrId) {
+function getModelDisplayName(modelOrId) {
   const isObj = modelOrId && typeof modelOrId === 'object';
   const id = String(isObj ? modelOrId.id || '' : modelOrId || '').trim();
   const rawName = String(isObj ? modelOrId.name || '' : '').trim();
@@ -513,7 +513,7 @@ export const REASONING_EFFORT_LABELS = Object.fromEntries(
   REASONING_EFFORT_OPTIONS.map((o) => [o.id, o.label])
 );
 
-export const EFFORT_PILL_LABELS = {
+const EFFORT_PILL_LABELS = {
   '': 'Auto',
   ...Object.fromEntries(REASONING_EFFORT_OPTIONS.map((o) => [o.id, o.pill])),
 };
@@ -581,13 +581,7 @@ export function renderEffortPillsHtml({
     .join('');
 }
 
-export function formatEffortBadge(effort) {
-  const clean = normalizeUiEffort(effort);
-  if (!clean) return '';
-  return clean;
-}
-
-export function formatAutoEffortLabel(effectiveEffort = '', prefix = 'Auto') {
+function formatAutoEffortLabel(effectiveEffort = '', prefix = 'Auto') {
   const clean = normalizeUiEffort(effectiveEffort);
   if (clean) {
     return `${prefix} (${REASONING_EFFORT_LABELS[clean] || clean})`;
@@ -618,34 +612,6 @@ export function renderDispatchEffortOptionsHtml({
     );
   }
   return opts.join('');
-}
-
-export function populateEffortSelect(
-  selectEl,
-  { selected = '', defaultLabel = 'Auto (default)', supportedEfforts = null } = {}
-) {
-  if (!selectEl) return;
-  const cleanSelected = normalizeUiEffort(selected);
-  const frag = document.createDocumentFragment();
-  const defOpt = document.createElement('option');
-  defOpt.value = '';
-  defOpt.textContent = defaultLabel;
-  frag.appendChild(defOpt);
-
-  const allowed =
-    Array.isArray(supportedEfforts) && supportedEfforts.length > 0
-      ? new Set(supportedEfforts.map((v) => normalizeUiEffort(v)).filter(Boolean))
-      : null;
-  for (const opt of REASONING_EFFORT_OPTIONS) {
-    if (allowed && !allowed.has(opt.id) && cleanSelected !== opt.id) continue;
-    const el = document.createElement('option');
-    el.value = opt.id;
-    el.textContent = opt.label;
-    frag.appendChild(el);
-  }
-  selectEl.innerHTML = '';
-  selectEl.appendChild(frag);
-  selectEl.value = cleanSelected || '';
 }
 
 export function formatAutoModelLabel(harnessesCatalog, harnessId, prefix = 'Auto') {

@@ -83,6 +83,17 @@ export function isForbiddenGitPushRefspec(pos = '') {
   return s.startsWith('+') || s.startsWith(':');
 }
 
+function isProtectedMergeBranch(branch = '', targetBranch = '') {
+  const raw = String(branch || '').trim();
+  if (!raw) return true;
+  const normalized = raw.startsWith('refs/heads/') ? raw.slice('refs/heads/'.length) : raw;
+  const lower = normalized.toLowerCase();
+  if (lower === 'main' || lower === 'master' || lower === 'v2' || lower === 'head') return true;
+  const target = String(targetBranch || '').trim().toLowerCase();
+  if (target && lower === target) return true;
+  return false;
+}
+
 export function validateGitMergeSessionSubcommand(subcommand, subArgs, mergeContext) {
   const targetBranch = String(mergeContext?.targetBranch || '').trim();
   const sourceBranch = String(mergeContext?.sourceBranch || '').trim();
@@ -562,6 +573,120 @@ export function validateGitMergeSessionSubcommand(subcommand, subArgs, mergeCont
       reason: `Approved git ${subcommand} to ${positionals[0]}`,
       commandName: 'git',
       subcommand,
+    };
+  }
+
+  // 6. git branch -d <sourceBranch> (strictly non-force deletion of approved source branch only)
+  if (subcommand === 'branch') {
+    let hasDelete = false;
+    let hasForce = false;
+    let unrecognizedFlag = '';
+    let afterDoubleDash = false;
+    const positionals = [];
+
+    for (const arg of subArgs) {
+      if (!afterDoubleDash && arg === '--') {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && arg.startsWith('-')) {
+        if (arg === '-D' || arg === '-f' || arg === '--force') {
+          hasForce = true;
+          continue;
+        }
+        if (arg === '-d' || arg === '--delete') {
+          hasDelete = true;
+          continue;
+        }
+        if (arg === '-q' || arg === '--quiet') {
+          continue;
+        }
+        if (/^-[a-zA-Z]+$/.test(arg)) {
+          if (/[Df]/.test(arg)) {
+            hasForce = true;
+            continue;
+          }
+          const chars = arg.slice(1);
+          if ([...chars].every((ch) => ch === 'd' || ch === 'q')) {
+            if (chars.includes('d')) hasDelete = true;
+            continue;
+          }
+        }
+        unrecognizedFlag = unrecognizedFlag || arg;
+        continue;
+      }
+      positionals.push(arg);
+    }
+
+    if (hasForce) {
+      return {
+        ok: false,
+        category: 'merge_denied_branch_delete',
+        rule: 'merge_deny_branch_delete',
+        reason: 'Force-deleting branches (`git branch -D` / `--force`) is strictly blocked in merge sessions',
+        commandName: 'git',
+        subcommand: 'branch',
+      };
+    }
+
+    if (hasDelete) {
+      for (const pos of positionals) {
+        if (isProtectedMergeBranch(pos, targetBranch)) {
+          return {
+            ok: false,
+            category: 'merge_denied_branch_delete',
+            rule: 'merge_deny_branch_delete',
+            reason: `Deleting protected branch "${pos}" is strictly blocked in merge sessions`,
+            commandName: 'git',
+            subcommand: 'branch',
+          };
+        }
+      }
+    }
+
+    if (!hasDelete || unrecognizedFlag) {
+      return {
+        ok: false,
+        category: 'mutating',
+        rule: 'merge_disallowed_git_branch',
+        reason: unrecognizedFlag
+          ? `Disallowed git branch flag "${unrecognizedFlag}" in merge session`
+          : 'Only non-force `git branch -d <sourceBranch>` is auto-allowed in merge sessions',
+        commandName: 'git',
+        subcommand: 'branch',
+      };
+    }
+
+    if (positionals.length !== 1) {
+      return {
+        ok: false,
+        category: 'mutating',
+        rule: 'merge_disallowed_git_branch',
+        reason: 'git branch -d in merge session must target a single approved source branch',
+        commandName: 'git',
+        subcommand: 'branch',
+      };
+    }
+
+    const branchTarget = positionals[0];
+    if (!sourceBranch || sourceBranch === targetBranch || branchTarget !== sourceBranch) {
+      return {
+        ok: false,
+        category: 'mutating',
+        rule: 'merge_disallowed_git_branch',
+        reason: `git branch -d target "${branchTarget}" does not match approved source branch "${sourceBranch || '(none)'}"`,
+        commandName: 'git',
+        subcommand: 'branch',
+      };
+    }
+
+    return {
+      ok: true,
+      category: 'merge_allowed',
+      rule: 'merge_approved_git_branch_delete',
+      reason: `Approved non-force git branch -d ${sourceBranch}`,
+      commandName: 'git',
+      subcommand: 'branch',
     };
   }
 

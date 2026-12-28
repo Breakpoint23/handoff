@@ -1492,6 +1492,10 @@ function validateGitSegment(tokens, { mergeContext = null, deliveryContext = nul
   } else if (subcommand === 'branch') {
     const branchCheck = validateGitBranchArgs(subArgs);
     if (!branchCheck.ok) {
+      if (mergeContext?.approved) {
+        const mergeRes = validateGitMergeSessionSubcommand(subcommand, subArgs, mergeContext);
+        if (mergeRes) return mergeRes;
+      }
       return { ...branchCheck, category: 'mutating', commandName: 'git', subcommand };
     }
   } else if (subcommand === 'tag') {
@@ -2003,6 +2007,7 @@ export function classifyShellCommand(
     if (!segmentAllowed) {
       if (
         res.category === 'merge_denied_force_push' ||
+        res.category === 'merge_denied_branch_delete' ||
         res.category === 'delivery_denied_force_push' ||
         res.category === 'delivery_denied_protected_branch'
       ) {

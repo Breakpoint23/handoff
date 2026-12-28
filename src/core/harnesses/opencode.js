@@ -15,7 +15,7 @@ import {
 import { applyDefaultModelFlag, probeOpenCodeDefaultModel } from './model-discovery.js';
 import { cleanReasoningEffort } from '../model-policy.js';
 
-export const OPENCODE_DEFAULT_SUPPORTED_EFFORTS = ['low', 'medium', 'high'];
+const OPENCODE_DEFAULT_SUPPORTED_EFFORTS = ['low', 'medium', 'high'];
 
 export const OPENCODE_DEFAULT_MODELS = [
   {

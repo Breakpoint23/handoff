@@ -597,13 +597,22 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       };
     }
 
-    if (shell.category === 'merge_denied_force_push') {
+    if (
+      shell.category === 'merge_denied_force_push' ||
+      shell.category === 'merge_denied_branch_delete'
+    ) {
       const reason = isReadOnly
         ? buildReadOnlyDenyReason({ isAgent, detail: shell.reason })
-        : `Blocked in merge session: ${shell.reason}. Never force-push or delete protected target branches.`;
+        : shell.category === 'merge_denied_branch_delete'
+          ? `Blocked in merge session: ${shell.reason}. Never force-delete (-D) or delete protected branches.`
+          : `Blocked in merge session: ${shell.reason}. Never force-push or delete protected target branches.`;
       return {
         decision: 'deny',
-        rule: shell.rule || 'merge_deny_force_push',
+        rule:
+          shell.rule ||
+          (shell.category === 'merge_denied_branch_delete'
+            ? 'merge_deny_branch_delete'
+            : 'merge_deny_force_push'),
         reason,
         resolution: selectPermissionOption(options, 'deny', { reason }),
       };

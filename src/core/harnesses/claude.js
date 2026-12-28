@@ -13,7 +13,7 @@ import {
 import { probeClaudeModels } from './model-discovery.js';
 import { cleanReasoningEffort } from '../model-policy.js';
 
-export const CLAUDE_DEFAULT_SUPPORTED_EFFORTS = ['low', 'medium', 'high', 'max'];
+const CLAUDE_DEFAULT_SUPPORTED_EFFORTS = ['low', 'medium', 'high', 'max'];
 
 export const CLAUDE_DEFAULT_MODELS = [
   {

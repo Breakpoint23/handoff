@@ -18,6 +18,13 @@ import {
 } from './cross-harness-orchestrator.js';
 import { verifyCompletedMerge, parseRepoOwnerSlug } from './git-delivery.js';
 import {
+  DEFAULT_LOG_RETENTION_DAYS,
+  DEFAULT_LOG_MAX_FILES,
+  DEFAULT_HYGIENE_INTERVAL_MS,
+  cleanupMergedSourceBranch,
+  pruneOldRunnerLogs,
+} from './git-hygiene.js';
+import {
   collectLocalGitSnapshot,
   collectWorkspaceGitSnapshots,
   findCommonWorkspaceRoot,
@@ -99,6 +106,9 @@ export async function startRunnerLoop({
   timeoutSeconds,
   idleTimeoutSeconds,
   maxStallRetries,
+  logRetentionDays,
+  logMaxFiles,
+  hygieneIntervalMs,
   permissionWaitMs = 20000,
   agentCommand = 'agy',
   harnessRegistry = null,
@@ -126,6 +136,8 @@ export async function startRunnerLoop({
   inspectRepoStateFn = null,
   checkReadinessFn = null,
   verifyMergeFn = null,
+  cleanupMergedBranchFn = cleanupMergedSourceBranch,
+  pruneLogsFn = pruneOldRunnerLogs,
   fetchImpl = fetch,
   logger = console,
 }) {
@@ -186,6 +198,24 @@ export async function startRunnerLoop({
     maxStallRetries !== undefined ? maxStallRetries : config.runner?.maxStallRetries,
     DEFAULT_ACP_MAX_STALL_RETRIES,
     { integer: true }
+  );
+  const effectiveLogRetentionDays = parseNonNegativeNumber(
+    logRetentionDays !== undefined ? logRetentionDays : config.runner?.logRetentionDays,
+    DEFAULT_LOG_RETENTION_DAYS
+  );
+  const effectiveLogMaxFiles = parseNonNegativeNumber(
+    logMaxFiles !== undefined ? logMaxFiles : config.runner?.logMaxFiles,
+    DEFAULT_LOG_MAX_FILES,
+    { integer: true }
+  );
+  const effectiveHygieneIntervalMs = Math.max(
+    1000,
+    Number(
+      hygieneIntervalMs ||
+        config.runner?.hygieneIntervalMs ||
+        process.env.HANDOFF_HYGIENE_INTERVAL_MS ||
+        DEFAULT_HYGIENE_INTERVAL_MS
+    )
   );
 
   const explicitTransportArg = transport ? String(transport).trim().toLowerCase() : '';
@@ -1744,6 +1774,26 @@ export async function startRunnerLoop({
             });
 
       if (mergeVerification?.verified) {
+        if (typeof cleanupMergedBranchFn === 'function' && mergeSourceBranch) {
+          try {
+            const cleanupRes = await cleanupMergedBranchFn({
+              cwd,
+              sourceBranch: mergeSourceBranch,
+              targetBranch: mergeTargetBranch,
+              item,
+              session,
+            });
+            if (cleanupRes?.deleted) {
+              logger.log(
+                `[runner] Cleaned up merged local branch "${mergeSourceBranch}" in ${cwd}`
+              );
+            }
+          } catch (err) {
+            logger.error(
+              `[runner] Post-merge branch cleanup failed for "${mergeSourceBranch}" (non-fatal): ${err?.message || String(err)}`
+            );
+          }
+        }
         const shaTag = mergeVerification.mergeCommitSha
           ? ` (${mergeVerification.mergeCommitSha})`
           : '';
@@ -1953,9 +2003,36 @@ export async function startRunnerLoop({
     }
   }
 
+  async function runLogRetentionHygiene() {
+    if (dryRun || typeof pruneLogsFn !== 'function') return null;
+    try {
+      const activeIds = Array.from(new Set([...claimedSessionIds, ...completingSessionIds]));
+      const res = await pruneLogsFn({
+        logsDir,
+        maxAgeDays: effectiveLogRetentionDays,
+        maxFiles: effectiveLogMaxFiles,
+        activeSessionIds: activeIds,
+        apply: true,
+      });
+      if (res?.deleted?.length > 0) {
+        logger.log(
+          `[runner] Pruned ${res.deleted.length} old runner log(s) from ${logsDir} (freed ${res.freedBytes || 0} bytes)`
+        );
+      }
+      return res;
+    } catch (err) {
+      logger.error(
+        `[runner] Runner log retention failed (non-fatal): ${err?.message || String(err)}`
+      );
+      return null;
+    }
+  }
+
   logger.log(
     `[runner] Starting Handoff v2 runner "${runnerName}" -> ${config.serverUrl} (transport=${effectiveTransport}, concurrency=${concurrency}, poll=${pollMs}ms)`
   );
+
+  await runLogRetentionHygiene();
 
   try {
     ghStatusCache = await detectGhFn();
@@ -2061,6 +2138,10 @@ export async function startRunnerLoop({
       // Handled in harness probe/heartbeat
     }
   }, harnessRefreshMs);
+  const hygieneTimer = setInterval(() => {
+    if (restartInProgress || runnerStatus === 'restarting') return;
+    runLogRetentionHygiene().catch(() => {});
+  }, effectiveHygieneIntervalMs);
 
   return await new Promise((resolve) => {
     let settled = false;
@@ -2072,6 +2153,7 @@ export async function startRunnerLoop({
       clearInterval(quotaTimer);
       clearInterval(repoScanTimer);
       clearInterval(harnessProbeTimer);
+      clearInterval(hygieneTimer);
       process.removeListener('SIGINT', shutdown);
       process.removeListener('SIGTERM', shutdown);
       resolve(result);
@@ -2085,6 +2167,7 @@ export async function startRunnerLoop({
       clearInterval(quotaTimer);
       clearInterval(repoScanTimer);
       clearInterval(harnessProbeTimer);
+      clearInterval(hygieneTimer);
       terminalClient.stop('runner_shutdown');
       logger.log('\n[runner] Stopping…');
       while (inFlightPromises.size > 0 || askInFlightPromises.size > 0) {

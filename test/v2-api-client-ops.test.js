@@ -288,6 +288,7 @@ test('zero-bloat isolation: importing api-client/handoff-ops and running fast CL
     '/src/core/runner.js',
     '/src/core/acp-client.js',
     '/src/core/git-delivery.js',
+    '/src/core/git-hygiene.js',
     '/src/core/stream-parser.js',
     '/src/core/db-store.js',
     '/node_modules/pg/',

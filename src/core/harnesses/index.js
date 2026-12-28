@@ -92,7 +92,7 @@ export {
   probeOpenCodeDefaultModel,
 } from './model-discovery.js';
 
-export class HarnessRegistry {
+class HarnessRegistry {
   constructor(adapters = []) {
     this._adapters = new Map();
     for (const adapter of adapters) {

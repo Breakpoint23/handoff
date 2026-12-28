@@ -68,7 +68,7 @@ export function buildAgyAcpArgs({
 /**
  * Extract plain text from ACP content blocks (single block, array of blocks, or string).
  */
-export function extractAcpText(content) {
+function extractAcpText(content) {
   if (!content) return '';
   if (typeof content === 'string') return content;
   if (Array.isArray(content)) {
@@ -91,7 +91,7 @@ export function extractAcpText(content) {
 /**
  * Normalize ACP token usage objects (both camelCase and snake_case).
  */
-export function extractAcpUsage(raw) {
+function extractAcpUsage(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const src = raw.usage && typeof raw.usage === 'object' ? raw.usage : raw;
   const inputTokens = Number(src.inputTokens ?? src.input_tokens ?? src.promptTokens ?? 0) || 0;

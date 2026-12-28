@@ -7,9 +7,9 @@ import crypto from 'node:crypto';
 
 export const DEFAULT_TOTP_DIGITS = 6;
 export const DEFAULT_TOTP_PERIOD = 30;
-export const DEFAULT_TOTP_ALGORITHM = 'sha1';
-export const DEFAULT_TOTP_WINDOW = 1;
-export const DEFAULT_RECOVERY_CODE_COUNT = 10;
+const DEFAULT_TOTP_ALGORITHM = 'sha1';
+const DEFAULT_TOTP_WINDOW = 1;
+const DEFAULT_RECOVERY_CODE_COUNT = 10;
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const BASE32_LOOKUP = new Map(
@@ -95,7 +95,7 @@ function normalizeAlgorithm(algorithm) {
   return clean;
 }
 
-export function generateHotp(
+function generateHotp(
   secretInput,
   counter,
   { digits = DEFAULT_TOTP_DIGITS, algorithm = DEFAULT_TOTP_ALGORITHM } = {}
@@ -127,7 +127,7 @@ export function generateHotp(
   return String(binary % mod).padStart(safeDigits, '0');
 }
 
-export function getTotpStep(timestampMs = Date.now(), period = DEFAULT_TOTP_PERIOD) {
+function getTotpStep(timestampMs = Date.now(), period = DEFAULT_TOTP_PERIOD) {
   const safePeriod = Math.max(1, Math.floor(Number(period) || DEFAULT_TOTP_PERIOD));
   const ts = Number(timestampMs);
   if (!Number.isFinite(ts) || ts < 0) {
@@ -149,7 +149,7 @@ export function generateTotp(
   return generateHotp(secretInput, step, { digits, algorithm });
 }
 
-export function normalizeTotpCode(code) {
+function normalizeTotpCode(code) {
   return String(code || '').replace(/[\s-]+/g, '').trim();
 }
 
@@ -231,7 +231,7 @@ export function buildOtpAuthUri({
 
 // ---- Recovery Codes (single-use, scrypt-hashed) ----
 
-export function normalizeRecoveryCode(code) {
+function normalizeRecoveryCode(code) {
   return String(code || '')
     .toUpperCase()
     .replace(/[^A-Z0-9]/g, '');
@@ -298,7 +298,7 @@ export function consumeRecoveryCode(code, storedHashes = []) {
 
 // ---- AES-256-GCM Encrypted Storage (keyed via HKDF from session secret) ----
 
-export function deriveTotpEncryptionKey(sessionSecret) {
+function deriveTotpEncryptionKey(sessionSecret) {
   const raw = String(sessionSecret || '');
   if (!raw) throw new Error('Session secret is required to encrypt TOTP secrets.');
   return Buffer.from(

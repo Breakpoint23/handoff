@@ -5,13 +5,13 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const PTY_HELPER_PATH = path.join(__dirname, 'pty-helper.py');
+const PTY_HELPER_PATH = path.join(__dirname, 'pty-helper.py');
 
 export const DEFAULT_TERMINAL_IDLE_TIMEOUT_MS = 15 * 60 * 1000; // 15 minutes
 export const DEFAULT_TERMINAL_MAX_DURATION_MS = 60 * 60 * 1000; // 60 minutes
 export const DEFAULT_TERMINAL_MAX_SESSIONS = 2;
 
-export const TERMINAL_SCRUBBED_ENV_KEYS = Object.freeze([
+const TERMINAL_SCRUBBED_ENV_KEYS = Object.freeze([
   'HANDOFF_RUNNER_TOKEN',
   'DATABASE_URL',
   'HANDOFF_SESSION_SECRET',
@@ -119,7 +119,7 @@ export function resolveSafeTerminalCwd({
   return process.cwd();
 }
 
-export function resolveDefaultShell(env = process.env) {
+function resolveDefaultShell(env = process.env) {
   const candidates = [env?.SHELL, '/bin/bash', '/usr/bin/bash', '/bin/zsh', '/bin/sh'].filter(Boolean);
   for (const candidate of candidates) {
     try {

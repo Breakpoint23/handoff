@@ -2606,3 +2606,112 @@ test('FEAT-049: anti-spoofing, disabled-MCP fail-closed, unknown-tool fail-close
   assert.equal(shellInWritable.decision, 'ask');
   assert.notEqual(shellInWritable.rule, 'handoff_mcp_readonly');
 });
+
+test('FEAT-061: merge-session allows strictly non-force git branch -d <sourceBranch> and hard-denies -D / --force / protected branches', () => {
+  const mergeCtx = {
+    isAgent: false,
+    action: 'merge',
+    sandbox: false,
+    readOnly: false,
+    mergeContext: {
+      approved: true,
+      mergeProposalId: 'prop-merge-61',
+      targetBranch: 'v2',
+      sourceBranch: 'feat/git-hygiene-and-pruning',
+      codePr: 'https://github.com/Breakpoint23/handoff/pull/61',
+    },
+    cliPath: CLI_PATH,
+    cwd: TOOL_ROOT,
+  };
+
+  // Strictly non-force delete of the exact approved sourceBranch is auto-allowed
+  const allowedBranchDeleteCmds = [
+    'git branch -d feat/git-hygiene-and-pruning',
+    'git branch --delete feat/git-hygiene-and-pruning',
+    'git branch -dq feat/git-hygiene-and-pruning',
+    'git branch -d -- feat/git-hygiene-and-pruning',
+    'gh pr merge 61 --squash --delete-branch && git checkout v2 && git pull --ff-only origin v2 && git fetch --prune origin && git branch -d feat/git-hygiene-and-pruning',
+  ];
+  for (const cmd of allowedBranchDeleteCmds) {
+    const res = evaluatePermissionRequest(shellReq(cmd), mergeCtx);
+    assert.equal(
+      res.decision,
+      'allow',
+      `Expected ALLOW in approved merge session for: ${cmd} (got ${res.decision}: ${res.reason})`
+    );
+    assert.equal(res.resolution?.optionId, 'allow_once');
+
+    // Never auto-allowed in read-only mode
+    const roRes = evaluatePermissionRequest(shellReq(cmd), {
+      ...mergeCtx,
+      readOnly: true,
+      sandbox: true,
+    });
+    assert.equal(roRes.decision, 'deny', `Expected DENY in read-only mode for: ${cmd}`);
+
+    // Never auto-allowed in normal work mode
+    const workRes = evaluatePermissionRequest(shellReq(cmd), {
+      ...mergeCtx,
+      action: 'work',
+    });
+    assert.equal(workRes.decision, 'ask', `Expected ASK in work mode for: ${cmd}`);
+  }
+
+  // Force deletes (-D / -f / --force) and protected branch deletes MUST be hard-DENIED
+  const hardDeniedCmds = [
+    'git branch -D feat/git-hygiene-and-pruning',
+    'git branch -d --force feat/git-hygiene-and-pruning',
+    'git branch --delete --force feat/git-hygiene-and-pruning',
+    'git branch -df feat/git-hygiene-and-pruning',
+    'git branch -fd feat/git-hygiene-and-pruning',
+    'git branch -f feat/git-hygiene-and-pruning',
+    'git branch -d main',
+    'git branch -d master',
+    'git branch -d v2',
+    'git branch -d HEAD',
+    'git branch --delete v2',
+    'git checkout v2 && git branch -D feat/git-hygiene-and-pruning',
+    'git checkout v2 && git branch -d main',
+  ];
+  for (const cmd of hardDeniedCmds) {
+    const res = evaluatePermissionRequest(shellReq(cmd), mergeCtx);
+    assert.equal(
+      res.decision,
+      'deny',
+      `Expected hard DENY in merge session for: ${cmd} (got ${res.decision}: ${res.reason})`
+    );
+    assert.equal(res.rule, 'merge_deny_branch_delete');
+    assert.equal(res.resolution?.optionId, 'reject_once');
+  }
+
+  // Custom targetBranch is also hard-denied
+  const customTargetRes = evaluatePermissionRequest(shellReq('git branch -d release'), {
+    ...mergeCtx,
+    mergeContext: {
+      ...mergeCtx.mergeContext,
+      targetBranch: 'release',
+    },
+  });
+  assert.equal(customTargetRes.decision, 'deny');
+  assert.equal(customTargetRes.rule, 'merge_deny_branch_delete');
+
+  // Mismatched non-protected branches, multi-target deletes, or branch creation/rename must ASK
+  const askCmds = [
+    'git branch -d feat/other-branch',
+    'git branch -d feat/git-hygiene-and-pruning feat/other-branch',
+    'git branch -m feat/git-hygiene-and-pruning feat/renamed',
+    'git branch feat/new-branch',
+  ];
+  for (const cmd of askCmds) {
+    const res = evaluatePermissionRequest(shellReq(cmd), mergeCtx);
+    assert.equal(
+      res.decision,
+      'ask',
+      `Expected ASK in merge session for: ${cmd} (got ${res.decision}: ${res.reason})`
+    );
+  }
+
+  // Read-only git branch inspection remains auto-allowed
+  const roBranchRes = evaluatePermissionRequest(shellReq('git branch --list'), mergeCtx);
+  assert.equal(roBranchRes.decision, 'allow');
+});

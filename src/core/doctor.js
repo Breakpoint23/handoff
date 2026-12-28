@@ -1,11 +1,18 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { expandHome, getConfigPath, loadConfig } from './config.js';
+import { expandHome, getConfigPath, loadConfig, TOOL_ROOT } from './config.js';
 import { createPool } from '../db/pool.js';
-import { resolveProjectPath } from './runner.js';
+import { resolveProjectPath, getDefaultRunnerLogsDir } from './runner.js';
 import { createDefaultHarnessRegistry, defaultExecCommand } from './harnesses/index.js';
 import { normalizeServerUrl } from './pairing.js';
+import {
+  DEFAULT_LOG_RETENTION_DAYS,
+  DEFAULT_LOG_MAX_FILES,
+  listPrunableBranches,
+  inspectLogsHygiene,
+  inspectLegacyDataDir,
+} from './git-hygiene.js';
 
 /**
  * `handoff doctor` Diagnostics Engine (FEAT-020).
@@ -34,6 +41,14 @@ const HARNESS_AUTH_HINTS = {
 function parseMajorVersion(ver) {
   const m = String(ver || '').replace(/^v/i, '').match(/^(\d+)/);
   return m ? Number(m[1]) : 0;
+}
+
+function formatByteSize(bytes = 0) {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0 B';
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 async function fetchWithTimeout(fetchFn, url, options = {}, timeoutMs = 5000) {
@@ -70,6 +85,9 @@ export async function runDoctor({
   registry = null,
   skipSsh = false,
   timeoutMs = 5000,
+  logsDir = null,
+  toolRoot = TOOL_ROOT,
+  nowFn = () => Date.now(),
 } = {}) {
   const cfg = config || loadConfig();
   const cfgPath = configPath || getConfigPath();
@@ -502,10 +520,17 @@ export async function runDoctor({
       continue;
     }
 
-    const [branchRes, statusRes, remoteRes] = await Promise.all([
+    const [branchRes, statusRes, remoteRes, prunableRes] = await Promise.all([
       execFn('git', ['-C', entry.path, 'rev-parse', '--abbrev-ref', 'HEAD'], { timeoutMs, env }),
       execFn('git', ['-C', entry.path, 'status', '--porcelain'], { timeoutMs, env }),
       execFn('git', ['-C', entry.path, 'remote', 'get-url', 'origin'], { timeoutMs, env }),
+      listPrunableBranches({
+        cwd: entry.path,
+        targetBranch: entry.project?.default_branch || '',
+        execFn,
+        timeoutMs,
+        env,
+      }).catch(() => ({ ok: false, prunable: [] })),
     ]);
 
     const branch = branchRes.code === 0 ? branchRes.stdout.trim() : 'unknown';
@@ -514,8 +539,10 @@ export async function runDoctor({
         ? statusRes.stdout.trim().split('\n').filter(Boolean).length
         : 0;
     const remoteUrl = remoteRes.code === 0 ? remoteRes.stdout.trim() : '';
+    const staleMergedCount = prunableRes?.ok ? prunableRes.prunable.length : 0;
     const repoStatus = !remoteUrl ? 'warn' : 'pass';
     const detailParts = [`branch=${branch}`, dirtyCount > 0 ? `${dirtyCount} uncommitted change(s)` : 'clean'];
+    if (staleMergedCount > 0) detailParts.push(`${staleMergedCount} stale merged branch(es)`);
     if (remoteUrl) detailParts.push(`origin=${remoteUrl}`);
     else detailParts.push('no origin remote');
 
@@ -525,6 +552,7 @@ export async function runDoctor({
       source: entry.source,
       branch,
       dirtyCount,
+      staleMergedCount,
       remoteUrl,
       status: repoStatus,
       detail: detailParts.join(' · '),
@@ -548,6 +576,71 @@ export async function runDoctor({
         : '',
   });
 
+  // 11. Workspace Hygiene (stale merged branches, runner log retention, untracked legacy data/)
+  const effectiveLogsDir = logsDir || getDefaultRunnerLogsDir();
+  const effectiveRetentionDays =
+    cfg.runner?.logRetentionDays !== undefined
+      ? cfg.runner.logRetentionDays
+      : DEFAULT_LOG_RETENTION_DAYS;
+  const effectiveMaxFiles =
+    cfg.runner?.logMaxFiles !== undefined ? cfg.runner.logMaxFiles : DEFAULT_LOG_MAX_FILES;
+
+  const logsHygiene = inspectLogsHygiene({
+    logsDir: effectiveLogsDir,
+    maxAgeDays: effectiveRetentionDays,
+    maxFiles: effectiveMaxFiles,
+    fsImpl,
+    nowFn,
+  });
+  const legacyDataDir = await inspectLegacyDataDir({
+    rootDir: toolRoot,
+    execFn,
+    fsImpl,
+    timeoutMs,
+    env,
+  });
+  const totalStaleMergedBranches = repos.reduce(
+    (sum, r) => sum + (Number(r.staleMergedCount) || 0),
+    0
+  );
+
+  const hygieneHints = [];
+  if (totalStaleMergedBranches > 0) {
+    hygieneHints.push(
+      `Run \`handoff prune-branches --project <slug>\` to preview and \`--apply\` to remove ${totalStaleMergedBranches} stale merged branch(es).`
+    );
+  }
+  if (logsHygiene.prunableCount > 0) {
+    hygieneHints.push(
+      `${logsHygiene.prunableCount} runner log(s) (${formatByteSize(logsHygiene.prunableBytes || 0)}) exceed retention (${effectiveRetentionDays}d / ${effectiveMaxFiles} files) and will be pruned on next runner tick.`
+    );
+  } else if (logsHygiene.totalBytes >= 50 * 1024 * 1024) {
+    hygieneHints.push(
+      `.handoff-logs/ is ${formatByteSize(logsHygiene.totalBytes)}; consider lowering HANDOFF_LOG_RETENTION_DAYS or HANDOFF_LOG_MAX_FILES.`
+    );
+  }
+  if (legacyDataDir.exists && legacyDataDir.untracked) {
+    hygieneHints.push(
+      `Untracked legacy \`data/\` directory found at ${legacyDataDir.path} (${legacyDataDir.entryCount} item(s)); archive or remove manually once no longer needed.`
+    );
+  }
+
+  const hygieneParts = [
+    `${totalStaleMergedBranches} stale merged branch(es)`,
+    `.handoff-logs: ${logsHygiene.sessionLogCount} session log(s) (${formatByteSize(logsHygiene.totalBytes)})`,
+  ];
+  if (legacyDataDir.exists && legacyDataDir.untracked) {
+    hygieneParts.push(`untracked data/ (${legacyDataDir.entryCount} item(s))`);
+  }
+
+  checks.push({
+    id: 'hygiene',
+    label: 'Workspace Hygiene',
+    status: hygieneHints.length > 0 ? 'warn' : 'pass',
+    detail: hygieneParts.join(' · '),
+    hint: hygieneHints.join(' | '),
+  });
+
   const summary = {
     pass: checks.filter((c) => c.status === 'pass').length,
     warn: checks.filter((c) => c.status === 'warn').length,
@@ -566,6 +659,11 @@ export async function runDoctor({
     checks,
     harnesses,
     repos,
+    hygiene: {
+      totalStaleMergedBranches,
+      logs: logsHygiene,
+      legacyDataDir,
+    },
   };
 }
 

@@ -12,6 +12,7 @@
     "dev": "node --watch src/server.js",
     "runner": "node bin/handoff.js runner",
     "migrate": "node bin/handoff.js migrate",
+    "audit:unused": "node scripts/audit-unused.mjs",
     "test": "node --test test/*.test.js"
   },
   "engines": {

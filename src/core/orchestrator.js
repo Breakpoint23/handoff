@@ -13,16 +13,6 @@ import {
   isBusMessageKind,
 } from './agent-bus.js';
 
-export const DEFAULT_ORCHESTRATION_CONFIG = {
-  engine: 'runner',
-  maxReviewCycles: 1,
-  stages: {
-    explore: { enabled: true, harness: '', model: '' },
-    implement: { enabled: true, harness: '', model: '' },
-    review: { enabled: true, harness: '', model: '' },
-  },
-};
-
 function normalizeStageSpec(raw, fallbackEnabled = true) {
   if (!raw || typeof raw !== 'object') {
     return { enabled: fallbackEnabled, harness: '', model: '' };

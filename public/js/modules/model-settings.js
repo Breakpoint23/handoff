@@ -27,7 +27,7 @@ export const MODEL_ACTION_ITEMS = [
   { key: 'agent_chat', label: 'Agent Chat', hint: 'Project & Workspace Agents' },
 ];
 
-export function createEmptyHarnessPolicy() {
+function createEmptyHarnessPolicy() {
   return {
     defaultModel: '',
     byAction: {
@@ -244,7 +244,7 @@ export function resolveUiEffectiveEffort({
   return { effort: '', source: 'runner' };
 }
 
-export function renderEffortOptionsHtml({
+function renderEffortOptionsHtml({
   selected = '',
   inheritLabel = 'Auto (runner default)',
   supportedEfforts = null,

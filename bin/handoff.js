@@ -82,6 +82,7 @@ Host Runner & Setup:
   handoff setup [--mode all-in-one|connect-runner] [--tls caddy|tailscale|local] [--domain <host>] [--url <url>] [--pair <token>] [--name <runner-name>] [--install-service] [--start] [--non-interactive] [--json]
   handoff pair <pairing-token> --url <server-url> [--name <runner-name>] [--projects-dir <dir>] [--install-service] [--no-sync-skills] [--json]
   handoff doctor [--skip-ssh] [--json]
+  handoff prune-branches [--path <dir>|--project <slug>] [--target <branch>] [--apply] [--remote] [--include-squashed] [--json]
   handoff configure [--url https://handoff.example.com] [--token <runner-token>] [--name <runner-name>] [--projects-dir <dir>] [--workspace-roots <dir1,dir2>]
   handoff discover [--roots <dir1,dir2>] [--json]
   handoff sync-skills [--all] [--home <dir>] [--agents-md <path1,path2>] [--no-agents-md] [--json]
@@ -98,6 +99,8 @@ Environment variables:
   HANDOFF_RUNNER_TOKEN  Shared Bearer token authenticating CLI & host runner
   HANDOFF_PROJECTS_DIR     Default parent directory for new projects (default: sibling to handoff)
   HANDOFF_WORKSPACE_ROOTS  Comma-separated workspace roots to scan for local .git repos (e.g. ~/github,~/code)
+  HANDOFF_LOG_RETENTION_DAYS  Max age in days for per-session runner logs (default: 14, 0 disables)
+  HANDOFF_LOG_MAX_FILES       Max number of per-session runner log files to keep (default: 200, 0 disables)
   DATABASE_URL          PostgreSQL connection string (for migrate / import-markdown)`);
 }
 
@@ -214,6 +217,125 @@ async function main() {
       }
       if (!report.ok) {
         process.exitCode = 1;
+      }
+      return;
+    }
+
+    case 'prune-branches': {
+      const { pruneMergedBranches } = await import('../src/core/git-hygiene.js');
+      const projectSlug =
+        typeof flags.project === 'string' && flags.project.trim() ? flags.project.trim() : '';
+      let targetCwd =
+        typeof flags.path === 'string' && flags.path.trim()
+          ? path.resolve(expandHome(flags.path.trim()))
+          : '';
+      let targetBranch =
+        typeof flags.target === 'string' && flags.target.trim() ? flags.target.trim() : '';
+
+      if (!targetCwd && projectSlug) {
+        const { resolveProjectPath } = await import('../src/core/repo-discovery.js');
+        let projectObj = null;
+        try {
+          const { projects } = await listProjects(api);
+          projectObj = (projects || []).find((p) => p.slug === projectSlug) || null;
+        } catch {
+          // Offline fallback to local config projectPaths
+        }
+        const resolved = resolveProjectPath(projectSlug, projectObj, cfg);
+        if (!resolved?.path) {
+          throw new Error(
+            `Project "${projectSlug}" is not mapped locally. Pass --path <dir> or run "handoff map-project ${projectSlug} <dir>".`
+          );
+        }
+        targetCwd = resolved.path;
+        if (!targetBranch && projectObj?.default_branch) {
+          targetBranch = projectObj.default_branch;
+        }
+      }
+
+      if (!targetCwd) {
+        targetCwd = process.cwd();
+      }
+
+      // Best-effort lookup of branches attached to active in_progress items so we never prune them
+      const activeBranches = [];
+      try {
+        const { items } = await listItems(api, {
+          status: 'in_progress',
+          ...(projectSlug ? { project: projectSlug } : {}),
+        });
+        for (const it of items || []) {
+          if (it?.code_branch && String(it.code_branch).trim()) {
+            activeBranches.push(String(it.code_branch).trim());
+          }
+        }
+      } catch {
+        // Non-fatal: CLI still works offline without server reachability
+      }
+
+      const apply = Boolean(flags.apply);
+      const remote = Boolean(flags.remote);
+      const includeSquashed = Boolean(flags['include-squashed']);
+
+      const result = await pruneMergedBranches({
+        cwd: targetCwd,
+        targetBranch,
+        apply,
+        remote,
+        includeSquashed,
+        activeBranches,
+      });
+
+      if (flags.json) {
+        console.log(JSON.stringify(result, null, 2));
+        if (!result.ok) process.exitCode = 1;
+        return;
+      }
+
+      if (!result.ok) {
+        throw new Error(result.error || `Unable to inspect merged branches in ${targetCwd}`);
+      }
+
+      const modeLabel = result.dryRun ? 'DRY-RUN' : 'APPLIED';
+      console.log(
+        `[${modeLabel}] Git Branch Hygiene — ${result.cwd} (target=${result.targetBranch}, HEAD=${result.currentBranch || 'detached'})`
+      );
+      if (result.warning) {
+        console.warn(`  Warning: ${result.warning}`);
+      }
+
+      if (result.dryRun) {
+        if (result.prunable.length === 0) {
+          console.log('  No prunable merged branches found.');
+        } else {
+          console.log(`  Prunable merged branches (${result.prunable.length}):`);
+          for (const b of result.prunable) {
+            console.log(`    • ${b.name} (${b.source})`);
+          }
+          console.log(
+            `\n  Re-run with --apply${remote ? ' --remote' : ''} to delete these branches using strictly non-force git branch -d.`
+          );
+        }
+      } else {
+        console.log(`  Deleted local (${result.deleted.length}): ${result.deleted.join(', ') || '(none)'}`);
+        if (remote) {
+          console.log(
+            `  Deleted remote (${result.remoteDeleted.length}): ${result.remoteDeleted.join(', ') || '(none)'}`
+          );
+        }
+        console.log(`  git fetch --prune origin: ${result.fetchedPrune ? 'ok' : 'skipped/failed'}`);
+        if (result.failed.length > 0) {
+          console.log(`  Declined/failed (${result.failed.length}):`);
+          for (const f of result.failed) {
+            console.log(`    • [${f.scope}] ${f.name}: ${f.reason}`);
+          }
+        }
+      }
+
+      if (result.skipped.length > 0) {
+        console.log(
+          `  Protected/skipped (${result.skipped.length}): ${result.skipped.map((s) => `${s.name}(${s.reason})`).join(', ')}`
+        );
       }
       return;
     }

@@ -10,7 +10,7 @@ export const INSPECTOR_STORAGE_KEY = 'handoff_drawer_inspector_open';
 export const CHAT_TRACE_MODE_STORAGE_KEY = 'handoff_chat_trace_mode';
 export const DEFAULT_CHAT_TRACE_MODE = 'clean';
 
-export const STATUS_LABELS = {
+const STATUS_LABELS = {
   backlog: 'Backlog',
   todo: 'Todo',
   in_progress: 'In Progress',
@@ -25,7 +25,7 @@ export function getDefaultChatAction(isAgent = false) {
   return isAgent ? DEFAULT_AGENT_CHAT_ACTION : DEFAULT_TICKET_CHAT_ACTION;
 }
 
-export const TICKET_CHAT_MODES = [
+const TICKET_CHAT_MODES = [
   {
     action: 'orchestrate',
     icon: '⚡',
@@ -70,7 +70,7 @@ export const TICKET_CHAT_MODES = [
   },
 ];
 
-export const AGENT_CHAT_MODES = [
+const AGENT_CHAT_MODES = [
   {
     action: 'message',
     icon: '🧭',
@@ -287,7 +287,7 @@ export function formatHarnessModelPill({
   };
 }
 
-export function formatCompactTokens(n) {
+function formatCompactTokens(n) {
   const num = Number(n || 0);
   if (!Number.isFinite(num) || num <= 0) return '0';
   if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`;
@@ -744,7 +744,7 @@ export function renderDrawerHeaderSummaryHtml({
   return parts.join('');
 }
 
-export function isTypingTarget(el) {
+function isTypingTarget(el) {
   if (!el) return false;
   const tag = String(el.tagName || '').toUpperCase();
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
