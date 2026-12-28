@@ -110,13 +110,22 @@
           <button type="button" class="icon-btn sidebar-add-project-btn" id="btnNewProject" title="Add project" aria-label="Add project">+</button>
         </div>
         <div class="sidebar-chat-controls" id="sidebarChatControls">
-          <input
-            type="search"
-            class="sidebar-chat-search"
-            id="sidebarChatSearch"
-            placeholder="Find chats…"
-            aria-label="Find chats"
-          />
+          <div class="sidebar-chat-search-wrap">
+            <input
+              type="search"
+              class="sidebar-chat-search"
+              id="sidebarChatSearch"
+              placeholder="Find chats…"
+              aria-label="Find chats"
+            />
+            <button
+              type="button"
+              class="sidebar-switcher-kbd"
+              id="btnSidebarQuickSwitcher"
+              title="Quick switch chat (⌘K / Ctrl+K)"
+              aria-label="Quick switch chat"
+            >⌘K</button>
+          </div>
           <div class="sidebar-chat-filter-pills" role="group" aria-label="Filter chats">
             <button type="button" class="sidebar-filter-pill active" data-sidebar-chat-filter="all" aria-pressed="true">All</button>
             <button type="button" class="sidebar-filter-pill" data-sidebar-chat-filter="needs_you" aria-pressed="false">Needs You</button>
@@ -271,6 +280,17 @@
               </div>
             </div>
             <div class="topbar-actions">
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm topbar-switcher-btn"
+                id="btnQuickChatSwitcher"
+                title="Switch chat (⌘K / Ctrl+K)"
+                aria-label="Switch chat"
+              >
+                <span aria-hidden="true"><svg class="ui-icon ui-icon-search" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span>
+                <span class="topbar-switcher-label">Switch</span>
+                <kbd>⌘K</kbd>
+              </button>
               <button type="button" class="btn btn-agent btn-sm" id="btnOpenProjectAgent" title="Chat with Project or Workspace Agent">
                 <span class="agent-btn-icon" aria-hidden="true"><svg class="ui-icon ui-icon-sparkles" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/></svg></span>
                 <span class="agent-btn-full" id="topbarAgentLabel">Workspace Agent</span>
@@ -407,6 +427,10 @@
     <div class="drawer-header">
       <div class="drawer-id-row">
         <button type="button" class="icon-btn drawer-back-btn" id="btnDrawerBack" title="Back" aria-label="Back"><svg class="ui-icon ui-icon-arrow-left" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></button>
+        <button type="button" class="btn btn-ghost btn-xs chat-return-pill hidden" id="btnChatReturnOrigin" title="Return to previous view">
+          <span aria-hidden="true"><svg class="ui-icon ui-icon-arrow-left" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg></span>
+          <span id="chatReturnOriginLabel">Back to Tasks</span>
+        </button>
         <div class="drawer-title-group">
           <div class="drawer-id-line">
             <span class="item-id-chip" id="drawerItemId"></span>
@@ -661,6 +685,61 @@
         <!-- Agent Mode Overview & Controls -->
         <section class="workbench-agent-overview hidden" id="agentOverviewPane"></section>
       </div>
+
+      <!-- Unified ChatGPT Canvas-Style Side-Sheet (FEAT-066) -->
+      <aside class="chat-canvas-sheet hidden" id="chatCanvasSheet" aria-hidden="true" aria-label="Canvas side sheet">
+        <div class="chat-canvas-header">
+          <div class="chat-canvas-tabs" role="tablist" aria-label="Canvas views">
+            <button
+              type="button"
+              class="chat-canvas-tab"
+              id="btnCanvasTabReview"
+              role="tab"
+              aria-selected="false"
+              aria-controls="chatCanvasReviewSlot"
+              data-canvas-tab="review"
+            >
+              <span>Review</span>
+              <span class="badge badge-accent hidden" id="canvasReviewCountBadge">0</span>
+            </button>
+            <button
+              type="button"
+              class="chat-canvas-tab"
+              id="btnCanvasTabArtifact"
+              role="tab"
+              aria-selected="false"
+              aria-controls="chatCanvasArtifactSlot"
+              data-canvas-tab="artifact"
+            >
+              <span>Artifact</span>
+            </button>
+            <button
+              type="button"
+              class="chat-canvas-tab"
+              id="btnCanvasTabDetails"
+              role="tab"
+              aria-selected="false"
+              aria-controls="chatCanvasDetailsSlot"
+              data-canvas-tab="details"
+            >
+              <span>Details</span>
+            </button>
+          </div>
+          <button
+            type="button"
+            class="icon-btn chat-canvas-close-btn"
+            id="btnCloseCanvasSheet"
+            data-close-canvas-sheet="true"
+            title="Close side sheet (Esc)"
+            aria-label="Close side sheet"
+          ><svg class="ui-icon ui-icon-x" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+        </div>
+        <div class="chat-canvas-body">
+          <div class="chat-canvas-slot chat-canvas-review-slot hidden" id="chatCanvasReviewSlot" role="tabpanel" aria-labelledby="btnCanvasTabReview"></div>
+          <div class="chat-canvas-slot chat-canvas-artifact-slot hidden" id="chatCanvasArtifactSlot" role="tabpanel" aria-labelledby="btnCanvasTabArtifact"></div>
+          <div class="chat-canvas-slot chat-canvas-details-slot hidden" id="chatCanvasDetailsSlot" role="tabpanel" aria-labelledby="btnCanvasTabDetails"></div>
+        </div>
+      </aside>
     </div>
   </aside>
   </div>
@@ -1339,7 +1418,7 @@
 
   <!-- Approval Detail & Queue Modal (FEAT-042) -->
   <div class="modal-backdrop hidden" id="approvalDetailModal" aria-hidden="true">
-    <div class="modal modal-lg approval-detail-modal" role="dialog" aria-modal="true" aria-labelledby="approvalDetailTitle">
+    <div class="modal modal-lg approval-detail-modal" id="approvalDetailCard" role="dialog" aria-modal="true" aria-labelledby="approvalDetailTitle">
       <div class="modal-header approval-detail-modal-header">
         <div class="approval-detail-header-slot" id="approvalDetailHeader"></div>
         <button type="button" class="icon-btn" id="btnCloseApprovalDetail" data-close-approval-detail="true" title="Close (Esc)" aria-label="Close approval details"><svg class="ui-icon ui-icon-x" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
@@ -1347,6 +1426,31 @@
       <div class="approval-queue-nav hidden" id="approvalDetailQueueNav"></div>
       <div class="modal-body approval-detail-body" id="approvalDetailBody"></div>
       <div class="approval-detail-footer" id="approvalDetailFooter"></div>
+    </div>
+  </div>
+
+  <!-- Cmd/Ctrl+K Quick Chat Switcher Modal (FEAT-066) -->
+  <div class="modal-backdrop hidden" id="chatSwitcherModal" aria-hidden="true">
+    <div class="modal chat-switcher-modal" role="dialog" aria-modal="true" aria-label="Quick chat switcher">
+      <div class="chat-switcher-input-row">
+        <span class="chat-switcher-search-icon" aria-hidden="true"><svg class="ui-icon ui-icon-search" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span>
+        <input
+          type="search"
+          class="chat-switcher-input"
+          id="chatSwitcherInput"
+          placeholder="Jump to project agent, blocker, or ticket…"
+          aria-label="Search chats and agents"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <button type="button" class="icon-btn" id="btnCloseChatSwitcher" data-close-modal="chatSwitcherModal" title="Close (Esc)" aria-label="Close switcher"><svg class="ui-icon ui-icon-x" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+      </div>
+      <div class="chat-switcher-list" id="chatSwitcherList" role="listbox" aria-label="Matching chats"></div>
+      <div class="chat-switcher-footer muted small">
+        <span><kbd>↑</kbd><kbd>↓</kbd> navigate</span>
+        <span><kbd>↵</kbd> open</span>
+        <span><kbd>Esc</kbd> close</span>
+      </div>
     </div>
   </div>
 

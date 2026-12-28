@@ -139,10 +139,12 @@ import {
   openApprovalModalState,
   stepApprovalQueue,
   syncApprovalModalAfterUpdate,
+  shouldInspectApprovalCardTarget,
   shouldHandleApprovalModalKeydown,
 } from './modules/chat-approvals-ui.js';
 import {
   isScopedView,
+  canonicalAgentIdForProject,
   filterProposalsByProject,
   computeProjectApprovalCounts,
   shouldShowGeneralProject,
@@ -154,6 +156,18 @@ import {
   buildMobileProjectStripItems,
   groupInboxItemsByProject,
 } from './modules/workspace-nav.js';
+import {
+  createCanvasSheetState,
+  isCanvasSheetEligible,
+  openCanvasSheetState,
+  setCanvasSheetTabState,
+  closeCanvasSheetState,
+  extractCanvasArtifactFromBlock,
+  renderCanvasArtifactHtml,
+  syncCanvasSheetDom,
+  undockCanvasSheet,
+} from './modules/canvas-sheet.js';
+import { createChatPickerController } from './modules/chat-picker.js';
 import { createSidebarMenuController } from './modules/sidebar-menu.js';
 import {
   THEME_STORAGE_KEY,
@@ -283,6 +297,8 @@ const state = {
   mobileBoardStatus: 'todo',
   mobileFiltersOpen: false,
   sidebarCollapsed: readSidebarCollapsedPreference(),
+  canvasSheet: createCanvasSheetState(),
+  returnOrigin: null,
   chatAutoScroll: true,
   config: {},
   projects: [],
@@ -623,7 +639,14 @@ function applyTheme(themeId, { persist = true, syncSubsystems = true } = {}) {
   syncThemeIndicators(theme.id);
   if (syncSubsystems) {
     terminalController?.syncTheme();
-    rethemeVisualPreviews(theme.id).catch(() => {});
+    const previewRoots = [
+      $('chatTimeline'),
+      $('approvalDetailBody'),
+      $('chatCanvasArtifactSlot'),
+      $('drawerBodyPreview'),
+      ...(isChatDrawerDocked() ? [] : [$('mainContent')]),
+    ].filter(Boolean);
+    rethemeVisualPreviews(theme.id, previewRoots).catch(() => {});
   }
   return theme;
 }
@@ -676,8 +699,166 @@ function isAnyModalOpen() {
   return Boolean(document.querySelector('.modal-backdrop:not(.hidden), #loginScreen:not(.hidden)'));
 }
 
+function isAnyPopoverOpen() {
+  const modeOpen = Boolean($('chatModePopover') && !$('chatModePopover').classList.contains('hidden'));
+  const harnessOpen = Boolean($('chatHarnessPopover') && !$('chatHarnessPopover').classList.contains('hidden'));
+  return Boolean(
+    modeOpen ||
+      harnessOpen ||
+      sidebarMenuController?.isOpen?.() ||
+      terminalController?.isSearchOpen?.() ||
+      terminalController?.hasOpenPopover?.() ||
+      state.mobileFiltersOpen
+  );
+}
+
+function isCanvasSheetEligibleNow() {
+  return isCanvasSheetEligible({
+    view: state.view,
+    isCompactViewport: isCompactWorkbenchViewport(),
+    isDocked: isChatDrawerDocked(),
+    hasActiveItem: Boolean(state.activeItemId),
+  });
+}
+
+function isApprovalModalOverlayOpen() {
+  return Boolean(
+    state.approvalModal.open &&
+      $('approvalDetailModal') &&
+      !$('approvalDetailModal').classList.contains('hidden')
+  );
+}
+
+function getCanvasSheetRefs() {
+  return {
+    sheetEl: $('chatCanvasSheet'),
+    drawerEl: $('itemDrawer'),
+    workbenchBodyEl: $('workbenchBody'),
+    reviewSlotEl: $('chatCanvasReviewSlot'),
+    artifactSlotEl: $('chatCanvasArtifactSlot'),
+    detailsSlotEl: $('chatCanvasDetailsSlot'),
+    approvalModalEl: $('approvalDetailModal'),
+    approvalCardEl: $('approvalDetailCard'),
+    inspectorEl: $('drawerInspector'),
+    inspectorToggleBtnEl: $('btnToggleInspector'),
+    tabButtons: $('chatCanvasSheet')?.querySelectorAll?.('[data-canvas-tab]') || [],
+    reviewCountBadgeEl: $('canvasReviewCountBadge'),
+    approvalOpen: Boolean(state.approvalModal.open),
+    pendingCount: getActiveChatPendingProposals().length,
+    eligible: isCanvasSheetEligibleNow(),
+    inspectorOpenFallback: Boolean(state.inspectorOpen),
+  };
+}
+
+function renderCanvasArtifactSlot() {
+  const slot = $('chatCanvasArtifactSlot');
+  if (!slot) return;
+  const artifact = state.canvasSheet.artifact;
+  slot.innerHTML = renderCanvasArtifactHtml(artifact, { renderMarkdown });
+  slot.scrollTop = 0;
+  if (!artifact) return;
+
+  const visualBlock = slot.querySelector('.md-visual-block');
+  if (visualBlock) {
+    if (artifact.kind === 'ui-preview') {
+      visualBlock.dataset.vpViewport = artifact.viewport || 'desktop';
+      if (artifact.uiTheme) {
+        visualBlock.dataset.vpUiTheme = artifact.uiTheme;
+        visualBlock.dataset.vpUiThemeManual = '1';
+        visualBlock.querySelectorAll('[data-vp-action="ui-theme"]').forEach((btn) => {
+          const active = btn.dataset.vpValue === artifact.uiTheme;
+          btn.classList.toggle('active', active);
+          btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
+      }
+      visualBlock.querySelectorAll('[data-vp-action="viewport"]').forEach((btn) => {
+        const active = btn.dataset.vpValue === visualBlock.dataset.vpViewport;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+    } else if (artifact.kind === 'flow-diff') {
+      visualBlock.dataset.vpFlowMode = artifact.flowMode || 'diff';
+      visualBlock.querySelectorAll('[data-vp-action="flow-mode"]').forEach((btn) => {
+        const active = btn.dataset.vpValue === visualBlock.dataset.vpFlowMode;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+    }
+  }
+  hydrateVisualPreviews(slot).catch(() => {});
+}
+
+function syncCanvasSheetUi() {
+  const res = syncCanvasSheetDom(state.canvasSheet, getCanvasSheetRefs());
+  if (isCanvasSheetEligibleNow()) {
+    state.inspectorOpen = Boolean(res.detailsActive);
+    const artifactSlot = $('chatCanvasArtifactSlot');
+    if (
+      state.canvasSheet.open &&
+      state.canvasSheet.tab === 'artifact' &&
+      artifactSlot &&
+      !artifactSlot.firstElementChild
+    ) {
+      renderCanvasArtifactSlot();
+    }
+  }
+  return res;
+}
+
+function openCanvasArtifact(artifact) {
+  if (!artifact || !isCanvasSheetEligibleNow()) return false;
+  state.canvasSheet = openCanvasSheetState(state.canvasSheet, {
+    tab: 'artifact',
+    artifact,
+  });
+  renderCanvasArtifactSlot();
+  syncCanvasSheetUi();
+  return true;
+}
+
+function closeCanvasSheet({ closeApproval = false, keepArtifact = false } = {}) {
+  state.canvasSheet = closeCanvasSheetState(state.canvasSheet, { keepArtifact });
+  if (closeApproval && state.approvalModal.open) {
+    state.approvalModal = createApprovalModalState();
+  }
+  if (isCanvasSheetEligibleNow()) {
+    syncCanvasSheetUi();
+  } else {
+    undockCanvasSheet({
+      ...getCanvasSheetRefs(),
+      inspectorOpen: Boolean(state.inspectorOpen),
+    });
+  }
+}
+
+function syncChatReturnOriginPill() {
+  const btn = $('btnChatReturnOrigin');
+  const labelEl = $('chatReturnOriginLabel');
+  if (!btn) return;
+  const show = Boolean(
+    state.returnOrigin?.view && isChatDrawerDocked() && state.activeItemId
+  );
+  btn.classList.toggle('hidden', !show);
+  if (show && labelEl) {
+    labelEl.textContent = state.returnOrigin.label || 'Back';
+  }
+}
+
 function setInspectorOpen(open, { persist = !isCompactWorkbenchViewport() } = {}) {
   const next = Boolean(open);
+  if (isCanvasSheetEligibleNow()) {
+    if (next) {
+      state.canvasSheet = openCanvasSheetState(state.canvasSheet, { tab: 'details' });
+    } else if (state.canvasSheet.open && state.canvasSheet.tab === 'details') {
+      state.canvasSheet = closeCanvasSheetState(state.canvasSheet, { keepArtifact: true });
+    }
+    state.inspectorOpen = next;
+    syncCanvasSheetUi();
+    if (persist) {
+      writeInspectorOpenPreference(next);
+    }
+    return;
+  }
   state.inspectorOpen = next;
   const drawer = $('itemDrawer');
   const inspector = $('drawerInspector');
@@ -697,6 +878,11 @@ function setInspectorOpen(open, { persist = !isCompactWorkbenchViewport() } = {}
 }
 
 function toggleDrawerInspector() {
+  if (isCanvasSheetEligibleNow()) {
+    const detailsOpen = Boolean(state.canvasSheet.open && state.canvasSheet.tab === 'details');
+    setInspectorOpen(!detailsOpen);
+    return;
+  }
   setInspectorOpen(!state.inspectorOpen);
 }
 
@@ -910,6 +1096,8 @@ function getFilteredItems() {
 // ---- Render Sidebar & Topbar ----
 
 let lastSidebarChatModel = null;
+let chatPickerController = null;
+let itemOpenSeq = 0;
 
 function buildProposalsByItemMap(proposalCtx) {
   const proposalsByItem = new Map();
@@ -1016,6 +1204,11 @@ function dockItemDrawer() {
 }
 
 function undockItemDrawer({ closeIfDocked = true } = {}) {
+  undockCanvasSheet({
+    ...getCanvasSheetRefs(),
+    inspectorOpen: closeIfDocked ? false : Boolean(state.inspectorOpen),
+  });
+  state.canvasSheet = closeCanvasSheetState(state.canvasSheet);
   const mainContent = $('mainContent');
   const drawer = $('itemDrawer');
   const host = $('drawerOverlayHost');
@@ -1032,11 +1225,17 @@ function undockItemDrawer({ closeIfDocked = true } = {}) {
   if (closeIfDocked) {
     closeItemDrawer();
   }
+  syncChatReturnOriginPill();
   return true;
 }
 
-function ensureDesktopChatSplit() {
+function ensureDesktopChatSplit({ skipAutoOpen = false } = {}) {
   dockItemDrawer();
+  if (skipAutoOpen) {
+    syncDockedChatStageVisibility();
+    syncChatReturnOriginPill();
+    return;
+  }
   const proposalCtx = getProposalPartitionContext();
   const approvalCounts = computeProjectApprovalCounts(
     state.proposals,
@@ -1056,6 +1255,7 @@ function ensureDesktopChatSplit() {
     openItemDrawer(targetThreadId, 'chat').catch(() => {});
   } else {
     syncDockedChatStageVisibility();
+    syncChatReturnOriginPill();
   }
 }
 
@@ -1653,9 +1853,9 @@ function renderMobilePinnedAgentCard(pinnedAgent, projMap) {
   `;
 }
 
-function renderInboxView() {
+function renderInboxView({ skipAutoOpenThread = false } = {}) {
   if (isDesktopChatSplit({ view: state.view, isCompactViewport: isCompactWorkbenchViewport() })) {
-    ensureDesktopChatSplit();
+    ensureDesktopChatSplit({ skipAutoOpen: skipAutoOpenThread });
     return;
   }
   undockItemDrawer({ closeIfDocked: true });
@@ -2064,7 +2264,9 @@ function renderListView() {
     <div class="mobile-list-cards">${mobileCards}</div>
   `;
   $('mainContent').querySelectorAll('[data-item-id]').forEach((el) => {
-    el.addEventListener('click', () => openItemDrawer(el.dataset.itemId, 'chat'));
+    el.addEventListener('click', () =>
+      openItemFromView(el.dataset.itemId, { fromView: 'list', initialPane: 'chat' })
+    );
   });
 }
 
@@ -2132,8 +2334,14 @@ function renderProposalsView() {
       })
       .join('');
 
+    const targetThreadId =
+      p.item_id ||
+      canonicalAgentIdForProject(
+        p.payload?.project || (state.project !== 'all' ? state.project : 'general')
+      );
+
     return `
-      <article class="proposal-card ${isBlocker ? 'is-blocker' : 'is-suggestion'} ${isMerge ? 'is-merge-proposal' : ''} ${isStale ? 'is-stale' : ''}" data-proposal-id="${escapeHtml(p.id)}">
+      <article class="proposal-card is-jumpable ${isBlocker ? 'is-blocker' : 'is-suggestion'} ${isMerge ? 'is-merge-proposal' : ''} ${isStale ? 'is-stale' : ''}" data-proposal-id="${escapeHtml(p.id)}" data-review-target-item="${escapeHtml(targetThreadId)}">
         <div class="proposal-header">
           <div>
             <span class="item-id-chip">${escapeHtml(p.item_id || 'NEW')}</span>
@@ -2166,6 +2374,26 @@ function renderProposalsView() {
   bindProposalActionButtons($('mainContent'), {
     staleProposalIds: state.project !== 'all' ? staleProposals.map((p) => p.id) : null,
   });
+  $('mainContent')
+    .querySelectorAll('.proposal-card[data-review-target-item]')
+    .forEach((card) => {
+      card.addEventListener('click', (e) => {
+        if (
+          e.target.closest(
+            'button, a, input, select, textarea, summary, details, .md-code-copy-btn, .md-file-pill, .md-item-pill, .vp-btn, .vp-seg-btn'
+          )
+        ) {
+          return;
+        }
+        const targetId = card.dataset.reviewTargetItem;
+        if (!targetId) return;
+        openItemFromView(targetId, {
+          fromView: 'proposals',
+          initialPane: 'chat',
+          openProposalId: card.dataset.proposalId || '',
+        });
+      });
+    });
   hydrateVisualPreviews($('mainContent')).catch(() => {});
 }
 
@@ -2668,7 +2896,7 @@ function renderUsageView() {
   });
 }
 
-function renderMain() {
+function renderMain({ skipAutoOpenThread = false } = {}) {
   renderSidebar();
   renderTopbar();
   const isDefaultWorkspaceView =
@@ -2690,7 +2918,7 @@ function renderMain() {
   if (!isDesktopChatSplit({ view: state.view, isCompactViewport: isCompactWorkbenchViewport() })) {
     undockItemDrawer({ closeIfDocked: true });
   }
-  if (state.view === 'inbox') renderInboxView();
+  if (state.view === 'inbox') renderInboxView({ skipAutoOpenThread });
   else if (state.view === 'board') renderBoardView();
   else if (state.view === 'list') renderListView();
   else if (state.view === 'proposals') renderProposalsView();
@@ -2725,7 +2953,7 @@ function attachCardListeners() {
   document.querySelectorAll('.card').forEach((card) => {
     card.addEventListener('click', (e) => {
       if (e.target.closest('select, button, a')) return;
-      openItemDrawer(card.dataset.itemId, 'chat');
+      openItemFromView(card.dataset.itemId, { fromView: 'board', initialPane: 'chat' });
     });
     card.addEventListener('dragstart', () => {
       state.dragItemId = card.dataset.itemId;
@@ -2769,7 +2997,18 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
   };
 
   container.querySelectorAll('[data-open-item]').forEach((btn) => {
-    btn.addEventListener('click', () => openItemDrawer(btn.dataset.openItem));
+    btn.addEventListener('click', () => {
+      if (state.view === 'proposals') {
+        const propId = btn.closest('[data-proposal-id]')?.dataset?.proposalId || '';
+        openItemFromView(btn.dataset.openItem, {
+          fromView: 'proposals',
+          initialPane: 'chat',
+          openProposalId: propId,
+        });
+      } else {
+        openItemDrawer(btn.dataset.openItem);
+      }
+    });
   });
   container.querySelectorAll('[data-dispatch-override]').forEach((selectEl) => {
     selectEl.addEventListener('change', () => {
@@ -3168,6 +3407,12 @@ function getActiveChatPendingProposals() {
 
 function renderChatPendingStrip() {
   const stripEl = $('chatPendingApprovalsStrip');
+  const pendingCount = getActiveChatPendingProposals().length;
+  const badge = $('canvasReviewCountBadge');
+  if (badge) {
+    badge.textContent = String(pendingCount);
+    badge.classList.toggle('hidden', pendingCount === 0);
+  }
   if (!stripEl) return;
   const html = renderPendingApprovalsStripHtml(
     state.activeChat.proposals,
@@ -3176,10 +3421,16 @@ function renderChatPendingStrip() {
   if (!html) {
     stripEl.innerHTML = '';
     stripEl.classList.add('hidden');
+    if (isCanvasSheetEligibleNow() && state.canvasSheet.open && state.canvasSheet.tab === 'review' && !state.approvalModal.open) {
+      syncCanvasSheetUi();
+    }
     return;
   }
   stripEl.innerHTML = html;
   stripEl.classList.remove('hidden');
+  if (isCanvasSheetEligibleNow() && state.canvasSheet.open && state.canvasSheet.tab === 'review' && !state.approvalModal.open) {
+    syncCanvasSheetUi();
+  }
 }
 
 function resolveModalProposalAndMessage(modalState) {
@@ -3211,6 +3462,17 @@ function closeApprovalDetailModal() {
     backdrop.classList.add('hidden');
     backdrop.setAttribute('aria-hidden', 'true');
   }
+  if (isCanvasSheetEligibleNow()) {
+    if (state.canvasSheet.open && state.canvasSheet.tab === 'review') {
+      state.canvasSheet = closeCanvasSheetState(state.canvasSheet, { keepArtifact: true });
+    }
+    syncCanvasSheetUi();
+  } else {
+    undockCanvasSheet({
+      ...getCanvasSheetRefs(),
+      inspectorOpen: Boolean(state.inspectorOpen),
+    });
+  }
 }
 
 function renderApprovalDetailModal({ queueNavOnly = false } = {}) {
@@ -3219,6 +3481,9 @@ function renderApprovalDetailModal({ queueNavOnly = false } = {}) {
   if (!state.approvalModal.open) {
     backdrop.classList.add('hidden');
     backdrop.setAttribute('aria-hidden', 'true');
+    if (isCanvasSheetEligibleNow()) {
+      syncCanvasSheetUi();
+    }
     return;
   }
 
@@ -3252,8 +3517,22 @@ function renderApprovalDetailModal({ queueNavOnly = false } = {}) {
     queueNavEl.classList.toggle('hidden', !queueNavHtml);
   }
 
-  backdrop.classList.remove('hidden');
-  backdrop.setAttribute('aria-hidden', 'false');
+  // Reconcile Canvas dock vs overlay modal BEFORE queueNavOnly return so zero backdrop ever leaks
+  if (isCanvasSheetEligibleNow()) {
+    backdrop.classList.add('hidden');
+    backdrop.setAttribute('aria-hidden', 'true');
+    if (!queueNavOnly) {
+      state.canvasSheet = openCanvasSheetState(state.canvasSheet, { tab: 'review' });
+    }
+    syncCanvasSheetUi();
+  } else {
+    undockCanvasSheet({
+      ...getCanvasSheetRefs(),
+      inspectorOpen: Boolean(state.inspectorOpen),
+    });
+    backdrop.classList.remove('hidden');
+    backdrop.setAttribute('aria-hidden', 'false');
+  }
 
   if (queueNavOnly) return;
 
@@ -4670,8 +4949,67 @@ function disconnectItemStream() {
   }
 }
 
+async function openItemFromView(
+  itemId,
+  { fromView = '', initialPane = 'chat', openProposalId = '' } = {}
+) {
+  if (!itemId) return;
+  if (fromView === 'board' || fromView === 'list' || fromView === 'proposals') {
+    state.returnOrigin = {
+      view: fromView,
+      label: fromView === 'proposals' ? 'Back to Reviews' : 'Back to Tasks',
+    };
+  } else {
+    state.returnOrigin = null;
+  }
+
+  if (!isCompactWorkbenchViewport()) {
+    const targetItem =
+      state.items.find((i) => i.id === itemId) ||
+      state.agents.find((a) => a.id === itemId);
+    if (
+      state.project !== 'all' &&
+      targetItem?.project &&
+      targetItem.project !== state.project
+    ) {
+      state.project = targetItem.project === 'general' ? 'all' : targetItem.project;
+    }
+    if (state.view !== 'inbox') {
+      state.view = 'inbox';
+    }
+    renderMain({ skipAutoOpenThread: true });
+  }
+
+  await openItemDrawer(itemId, initialPane);
+  syncChatReturnOriginPill();
+
+  if (openProposalId && state.activeItemId === itemId) {
+    openApprovalDetailModal({ proposalId: openProposalId, queueMode: false });
+  }
+}
+
+async function jumpToThreadInChats(itemId, { projectSlug = '', isAgent = false } = {}) {
+  if (!itemId) return;
+  state.returnOrigin = null;
+  if (state.project !== 'all' && projectSlug && state.project !== projectSlug) {
+    state.project = projectSlug === 'general' ? 'all' : projectSlug;
+  }
+  if (!isCompactWorkbenchViewport() && state.view !== 'inbox') {
+    state.view = 'inbox';
+    renderMain({ skipAutoOpenThread: true });
+  }
+  if (isAgent && projectSlug) {
+    await openProjectAgent(projectSlug);
+  } else {
+    await openItemDrawer(itemId, 'chat');
+  }
+  syncChatReturnOriginPill();
+}
+
 async function openItemDrawer(itemId, initialPane = 'chat') {
+  const openSeq = ++itemOpenSeq;
   closeApprovalDetailModal();
+  state.canvasSheet = closeCanvasSheetState(state.canvasSheet);
   disconnectItemStream();
   const cached =
     state.items.find((i) => i.id === itemId) || state.agents.find((a) => a.id === itemId);
@@ -4722,6 +5060,11 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
     isCompactViewport: isCompactWorkbenchViewport(),
   });
   setInspectorOpen(initialInspectorOpen, { persist: false });
+  if (isCanvasSheetEligibleNow()) {
+    const slot = $('chatCanvasArtifactSlot');
+    if (slot) slot.innerHTML = '';
+    syncCanvasSheetUi();
+  }
   closeComposerPopovers();
   $('chatSubagentsBar')?.classList.add('hidden');
   const subList = $('chatSubagentsList');
@@ -4738,6 +5081,7 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
   $('itemDrawer').classList.remove('hidden');
   $('itemDrawer').setAttribute('aria-hidden', 'false');
   syncSidebarActiveThreadHighlight();
+  syncChatReturnOriginPill();
 
   if (cached) populateDrawerFields(cached);
 
@@ -4887,8 +5231,9 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
 
   try {
     await loadItemChat(itemId, { forceScroll: true });
+    if (openSeq !== itemOpenSeq || state.activeItemId !== itemId) return;
   } catch (err) {
-    if (state.activeItemId === itemId) {
+    if (openSeq === itemOpenSeq && state.activeItemId === itemId) {
       disconnectItemStream();
       showToast(err.message, 'error');
     }
@@ -4897,9 +5242,15 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
 
 function closeItemDrawer() {
   closeApprovalDetailModal();
+  state.canvasSheet = closeCanvasSheetState(state.canvasSheet);
+  undockCanvasSheet({
+    ...getCanvasSheetRefs(),
+    inspectorOpen: false,
+  });
   disconnectItemStream();
   state.activeItemId = null;
   state.activeItem = null;
+  state.returnOrigin = null;
   state.chatSelectionInitializedFor = null;
   state.chatHarness = state.harnessSettings?.defaultHarness || 'agy';
   state.chatModel = '';
@@ -4917,6 +5268,7 @@ function closeItemDrawer() {
   if (isChatDrawerDocked()) {
     syncDockedChatStageVisibility();
   }
+  syncChatReturnOriginPill();
   syncSidebarActiveThreadHighlight();
 }
 
@@ -5117,7 +5469,13 @@ function openModal(id) {
   $(id).classList.remove('hidden');
 }
 function closeModal(id) {
-  $(id).classList.add('hidden');
+  const el = $(id);
+  if (!el) return;
+  el.classList.add('hidden');
+  if (id === 'chatSwitcherModal') {
+    el.setAttribute('aria-hidden', 'true');
+    chatPickerController?.reset();
+  }
 }
 
 function openCreateItemModal() {
@@ -5305,6 +5663,22 @@ function openProjectModal(slug = null) {
   openModal('projectModal');
 }
 
+function openChatSwitcher() {
+  const loginVisible = $('loginScreen') && !$('loginScreen').classList.contains('hidden');
+  if (loginVisible) return;
+  sidebarMenuController?.close();
+  closeComposerPopovers();
+  openModal('chatSwitcherModal');
+  $('chatSwitcherModal')?.setAttribute('aria-hidden', 'false');
+  chatPickerController?.open();
+}
+
+function closeChatSwitcher() {
+  closeModal('chatSwitcherModal');
+  $('chatSwitcherModal')?.setAttribute('aria-hidden', 'true');
+  chatPickerController?.reset();
+}
+
 function bindEvents() {
   const mdEventOpts = {
     onOpenItem: (targetItemId) => openItemDrawer(targetItemId, 'chat'),
@@ -5319,11 +5693,15 @@ function bindEvents() {
   bindMarkdownEvents($('chatStreamingContent'), mdEventOpts);
   bindMarkdownEvents($('drawerBodyPreview'), mdEventOpts);
   bindMarkdownEvents($('mainContent'), mdEventOpts);
+  bindMarkdownEvents($('chatCanvasArtifactSlot'), mdEventOpts);
   bindChangeMapEvents($('mainContent'));
   bindChangeMapEvents($('approvalDetailBody'));
+  bindChangeMapEvents($('chatCanvasArtifactSlot'));
 
   const switchView = (view) => {
     state.view = view;
+    state.returnOrigin = null;
+    syncChatReturnOriginPill();
     closeMobileSidebar();
     closeModal('projectSheetModal');
     renderMain();
@@ -5334,6 +5712,51 @@ function bindEvents() {
     }
     $('mainContent').scrollTop = 0;
   };
+
+  // Cmd/Ctrl+K Quick Chat Switcher (FEAT-066)
+  chatPickerController = createChatPickerController({
+    inputEl: $('chatSwitcherInput'),
+    listEl: $('chatSwitcherList'),
+    getData: () => {
+      const proposalCtx = getProposalPartitionContext();
+      return {
+        projects: state.projects,
+        items: state.items,
+        agents: state.agents,
+        proposalsByItem: buildProposalsByItemMap(proposalCtx),
+        partitionCtx: proposalCtx,
+        getActivityTime: getItemActivityTime,
+        activeItemId: state.activeItemId,
+        activeProject: state.project,
+      };
+    },
+    onSelect: (entry) => {
+      closeChatSwitcher();
+      if (!entry?.id) return;
+      jumpToThreadInChats(entry.id, {
+        projectSlug: entry.projectSlug || '',
+        isAgent: Boolean(entry.isAgent),
+      });
+    },
+    onClose: () => closeChatSwitcher(),
+  });
+  chatPickerController.bindEvents();
+  $('btnQuickChatSwitcher')?.addEventListener('click', () => openChatSwitcher());
+  $('btnSidebarQuickSwitcher')?.addEventListener('click', (e) => {
+    e.stopPropagation();
+    openChatSwitcher();
+  });
+  $('chatSwitcherModal')?.addEventListener('click', (e) => {
+    if (e.target === $('chatSwitcherModal')) closeChatSwitcher();
+  });
+  $('btnChatReturnOrigin')?.addEventListener('click', () => {
+    const targetView = state.returnOrigin?.view;
+    state.returnOrigin = null;
+    syncChatReturnOriginPill();
+    if (targetView) {
+      switchView(targetView);
+    }
+  });
 
   // Sidebar Settings & Tools Disclosure Popover (FEAT-056)
   sidebarMenuController = createSidebarMenuController({
@@ -5467,17 +5890,9 @@ function bindEvents() {
       const threadId = threadBtn.dataset.openChatThread;
       const threadProject = threadBtn.dataset.projectSlug || '';
       if (!threadId) return;
-      if (state.project !== 'all' && threadProject && state.project !== threadProject) {
-        state.project = threadProject;
-      }
       closeMobileSidebar();
       closeModal('projectSheetModal');
-      if (!isCompactWorkbenchViewport() && state.view !== 'inbox') {
-        state.view = 'inbox';
-        state.activeItemId = threadId;
-        renderMain();
-      }
-      openItemDrawer(threadId, 'chat');
+      jumpToThreadInChats(threadId, { projectSlug: threadProject });
       return;
     }
     const agentBtn = e.target.closest('[data-open-project-agent]');
@@ -5553,7 +5968,24 @@ function bindEvents() {
     const compactMql = window.matchMedia('(max-width: 960px)');
     const onCompactBreakpointChange = () => {
       if (isCompactWorkbenchViewport()) {
+        const hadOpenApproval = Boolean(state.approvalModal.open);
+        undockCanvasSheet({
+          ...getCanvasSheetRefs(),
+          inspectorOpen: false,
+        });
+        state.canvasSheet = closeCanvasSheetState(state.canvasSheet);
         undockItemDrawer({ closeIfDocked: true });
+        if (hadOpenApproval) {
+          closeApprovalDetailModal();
+        }
+      } else if (state.view === 'inbox') {
+        renderMain();
+        if (state.approvalModal.open) {
+          renderApprovalDetailModal({ queueNavOnly: false });
+        } else {
+          syncCanvasSheetUi();
+        }
+        return;
       }
       if (state.view === 'inbox') {
         renderMain();
@@ -6097,6 +6529,66 @@ function bindEvents() {
     chatScrollController.jumpToBottom($('chatTimeline'));
   });
 
+  // Capture-phase hook on #chatTimeline to open visual previews & code/diff blocks in Canvas Artifact tab on desktop
+  $('chatTimeline')?.addEventListener(
+    'click',
+    (e) => {
+      if (!isCanvasSheetEligibleNow()) return;
+      const expandBtn = e.target.closest('[data-vp-action="expand"]');
+      if (expandBtn) {
+        const block = expandBtn.closest('.md-visual-block');
+        if (block && !block.closest('#chatStreamingBubble')) {
+          const artifact = extractCanvasArtifactFromBlock(block);
+          if (artifact) {
+            e.preventDefault();
+            e.stopPropagation();
+            openCanvasArtifact(artifact);
+            return;
+          }
+        }
+      }
+      const codeHeader = e.target.closest('.md-code-block:not(.md-visual-block) .md-code-header');
+      if (codeHeader && !e.target.closest('.md-code-copy-btn')) {
+        const block = codeHeader.closest('.md-code-block');
+        if (block && !block.closest('#chatStreamingBubble')) {
+          const artifact = extractCanvasArtifactFromBlock(block);
+          if (artifact) {
+            e.preventDefault();
+            e.stopPropagation();
+            openCanvasArtifact(artifact);
+          }
+        }
+      }
+    },
+    true
+  );
+
+  // Canvas Side-Sheet tab switching & close (FEAT-066)
+  $('chatCanvasSheet')?.addEventListener('click', (e) => {
+    if (e.target.closest('[data-close-canvas-sheet]')) {
+      closeCanvasSheet({ closeApproval: true });
+      return;
+    }
+    const reviewQueueBtn = e.target.closest('[data-canvas-open-review-queue]');
+    if (reviewQueueBtn) {
+      openApprovalDetailModal({ queueMode: true });
+      return;
+    }
+    const tabBtn = e.target.closest('[data-canvas-tab]');
+    if (!tabBtn) return;
+    const nextTab = tabBtn.dataset.canvasTab;
+    if (!nextTab) return;
+    if (nextTab === 'review' && !state.approvalModal.open && getActiveChatPendingProposals().length > 0) {
+      openApprovalDetailModal({ queueMode: true });
+      return;
+    }
+    state.canvasSheet = setCanvasSheetTabState(state.canvasSheet, nextTab);
+    if (nextTab === 'artifact') {
+      renderCanvasArtifactSlot();
+    }
+    syncCanvasSheetUi();
+  });
+
   // Delegated listeners for compact in-chat approval cards, pending strip & detail modal (bound once)
   $('chatPane')?.addEventListener('click', (e) => {
     const reviewAllBtn = e.target.closest('[data-review-all-approvals]');
@@ -6116,11 +6608,32 @@ function bindEvents() {
         messageId: detailBtn.dataset.approvalMsgId || '',
         queueMode: false,
       });
+      return;
+    }
+    if (shouldInspectApprovalCardTarget(e.target)) {
+      const card = e.target.closest('.chat-approval-card');
+      const propId = card?.dataset?.proposalId || '';
+      const msgId = card?.dataset?.approvalMsgId || '';
+      if (propId || msgId) {
+        openApprovalDetailModal({
+          proposalId: propId,
+          messageId: msgId,
+          queueMode: false,
+        });
+      }
     }
   });
 
+  // Backdrop-only close stays on #approvalDetailModal; card delegation lives on #approvalDetailCard
+  // so moving #approvalDetailCard intact into #chatCanvasReviewSlot preserves all handlers.
   $('approvalDetailModal')?.addEventListener('click', (e) => {
-    if (e.target === $('approvalDetailModal') || e.target.closest('[data-close-approval-detail]')) {
+    if (e.target === $('approvalDetailModal')) {
+      closeApprovalDetailModal();
+    }
+  });
+
+  $('approvalDetailCard')?.addEventListener('click', (e) => {
+    if (e.target.closest('[data-close-approval-detail]')) {
       closeApprovalDetailModal();
       return;
     }
@@ -6315,27 +6828,41 @@ function bindEvents() {
 
   // Keyboard shortcuts
   document.addEventListener('keydown', (e) => {
-    const approvalModalAction = shouldHandleApprovalModalKeydown(
-      e,
-      state.approvalModal,
-      document.activeElement
-    );
-    if (approvalModalAction === 'close') {
-      e.preventDefault();
-      closeApprovalDetailModal();
-      return;
-    }
-    if (approvalModalAction === 'prev' || approvalModalAction === 'next') {
-      e.preventDefault();
-      const next = stepApprovalQueue(
-        state.approvalModal,
-        approvalModalAction === 'next' ? 1 : -1
-      );
-      if (next !== state.approvalModal) {
-        state.approvalModal = next;
-        renderApprovalDetailModal({ queueNavOnly: false });
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && String(e.key || '').toLowerCase() === 'k') {
+      const loginVisible = $('loginScreen') && !$('loginScreen').classList.contains('hidden');
+      if (!loginVisible) {
+        e.preventDefault();
+        if ($('chatSwitcherModal') && !$('chatSwitcherModal').classList.contains('hidden')) {
+          closeChatSwitcher();
+        } else {
+          openChatSwitcher();
+        }
       }
       return;
+    }
+    if (isApprovalModalOverlayOpen()) {
+      const approvalModalAction = shouldHandleApprovalModalKeydown(
+        e,
+        state.approvalModal,
+        document.activeElement
+      );
+      if (approvalModalAction === 'close') {
+        e.preventDefault();
+        closeApprovalDetailModal();
+        return;
+      }
+      if (approvalModalAction === 'prev' || approvalModalAction === 'next') {
+        e.preventDefault();
+        const next = stepApprovalQueue(
+          state.approvalModal,
+          approvalModalAction === 'next' ? 1 : -1
+        );
+        if (next !== state.approvalModal) {
+          state.approvalModal = next;
+          renderApprovalDetailModal({ queueNavOnly: false });
+        }
+        return;
+      }
     }
     if (isTerminalToggleShortcut(e)) {
       const loginVisible = $('loginScreen') && !$('loginScreen').classList.contains('hidden');
@@ -6376,9 +6903,14 @@ function bindEvents() {
         return;
       }
       if (isAnyModalOpen()) {
+        closeChatSwitcher();
         ['itemModal', 'projectModal', 'agentModal', 'pairRunnerModal', 'settingsModal', 'modelSettingsModal', 'projectSheetModal'].forEach(
           closeModal
         );
+        return;
+      }
+      if (state.canvasSheet.open) {
+        closeCanvasSheet({ closeApproval: true });
         return;
       }
       if (state.activeItemId && state.inspectorOpen) {
@@ -6389,6 +6921,32 @@ function bindEvents() {
         closeItemDrawer();
       }
       return;
+    }
+    if (
+      !isAnyModalOpen() &&
+      !isAnyPopoverOpen() &&
+      !document.activeElement?.closest?.('#terminalDrawer') &&
+      state.canvasSheet.open &&
+      state.canvasSheet.tab === 'review' &&
+      state.approvalModal.open
+    ) {
+      const canvasStepAction = shouldHandleApprovalModalKeydown(
+        e,
+        state.approvalModal,
+        document.activeElement
+      );
+      if (canvasStepAction === 'prev' || canvasStepAction === 'next') {
+        e.preventDefault();
+        const next = stepApprovalQueue(
+          state.approvalModal,
+          canvasStepAction === 'next' ? 1 : -1
+        );
+        if (next !== state.approvalModal) {
+          state.approvalModal = next;
+          renderApprovalDetailModal({ queueNavOnly: false });
+        }
+        return;
+      }
     }
     if (
       shouldHandleInspectorShortcut(e, {
