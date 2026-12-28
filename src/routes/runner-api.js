@@ -6,6 +6,7 @@ import {
   MAX_BUS_ANSWER_CHARS,
 } from '../core/agent-bus.js';
 import { computeDiscoveredReposCatalog as defaultComputeDiscoveredReposCatalog } from '../core/repo-discovery.js';
+import { requireOperatorSession } from '../core/security.js';
 
 /**
  * Runners Dashboard & Host Runner Protocol HTTP routes.
@@ -30,7 +31,9 @@ export function createRunnerApiHandlers({
     const effectiveCfg = cfg ?? (typeof resolveConfig === 'function' ? resolveConfig() : {});
     const effectiveAuth =
       authState ??
-      (typeof getAuthState === 'function' ? getAuthState(req, effectiveCfg) : { username: 'user' });
+      (typeof getAuthState === 'function'
+        ? await getAuthState(req, effectiveCfg)
+        : { username: 'user' });
 
     // Lightweight runner token verification endpoint (used by `handoff doctor`)
     if (method === 'GET' && pathname === '/api/runner/ping') {
@@ -79,8 +82,12 @@ export function createRunnerApiHandlers({
 
     const runnerRestartMatch = pathname.match(/^\/api\/runners\/([^/]+)\/restart$/);
     if (runnerRestartMatch && method === 'POST') {
-      if (effectiveAuth.authEnabled && effectiveAuth.isRunner) {
-        sendJson(res, 403, { error: 'Runner restart requires an authenticated web session.' });
+      if (
+        !requireOperatorSession(effectiveAuth, res, {
+          sendJson,
+          message: 'Runner restart requires an authenticated web session.',
+        })
+      ) {
         return true;
       }
       if (typeof store.requestRunnerRestart !== 'function') {

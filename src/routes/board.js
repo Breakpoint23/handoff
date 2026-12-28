@@ -6,6 +6,8 @@ import {
   normalizeModelSettings,
   extractRunnerModelDefaults,
 } from '../core/model-policy.js';
+import { requireOperatorSession } from '../core/security.js';
+import { isEphemeralAskSession } from '../core/agent-bus.js';
 
 /**
  * Board, Settings, Projects, Items, Chat, and Sessions HTTP routes.
@@ -28,7 +30,9 @@ export function createBoardHandlers({
     const effectiveCfg = cfg ?? (typeof resolveConfig === 'function' ? resolveConfig() : {});
     const effectiveAuth =
       authState ??
-      (typeof getAuthState === 'function' ? getAuthState(req, effectiveCfg) : { username: 'user' });
+      (typeof getAuthState === 'function'
+        ? await getAuthState(req, effectiveCfg)
+        : { username: 'user' });
 
     // ---- Bootstrap ----
     if (method === 'GET' && pathname === '/api/bootstrap') {
@@ -183,6 +187,14 @@ export function createBoardHandlers({
         return true;
       }
       if (method === 'PUT' || method === 'PATCH') {
+        if (
+          !requireOperatorSession(effectiveAuth, res, {
+            sendJson,
+            message: 'Runner bearer tokens cannot modify model settings.',
+          })
+        ) {
+          return true;
+        }
         const body = await readJsonBody(req);
         const modelSettings = await store.updateModelSettings(body);
         hub?.emitGlobal('settings_updated', { modelSettings });
@@ -202,6 +214,14 @@ export function createBoardHandlers({
         return true;
       }
       if (method === 'PUT' || method === 'PATCH') {
+        if (
+          !requireOperatorSession(effectiveAuth, res, {
+            sendJson,
+            message: 'Runner bearer tokens cannot modify harness settings.',
+          })
+        ) {
+          return true;
+        }
         const body = await readJsonBody(req);
         const harnessSettings = await store.updateHarnessSettings({
           defaultHarness: body.defaultHarness ?? body.default_harness,
@@ -229,6 +249,14 @@ export function createBoardHandlers({
         return true;
       }
       if (method === 'PUT' || method === 'PATCH') {
+        if (
+          !requireOperatorSession(effectiveAuth, res, {
+            sendJson,
+            message: 'Runner bearer tokens cannot modify agent dispatch policy.',
+          })
+        ) {
+          return true;
+        }
         const body = await readJsonBody(req);
         const agentPolicy = await store.updateAgentPolicy({
           defaultDispatchPolicy: body.defaultDispatchPolicy,
@@ -357,6 +385,14 @@ export function createBoardHandlers({
     if (projectMatch) {
       const slug = projectMatch[1];
       if (method === 'PATCH') {
+        if (
+          !requireOperatorSession(effectiveAuth, res, {
+            sendJson,
+            message: 'Runner bearer tokens cannot modify project settings.',
+          })
+        ) {
+          return true;
+        }
         const body = await readJsonBody(req);
         const project = await store.updateProject(slug, body);
         hub?.emitGlobal('projects_updated', { project });
@@ -364,6 +400,14 @@ export function createBoardHandlers({
         return true;
       }
       if (method === 'DELETE') {
+        if (
+          !requireOperatorSession(effectiveAuth, res, {
+            sendJson,
+            message: 'Runner bearer tokens cannot delete projects.',
+          })
+        ) {
+          return true;
+        }
         const result = await store.deleteProject(slug);
         hub?.emitGlobal('projects_updated', result);
         sendJson(res, 200, result);
@@ -385,6 +429,14 @@ export function createBoardHandlers({
       return true;
     }
     if (method === 'POST' && pathname === '/api/items') {
+      if (
+        !requireOperatorSession(effectiveAuth, res, {
+          sendJson,
+          message: 'Runner bearer tokens cannot directly create items. Use POST /api/proposals instead.',
+        })
+      ) {
+        return true;
+      }
       const body = await readJsonBody(req);
       const item = await store.createItem(body);
       hub?.emitGlobal('item_updated', { item });
@@ -496,6 +548,14 @@ export function createBoardHandlers({
         return true;
       }
       if (method === 'POST') {
+        if (
+          !requireOperatorSession(effectiveAuth, res, {
+            sendJson,
+            message: 'Runner bearer tokens cannot directly post operator messages. Use proposals or inter-agent bus.',
+          })
+        ) {
+          return true;
+        }
         const body = await readJsonBody(req);
         const dispatch = body.dispatch !== false;
         if (dispatch) {
@@ -565,6 +625,14 @@ export function createBoardHandlers({
 
     const chatPrefsMatch = pathname.match(/^\/api\/items\/([^/]+)\/chat-preferences$/);
     if (chatPrefsMatch && (method === 'PUT' || method === 'PATCH')) {
+      if (
+        !requireOperatorSession(effectiveAuth, res, {
+          sendJson,
+          message: 'Runner bearer tokens cannot update chat preferences.',
+        })
+      ) {
+        return true;
+      }
       const itemId = chatPrefsMatch[1];
       const body = await readJsonBody(req);
       const item = await store.updateItemChatPreferences(itemId, {
@@ -581,6 +649,14 @@ export function createBoardHandlers({
 
     const resetChatMatch = pathname.match(/^\/api\/items\/([^/]+)\/reset-chat$/);
     if (resetChatMatch && method === 'POST') {
+      if (
+        !requireOperatorSession(effectiveAuth, res, {
+          sendJson,
+          message: 'Runner bearer tokens cannot reset chat threads.',
+        })
+      ) {
+        return true;
+      }
       const itemId = resetChatMatch[1];
       const result = await store.resetItemChat(itemId, {
         author: effectiveAuth.username || 'user',
@@ -677,6 +753,14 @@ export function createBoardHandlers({
         return true;
       }
       if (method === 'PATCH') {
+        if (
+          !requireOperatorSession(effectiveAuth, res, {
+            sendJson,
+            message: 'Runner bearer tokens cannot directly modify items. Use POST /api/proposals instead.',
+          })
+        ) {
+          return true;
+        }
         const body = await readJsonBody(req);
         const supersededProposals = [];
         const item = await store.updateItem(id, body, null, {
@@ -691,6 +775,14 @@ export function createBoardHandlers({
         return true;
       }
       if (method === 'DELETE') {
+        if (
+          !requireOperatorSession(effectiveAuth, res, {
+            sendJson,
+            message: 'Runner bearer tokens cannot delete items.',
+          })
+        ) {
+          return true;
+        }
         const result = await store.deleteItem(id);
         hub?.emitGlobal('item_deleted', result);
         sendJson(res, 200, result);
@@ -711,8 +803,38 @@ export function createBoardHandlers({
     const sessionCancelMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/cancel$/);
     if (sessionCancelMatch && method === 'POST') {
       const body = await readJsonBody(req);
+      let force = Boolean(body?.force);
+      if (effectiveAuth?.authEnabled && (effectiveAuth?.isRunnerToken || effectiveAuth?.isRunner)) {
+        const callerSid = String(
+          body?.sourceSessionId ??
+            body?.source_session_id ??
+            req.headers?.['x-handoff-session-id'] ??
+            ''
+        ).trim();
+        let target = null;
+        try {
+          target = await store.getSession(sessionCancelMatch[1]);
+        } catch (err) {
+          if (err?.code !== '22P02') throw err;
+        }
+        const isOwnedAsk =
+          Boolean(target) &&
+          isEphemeralAskSession(target) &&
+          target.metadata?.bus_kind === 'agent_ask' &&
+          Boolean(callerSid) &&
+          String(target.metadata?.source_session_id || '').trim() === callerSid;
+        if (!isOwnedAsk) {
+          sendJson(res, 403, {
+            error:
+              'Runner bearer tokens may only cancel owned ephemeral inter-agent ask sessions.',
+            code: 'FORBIDDEN_RUNNER_SCOPE',
+          });
+          return true;
+        }
+        force = false;
+      }
       const result = await store.requestCancelSession(sessionCancelMatch[1], {
-        force: Boolean(body?.force),
+        force,
       });
       notifyPermissionWaiters(null, result.session.id);
       notifySessionWaiters(result.session.id);

@@ -5,6 +5,7 @@ import {
   normalizeRepoIdentity,
   computeDiscoveredReposCatalog,
 } from '../core/repo-discovery.js';
+import { requireOperatorSession } from '../core/security.js';
 
 const IMPORT_COLOR_PALETTE = [
   '#6366f1',
@@ -54,6 +55,14 @@ export function createRepoDiscoveryHandlers({ store, hub = null, sendJson, readJ
     }
 
     if (method === 'POST' && pathname === '/api/repos/import') {
+      if (
+        !requireOperatorSession(authState, res, {
+          sendJson,
+          message: 'Runner bearer tokens cannot import discovered repositories.',
+        })
+      ) {
+        return true;
+      }
       let body;
       try {
         body = await readJsonBody(req);

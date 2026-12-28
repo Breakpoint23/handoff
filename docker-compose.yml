@@ -46,6 +46,7 @@ services:
       NODE_ENV: production
       HANDOFF_HOST: 0.0.0.0
       HANDOFF_PORT: 3456
+      HANDOFF_TRUST_PROXY: ${HANDOFF_TRUST_PROXY:-private}
       DATABASE_URL: postgresql://${POSTGRES_USER:-handoff}:${POSTGRES_PASSWORD:-handoff_change_me}@postgres:5432/${POSTGRES_DB:-handoff}
       HANDOFF_AUTH_USER: ${HANDOFF_AUTH_USER:-admin}
       HANDOFF_AUTH_PASSWORD: ${HANDOFF_AUTH_PASSWORD:-}

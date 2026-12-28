@@ -2834,6 +2834,22 @@ export class MemoryDbStore {
     return true;
   }
 
+  async getAuthSessionEpoch() {
+    const raw = await this.getSetting('auth_session_epoch', null);
+    const parsed = Number(typeof raw === 'object' && raw !== null ? raw.epoch : raw);
+    return Number.isInteger(parsed) && parsed >= 1 ? parsed : 1;
+  }
+
+  async bumpAuthSessionEpoch() {
+    const current = await this.getAuthSessionEpoch();
+    const next = current + 1;
+    await this.setSetting('auth_session_epoch', {
+      epoch: next,
+      updatedAt: new Date().toISOString(),
+    });
+    return next;
+  }
+
   async getTerminalSecuritySettings({ defaultStepUpGraceMinutes = 20 } = {}) {
     const raw = await this.getSetting('terminal_security_settings', null);
     const hasSaved = raw && typeof raw === 'object' && raw.stepUpGraceMinutes !== undefined;

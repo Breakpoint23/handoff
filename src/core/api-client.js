@@ -5,8 +5,8 @@ export class HandoffApiClient {
     this.fetch = fetchImpl;
   }
 
-  async request(apiPath, { method = 'GET', body = null, signal = undefined } = {}) {
-    const headers = {};
+  async request(apiPath, { method = 'GET', body = null, headers: extraHeaders = null, signal = undefined } = {}) {
+    const headers = extraHeaders && typeof extraHeaders === 'object' ? { ...extraHeaders } : {};
     if (this.runnerToken) headers.Authorization = `Bearer ${this.runnerToken}`;
     if (body !== null) headers['Content-Type'] = 'application/json';
 

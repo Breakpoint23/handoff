@@ -4529,6 +4529,35 @@ export class DbStore {
     return true;
   }
 
+  async getAuthSessionEpoch(client = this.pool) {
+    const raw = await this.getSetting('auth_session_epoch', null, client);
+    const parsed = Number(typeof raw === 'object' && raw !== null ? raw.epoch : raw);
+    return Number.isInteger(parsed) && parsed >= 1 ? parsed : 1;
+  }
+
+  async bumpAuthSessionEpoch() {
+    return withTransaction(this.pool, async (client) => {
+      await client.query(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('auth_session_epoch', '{"epoch":1}'::jsonb, NOW())
+         ON CONFLICT (key) DO NOTHING`
+      );
+      const res = await client.query(
+        `SELECT value FROM app_settings WHERE key = 'auth_session_epoch' FOR UPDATE`
+      );
+      const raw = res.rows[0]?.value;
+      const current = Number(typeof raw === 'object' && raw !== null ? raw.epoch : raw);
+      const safeCurrent = Number.isInteger(current) && current >= 1 ? current : 1;
+      const next = safeCurrent + 1;
+      await this.setSetting(
+        'auth_session_epoch',
+        { epoch: next, updatedAt: new Date().toISOString() },
+        client
+      );
+      return next;
+    });
+  }
+
   async getTerminalSecuritySettings({ defaultStepUpGraceMinutes = 20 } = {}, client = this.pool) {
     const raw = await this.getSetting('terminal_security_settings', null, client);
     const hasSaved = raw && typeof raw === 'object' && raw.stepUpGraceMinutes !== undefined;

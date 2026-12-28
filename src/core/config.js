@@ -10,6 +10,23 @@ import {
 
 export const DEFAULT_LOG_RETENTION_DAYS = 14;
 export const DEFAULT_LOG_MAX_FILES = 200;
+const DEFAULT_SESSION_TTL_HOURS = 336; // 14 days
+
+function normalizeCookieSameSite(value, fallback = 'Lax') {
+  const clean = String(value ?? '').trim().toLowerCase();
+  if (clean === 'strict') return 'Strict';
+  if (clean === 'lax') return 'Lax';
+  return fallback === 'Strict' ? 'Strict' : 'Lax';
+}
+
+function parseSessionTtlHours(value, fallback = DEFAULT_SESSION_TTL_HOURS) {
+  if (value === undefined || value === null || String(value).trim() === '') {
+    return fallback;
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return n;
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const TOOL_ROOT = path.resolve(__dirname, '../..');
@@ -104,6 +121,10 @@ export function getDefaultConfig() {
   return {
     port: Number(process.env.HANDOFF_PORT || process.env.PORT || 3456),
     host: process.env.HANDOFF_HOST || '0.0.0.0',
+    trustProxy:
+      process.env.HANDOFF_TRUST_PROXY !== undefined
+        ? process.env.HANDOFF_TRUST_PROXY
+        : 'loopback',
     databaseUrl: process.env.DATABASE_URL || '',
     serverUrl: process.env.HANDOFF_SERVER_URL || 'http://127.0.0.1:3456',
     runnerToken: process.env.HANDOFF_RUNNER_TOKEN || '',
@@ -116,6 +137,12 @@ export function getDefaultConfig() {
       password: process.env.HANDOFF_AUTH_PASSWORD || '',
       passwordHash: process.env.HANDOFF_AUTH_PASSWORD_HASH || '',
       sessionSecret: process.env.HANDOFF_SESSION_SECRET || '',
+      sessionTtlHours: parseSessionTtlHours(
+        process.env.HANDOFF_SESSION_TTL_HOURS,
+        DEFAULT_SESSION_TTL_HOURS
+      ),
+      cookieSameSite: normalizeCookieSameSite(process.env.HANDOFF_COOKIE_SAMESITE, 'Lax'),
+      requireCsrfHeaders: process.env.HANDOFF_REQUIRE_CSRF_HEADERS === 'true',
       allowedOrigins: String(process.env.HANDOFF_ALLOWED_ORIGINS || '')
         .split(',')
         .map((s) => s.trim())
@@ -236,6 +263,9 @@ export function loadConfig() {
     merged.port = Number(process.env.HANDOFF_PORT || process.env.PORT);
   }
   if (process.env.HANDOFF_HOST) merged.host = process.env.HANDOFF_HOST;
+  if (process.env.HANDOFF_TRUST_PROXY !== undefined) {
+    merged.trustProxy = process.env.HANDOFF_TRUST_PROXY;
+  }
   if (process.env.HANDOFF_AUTH_USER) merged.auth.username = process.env.HANDOFF_AUTH_USER;
   if (process.env.HANDOFF_AUTH_PASSWORD) merged.auth.password = process.env.HANDOFF_AUTH_PASSWORD;
   if (process.env.HANDOFF_AUTH_PASSWORD_HASH) {
@@ -243,6 +273,23 @@ export function loadConfig() {
   }
   if (process.env.HANDOFF_SESSION_SECRET) {
     merged.auth.sessionSecret = process.env.HANDOFF_SESSION_SECRET;
+  }
+  merged.auth.sessionTtlHours = parseSessionTtlHours(
+    process.env.HANDOFF_SESSION_TTL_HOURS !== undefined
+      ? process.env.HANDOFF_SESSION_TTL_HOURS
+      : merged.auth.sessionTtlHours,
+    DEFAULT_SESSION_TTL_HOURS
+  );
+  merged.auth.cookieSameSite = normalizeCookieSameSite(
+    process.env.HANDOFF_COOKIE_SAMESITE !== undefined
+      ? process.env.HANDOFF_COOKIE_SAMESITE
+      : merged.auth.cookieSameSite,
+    'Lax'
+  );
+  if (process.env.HANDOFF_REQUIRE_CSRF_HEADERS !== undefined) {
+    merged.auth.requireCsrfHeaders = process.env.HANDOFF_REQUIRE_CSRF_HEADERS === 'true';
+  } else {
+    merged.auth.requireCsrfHeaders = Boolean(merged.auth.requireCsrfHeaders);
   }
   if (process.env.HANDOFF_ALLOWED_ORIGINS) {
     merged.auth.allowedOrigins = process.env.HANDOFF_ALLOWED_ORIGINS.split(',')

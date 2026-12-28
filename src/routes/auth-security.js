@@ -24,6 +24,7 @@ import {
   normalizeOrigin,
   getExpectedRequestOrigin,
   normalizeStepUpGraceMinutes,
+  requireOperatorSession,
 } from '../core/security.js';
 
 /**
@@ -40,6 +41,7 @@ export function createAuthSecurityHandlers({
   loginLimiter,
   stepUpLimiter,
   terminalTickets,
+  revokedNonces = null,
   sendJson,
   readJsonBody,
   nodeEnv,
@@ -336,7 +338,8 @@ export function createAuthSecurityHandlers({
         return true;
       }
 
-      const ip = getClientIp(req);
+      const trustProxy = cfg?.trustProxy;
+      const ip = getClientIp(req, { trustProxy });
       const rate = loginLimiter.check(ip);
       if (!rate.allowed) {
         sendJson(
@@ -389,8 +392,26 @@ export function createAuthSecurityHandlers({
         }
 
         loginLimiter.reset(ip);
-        const token = signSessionToken(authState.secret, { username: expectedUser });
-        const cookie = buildSessionCookie(token, { secure: isRequestHttps(req) });
+        const epoch =
+          typeof store?.getAuthSessionEpoch === 'function'
+            ? await store.getAuthSessionEpoch()
+            : 1;
+        const rawTtlHours = Number(cfg.auth?.sessionTtlHours);
+        const ttlHours = Number.isFinite(rawTtlHours) && rawTtlHours > 0 ? rawTtlHours : 336;
+        const ttlMs = Math.max(1000, Math.round(ttlHours * 3600 * 1000));
+        const maxAgeSeconds = Math.max(1, Math.floor(ttlMs / 1000));
+        const sameSite = cfg.auth?.cookieSameSite || 'Lax';
+        const token = signSessionToken(authState.secret, {
+          username: expectedUser,
+          ttlMs,
+          epoch,
+          nowFn,
+        });
+        const cookie = buildSessionCookie(token, {
+          secure: isRequestHttps(req, { trustProxy }),
+          maxAgeSeconds,
+          sameSite,
+        });
         sendJson(
           res,
           200,
@@ -410,11 +431,52 @@ export function createAuthSecurityHandlers({
     }
 
     if (method === 'POST' && pathname === '/api/auth/logout') {
+      const trustProxy = cfg?.trustProxy;
+      let body = {};
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        body = {};
+      }
+      const allSessions = Boolean(body?.allSessions ?? body?.all_sessions);
+      if (allSessions) {
+        if (authState?.authEnabled) {
+          if (!authState.authenticated) {
+            sendJson(res, 401, {
+              error: 'Authentication required.',
+              code: 'AUTH_REQUIRED',
+            });
+            return true;
+          }
+          if (
+            !requireOperatorSession(authState, res, {
+              sendJson,
+              message: 'Runner bearer tokens cannot revoke all operator sessions.',
+            })
+          ) {
+            return true;
+          }
+        }
+        if (typeof store?.bumpAuthSessionEpoch === 'function') {
+          await store.bumpAuthSessionEpoch();
+        }
+        revokeAllStepUpGrace();
+        terminalTickets?.clear?.();
+      }
       if (authState?.authenticated && authState?.sessionNonce) {
+        revokedNonces?.revoke?.(authState.sessionNonce, authState.sessionExp);
         revokeSessionStepUpGrace(authState.username, authState.sessionNonce);
       }
-      const cookie = buildClearSessionCookie({ secure: isRequestHttps(req) });
-      sendJson(res, 200, { ok: true, authenticated: false }, { 'Set-Cookie': cookie });
+      const cookie = buildClearSessionCookie({
+        secure: isRequestHttps(req, { trustProxy }),
+        sameSite: cfg.auth?.cookieSameSite || 'Lax',
+      });
+      sendJson(
+        res,
+        200,
+        { ok: true, authenticated: false, ...(allSessions ? { allSessionsRevoked: true } : {}) },
+        { 'Set-Cookie': cookie }
+      );
       return true;
     }
 
@@ -442,6 +504,17 @@ export function createAuthSecurityHandlers({
       return false;
     }
 
+    // All 2FA & terminal readiness/step-up endpoints are operator browser-session-only
+    if (
+      !requireOperatorSession(authState, res, {
+        sendJson,
+        message: 'Runner bearer tokens cannot access interactive 2FA or terminal security endpoints.',
+      })
+    ) {
+      return true;
+    }
+
+    const trustProxy = cfg?.trustProxy;
     const effectiveNodeEnv = nodeEnv !== undefined ? nodeEnv : process.env.NODE_ENV;
     const record = await getTotpRecord(authState.username);
     const totpEnabled = Boolean(record?.enabled);
@@ -455,6 +528,7 @@ export function createAuthSecurityHandlers({
       const readiness = checkTerminalReadiness(req, cfg, authState, {
         nodeEnv: effectiveNodeEnv,
         totpEnabled,
+        trustProxy,
       });
       sendJson(res, 200, {
         ...readiness,
@@ -470,6 +544,7 @@ export function createAuthSecurityHandlers({
       const baseReadiness = checkTerminalReadiness(req, cfg, authState, {
         nodeEnv: effectiveNodeEnv,
         totpEnabled,
+        trustProxy,
       });
       const terminalReadiness = {
         ...baseReadiness,
@@ -499,16 +574,7 @@ export function createAuthSecurityHandlers({
       return true;
     }
 
-    // All state-changing 2FA & terminal-ticket endpoints are browser-session-only
-    if (authState.isRunnerToken ?? (authState.isRunner && authState.authEnabled)) {
-      sendJson(res, 403, {
-        error: 'Runner bearer tokens cannot access interactive 2FA or terminal step-up endpoints.',
-        code: 'USER_SESSION_REQUIRED',
-      });
-      return true;
-    }
-
-    const ip = getClientIp(req);
+    const ip = getClientIp(req, { trustProxy });
 
     // ---- Web Terminal Step-Up Grace Policy Settings ----
     if (method === 'PUT' && pathname === '/api/auth/terminal-security') {
@@ -561,6 +627,7 @@ export function createAuthSecurityHandlers({
       const readiness = checkTerminalReadiness(req, cfg, authState, {
         nodeEnv: effectiveNodeEnv,
         totpEnabled,
+        trustProxy,
       });
       if (!readiness.ready) {
         sendJson(res, readiness.status, {
@@ -676,7 +743,9 @@ export function createAuthSecurityHandlers({
         resetStepUpRate(ip, authState.username);
       }
       const reqOrigin =
-        normalizeOrigin(req.headers?.origin) || getExpectedRequestOrigin(req) || '';
+        normalizeOrigin(req.headers?.origin) ||
+        getExpectedRequestOrigin(req, { trustProxy }) ||
+        '';
       const issued = terminalTickets.issue({
         username: authState.username,
         runnerId,
@@ -919,6 +988,10 @@ export function createAuthSecurityHandlers({
       clearUsedStepInMem(authState.username);
       revokeUserStepUpGrace(authState.username);
       await withUserLock(authState.username, () => deleteTotpRecord(authState.username));
+      if (typeof store?.bumpAuthSessionEpoch === 'function') {
+        await store.bumpAuthSessionEpoch();
+      }
+      terminalTickets?.clear?.();
 
       sendJson(res, 200, { ok: true, enabled: false });
       return true;

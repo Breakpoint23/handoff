@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { getClientIp } from '../core/auth.js';
-import { getExpectedRequestOrigin } from '../core/security.js';
+import { getExpectedRequestOrigin, requireOperatorSession } from '../core/security.js';
 import {
   normalizePairingTtlMinutes,
   generatePairingToken,
@@ -17,7 +17,7 @@ import {
  */
 
 function resolvePublicServerUrl(req, cfg) {
-  const origin = getExpectedRequestOrigin(req);
+  const origin = getExpectedRequestOrigin(req, { trustProxy: cfg?.trustProxy });
   if (origin) return normalizeServerUrl(origin);
   return normalizeServerUrl(cfg?.serverUrl || `http://127.0.0.1:${cfg?.port || 3456}`);
 }
@@ -64,7 +64,7 @@ export function createPairingHandlers({
         return true;
       }
 
-      const ip = getClientIp(req);
+      const ip = getClientIp(req, { trustProxy: cfg?.trustProxy });
       if (pairingLimiter) {
         const limitCheck = pairingLimiter.check(ip);
         if (!limitCheck.allowed) {
@@ -154,11 +154,12 @@ export function createPairingHandlers({
     if (!isPairingEndpoint) return false;
 
     // Runner Bearer tokens cannot mint, list, or revoke pairing tokens when web auth is active
-    if (authState?.authEnabled && authState?.isRunner) {
-      sendJson(res, 403, {
-        error: 'Runner tokens cannot manage pairing tokens. Sign in to the Web UI as an operator.',
-        code: 'FORBIDDEN_RUNNER_SCOPE',
-      });
+    if (
+      !requireOperatorSession(authState, res, {
+        sendJson,
+        message: 'Runner tokens cannot manage pairing tokens. Sign in to the Web UI as an operator.',
+      })
+    ) {
       return true;
     }
 

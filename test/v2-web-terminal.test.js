@@ -1229,7 +1229,7 @@ test('BUG-004: Controller revokes grace on last disconnect/close, guards + tab, 
         }
         const r = await fetch(`${baseUrl}/api/auth/terminal-grace/revoke`, {
           method: 'POST',
-          headers: { Cookie: cookie },
+          headers: { Cookie: cookie, 'X-Handoff-CSRF': '1' },
         });
         return r.json();
       },

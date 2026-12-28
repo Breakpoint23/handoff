@@ -145,7 +145,10 @@ test('provisionLocalProject uses gh CLI to create private GitHub repo and clone 
 test('End-to-end Web UI -> Runner remote VPS auto-provisioning, hot mapping, and session claim', async () => {
   const store = new MemoryDbStore();
   const runnerToken = 'test-provision-token-123';
-  const { server, baseUrl } = await startTestServer(store, { runnerToken });
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken,
+    auth: { password: '', passwordHash: '' },
+  });
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-e2e-prov-'));
   const projectsDir = path.join(tmpBase, 'github');
   fs.mkdirSync(projectsDir, { recursive: true });
@@ -244,7 +247,10 @@ test('End-to-end Web UI -> Runner remote VPS auto-provisioning, hot mapping, and
 test('Runner hot-reloads .handoff-config.json projectPaths without restart', async () => {
   const store = new MemoryDbStore();
   const runnerToken = 'test-hotreload-token';
-  const { server, baseUrl } = await startTestServer(store, { runnerToken });
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken,
+    auth: { password: '', passwordHash: '' },
+  });
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-hotreload-'));
   const cfgPath = path.join(tmpBase, '.handoff-config.json');
   const dynamicProjDir = path.join(tmpBase, 'custom-location', 'hot-app');
@@ -292,7 +298,10 @@ test('Runner hot-reloads .handoff-config.json projectPaths without restart', asy
 test('CLI init-project (local & remote) and map-project (--create, --unmap) work end-to-end', async () => {
   const store = new MemoryDbStore();
   const runnerToken = 'test-cli-token-456';
-  const { server, baseUrl } = await startTestServer(store, { runnerToken });
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken,
+    auth: { password: '', passwordHash: '' },
+  });
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-cli-proj-'));
   const projectsDir = path.join(tmpBase, 'github');
   const cfgPath = path.join(tmpBase, '.handoff-config.json');
