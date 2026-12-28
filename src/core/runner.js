@@ -1,19 +1,15 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn as nodeSpawn } from 'node:child_process';
-import { TOOL_ROOT, expandHome, loadConfig, getDefaultProjectsDir, getWorkspaceRoots } from './config.js';
-import { scanWorkspaceRootsForGitRepos } from './repo-discovery.js';
+import { TOOL_ROOT, loadConfig, getDefaultProjectsDir, getWorkspaceRoots } from './config.js';
+import { HandoffApiClient, isTransientRequestError, requestWithRetry } from './api-client.js';
+import { scanWorkspaceRootsForGitRepos, resolveProjectPath } from './repo-discovery.js';
 import {
-  slugify,
   ITEM_AGENT_TYPE,
   DEFAULT_DELIVERY_POLICY,
   normalizeDeliveryPolicy,
-  normalizeBatchItems,
 } from './markdown.js';
-import { buildOrchestratorPrompt, buildQuickWorkImplementPrompt } from './orchestrator.js';
-import { getDesignRubric } from './design-rubric.js';
 import {
   resolveOrchestrationPipeline,
   runCrossHarnessOrchestration,
@@ -22,11 +18,11 @@ import {
 } from './cross-harness-orchestrator.js';
 import { verifyCompletedMerge, parseRepoOwnerSlug } from './git-delivery.js';
 import {
-  buildProjectAgentPrompt,
   collectLocalGitSnapshot,
   collectWorkspaceGitSnapshots,
   findCommonWorkspaceRoot,
 } from './project-agent.js';
+import { buildRunnerPrompt, formatHandoffToolGuidance } from './agent-tools-prompt.js';
 import { detectGhCli, provisionLocalProject } from './project-provisioner.js';
 import { formatCompactNumber, formatDuration } from './stream-parser.js';
 import { spawnAcpAgent, buildAgyAcpArgs } from './acp-client.js';
@@ -53,8 +49,6 @@ import {
   isEphemeralAskSession,
   truncateBusAnswer,
   MAX_BUS_ANSWER_CHARS,
-  formatUnreadAgentNotesBlock,
-  formatInterAgentBusGuidance,
 } from './agent-bus.js';
 import {
   resolveEffectiveModel,
@@ -72,323 +66,21 @@ import {
   formatStallFailureMessage,
 } from './stall-recovery.js';
 
-export { buildAgyAcpArgs, spawnAcpAgent, buildAgyStreamArgs, spawnStreamingAgent };
+export {
+  buildRunnerPrompt,
+  formatHandoffToolGuidance,
+  buildAgyAcpArgs,
+  spawnAcpAgent,
+  buildAgyStreamArgs,
+  spawnStreamingAgent,
+  HandoffApiClient,
+  isTransientRequestError,
+  requestWithRetry,
+  resolveProjectPath,
+};
 
 export function getDefaultRunnerLogsDir() {
   return path.join(TOOL_ROOT, '.handoff-logs');
-}
-
-function extractRepoDirName(repoUrl) {
-  if (!repoUrl) return '';
-  const cleaned = String(repoUrl).trim().replace(/\/+$/, '').replace(/\.git$/i, '');
-  const parts = cleaned.split(/[/:]/).filter(Boolean);
-  return parts.length ? parts[parts.length - 1] : '';
-}
-
-/**
- * Resolve a Handoff project slug to a local working directory on this host machine.
- */
-export function resolveProjectPath(projectSlug, projectMeta, config = {}, searchRoot = null) {
-  const mapped = config.projectPaths && config.projectPaths[projectSlug];
-  if (mapped) {
-    const resolved = path.resolve(expandHome(mapped));
-    if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
-      return { path: resolved, source: 'config' };
-    }
-  }
-
-  if (projectMeta && projectMeta.repo && !/^https?:\/\/|^git@/i.test(projectMeta.repo)) {
-    const resolvedRepo = path.resolve(expandHome(projectMeta.repo));
-    if (fs.existsSync(resolvedRepo) && fs.statSync(resolvedRepo).isDirectory()) {
-      return { path: resolvedRepo, source: 'project_repo' };
-    }
-  }
-
-  const scanRoots = getWorkspaceRoots(config, { searchRoot });
-  const repoHint = extractRepoDirName(projectMeta?.repo || '');
-  const targetSlugs = new Set([slugify(projectSlug)]);
-  if (repoHint) targetSlugs.add(slugify(repoHint));
-  if (projectMeta?.name) targetSlugs.add(slugify(projectMeta.name));
-
-  for (const parentDir of scanRoots) {
-    if (!fs.existsSync(parentDir)) continue;
-    try {
-      const entries = fs.readdirSync(parentDir, { withFileTypes: true });
-      for (const entry of entries) {
-        if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
-        if (targetSlugs.has(slugify(entry.name))) {
-          return { path: path.join(parentDir, entry.name), source: 'auto_sibling' };
-        }
-      }
-    } catch {
-      // Ignore unreadable parent directory
-    }
-  }
-
-  return null;
-}
-
-export function buildRunnerPrompt({
-  item,
-  project,
-  session,
-  recentMessages = [],
-  unreadAgentNotes = [],
-  projectContext = null,
-  gitSnapshot = null,
-  workspaceSnapshots = [],
-  dispatchPolicy = 'approval',
-  cliPath,
-  researchModel = 'flash',
-  reviewModel = 'flash',
-  resumeChatId,
-}) {
-  if (item?.type === ITEM_AGENT_TYPE) {
-    return buildProjectAgentPrompt({
-      item,
-      project,
-      session,
-      recentMessages,
-      unreadAgentNotes,
-      projectContext,
-      gitSnapshot,
-      workspaceSnapshots,
-      dispatchPolicy,
-      cliPath,
-      resumeChatId,
-    });
-  }
-
-  const action = session?.action || 'message';
-  if (action === 'orchestrate') {
-    return buildOrchestratorPrompt({
-      item,
-      project,
-      session,
-      recentMessages,
-      unreadAgentNotes,
-      cliPath,
-      researchModel,
-      reviewModel,
-      resumeChatId,
-    });
-  }
-  if (action === 'work') {
-    const harnessName = normalizeHarnessId(session?.harness, DEFAULT_HARNESS_ID);
-    const effectiveChatId =
-      resumeChatId !== undefined ? String(resumeChatId || '').trim() : String(item.chat_id || '').trim();
-    return buildQuickWorkImplementPrompt({
-      item,
-      project,
-      session,
-      recentMessages,
-      unreadAgentNotes,
-      cliPath,
-      harnessId: harnessName,
-      resumeChatId: effectiveChatId,
-      hasReviewStage: true,
-    });
-  }
-
-  const resolvedCli = cliPath || path.join(TOOL_ROOT, 'bin/handoff.js');
-  const cliRef = /\s/.test(resolvedCli) ? `"${resolvedCli}"` : resolvedCli;
-  const harnessName = normalizeHarnessId(session?.harness, DEFAULT_HARNESS_ID);
-  const authorTag = `agent:${harnessName}`;
-  const effectiveChatId =
-    resumeChatId !== undefined ? String(resumeChatId || '').trim() : String(item.chat_id || '').trim();
-  const targetBranch =
-    String(session?.metadata?.target_branch || project?.default_branch || 'main').trim() || 'main';
-  const deliveryPolicy = normalizeDeliveryPolicy(
-    session?.metadata?.delivery_policy,
-    DEFAULT_DELIVERY_POLICY
-  );
-  const batchItems = normalizeBatchItems(session?.metadata?.batch_items);
-  const sourceBranch = String(session?.metadata?.source_branch || item.code_branch || '').trim();
-  const effectivePr = String(session?.metadata?.code_pr || item.code_pr || '').trim();
-  const branchInfo = sourceBranch ? `\n- Code branch: ${sourceBranch}` : '';
-  const prInfo = effectivePr ? `\n- Code PR: ${effectivePr}` : '';
-  const chatInfo = effectiveChatId ? `\n- Linked Chat ID: ${effectiveChatId}` : '';
-  const repoInfo = project?.repo ? `\n- Project repo: ${project.repo}` : '';
-  const defaultBranchInfo = `\n- Default branch: ${targetBranch}`;
-  const deliveryInfo =
-    ['work', 'orchestrate', 'merge'].includes(action) || session?.metadata?.delivery_policy
-      ? `\n- Delivery policy: ${deliveryPolicy}`
-      : '';
-  const batchInfo = batchItems.length > 0 ? `\n- Batch items: ${batchItems.join(', ')}` : '';
-  const userMsg =
-    session?.user_message ||
-    (action === 'plan'
-      ? 'Investigate this item and propose an implementation plan before editing code.'
-      : action === 'merge'
-        ? `Approved by user in Handoff — please verify tests and merge into ${targetBranch}.`
-        : 'Approved to start working on this item.');
-
-  const chatIdFlag = effectiveChatId ? `--chat-id ${effectiveChatId}` : '';
-  const blockerRule = `If you run into an ambiguity, risky/destructive choice, or anything requiring user approval before proceeding:
-- STOP cleanly without guessing.
-- Submit an interactive approval card into the Handoff chat:
-  node ${cliRef} propose-update ${item.id} --mode approval --status in_progress${chatIdFlag ? ` ${chatIdFlag}` : ''} --append-note 'NEEDS APPROVAL: <exact question, trade-offs, and recommended option>' --author ${authorTag}`;
-
-  let actionInstructions = '';
-  if (action === 'plan') {
-    actionInstructions = `Action requested: PLAN FIRST (READ-ONLY — OUTPUT A DETAILED PLAN, DO NOT EDIT FILES)
-The user wants a clear, file-exact micro implementation plan and options for approval before any code is modified:
-1. Explore the relevant files, components, git history, and architecture freely using inspection commands and file reads.
-2. **Macro-to-Micro Baseline:** Treat any approved parent Agent Research & Plan context in the ticket body/history as your macro baseline and verify file-exact live branch code. Stay zero-call by default (no mandatory planning ping-pong with parent agents; pull-on-ambiguity via Inter-Agent Bus once available, or list ambiguities directly in your plan).
-3. **Targeted External Verification (Opt-In):** For Tier 2/3 tickets touching external APIs, protocols, RFCs, or libraries, optionally verify exact specs/versions via auto-allowed read-only web search (skip for Tier 1 local fixes; disclose honestly if web tools are unavailable and never fabricate URLs).
-4. Do NOT call write_file or edit_file, and do NOT modify files, create branches, or commit anything in this repository.
-5. Do NOT run mutating/proposal/dispatch handoff CLI commands yourself (read-only \`handoff ask\` is allowed only on genuine ambiguity) — the Handoff runner will stream your plan directly into the item chat with an Approve & Run Pipeline button.
-6. Output a clear, well-structured Markdown plan with:
-   - What you found in the live branch codebase (citing exact file paths and alignment with any parent Agent baseline)
-   - 2-3 concrete options with pros/cons and your recommendation
-   - A concise, file-exact step-by-step implementation plan
-   - Optional Visual Plan Previews (Tier 2/3 only — omit for trivial Tier 1 fixes): for non-trivial backend/data-flow or UI changes, optionally include \`flow-diff\` JSON (\`nodes\` + \`edges\`), \`mermaid\`, or static zero-JS \`ui-preview\` HTML+CSS blocks
-   - Any open questions needing the user's approval before starting work (include them directly inside your plan instead of submitting a separate approval card).
-
-${getDesignRubric('plan')}`;
-  } else if (action === 'merge') {
-    const mergeBranchLabel = sourceBranch || 'check git branch / chat history';
-    const itemsToClose = batchItems.length > 0 ? batchItems : [item.id];
-    const itemsLabel =
-      itemsToClose.length > 1 ? `all batch items (${itemsToClose.join(', ')})` : item.id;
-    actionInstructions = `Action requested: APPROVE & MERGE CODE
-1. Inspect git status, fetch origin, and check out the source branch (${mergeBranchLabel})${effectivePr ? ` for PR ${effectivePr}` : ''}.
-2. Ensure the branch is up to date with origin/${targetBranch} and resolve any merge conflicts cleanly if needed.
-3. Verify all tests, syntax checks, and builds pass with no unintended uncommitted changes.
-4. Merge the approved branch/PR into \`${targetBranch}\` (e.g. via \`gh pr merge\` when a PR exists, or \`git merge\` into \`${targetBranch}\` and push to \`origin/${targetBranch}\`; NEVER force-push \`${targetBranch}\` or \`main\`).
-5. Ensure the git working tree is clean (\`git status --porcelain\` empty) after the merge completes. Do **NOT** call \`propose-update --status done\` — once your run exits cleanly and the Handoff runner verifies the merge into \`${targetBranch}\` with clean git state, Handoff will automatically mark ${itemsLabel} \`done\` with a completion note. If you hit unresolved conflicts, failing tests, or blockers, STOP cleanly and report \`NEEDS APPROVAL: <details>\`.`;
-  } else if (action === 'message') {
-    actionInstructions = `Action requested: CHAT MESSAGE / FOLLOW-UP
-Respond directly to the user's message below. If you make code changes or want to update item status/branch, submit a proposal via:
-   node ${cliRef} propose-update ${item.id}${chatIdFlag ? ` ${chatIdFlag}` : ''}${sourceBranch ? ` --branch ${sourceBranch}` : ''} --append-note '<concise summary>' --author ${authorTag}`;
-  } else {
-    actionInstructions = `Action requested: START WORK (LOCAL FEATURE-BRANCH COMMIT ONLY)
-Implement the bug fix or feature described in this Handoff item on a feature/fix branch off \`${targetBranch}\` and commit locally.
-
-${getDesignRubric('implement')}`;
-  }
-
-  // Include recent chat context if starting a fresh conversation without --resume (or after switching harnesses)
-  const hasResumeContext = resumeChatId !== undefined ? Boolean(resumeChatId) : Boolean(item.chat_id);
-  let historyBlock = '';
-  if (!hasResumeContext && Array.isArray(recentMessages) && recentMessages.length > 1) {
-    const lines = recentMessages
-      .slice(-8)
-      .filter((m) => m.kind === 'text' || m.kind === 'plan' || m.kind === 'approval_request')
-      .map((m) => `[${m.sender_name || m.sender_type}]: ${String(m.content || '').slice(0, 600)}`);
-    if (lines.length > 0) {
-      historyBlock = `\n\nRecent Item Chat History:\n${lines.join('\n\n')}`;
-    }
-  }
-
-  const unreadNotesText = formatUnreadAgentNotesBlock(unreadAgentNotes);
-  const unreadNotesBlock = unreadNotesText ? `\n\n${unreadNotesText}` : '';
-  const busGuidanceBlock =
-    action === 'merge'
-      ? ''
-      : `\n\n${formatInterAgentBusGuidance({
-          cliRef,
-          role: action === 'plan' ? 'ticket_plan' : 'ticket_work',
-        })}`;
-
-  return `You were dispatched by Handoff (session: ${session?.id || 'local'}) for item ${item.id}.
-
-Item Summary:
-- ID: ${item.id}
-- Project: ${project?.name || item.project} (${item.project})${repoInfo}${defaultBranchInfo}
-- Type: ${item.type} | Status: ${item.status} | Priority: ${item.priority}
-- Title: ${item.title}${branchInfo}${prInfo}${chatInfo}${deliveryInfo}${batchInfo}
-
-User Message:
-${userMsg}
-
-Item Description:
-${item.body || '(no description)'}${historyBlock}${unreadNotesBlock}
-
-${actionInstructions}${busGuidanceBlock}${action === 'plan' ? '' : `\n\n${blockerRule}`}`;
-}
-
-export class HandoffApiClient {
-  constructor({ serverUrl, runnerToken = '', fetchImpl = fetch }) {
-    this.serverUrl = String(serverUrl || 'http://127.0.0.1:3456').replace(/\/+$/, '');
-    this.runnerToken = String(runnerToken || '').trim();
-    this.fetch = fetchImpl;
-  }
-
-  async request(apiPath, { method = 'GET', body = null, signal = undefined } = {}) {
-    const headers = {};
-    if (this.runnerToken) headers.Authorization = `Bearer ${this.runnerToken}`;
-    if (body !== null) headers['Content-Type'] = 'application/json';
-
-    const res = await this.fetch(`${this.serverUrl}${apiPath}`, {
-      method,
-      headers,
-      body: body !== null ? JSON.stringify(body) : undefined,
-      signal,
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const err = new Error(data.error || `HTTP ${res.status} on ${method} ${apiPath}`);
-      err.status = res.status;
-      throw err;
-    }
-    return data;
-  }
-}
-
-export function isTransientRequestError(err) {
-  if (!err) return false;
-  const status = Number(err.status || 0);
-  if ([408, 429, 502, 503, 504].includes(status)) return true;
-  if (!status) {
-    const msg = String(err.message || err.cause?.code || '').toLowerCase();
-    if (
-      msg.includes('fetch failed') ||
-      msg.includes('econnreset') ||
-      msg.includes('econnrefused') ||
-      msg.includes('etimedout') ||
-      msg.includes('eai_again') ||
-      msg.includes('socket') ||
-      msg.includes('network')
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export async function requestWithRetry(
-  fn,
-  {
-    maxAttempts = 12,
-    baseDelayMs = 1500,
-    maxDelayMs = 8000,
-    sleepFn = (ms) =>
-      new Promise((resolve) => {
-        const t = setTimeout(resolve, ms);
-        if (t.unref) t.unref();
-      }),
-    onRetry = null,
-  } = {}
-) {
-  const attempts = Math.max(1, Number(maxAttempts) || 1);
-  let lastErr;
-  for (let attempt = 1; attempt <= attempts; attempt++) {
-    try {
-      return await fn(attempt);
-    } catch (err) {
-      lastErr = err;
-      if (attempt >= attempts || !isTransientRequestError(err)) {
-        throw err;
-      }
-      const delayMs = Math.min(maxDelayMs, Math.round(baseDelayMs * Math.pow(1.5, attempt - 1)));
-      if (typeof onRetry === 'function') {
-        onRetry({ attempt, maxAttempts: attempts, delayMs, error: err });
-      }
-      await sleepFn(delayMs);
-    }
-  }
-  throw lastErr;
 }
 
 export async function startRunnerLoop({

@@ -5,7 +5,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
-import { spawnAcpAgent } from '../src/core/acp-client.js';
+import {
+  spawnAcpAgent,
+  normalizeAcpMcpServers,
+  buildAcpSessionParams,
+  establishAcpSession,
+} from '../src/core/acp-client.js';
+import {
+  normalizeAcpMcpServers as directNormalizeAcpMcpServers,
+  buildAcpSessionParams as directBuildAcpSessionParams,
+  establishAcpSession as directEstablishAcpSession,
+} from '../src/core/acp-session.js';
 import {
   getDefaultConfig,
   loadConfig,
@@ -661,6 +671,207 @@ test('config.js: idleTimeoutSeconds and maxStallRetries honor defaults, env over
       if (val === undefined) delete process.env[key];
       else process.env[key] = val;
     }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FEAT-059: acp-session normalizes MCP servers (EnvVariable schema), builds session params, and negotiates resume -> load -> new', async () => {
+  assert.equal(normalizeAcpMcpServers, directNormalizeAcpMcpServers);
+  assert.equal(buildAcpSessionParams, directBuildAcpSessionParams);
+  assert.equal(establishAcpSession, directEstablishAcpSession);
+
+  // 1. normalizeAcpMcpServers enforces ACP EnvVariable { name, value }[] schema
+  const normalized = normalizeAcpMcpServers([
+    {
+      name: 'handoff',
+      command: 'node',
+      args: ['bin/handoff-mcp.js', 42, null, undefined],
+      env: {
+        HANDOFF_SERVER_URL: 'http://127.0.0.1:3456',
+        PORT: 3456,
+        EMPTY_SKIP: null,
+        UNDEF_SKIP: undefined,
+        '   ': 'ignored',
+      },
+    },
+    {
+      name: 'handoff-arr',
+      command: 'node',
+      args: ['server.js'],
+      env: [
+        { name: 'TOKEN', value: 'abc' },
+        { name: '', value: 'skip' },
+        { name: 'NULL_VAL', value: null },
+      ],
+    },
+    {
+      type: 'http',
+      name: 'remote-http',
+      url: 'https://example.com/mcp',
+      headers: { Authorization: 'Bearer tok', Ignored: undefined },
+    },
+    {
+      type: 'sse',
+      name: 'remote-sse',
+      url: 'https://example.com/sse',
+      headers: [{ name: 'X-Key', value: 'v1' }],
+    },
+    { name: 'invalid-no-cmd' },
+    { command: 'node' },
+    null,
+  ]);
+
+  assert.deepEqual(normalized, [
+    {
+      name: 'handoff',
+      command: 'node',
+      args: ['bin/handoff-mcp.js', '42'],
+      env: [
+        { name: 'HANDOFF_SERVER_URL', value: 'http://127.0.0.1:3456' },
+        { name: 'PORT', value: '3456' },
+      ],
+    },
+    {
+      name: 'handoff-arr',
+      command: 'node',
+      args: ['server.js'],
+      env: [{ name: 'TOKEN', value: 'abc' }],
+    },
+    {
+      type: 'http',
+      name: 'remote-http',
+      url: 'https://example.com/mcp',
+      headers: [{ name: 'Authorization', value: 'Bearer tok' }],
+    },
+    {
+      type: 'sse',
+      name: 'remote-sse',
+      url: 'https://example.com/sse',
+      headers: [{ name: 'X-Key', value: 'v1' }],
+    },
+  ]);
+
+  // 2. buildAcpSessionParams deduplicates dirs, skips cwd, and gates additionalDirectories
+  const cwd = '/tmp/proj-main';
+  const paramsWithoutCap = buildAcpSessionParams({
+    cwd,
+    addDir: '/tmp/proj-extra',
+    addDirs: [cwd, '/tmp/proj-extra', '/tmp/proj-other'],
+    mcpServers: [{ name: 'handoff', command: 'node', args: ['mcp.js'], env: { A: '1' } }],
+    agentCapabilities: { sessionCapabilities: {} },
+  });
+  assert.deepEqual(paramsWithoutCap, {
+    cwd,
+    mcpServers: [{ name: 'handoff', command: 'node', args: ['mcp.js'], env: [{ name: 'A', value: '1' }] }],
+  });
+
+  const paramsWithCap = buildAcpSessionParams({
+    cwd,
+    addDir: '/tmp/proj-extra',
+    addDirs: [cwd, '/tmp/proj-extra', '/tmp/proj-other'],
+    mcpServers: [],
+    agentCapabilities: { sessionCapabilities: { additionalDirectories: true } },
+  });
+  assert.deepEqual(paramsWithCap, {
+    cwd,
+    mcpServers: [],
+    additionalDirectories: ['/tmp/proj-extra', '/tmp/proj-other'],
+  });
+
+  // 3. establishAcpSession fallback chain: resume -> load (with suppressUpdates) -> new
+  const calls = [];
+  const suppressTrace = [];
+  const logs = [];
+  const baseSessionParams = { cwd, mcpServers: [] };
+
+  const fallbackRes = await establishAcpSession({
+    sendRequest: async (method, params) => {
+      calls.push({ method, params });
+      if (method === 'session/resume') throw new Error('resume unsupported');
+      if (method === 'session/load') throw new Error('load failed');
+      return { sessionId: 'fresh-123' };
+    },
+    baseSessionParams,
+    agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, load: {} } },
+    resumeSessionId: 'old-sess-1',
+    onSuppressUpdates: (v) => suppressTrace.push(v),
+    log: (line) => logs.push(line),
+  });
+
+  assert.equal(fallbackRes.method, 'session/new');
+  assert.equal(fallbackRes.sessionResult.sessionId, 'fresh-123');
+  assert.deepEqual(
+    calls.map((c) => c.method),
+    ['session/resume', 'session/load', 'session/new']
+  );
+  assert.deepEqual(suppressTrace, [true, false]);
+  assert.equal(logs.length, 2);
+
+  // Successful session/load populates sessionId fallback and resets suppressUpdates
+  const loadSuppressTrace = [];
+  const loadRes = await establishAcpSession({
+    sendRequest: async (method) => {
+      if (method === 'session/load') return {};
+      throw new Error('unexpected ' + method);
+    },
+    baseSessionParams,
+    agentCapabilities: { load_session: true },
+    resumeSessionId: 'loaded-sess-2',
+    onSuppressUpdates: (v) => loadSuppressTrace.push(v),
+  });
+  assert.equal(loadRes.method, 'session/load');
+  assert.equal(loadRes.sessionResult.sessionId, 'loaded-sess-2');
+  assert.deepEqual(loadSuppressTrace, [true, false]);
+});
+
+test('FEAT-059: spawnAcpAgent forwards normalized mcpServers in session/new params', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-acp-mcp-'));
+  const logFile = path.join(tmpDir, 'acp.log');
+  const clock = createFakeClock();
+  const mock = createMockAcpProcess({
+    sessionId: 'acp-mcp-session',
+    onPrompt: ({ resolvePrompt }) => resolvePrompt({ stopReason: 'end_turn' }),
+  });
+
+  try {
+    const res = await spawnAcpAgent({
+      harness: 'agy',
+      command: 'agy',
+      cwd: tmpDir,
+      logFile,
+      prompt: 'List issues',
+      mcpServers: [
+        {
+          name: 'handoff',
+          command: process.execPath,
+          args: ['/path/to/mcp-server.js'],
+          env: {
+            HANDOFF_SERVER_URL: 'http://127.0.0.1:3456',
+            HANDOFF_SESSION_ID: 'sess-1',
+          },
+        },
+      ],
+      spawnProcess: () => mock.child,
+      nowFn: clock.nowFn,
+      setTimeoutFn: clock.setTimeoutFn,
+      clearTimeoutFn: clock.clearTimeoutFn,
+    });
+
+    assert.equal(res.ok, true);
+    const sessionNewReq = mock.received.find((m) => m.method === 'session/new');
+    assert.ok(sessionNewReq, 'Expected session/new JSON-RPC request');
+    assert.deepEqual(sessionNewReq.params.mcpServers, [
+      {
+        name: 'handoff',
+        command: process.execPath,
+        args: ['/path/to/mcp-server.js'],
+        env: [
+          { name: 'HANDOFF_SERVER_URL', value: 'http://127.0.0.1:3456' },
+          { name: 'HANDOFF_SESSION_ID', value: 'sess-1' },
+        ],
+      },
+    ]);
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
