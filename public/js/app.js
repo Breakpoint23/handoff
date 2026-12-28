@@ -775,6 +775,21 @@ function syncSplitCanvasCoordination() {
   }
 }
 
+function isFeatureEnabled(name) {
+  return state.config?.features?.[name] !== false;
+}
+
+function syncFeatureGatedControls() {
+  const terminalEnabled = isFeatureEnabled('terminal');
+  const pairingEnabled = isFeatureEnabled('pairing');
+  $('btnOpenTerminal')?.classList.toggle('hidden', !terminalEnabled);
+  $('btnSheetTerminal')?.classList.toggle('hidden', !terminalEnabled);
+  $('btnOpenPairFromAgentModal')?.classList.toggle('hidden', !pairingEnabled);
+  if (!terminalEnabled) {
+    terminalController?.close?.();
+  }
+}
+
 function getPane2WorkspaceContext() {
   const proposalCtx = getProposalPartitionContext();
   return {
@@ -785,6 +800,7 @@ function getPane2WorkspaceContext() {
     runners: state.runners,
     harnesses: state.harnesses,
     quota: state.quota,
+    features: state.config?.features || {},
     chatTraceMode: state.chatTraceMode,
     defaultHarness: state.harnessSettings?.defaultHarness || 'agy',
     activeProject: state.project,
@@ -1222,17 +1238,19 @@ function closeComposerPopovers() {
 
 function setChatAction(action) {
   const isAgent = isAgentChannel(state.activeItem);
-  const next = normalizeChatAction(action, isAgent);
+  const allowHandsOn = isFeatureEnabled('handsOnAgents');
+  const next = normalizeChatAction(action, isAgent, { allowHandsOn });
   state.chatAction = next;
   const popover = $('chatModePopover');
   if (popover) {
     popover.innerHTML = renderModePopoverOptionsHtml({
       isAgent,
       activeAction: next,
+      allowHandsOn,
       escapeHtml,
     });
   }
-  const meta = getComposerModeMeta(next, isAgent);
+  const meta = getComposerModeMeta(next, isAgent, { allowHandsOn });
   const pillIcon = $('chatModePillIcon');
   const pillLabel = $('chatModePillLabel');
   if (pillIcon) {
@@ -1253,6 +1271,7 @@ function setChatAction(action) {
       action: next,
       isAgent,
       isWorkspaceAgent: Boolean(isAgent && state.activeItem?.project === 'general'),
+      allowHandsOn,
     });
   }
   if (state.activeItemId) {
@@ -2729,6 +2748,7 @@ function renderRunnersView() {
         activeSessions,
         isExpanded: state.runnersPanel.expandedRunnerIds.has(r.id),
         formatRelative,
+        features: state.config?.features || null,
       })
     )
     .join('');
@@ -2751,6 +2771,7 @@ function renderRunnersView() {
     projects: state.projects,
     runners: dash.runners || [],
     getVpsStatus: getProjectVpsStatus,
+    allowProvision: isFeatureEnabled('provisioning'),
   });
 
   const sessionRow = (s, allowCancel = false) => {
@@ -2809,21 +2830,23 @@ function renderRunnersView() {
     overrides: state.runnersPanel.accordionOverrides,
   });
 
-  const discoverAccordionHtml = renderRunnersAccordionHtml({
-    id: 'discover',
-    title: 'Discovered Local Git Repos (1-Click Import)',
-    count: unmappedRepos.length,
-    alertBadge: hasUnmappedRepos
-      ? `<span class="vps-status-chip mapped">${unmappedRepos.length} ready to import</span>`
-      : '',
-    isOpen: discoverOpen,
-    bodyHtml: renderDiscoveredReposListHtml({
-      unmapped: unmappedRepos,
-      selectedKeys: state.selectedImportKeys,
-      importing: state.importingRepos,
-      workspaceRootsByRunner: state.discoveredRepos?.workspaceRootsByRunner || {},
-    }),
-  });
+  const discoverAccordionHtml = isFeatureEnabled('provisioning')
+    ? renderRunnersAccordionHtml({
+        id: 'discover',
+        title: 'Discovered Local Git Repos (1-Click Import)',
+        count: unmappedRepos.length,
+        alertBadge: hasUnmappedRepos
+          ? `<span class="vps-status-chip mapped">${unmappedRepos.length} ready to import</span>`
+          : '',
+        isOpen: discoverOpen,
+        bodyHtml: renderDiscoveredReposListHtml({
+          unmapped: unmappedRepos,
+          selectedKeys: state.selectedImportKeys,
+          importing: state.importingRepos,
+          workspaceRootsByRunner: state.discoveredRepos?.workspaceRootsByRunner || {},
+        }),
+      })
+    : '';
 
   const mappingsAccordionHtml = renderRunnersAccordionHtml({
     id: 'mappings',
@@ -2844,13 +2867,17 @@ function renderRunnersView() {
       '<div class="muted small">No completed runs yet.</div>',
   });
 
-  const auditAccordionHtml = renderRunnersAccordionHtml({
-    id: 'audit',
-    title: 'Web Terminal Audit Log',
-    count: terminalSessions.length,
-    isOpen: auditOpen,
-    bodyHtml: renderTerminalAuditHtml(terminalSessions),
-  });
+  const auditAccordionHtml = isFeatureEnabled('terminal')
+    ? renderRunnersAccordionHtml({
+        id: 'audit',
+        title: 'Web Terminal Audit Log',
+        count: terminalSessions.length,
+        isOpen: auditOpen,
+        bodyHtml: renderTerminalAuditHtml(terminalSessions),
+      })
+    : '';
+
+  const pairBtnHiddenClass = isFeatureEnabled('pairing') ? '' : ' hidden';
 
   $('mainContent').innerHTML = `
     <div class="watcher-stats-grid">
@@ -2863,7 +2890,7 @@ function renderRunnersView() {
     <section class="watcher-section">
       <div class="watcher-section-head">
         <h3>Connected Runners</h3>
-        <button type="button" class="btn btn-primary btn-xs" id="btnPairRunnerInline">+ Pair Runner</button>
+        <button type="button" class="btn btn-primary btn-xs${pairBtnHiddenClass}" id="btnPairRunnerInline">+ Pair Runner</button>
       </div>
       <div class="runners-list">
         ${runnersHtml || '<div class="muted small">No host runners connected yet. Click <strong>+ Pair Runner</strong> to generate a 1-line install command, or run <code>handoff setup</code> on your VPS.</div>'}
@@ -4514,12 +4541,20 @@ function renderAgentOverviewPane(item) {
     <div class="agent-ov-section">
       <label class="field">
         <span>Dispatch Policy</span>
-        <select id="agentDispatchPolicySelect" data-policy-project="${escapeHtml(item.project)}">
-          <option value="approval" ${effectivePolicy === 'approval' ? 'selected' : ''}>Ask via Dispatch Card (Recommended)</option>
-          <option value="direct" ${effectivePolicy === 'direct' ? 'selected' : ''}>Direct Dispatch (Stop override in chat)</option>
+        <select id="agentDispatchPolicySelect" data-policy-project="${escapeHtml(item.project)}" ${isFeatureEnabled('directDispatch') ? '' : 'disabled'}>
+          <option value="approval" ${!isFeatureEnabled('directDispatch') || effectivePolicy === 'approval' ? 'selected' : ''}>Ask via Dispatch Card (Recommended)</option>
+          ${
+            isFeatureEnabled('directDispatch')
+              ? `<option value="direct" ${effectivePolicy === 'direct' ? 'selected' : ''}>Direct Dispatch (Stop override in chat)</option>`
+              : ''
+          }
         </select>
       </label>
-      <div class="muted small">Applies in both <strong>Advisor</strong> and <strong>Hands-On</strong> modes. Controls whether this agent proposes a Dispatch Card or dispatches tickets directly.</div>
+      <div class="muted small">${
+        isFeatureEnabled('directDispatch')
+          ? 'Applies in both <strong>Advisor</strong> and <strong>Hands-On</strong> modes. Controls whether this agent proposes a Dispatch Card or dispatches tickets directly.'
+          : 'Approval-gated dispatch is enforced by the server security profile.'
+      }</div>
     </div>
 
     <div class="agent-ov-section">
@@ -4937,7 +4972,9 @@ async function handleQuotaFailover({ harness, model = '', retry = false } = {}) 
 
   try {
     const sentItemId = state.activeItemId;
-    const normalizedAgentAction = normalizeChatAction(retryAction, true);
+    const normalizedAgentAction = normalizeChatAction(retryAction, true, {
+      allowHandsOn: isFeatureEnabled('handsOnAgents'),
+    });
     const payload = isAgent
       ? {
           action: normalizedAgentAction,
@@ -5728,7 +5765,9 @@ async function refreshRunners({ includeQuota = true } = {}) {
     }
     renderSidebar();
     renderTopbar();
-    terminalController?.syncRunners();
+    if (isFeatureEnabled('terminal')) {
+      terminalController?.syncRunners();
+    }
     if (state.activeItem && isAgentChannel(state.activeItem)) {
       renderDrawerHeaderSummary(state.activeItem);
       renderAgentOverviewPane(state.activeItem);
@@ -5760,6 +5799,7 @@ async function refreshRunners({ includeQuota = true } = {}) {
 async function refreshData() {
   const [boot, propRes] = await Promise.all([api.bootstrap(), api.listProposals('pending')]);
   state.config = boot.config || {};
+  syncFeatureGatedControls();
   state.projects = boot.projects || [];
   state.items = boot.items || [];
   state.agents = boot.agents || [];
@@ -5779,7 +5819,9 @@ async function refreshData() {
   state.proposals = propRes.proposals || [];
   state.proposalsCount = state.proposals.length;
   renderMain();
-  terminalController?.syncRunners();
+  if (isFeatureEnabled('terminal')) {
+    terminalController?.syncRunners();
+  }
   if (state.view === 'usage') {
     refreshQuotaAndUsage().catch(() => {});
   }
@@ -5940,10 +5982,11 @@ function openProjectModal(slug = null) {
   const runnerHasGh = onlineRunners.some((r) => r.capabilities?.hasGh);
 
   if (!proj) {
-    createBox?.classList.remove('hidden');
+    const allowProvision = isFeatureEnabled('provisioning');
+    createBox?.classList.toggle('hidden', !allowProvision);
     statusBox?.classList.add('hidden');
     if ($('projectProvisionEnabled')) {
-      $('projectProvisionEnabled').checked = onlineRunners.length > 0;
+      $('projectProvisionEnabled').checked = allowProvision && onlineRunners.length > 0;
     }
     if ($('projectGithubVisibility')) {
       $('projectGithubVisibility').value = runnerHasGh ? 'private' : 'none';
@@ -6032,7 +6075,8 @@ function openProjectModal(slug = null) {
           prefField.classList.add('hidden');
         }
       }
-      const canProvision = vps.state === 'unmapped' || vps.state === 'failed';
+      const canProvision =
+        isFeatureEnabled('provisioning') && (vps.state === 'unmapped' || vps.state === 'failed');
       actions?.classList.toggle('hidden', !canProvision);
       if (visSelect) {
         const hasRepo = Boolean(proj.repo && proj.repo.trim());
@@ -6483,6 +6527,7 @@ function bindEvents() {
   runnerPairingController.bindEvents();
 
   $('btnOpenPairFromAgentModal')?.addEventListener('click', () => {
+    if (!isFeatureEnabled('pairing')) return;
     closeModal('agentModal');
     runnerPairingController?.open();
   });
@@ -6498,10 +6543,12 @@ function bindEvents() {
   terminalController.bindEvents();
 
   $('btnOpenTerminal')?.addEventListener('click', () => {
+    if (!isFeatureEnabled('terminal')) return;
     closeMobileSidebar();
     terminalController.open({ project: state.project !== 'all' ? state.project : '' });
   });
   $('btnSheetTerminal')?.addEventListener('click', () => {
+    if (!isFeatureEnabled('terminal')) return;
     closeModal('projectSheetModal');
     terminalController.open({ project: state.project !== 'all' ? state.project : '' });
   });
@@ -6696,7 +6743,7 @@ function bindEvents() {
         ? { preferred_runner_id: $('projectPreferredRunner').value || '' }
         : {}),
     };
-    if (!editSlug && $('projectProvisionEnabled')?.checked) {
+    if (isFeatureEnabled('provisioning') && !editSlug && $('projectProvisionEnabled')?.checked) {
       payload.provision = {
         githubVisibility: repoVal ? 'none' : $('projectGithubVisibility')?.value || 'none',
         targetRunnerId: $('projectTargetRunner')?.value || '',
@@ -7138,7 +7185,9 @@ function bindEvents() {
       const shouldPersistPrefs = Boolean(
         selectedModel || selectedEffort || state.activeItem?.chat_model || state.activeItem?.chat_effort
       );
-      const normalizedAgentAction = normalizeChatAction(state.chatAction, true);
+      const normalizedAgentAction = normalizeChatAction(state.chatAction, true, {
+        allowHandsOn: isFeatureEnabled('handsOnAgents'),
+      });
       const payload = isAgent
         ? {
             action: normalizedAgentAction,
@@ -7309,6 +7358,7 @@ function bindEvents() {
       }
     }
     if (isTerminalToggleShortcut(e)) {
+      if (!isFeatureEnabled('terminal')) return;
       const loginVisible = $('loginScreen') && !$('loginScreen').classList.contains('hidden');
       if (!loginVisible && !isAnyModalOpen()) {
         e.preventDefault();

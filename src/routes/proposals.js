@@ -1,4 +1,5 @@
 import { requireOperatorSession } from '../core/security.js';
+import { isFeatureEnabled } from '../core/hardening.js';
 
 /**
  * DB-Native Proposals HTTP routes (list, create, dismiss-stale, approve, reject).
@@ -168,6 +169,7 @@ export function createProposalHandlers({
       const createTickets = Boolean(body.createTickets ?? body.create_tickets);
       const rawFollowUpAction = body.followUpAction ?? body.follow_up_action ?? '';
       const rawDeliveryPolicy = body.deliveryPolicy ?? body.delivery_policy ?? '';
+      const forceAgentSandbox = !isFeatureEnabled(effectiveCfg, 'handsOnAgents');
       const result = await store.approveProposal(approveMatch[1], {
         note: body.note || '',
         author: effectiveAuth.username || 'user',
@@ -180,6 +182,7 @@ export function createProposalHandlers({
         createTickets,
         followUpAction: rawFollowUpAction,
         deliveryPolicy: rawDeliveryPolicy,
+        forceAgentSandbox,
         harness: body.harness !== undefined ? String(body.harness || '') : undefined,
         model: body.model !== undefined ? String(body.model || '') : undefined,
         effort:
@@ -219,6 +222,7 @@ export function createProposalHandlers({
           model: body.model || '',
           reasoningEffort: body.reasoningEffort ?? body.reasoning_effort ?? body.effort ?? '',
           deliveryPolicy: rawDeliveryPolicy || 'pr_approval',
+          forceAgentSandbox,
           author: effectiveAuth.username || 'user',
         });
         hub?.emitItem(result.item.id, 'message', { message: followUp.message });

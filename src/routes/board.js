@@ -7,7 +7,22 @@ import {
   extractRunnerModelDefaults,
 } from '../core/model-policy.js';
 import { requireOperatorSession } from '../core/security.js';
+import { getClientIp } from '../core/auth.js';
+import { isFeatureEnabled, sendFeatureDisabled } from '../core/hardening.js';
 import { isEphemeralAskSession } from '../core/agent-bus.js';
+
+function coerceAgentPolicy(policy, directDispatchEnabled) {
+  const base = policy || { defaultDispatchPolicy: 'approval', byProject: {} };
+  if (directDispatchEnabled) return base;
+  const coercedByProject = {};
+  for (const slug of Object.keys(base.byProject || {})) {
+    coercedByProject[slug] = 'approval';
+  }
+  return {
+    defaultDispatchPolicy: 'approval',
+    byProject: coercedByProject,
+  };
+}
 
 /**
  * Board, Settings, Projects, Items, Chat, and Sessions HTTP routes.
@@ -25,6 +40,8 @@ export function createBoardHandlers({
   terminalRelay = null,
   computeDiscoveredReposCatalog = defaultComputeDiscoveredReposCatalog,
   resolveQuotaContext,
+  auditLogger = console.log,
+  nowFn = () => Date.now(),
 }) {
   async function handleBoardRoutes(req, res, { method, pathname, urlObj, cfg, authState }) {
     const effectiveCfg = cfg ?? (typeof resolveConfig === 'function' ? resolveConfig() : {});
@@ -99,7 +116,7 @@ export function createBoardHandlers({
         projects,
         items,
         agents,
-        agentPolicy,
+        agentPolicy: coerceAgentPolicy(agentPolicy, isFeatureEnabled(effectiveCfg, 'directDispatch')),
         harnessSettings,
         modelSettings,
         harnesses,
@@ -243,8 +260,9 @@ export function createBoardHandlers({
 
     // ---- Agent Policy Settings ----
     if (pathname === '/api/settings/agent-policy') {
+      const directDispatchEnabled = isFeatureEnabled(effectiveCfg, 'directDispatch');
       if (method === 'GET') {
-        const agentPolicy = await store.getAgentPolicy();
+        const agentPolicy = coerceAgentPolicy(await store.getAgentPolicy(), directDispatchEnabled);
         sendJson(res, 200, { agentPolicy });
         return true;
       }
@@ -258,11 +276,30 @@ export function createBoardHandlers({
           return true;
         }
         const body = await readJsonBody(req);
-        const agentPolicy = await store.updateAgentPolicy({
-          defaultDispatchPolicy: body.defaultDispatchPolicy,
-          project: body.project,
-          dispatchPolicy: body.dispatchPolicy,
-        });
+        if (
+          !directDispatchEnabled &&
+          (String(body.defaultDispatchPolicy || '').trim() === 'direct' ||
+            String(body.dispatchPolicy || '').trim() === 'direct')
+        ) {
+          return sendFeatureDisabled(res, sendJson, 'directDispatch', {
+            cfg: effectiveCfg,
+            req,
+            authState: effectiveAuth,
+            pathname,
+            ip: getClientIp(req, { trustProxy: effectiveCfg?.trustProxy }),
+            logger: auditLogger,
+            nowFn,
+            message: 'Direct dispatch policy is disabled by server security profile.',
+          });
+        }
+        const agentPolicy = coerceAgentPolicy(
+          await store.updateAgentPolicy({
+            defaultDispatchPolicy: body.defaultDispatchPolicy,
+            project: body.project,
+            dispatchPolicy: body.dispatchPolicy,
+          }),
+          directDispatchEnabled
+        );
         hub?.emitGlobal('settings_updated', { agentPolicy });
         sendJson(res, 200, { agentPolicy });
         return true;
@@ -276,6 +313,18 @@ export function createBoardHandlers({
     }
     if (method === 'POST' && pathname === '/api/projects') {
       const body = await readJsonBody(req);
+      if (body.provision && !isFeatureEnabled(effectiveCfg, 'provisioning')) {
+        return sendFeatureDisabled(res, sendJson, 'provisioning', {
+          cfg: effectiveCfg,
+          req,
+          authState: effectiveAuth,
+          pathname,
+          ip: getClientIp(req, { trustProxy: effectiveCfg?.trustProxy }),
+          logger: auditLogger,
+          nowFn,
+          message: 'Project provisioning is disabled by server security profile.',
+        });
+      }
       let project = await store.createProject(body);
       let provision = null;
       if (body.provision && typeof store.createProjectProvision === 'function') {
@@ -311,6 +360,18 @@ export function createBoardHandlers({
 
     const projectProvisionMatch = pathname.match(/^\/api\/projects\/([^/]+)\/provision$/);
     if (projectProvisionMatch && method === 'POST') {
+      if (!isFeatureEnabled(effectiveCfg, 'provisioning')) {
+        return sendFeatureDisabled(res, sendJson, 'provisioning', {
+          cfg: effectiveCfg,
+          req,
+          authState: effectiveAuth,
+          pathname,
+          ip: getClientIp(req, { trustProxy: effectiveCfg?.trustProxy }),
+          logger: auditLogger,
+          nowFn,
+          message: 'Project provisioning is disabled by server security profile.',
+        });
+      }
       const slug = decodeURIComponent(projectProvisionMatch[1]);
       const body = await readJsonBody(req);
       const result = await store.createProjectProvision({
@@ -359,14 +420,16 @@ export function createBoardHandlers({
       }
       const limitParam = urlObj.searchParams.get('limit');
       const msgLimit = limitParam ? Math.min(1000, Math.max(1, Number(limitParam) || 300)) : 300;
-      const [messages, sessions, proposals, dispatchPolicy] = await Promise.all([
+      const forceApproval = !isFeatureEnabled(effectiveCfg, 'directDispatch');
+      const [messages, sessions, proposals, rawDispatchPolicy] = await Promise.all([
         store.listMessages(item.id, { limit: msgLimit }),
         store.listSessions({ itemId: item.id, limit: 100 }),
         store.listProposals({ status: 'all', itemId: item.id }),
         typeof store.getEffectiveDispatchPolicy === 'function'
-          ? store.getEffectiveDispatchPolicy(slug)
+          ? store.getEffectiveDispatchPolicy(slug, { forceApproval })
           : 'approval',
       ]);
+      const dispatchPolicy = forceApproval ? 'approval' : rawDispatchPolicy;
       const totalMessages = Math.max(Number(item.messages_count || 0), messages.length);
       const hasMoreMessages = totalMessages > messages.length;
       sendJson(res, 200, {
@@ -559,6 +622,26 @@ export function createBoardHandlers({
         const body = await readJsonBody(req);
         const dispatch = body.dispatch !== false;
         if (dispatch) {
+          const forceAgentSandbox = !isFeatureEnabled(effectiveCfg, 'handsOnAgents');
+          if (forceAgentSandbox) {
+            const targetItem = await store.getItem(itemId);
+            const reqAction = String(body.action || 'message').trim();
+            if (
+              targetItem?.type === 'agent' &&
+              (body.sandbox === false || ['work', 'orchestrate', 'merge'].includes(reqAction))
+            ) {
+              return sendFeatureDisabled(res, sendJson, 'handsOnAgents', {
+                cfg: effectiveCfg,
+                req,
+                authState: effectiveAuth,
+                pathname,
+                ip: getClientIp(req, { trustProxy: effectiveCfg?.trustProxy }),
+                logger: auditLogger,
+                nowFn,
+                message: 'Hands-on / mutating agent sessions are disabled by server security profile.',
+              });
+            }
+          }
           const result = await store.enqueueSession({
             itemId,
             action: body.action || 'message',
@@ -575,6 +658,7 @@ export function createBoardHandlers({
             targetRunnerId: body.targetRunnerId ?? body.target_runner_id,
             mode: body.mode || effectiveCfg.runner?.mode || 'auto',
             sandbox: body.sandbox,
+            forceAgentSandbox,
             deliveryPolicy: body.deliveryPolicy ?? body.delivery_policy,
             metadata:
               body.metadata || body.orchestration
@@ -669,8 +753,44 @@ export function createBoardHandlers({
 
     const dispatchMatch = pathname.match(/^\/api\/items\/([^/]+)\/dispatch$/);
     if (dispatchMatch && method === 'POST') {
+      const isRunnerCaller = Boolean(
+        effectiveAuth.isRunnerToken || (effectiveAuth.authEnabled && effectiveAuth.isRunner)
+      );
+      if (!isFeatureEnabled(effectiveCfg, 'directDispatch') && isRunnerCaller) {
+        return sendFeatureDisabled(res, sendJson, 'directDispatch', {
+          cfg: effectiveCfg,
+          req,
+          authState: effectiveAuth,
+          pathname,
+          ip: getClientIp(req, { trustProxy: effectiveCfg?.trustProxy }),
+          logger: auditLogger,
+          nowFn,
+          message:
+            'Direct runner dispatch is disabled by server security profile. Use POST /api/proposals (propose-dispatch) instead.',
+        });
+      }
       const itemId = dispatchMatch[1];
       const body = await readJsonBody(req);
+      const forceAgentSandbox = !isFeatureEnabled(effectiveCfg, 'handsOnAgents');
+      if (forceAgentSandbox) {
+        const targetItem = await store.getItem(itemId);
+        const reqAction = String(body.action || 'plan').trim();
+        if (
+          targetItem?.type === 'agent' &&
+          (body.sandbox === false || ['work', 'orchestrate', 'merge'].includes(reqAction))
+        ) {
+          return sendFeatureDisabled(res, sendJson, 'handsOnAgents', {
+            cfg: effectiveCfg,
+            req,
+            authState: effectiveAuth,
+            pathname,
+            ip: getClientIp(req, { trustProxy: effectiveCfg?.trustProxy }),
+            logger: auditLogger,
+            nowFn,
+            message: 'Hands-on / mutating agent sessions are disabled by server security profile.',
+          });
+        }
+      }
       const result = await store.enqueueSession({
         itemId,
         action: body.action || 'plan',
@@ -685,6 +805,7 @@ export function createBoardHandlers({
         targetRunnerId: body.targetRunnerId ?? body.target_runner_id,
         mode: body.mode || effectiveCfg.runner?.mode || 'auto',
         sandbox: body.sandbox,
+        forceAgentSandbox,
         deliveryPolicy: body.deliveryPolicy ?? body.delivery_policy,
         metadata:
           body.metadata || body.orchestration

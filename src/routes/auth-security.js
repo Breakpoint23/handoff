@@ -26,6 +26,11 @@ import {
   normalizeStepUpGraceMinutes,
   requireOperatorSession,
 } from '../core/security.js';
+import {
+  isFeatureEnabled,
+  sendFeatureDisabled,
+  emitSecurityAuditEvent,
+} from '../core/hardening.js';
 
 /**
  * Auth, TOTP 2FA enrollment/management, and Web Terminal step-up ticket routes.
@@ -46,6 +51,7 @@ export function createAuthSecurityHandlers({
   readJsonBody,
   nodeEnv,
   nowFn = () => Date.now(),
+  auditLogger = console.log,
 }) {
   // In-memory replay guard mirrored with persisted lastUsedStep + per-user lock to prevent concurrent races
   const lastUsedStepMem = new Map();
@@ -342,6 +348,11 @@ export function createAuthSecurityHandlers({
       const ip = getClientIp(req, { trustProxy });
       const rate = loginLimiter.check(ip);
       if (!rate.allowed) {
+        emitSecurityAuditEvent(
+          'login_rate_limited',
+          { ip, retryAfterSeconds: rate.retryAfterSeconds },
+          { cfg, logger: auditLogger, nowFn }
+        );
         sendJson(
           res,
           429,
@@ -360,6 +371,11 @@ export function createAuthSecurityHandlers({
         const passOk = verifyPassword(providedPass, authState.passwordHash);
         if (!userOk || !passOk) {
           loginLimiter.recordFailure(ip);
+          emitSecurityAuditEvent(
+            'login_failed',
+            { ip, username: providedUser, reason: 'invalid_credentials' },
+            { cfg, logger: auditLogger, nowFn }
+          );
           sendJson(res, 401, { error: 'Invalid username or password.' });
           return true;
         }
@@ -386,12 +402,22 @@ export function createAuthSecurityHandlers({
           });
           if (!factorRes.ok) {
             loginLimiter.recordFailure(ip);
+            emitSecurityAuditEvent(
+              'login_failed',
+              { ip, username: expectedUser, reason: factorRes.code || 'invalid_totp' },
+              { cfg, logger: auditLogger, nowFn }
+            );
             sendJson(res, 401, { error: factorRes.error, code: factorRes.code });
             return true;
           }
         }
 
         loginLimiter.reset(ip);
+        emitSecurityAuditEvent(
+          'login_success',
+          { ip, username: expectedUser, totpEnabled: Boolean(totpRecord?.enabled) },
+          { cfg, logger: auditLogger, nowFn }
+        );
         const epoch =
           typeof store?.getAuthSessionEpoch === 'function'
             ? await store.getAuthSessionEpoch()
@@ -471,6 +497,15 @@ export function createAuthSecurityHandlers({
         secure: isRequestHttps(req, { trustProxy }),
         sameSite: cfg.auth?.cookieSameSite || 'Lax',
       });
+      emitSecurityAuditEvent(
+        allSessions ? 'sessions_revoked_all' : 'logout',
+        {
+          ip: getClientIp(req, { trustProxy }),
+          username: authState?.username || '',
+          allSessions,
+        },
+        { cfg, logger: auditLogger, nowFn }
+      );
       sendJson(
         res,
         200,
@@ -515,6 +550,27 @@ export function createAuthSecurityHandlers({
     }
 
     const trustProxy = cfg?.trustProxy;
+    const ip = getClientIp(req, { trustProxy });
+    const terminalFeatureEnabled = isFeatureEnabled(cfg, 'terminal');
+    if (
+      !terminalFeatureEnabled &&
+      (pathname === '/api/auth/terminal-readiness' ||
+        pathname === '/api/auth/terminal-ticket' ||
+        pathname === '/api/auth/terminal-security' ||
+        pathname === '/api/auth/terminal-grace/revoke')
+    ) {
+      return sendFeatureDisabled(res, sendJson, 'terminal', {
+        cfg,
+        req,
+        authState,
+        pathname,
+        ip,
+        logger: auditLogger,
+        nowFn,
+        message: 'Web Terminal is disabled by server security profile.',
+      });
+    }
+
     const effectiveNodeEnv = nodeEnv !== undefined ? nodeEnv : process.env.NODE_ENV;
     const record = await getTotpRecord(authState.username);
     const totpEnabled = Boolean(record?.enabled);
@@ -541,14 +597,27 @@ export function createAuthSecurityHandlers({
     }
 
     if (method === 'GET' && pathname === '/api/auth/2fa/status') {
-      const baseReadiness = checkTerminalReadiness(req, cfg, authState, {
-        nodeEnv: effectiveNodeEnv,
-        totpEnabled,
-        trustProxy,
-      });
+      const baseReadiness = terminalFeatureEnabled
+        ? checkTerminalReadiness(req, cfg, authState, {
+            nodeEnv: effectiveNodeEnv,
+            totpEnabled,
+            trustProxy,
+          })
+        : {
+            ready: false,
+            status: 403,
+            code: 'FEATURE_DISABLED',
+            reason: 'Web Terminal is disabled by server security profile.',
+            authEnabled: Boolean(authState.authEnabled),
+            isHttps: isRequestHttps(req, { trustProxy }),
+            isProduction:
+              String(effectiveNodeEnv || '').toLowerCase() === 'production' ||
+              Boolean(cfg?.terminal?.requireHttps),
+            totpEnabled,
+          };
       const terminalReadiness = {
         ...baseReadiness,
-        stepUpGraceMinutes: graceMinutes,
+        stepUpGraceMinutes: terminalFeatureEnabled ? graceMinutes : 0,
         stepUpGraceActive: baseReadiness.ready ? activeGrace.active : false,
         stepUpGraceExpiresAt: baseReadiness.ready ? activeGrace.expiresAt : null,
         stepUpGraceRemainingSeconds: baseReadiness.ready ? activeGrace.remainingSeconds : 0,
@@ -564,7 +633,7 @@ export function createAuthSecurityHandlers({
           : 0,
         hasPersistentSessionSecret: Boolean(cfg.auth?.sessionSecret),
         terminalSecurity: {
-          stepUpGraceMinutes: graceMinutes,
+          stepUpGraceMinutes: terminalFeatureEnabled ? graceMinutes : 0,
           active: terminalReadiness.stepUpGraceActive,
           expiresAt: terminalReadiness.stepUpGraceExpiresAt,
           remainingSeconds: terminalReadiness.stepUpGraceRemainingSeconds,
@@ -573,8 +642,6 @@ export function createAuthSecurityHandlers({
       });
       return true;
     }
-
-    const ip = getClientIp(req, { trustProxy });
 
     // ---- Web Terminal Step-Up Grace Policy Settings ----
     if (method === 'PUT' && pathname === '/api/auth/terminal-security') {
@@ -909,6 +976,11 @@ export function createAuthSecurityHandlers({
         })
       );
 
+      emitSecurityAuditEvent(
+        'totp_enabled',
+        { ip, username: authState.username },
+        { cfg, logger: auditLogger, nowFn }
+      );
       sendJson(res, 200, {
         ok: true,
         enabled: true,
@@ -993,6 +1065,11 @@ export function createAuthSecurityHandlers({
       }
       terminalTickets?.clear?.();
 
+      emitSecurityAuditEvent(
+        'totp_disabled',
+        { ip, username: authState.username },
+        { cfg, logger: auditLogger, nowFn }
+      );
       sendJson(res, 200, { ok: true, enabled: false });
       return true;
     }

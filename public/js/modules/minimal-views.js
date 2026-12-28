@@ -515,8 +515,17 @@ function renderHarnessQuotaChipHtml(h, quotaHarnesses) {
 
 export function renderRunnerSummaryRowHtml(
   runner,
-  { activeSessions = [], isExpanded = false, formatRelative = () => '', nowMs = Date.now() } = {}
+  {
+    activeSessions = [],
+    isExpanded = false,
+    formatRelative = () => '',
+    nowMs = Date.now(),
+    features = null,
+  } = {}
 ) {
+  const allowTerminal = features?.terminal !== false;
+  const allowRestart = features?.remoteRestart !== false;
+  const allowSelfUpdate = allowRestart && features?.runnerSelfUpdate !== false;
   const r = runner || {};
   const rs = r.restartState || null;
   const rsStatus = rs?.status || '';
@@ -608,32 +617,36 @@ export function renderRunnerSummaryRowHtml(
 
   const summaryActions = `
     ${
-      r.capabilities?.terminalConnected
+      allowTerminal && r.capabilities?.terminalConnected
         ? `<button type="button" class="btn btn-ghost btn-xs runner-icon-btn" data-open-runner-terminal="${escapeHtml(r.id)}" title="Open Web Terminal" aria-label="Open Web Terminal for ${escapeHtml(r.name)}">&gt;_</button>`
         : ''
     }
     ${
-      r.is_online
+      allowRestart && r.is_online
         ? `<button type="button" class="btn btn-ghost btn-xs runner-icon-btn" data-restart-runner="${escapeHtml(r.id)}" ${isRestartBusy ? 'disabled' : ''} title="Gracefully drain active runs and restart this runner" aria-label="Restart runner ${escapeHtml(r.name)}">↻</button>`
         : ''
     }
     ${
-      r.is_online && (rsStatus === 'draining' || rsStatus === 'pending')
+      allowRestart && r.is_online && (rsStatus === 'draining' || rsStatus === 'pending')
         ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-force-restart-runner="${escapeHtml(r.id)}" data-force-restart-update="${rs?.update ? 'true' : 'false'}" title="Cancel active runs immediately and force restart">■ Force</button>`
         : ''
     }
     <button type="button" class="btn btn-ghost btn-xs runner-details-toggle" data-toggle-runner-details="${escapeHtml(r.id)}" aria-expanded="${isExpanded ? 'true' : 'false'}">${isExpanded ? '▴' : '▾'} Details</button>
   `;
 
-  const detailActions = r.is_online
+  const detailActionButtons = [
+    allowSelfUpdate && r.is_online
+      ? `<button type="button" class="btn btn-ghost btn-xs" data-update-restart-runner="${escapeHtml(r.id)}" ${isRestartBusy ? 'disabled' : ''} title="Pull latest Handoff code (git pull --ff-only), refresh deps if changed, and restart runner">⬆ Update &amp; Restart</button>`
+      : '',
+    allowRestart && r.is_online && (rsStatus === 'draining' || rsStatus === 'pending')
+      ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-force-restart-runner="${escapeHtml(r.id)}" data-force-restart-update="${rs?.update ? 'true' : 'false'}" title="Cancel active runs immediately and force restart">■ Force Restart</button>`
+      : '',
+  ].filter(Boolean);
+
+  const detailActions = detailActionButtons.length
     ? `
       <div class="runner-details-actions">
-        <button type="button" class="btn btn-ghost btn-xs" data-update-restart-runner="${escapeHtml(r.id)}" ${isRestartBusy ? 'disabled' : ''} title="Pull latest Handoff code (git pull --ff-only), refresh deps if changed, and restart runner">⬆ Update &amp; Restart</button>
-        ${
-          rsStatus === 'draining' || rsStatus === 'pending'
-            ? `<button type="button" class="btn btn-danger-ghost btn-xs" data-force-restart-runner="${escapeHtml(r.id)}" data-force-restart-update="${rs?.update ? 'true' : 'false'}" title="Cancel active runs immediately and force restart">■ Force Restart</button>`
-            : ''
-        }
+        ${detailActionButtons.join('\n        ')}
       </div>
     `
     : '';

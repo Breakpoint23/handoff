@@ -173,20 +173,21 @@ export function resolveInitialInspectorOpen({
   return readInspectorOpenPreference(storage);
 }
 
-export function getComposerModes(isAgent = false) {
-  return isAgent ? AGENT_CHAT_MODES : TICKET_CHAT_MODES;
+export function getComposerModes(isAgent = false, { allowHandsOn = true } = {}) {
+  if (!isAgent) return TICKET_CHAT_MODES;
+  return allowHandsOn ? AGENT_CHAT_MODES : AGENT_CHAT_MODES.filter((m) => m.action !== 'work');
 }
 
-export function normalizeChatAction(action, isAgent = false) {
-  const modes = getComposerModes(isAgent);
+export function normalizeChatAction(action, isAgent = false, { allowHandsOn = true } = {}) {
+  const modes = getComposerModes(isAgent, { allowHandsOn });
   const candidate = String(action || '').trim();
   const found = modes.find((m) => m.action === candidate);
   return found ? found.action : getDefaultChatAction(isAgent);
 }
 
-export function getComposerModeMeta(action, isAgent = false) {
-  const modes = getComposerModes(isAgent);
-  const normalized = normalizeChatAction(action, isAgent);
+export function getComposerModeMeta(action, isAgent = false, { allowHandsOn = true } = {}) {
+  const modes = getComposerModes(isAgent, { allowHandsOn });
+  const normalized = normalizeChatAction(action, isAgent, { allowHandsOn });
   return modes.find((m) => m.action === normalized) || modes[0];
 }
 
@@ -194,8 +195,9 @@ export function getChatInputPlaceholder({
   action,
   isAgent = false,
   isWorkspaceAgent = false,
+  allowHandsOn = true,
 } = {}) {
-  const normalized = normalizeChatAction(action, isAgent);
+  const normalized = normalizeChatAction(action, isAgent, { allowHandsOn });
   if (isAgent) {
     if (normalized === 'plan') {
       return isWorkspaceAgent
@@ -217,10 +219,11 @@ export function getChatInputPlaceholder({
 export function renderModePopoverOptionsHtml({
   isAgent = false,
   activeAction,
+  allowHandsOn = true,
   escapeHtml = defaultEscapeHtml,
 } = {}) {
-  const modes = getComposerModes(isAgent);
-  const normalized = normalizeChatAction(activeAction, isAgent);
+  const modes = getComposerModes(isAgent, { allowHandsOn });
+  const normalized = normalizeChatAction(activeAction, isAgent, { allowHandsOn });
   let dividerInserted = false;
   return modes
     .map((m) => {

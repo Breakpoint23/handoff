@@ -6,6 +6,8 @@ import {
   computeDiscoveredReposCatalog,
 } from '../core/repo-discovery.js';
 import { requireOperatorSession } from '../core/security.js';
+import { getClientIp } from '../core/auth.js';
+import { isFeatureEnabled, sendFeatureDisabled } from '../core/hardening.js';
 
 const IMPORT_COLOR_PALETTE = [
   '#6366f1',
@@ -42,8 +44,15 @@ function resolveUniqueSlug(baseSlug, existingProjectsMap) {
  * Local Git Repo Auto-Discovery & 1-Click Import HTTP routes (FEAT-021).
  * Extracted from src/server.js to keep server routing modular and cohesive.
  */
-export function createRepoDiscoveryHandlers({ store, hub = null, sendJson, readJsonBody }) {
-  async function handleRepoRoutes(req, res, { method, pathname, authState }) {
+export function createRepoDiscoveryHandlers({
+  store,
+  hub = null,
+  sendJson,
+  readJsonBody,
+  auditLogger = console.log,
+  nowFn = () => Date.now(),
+}) {
+  async function handleRepoRoutes(req, res, { method, pathname, cfg, authState }) {
     if (method === 'GET' && pathname === '/api/repos/discovered') {
       const [runners, projects] = await Promise.all([
         typeof store.listRunners === 'function' ? store.listRunners() : Promise.resolve([]),
@@ -55,6 +64,18 @@ export function createRepoDiscoveryHandlers({ store, hub = null, sendJson, readJ
     }
 
     if (method === 'POST' && pathname === '/api/repos/import') {
+      if (!isFeatureEnabled(cfg, 'provisioning')) {
+        return sendFeatureDisabled(res, sendJson, 'provisioning', {
+          cfg,
+          req,
+          authState,
+          pathname,
+          ip: getClientIp(req, { trustProxy: cfg?.trustProxy }),
+          logger: auditLogger,
+          nowFn,
+          message: 'Repository import & provisioning is disabled by server security profile.',
+        });
+      }
       if (
         !requireOperatorSession(authState, res, {
           sendJson,

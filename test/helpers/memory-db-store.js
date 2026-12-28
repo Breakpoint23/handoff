@@ -700,6 +700,7 @@ export class MemoryDbStore {
     targetRunnerId,
     target_runner_id,
     sandbox,
+    forceAgentSandbox = false,
     author = 'user',
     deliveryPolicy,
     metadata = {},
@@ -807,11 +808,13 @@ export class MemoryDbStore {
 
     const isSandbox = isEphemeral
       ? true
-      : isAgent && action === 'plan'
+      : forceAgentSandbox && isAgent
         ? true
-        : sandbox !== undefined
-          ? Boolean(sandbox)
-          : isAgent && action === 'message';
+        : isAgent && action === 'plan'
+          ? true
+          : sandbox !== undefined
+            ? Boolean(sandbox)
+            : isAgent && action === 'message';
     const sessionMeta =
       metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? { ...metadata } : {};
     sessionMeta.model_source = resolvedModelInfo.source;
@@ -1120,6 +1123,7 @@ export class MemoryDbStore {
     cwdByProject = {},
     askOnly = false,
     excludeAsk = false,
+    forceApproval = false,
   }) {
     const all = Array.from(this.sessions.values()).sort((a, b) =>
       a.created_at.localeCompare(b.created_at)
@@ -1259,7 +1263,9 @@ export class MemoryDbStore {
       recentMessages: recentMessages.slice(-20),
       unreadAgentNotes,
       projectContext: isAgent ? await this.getAgentContextSnapshot(item.project, candidate.id) : null,
-      dispatchPolicy: isAgent ? await this.getEffectiveDispatchPolicy(item.project) : 'approval',
+      dispatchPolicy: isAgent
+        ? await this.getEffectiveDispatchPolicy(item.project, { forceApproval })
+        : 'approval',
       harnessSettings,
       modelSettings,
       resolvedModels: {
@@ -1897,6 +1903,7 @@ export class MemoryDbStore {
       createTickets = false,
       followUpAction = '',
       deliveryPolicy = '',
+      forceAgentSandbox = false,
       harness,
       model,
       effort,
@@ -1982,6 +1989,7 @@ export class MemoryDbStore {
         action: effectiveAction,
         message: effectiveMsg,
         ...(interAgent ? { sandbox: effectiveAction === 'work' ? false : true } : {}),
+        forceAgentSandbox,
         harness: effectiveHarness,
         model: effectiveModel,
         reasoningEffort: effectiveEffort,
@@ -2058,6 +2066,7 @@ export class MemoryDbStore {
         message: mergeMessage,
         codeBranch: sourceBranch || undefined,
         codePr: codePr || undefined,
+        forceAgentSandbox,
         harness: harness || prop.payload.harness || mergeTargetRow.chat_harness || '',
         model: model || prop.payload.model || '',
         reasoningEffort:
@@ -2136,6 +2145,7 @@ export class MemoryDbStore {
             itemId: resultItem.id,
             action: 'message',
             sandbox: true,
+            forceAgentSandbox,
             message: ticketCreationPrompt,
             harness: harness || resultItem.chat_harness || '',
             model: model || '',
@@ -2199,6 +2209,7 @@ export class MemoryDbStore {
             itemId: resultItem.id,
             action: effectiveFollowUpAction,
             message: continueMessage,
+            forceAgentSandbox,
             harness: harness || resultItem.chat_harness || '',
             model: model || '',
             reasoningEffort: (reasoningEffort !== undefined ? reasoningEffort : effort) || '',
@@ -2250,6 +2261,7 @@ export class MemoryDbStore {
           ? followUpAction
           : 'message';
         if (
+          !forceAgentSandbox &&
           !VALID_DISPATCH_ACTIONS.includes(followUpAction) &&
           resultItem.type === ITEM_AGENT_TYPE &&
           prop.session_id
@@ -2266,6 +2278,7 @@ export class MemoryDbStore {
           itemId: resultItem.id,
           action: effectiveFollowUpAction,
           message: continueMessage,
+          forceAgentSandbox,
           harness: harness || resultItem.chat_harness || '',
           model: model || '',
           reasoningEffort: (reasoningEffort !== undefined ? reasoningEffort : effort) || '',
@@ -2747,7 +2760,8 @@ export class MemoryDbStore {
     return this.getAgentPolicy();
   }
 
-  async getEffectiveDispatchPolicy(projectSlug) {
+  async getEffectiveDispatchPolicy(projectSlug, options = {}) {
+    if (options?.forceApproval) return 'approval';
     return this.agentPolicy.byProject[projectSlug] || this.agentPolicy.defaultDispatchPolicy || 'approval';
   }
 

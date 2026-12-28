@@ -32,6 +32,13 @@ import {
   checkTerminalReadiness,
   requireOperatorSession,
 } from './core/security.js';
+import {
+  resolveSecurityProfile,
+  validateHardenedStartupConfig,
+  isFeatureEnabled,
+  sendFeatureDisabled,
+  emitSecurityAuditEvent,
+} from './core/hardening.js';
 import { createAuthSecurityHandlers } from './routes/auth-security.js';
 import { createPairingHandlers } from './routes/pairing.js';
 import { createRepoDiscoveryHandlers } from './routes/repos.js';
@@ -188,6 +195,7 @@ export function createAppServer({
   onTerminalUpgrade = null,
   terminalRelayOptions = {},
   runnerLivenessIntervalMs = 30_000,
+  auditLogger = console.log,
 } = {}) {
   const loginLimiter = customLoginLimiter || createLoginRateLimiter({ nowFn });
   const stepUpLimiter = customStepUpLimiter || createStepUpRateLimiter({ nowFn });
@@ -214,6 +222,7 @@ export function createAppServer({
     readJsonBody,
     nodeEnv,
     nowFn,
+    auditLogger,
   });
   const pairingHandlers = createPairingHandlers({
     store,
@@ -222,12 +231,15 @@ export function createAppServer({
     sendJson,
     readJsonBody,
     nowFn,
+    auditLogger,
   });
   const repoHandlers = createRepoDiscoveryHandlers({
     store,
     hub,
     sendJson,
     readJsonBody,
+    auditLogger,
+    nowFn,
   });
 
   // In-memory wakeups for long-polling ACP permission decisions
@@ -394,16 +406,71 @@ export function createAppServer({
   const runnerBootIds = new Map();
 
   const resolveConfig = () => {
-    if (!customConfig) return loadConfig();
     const base = loadConfig();
+    if (!customConfig) return base;
+    const rawProfile =
+      customConfig.profile !== undefined ? customConfig.profile : base.profile;
+    const rawFeatures =
+      customConfig.features !== undefined
+        ? customConfig.features
+        : customConfig.profile !== undefined
+          ? undefined
+          : base.features;
+    const rawAuditLog =
+      customConfig.securityAuditLog !== undefined
+        ? customConfig.securityAuditLog
+        : customConfig.profile !== undefined
+          ? undefined
+          : base.securityAuditLog;
+    const resolved = resolveSecurityProfile(
+      {
+        profile: rawProfile,
+        features: rawFeatures,
+        securityAuditLog: rawAuditLog,
+      },
+      process.env
+    );
+    const isHardened = resolved.profile === 'hardened';
+    const mergedAuth = {
+      ...(base.auth || {}),
+      ...(isHardened
+        ? {
+            sessionTtlHours:
+              process.env.HANDOFF_SESSION_TTL_HOURS !== undefined
+                ? base.auth?.sessionTtlHours
+                : 12,
+            cookieSameSite:
+              process.env.HANDOFF_COOKIE_SAMESITE !== undefined
+                ? base.auth?.cookieSameSite
+                : 'Strict',
+            requireCsrfHeaders:
+              process.env.HANDOFF_REQUIRE_CSRF_HEADERS !== undefined
+                ? base.auth?.requireCsrfHeaders
+                : true,
+          }
+        : {}),
+      ...(customConfig.auth || {}),
+    };
     return {
       ...base,
+      ...(isHardened
+        ? {
+            host: process.env.HANDOFF_HOST ? base.host : '127.0.0.1',
+            trustProxy:
+              process.env.HANDOFF_TRUST_PROXY !== undefined ? base.trustProxy : false,
+          }
+        : {}),
       ...customConfig,
-      auth: { ...(base.auth || {}), ...(customConfig.auth || {}) },
+      auth: mergedAuth,
       terminal: { ...(base.terminal || {}), ...(customConfig.terminal || {}) },
       runner: { ...(base.runner || {}), ...(customConfig.runner || {}) },
+      profile: resolved.profile,
+      features: resolved.features,
+      securityAuditLog: resolved.securityAuditLog,
     };
   };
+
+  validateHardenedStartupConfig(resolveConfig());
 
   const resolveEffectivePasswordHash = (cfg) => {
     if (cfg.auth?.passwordHash) return cfg.auth.passwordHash;
@@ -517,6 +584,8 @@ export function createAppServer({
     terminalRelay,
     computeDiscoveredReposCatalog,
     resolveQuotaContext,
+    auditLogger,
+    nowFn,
   });
   const proposalHandlers = createProposalHandlers({
     store,
@@ -541,6 +610,8 @@ export function createAppServer({
     terminalRelay,
     computeDiscoveredReposCatalog,
     resolveQuotaContext,
+    auditLogger,
+    nowFn,
   });
 
   const server = http.createServer(async (req, res) => {
@@ -602,6 +673,16 @@ export function createAppServer({
               requireCsrfHeaders: Boolean(cfg.auth?.requireCsrfHeaders),
             });
             if (!csrfCheck.ok) {
+              emitSecurityAuditEvent(
+                'csrf_rejected',
+                {
+                  method,
+                  path: pathname,
+                  reason: csrfCheck.reason || 'csrf_rejected',
+                  ip: getClientIp(req, { trustProxy: cfg.trustProxy }),
+                },
+                { cfg, logger: auditLogger, nowFn }
+              );
               return sendJson(res, csrfCheck.status || 403, {
                 error: csrfCheck.error,
                 code: csrfCheck.code || 'CSRF_ORIGIN_REJECTED',
@@ -620,9 +701,29 @@ export function createAppServer({
         // Runner endpoints strictly check runner token when configured
         if (pathname.startsWith('/api/runner/')) {
           if (cfg.runnerToken && !authState.isRunner) {
+            emitSecurityAuditEvent(
+              'auth_denied',
+              {
+                method,
+                path: pathname,
+                reason: 'invalid_runner_token',
+                ip: getClientIp(req, { trustProxy: cfg.trustProxy }),
+              },
+              { cfg, logger: auditLogger, nowFn }
+            );
             return sendJson(res, 401, { error: 'Valid runner Bearer token required.' });
           }
         } else if (authState.authEnabled && !authState.authenticated) {
+          emitSecurityAuditEvent(
+            'auth_denied',
+            {
+              method,
+              path: pathname,
+              reason: 'auth_required',
+              ip: getClientIp(req, { trustProxy: cfg.trustProxy }),
+            },
+            { cfg, logger: auditLogger, nowFn }
+          );
           return sendJson(res, 401, {
             error: 'Authentication required.',
             code: 'AUTH_REQUIRED',
@@ -690,6 +791,18 @@ export function createAppServer({
 
         // ---- Web Terminal Status & Audit Log ----
         if (method === 'GET' && pathname === '/api/terminal/status') {
+          if (!isFeatureEnabled(cfg, 'terminal')) {
+            return sendFeatureDisabled(res, sendJson, 'terminal', {
+              cfg,
+              req,
+              authState,
+              pathname,
+              ip: getClientIp(req, { trustProxy: cfg.trustProxy }),
+              logger: auditLogger,
+              nowFn,
+              message: 'Web Terminal is disabled by server security profile.',
+            });
+          }
           if (
             !requireOperatorSession(authState, res, {
               sendJson,
@@ -735,6 +848,18 @@ export function createAppServer({
         }
 
         if (method === 'GET' && pathname === '/api/terminal/sessions') {
+          if (!isFeatureEnabled(cfg, 'terminal')) {
+            return sendFeatureDisabled(res, sendJson, 'terminal', {
+              cfg,
+              req,
+              authState,
+              pathname,
+              ip: getClientIp(req, { trustProxy: cfg.trustProxy }),
+              logger: auditLogger,
+              nowFn,
+              message: 'Web Terminal is disabled by server security profile.',
+            });
+          }
           if (
             !requireOperatorSession(authState, res, {
               sendJson,
@@ -832,6 +957,24 @@ export function createAppServer({
 
       // ---- Outbound-only Host Runner PTY Tunnel (non-browser, Bearer token auth) ----
       if (pathname === '/api/runner/terminal/ws') {
+        if (!isFeatureEnabled(cfg, 'terminal')) {
+          emitSecurityAuditEvent(
+            'feature_disabled',
+            {
+              feature: 'terminal',
+              transport: 'ws',
+              path: pathname,
+              ip: getClientIp(req, { trustProxy: cfg.trustProxy }),
+            },
+            { cfg, logger: auditLogger, nowFn }
+          );
+          return rejectUpgrade(
+            socket,
+            403,
+            'Forbidden',
+            'FEATURE_DISABLED: Web Terminal is disabled by server security profile.'
+          );
+        }
         const authState = await getAuthState(req, cfg);
         if (cfg.runnerToken) {
           if (!verifyBearerToken(req, cfg.runnerToken)) {
@@ -855,6 +998,25 @@ export function createAppServer({
         return;
       }
 
+      if (pathname === '/api/terminal/ws' && !isFeatureEnabled(cfg, 'terminal')) {
+        emitSecurityAuditEvent(
+          'feature_disabled',
+          {
+            feature: 'terminal',
+            transport: 'ws',
+            path: pathname,
+            ip: getClientIp(req, { trustProxy: cfg.trustProxy }),
+          },
+          { cfg, logger: auditLogger, nowFn }
+        );
+        return rejectUpgrade(
+          socket,
+          403,
+          'Forbidden',
+          'FEATURE_DISABLED: Web Terminal is disabled by server security profile.'
+        );
+      }
+
       // ---- Browser WebSocket Upgrade (Strict CSWSH Origin + Readiness + Single-Use Ticket) ----
       const originCheck = validateWebSocketOrigin(req, {
         allowedOrigins: cfg.auth?.allowedOrigins || [],
@@ -862,6 +1024,15 @@ export function createAppServer({
       });
       if (!originCheck.ok) {
         if (pathname === '/api/terminal/ws') {
+          emitSecurityAuditEvent(
+            'ws_rejected',
+            {
+              path: pathname,
+              reason: originCheck.reason || 'origin_rejected',
+              ip: getClientIp(req, { trustProxy: cfg.trustProxy }),
+            },
+            { cfg, logger: auditLogger, nowFn }
+          );
           console.warn(
             `[terminal] Rejected WS upgrade (${originCheck.reason}): origin=${originCheck.origin || req.headers?.origin || 'none'} expected=${originCheck.expectedOrigin || 'none'} proto=${req.headers?.['x-forwarded-proto'] || 'none'}`
           );
@@ -995,6 +1166,7 @@ export function createAppServer({
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const cfg = loadConfig();
+  validateHardenedStartupConfig(cfg);
   const pool = createPool(cfg.databaseUrl);
   await runMigrations(pool);
   const store = new DbStore(pool);

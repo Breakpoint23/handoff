@@ -306,16 +306,18 @@ export function createChatPaneController({
 
   const setChatAction = (action) => {
     const isAgent = isAgentItem(paneState.item, paneState.itemId);
-    const next = normalizeChatAction(action, isAgent);
+    const allowHandsOn = getCtx().features?.handsOnAgents !== false;
+    const next = normalizeChatAction(action, isAgent, { allowHandsOn });
     paneState.chatAction = next;
     if (els.modePopover) {
       els.modePopover.innerHTML = renderModePopoverOptionsHtml({
         isAgent,
         activeAction: next,
+        allowHandsOn,
         escapeHtml,
       });
     }
-    const meta = getComposerModeMeta(next, isAgent);
+    const meta = getComposerModeMeta(next, isAgent, { allowHandsOn });
     if (els.modePillIcon) {
       els.modePillIcon.innerHTML = meta.iconName
         ? renderIcon(meta.iconName, { size: 14 })
@@ -337,6 +339,7 @@ export function createChatPaneController({
         action: next,
         isAgent,
         isWorkspaceAgent: Boolean(isAgent && paneState.item?.project === 'general'),
+        allowHandsOn,
       });
     }
     setModePopoverOpen(false);
@@ -1121,7 +1124,8 @@ export function createChatPaneController({
       'agy';
     const model = paneState.item?.chat_model || '';
     const effort = paneState.item?.chat_effort || '';
-    const normalizedAction = normalizeChatAction(paneState.chatAction, isAgent);
+    const allowHandsOn = ctx.features?.handsOnAgents !== false;
+    const normalizedAction = normalizeChatAction(paneState.chatAction, isAgent, { allowHandsOn });
     const payload = isAgent
       ? {
           action: normalizedAction,
