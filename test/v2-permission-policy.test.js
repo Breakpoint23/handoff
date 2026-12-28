@@ -15,8 +15,13 @@ import {
   classifyToolRequest,
   selectPermissionOption,
   evaluatePermissionRequest,
+  evaluateHandoffOperationPolicy,
+  HANDOFF_OPERATION_CATEGORIES,
   MAX_COMMAND_SEGMENTS,
 } from '../src/core/permission-policy.js';
+import {
+  evaluateHandoffOperationPolicy as directEvaluateHandoffOperationPolicy,
+} from '../src/core/permissions/handoff-policy.js';
 import { MemoryDbStore } from './helpers/memory-db-store.js';
 
 const STD_OPTIONS = [
@@ -2314,5 +2319,103 @@ test('FEAT-051: handoff_bus_delegate classification and caller role/mode permiss
     const res = evaluatePermissionRequest(shellReq(standaloneCmd), ticketCtx);
     assert.equal(res.decision, 'deny');
     assert.equal(res.rule, 'ticket_deny_bus_delegate');
+  }
+});
+
+test('FEAT-059: classifyToolRequest preserves rawToolName alongside stripped toolName', () => {
+  const cases = [
+    {
+      req: { toolName: 'handoff__list_items', kind: 'other' },
+      expectedCategory: 'other',
+      expectedRaw: 'handoff__list_items',
+      expectedTool: 'list_items',
+    },
+    {
+      req: { toolName: '  mcp:handoff__dispatch  ', kind: 'other' },
+      expectedCategory: 'other',
+      expectedRaw: 'mcp:handoff__dispatch',
+      expectedTool: 'dispatch',
+    },
+    {
+      req: { toolName: 'ns/read_file', kind: 'other' },
+      expectedCategory: 'read_only',
+      expectedRaw: 'ns/read_file',
+      expectedTool: 'read_file',
+    },
+    {
+      req: { toolName: 'custom__Write_File', kind: 'other' },
+      expectedCategory: 'mutating_file',
+      expectedRaw: 'custom__Write_File',
+      expectedTool: 'write_file',
+    },
+    {
+      req: { toolName: 'mcp__shell__run_command', kind: 'execute', command: 'ls' },
+      expectedCategory: 'shell',
+      expectedRaw: 'mcp__shell__run_command',
+      expectedTool: 'run_command',
+    },
+    {
+      req: { toolName: 'proxy:web_fetch', kind: 'read' },
+      expectedCategory: 'other',
+      expectedRaw: 'proxy:web_fetch',
+      expectedTool: 'web_fetch',
+    },
+  ];
+
+  for (const tc of cases) {
+    const res = classifyToolRequest(tc.req);
+    assert.equal(res.category, tc.expectedCategory);
+    assert.equal(res.rawToolName, tc.expectedRaw);
+    assert.equal(res.toolName, tc.expectedTool);
+  }
+});
+
+test('FEAT-059: shared evaluateHandoffOperationPolicy covers all 5 categories and exact rule names', () => {
+  assert.equal(evaluateHandoffOperationPolicy, directEvaluateHandoffOperationPolicy);
+  assert.deepEqual(HANDOFF_OPERATION_CATEGORIES, [
+    'handoff_triage',
+    'handoff_dispatch',
+    'handoff_bus_delegate',
+    'handoff_bus_notify',
+    'handoff_bus_ask',
+  ]);
+  assert.equal(evaluateHandoffOperationPolicy({ category: 'read_only' }, {}), null);
+
+  const matrix = [
+    // handoff_triage
+    [{ category: 'handoff_triage', subcommand: 'propose-create' }, { isAgent: true, isEphemeralAsk: true }, 'deny', 'ephemeral_ask_deny_handoff_triage'],
+    [{ category: 'handoff_triage', subcommand: 'propose-create' }, { isAgent: true, action: 'plan', sandbox: true }, 'deny', 'agent_plan_deny_handoff_triage'],
+    [{ category: 'handoff_triage', subcommand: 'propose-create' }, { isAgent: true, action: 'message', sandbox: true }, 'allow', 'agent_handoff_triage'],
+    [{ category: 'handoff_triage', subcommand: 'propose-update' }, { isAgent: false, action: 'plan', sandbox: true }, 'deny', 'plan_deny_handoff_cli'],
+    [{ category: 'handoff_triage', subcommand: 'propose-update', reason: 'cli update' }, { isAgent: false, action: 'work', sandbox: false }, 'ask', 'writable_ask_handoff_cli'],
+    // handoff_dispatch
+    [{ category: 'handoff_dispatch', subcommand: 'dispatch' }, { isAgent: true, isEphemeralAsk: true, dispatchPolicy: 'direct' }, 'deny', 'ephemeral_ask_deny_handoff_dispatch'],
+    [{ category: 'handoff_dispatch', subcommand: 'dispatch' }, { isAgent: true, action: 'plan', sandbox: true, dispatchPolicy: 'direct' }, 'deny', 'agent_plan_deny_handoff_dispatch'],
+    [{ category: 'handoff_dispatch', subcommand: 'dispatch' }, { isAgent: true, action: 'message', sandbox: true, dispatchPolicy: 'direct' }, 'allow', 'agent_direct_dispatch'],
+    [{ category: 'handoff_dispatch', subcommand: 'dispatch' }, { isAgent: true, action: 'message', sandbox: true, dispatchPolicy: 'approval' }, 'deny', 'agent_dispatch_policy_approval'],
+    [{ category: 'handoff_dispatch', subcommand: 'dispatch' }, { isAgent: false, action: 'plan', sandbox: true }, 'deny', 'readonly_deny_dispatch'],
+    [{ category: 'handoff_dispatch', subcommand: 'dispatch', reason: 'direct dispatch' }, { isAgent: false, action: 'work', sandbox: false }, 'ask', 'writable_ask_dispatch'],
+    // handoff_bus_delegate
+    [{ category: 'handoff_bus_delegate', subcommand: 'delegate' }, { isAgent: true, isEphemeralAsk: true }, 'deny', 'ephemeral_ask_deny_bus_delegate'],
+    [{ category: 'handoff_bus_delegate', subcommand: 'delegate' }, { isAgent: true, action: 'plan', sandbox: true }, 'deny', 'agent_plan_deny_bus_delegate'],
+    [{ category: 'handoff_bus_delegate', subcommand: 'delegate' }, { isAgent: false, action: 'work', sandbox: false }, 'deny', 'ticket_deny_bus_delegate'],
+    [{ category: 'handoff_bus_delegate', subcommand: 'delegate' }, { isAgent: true, action: 'message', sandbox: true }, 'allow', 'agent_bus_delegate_allowed'],
+    // handoff_bus_notify
+    [{ category: 'handoff_bus_notify', subcommand: 'notify' }, { isAgent: true, isEphemeralAsk: true }, 'deny', 'ephemeral_ask_deny_bus_notify'],
+    [{ category: 'handoff_bus_notify', subcommand: 'notify' }, { isAgent: true, action: 'plan', sandbox: true }, 'deny', 'agent_plan_deny_bus_notify'],
+    [{ category: 'handoff_bus_notify', subcommand: 'notify' }, { isAgent: false, action: 'plan', sandbox: true }, 'deny', 'readonly_deny_bus_notify'],
+    [{ category: 'handoff_bus_notify', subcommand: 'notify' }, { isAgent: false, action: 'work', sandbox: false }, 'allow', 'handoff_bus_notify_allowed'],
+    [{ category: 'handoff_bus_notify', subcommand: 'notify' }, { isAgent: true, action: 'message', sandbox: true }, 'allow', 'handoff_bus_notify_allowed'],
+    // handoff_bus_ask
+    [{ category: 'handoff_bus_ask', subcommand: 'ask' }, { isAgent: true, isEphemeralAsk: true }, 'allow', 'handoff_bus_ask_allowed'],
+    [{ category: 'handoff_bus_ask', subcommand: 'ask' }, { isAgent: false, action: 'plan', sandbox: true }, 'allow', 'handoff_bus_ask_allowed'],
+  ];
+
+  for (const [op, ctx, expectedDecision, expectedRule] of matrix) {
+    const verdict = evaluateHandoffOperationPolicy(op, ctx);
+    assert.ok(verdict, `Expected verdict for ${op.category}`);
+    assert.equal(verdict.decision, expectedDecision, `Decision mismatch for ${expectedRule}`);
+    assert.equal(verdict.rule, expectedRule, `Rule mismatch for ${expectedRule}`);
+    assert.ok(verdict.reason && verdict.reason.length > 0);
   }
 });

@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline';
 import {
   loadConfig,
   saveConfig,
@@ -10,27 +9,19 @@ import {
   getWorkspaceRoots,
   parseWorkspaceRootsInput,
 } from '../src/core/config.js';
-import { scanWorkspaceRootsForGitRepos } from '../src/core/repo-discovery.js';
-import { hashPassword, generateSessionSecret } from '../src/core/auth.js';
-import { slugify } from '../src/core/markdown.js';
-import { createPool } from '../src/db/pool.js';
-import { runMigrations } from '../src/db/migrate.js';
-import { DbStore } from '../src/core/db-store.js';
-import { importMarkdownDataDir } from '../src/core/import-markdown.js';
-import { detectGhCli, provisionLocalProject } from '../src/core/project-provisioner.js';
+import { HandoffApiClient } from '../src/core/api-client.js';
 import {
-  HandoffApiClient,
-  startRunnerLoop,
-  resolveProjectPath,
-} from '../src/core/runner.js';
-import {
-  createDefaultHarnessRegistry,
-  syncHarnessSkills,
-} from '../src/core/harnesses/index.js';
-import { formatCompactNumber, formatDuration } from '../src/core/stream-parser.js';
-import { runSetupWizard, runPairCommand } from '../src/core/setup-wizard.js';
-import { runDoctor, formatDoctorReport } from '../src/core/doctor.js';
-import { buildGitChangeMap } from '../src/core/git-delivery.js';
+  listProjects,
+  listItems,
+  getItemChat,
+  getStatus,
+  listProposals,
+  proposeCreate,
+  proposeUpdate,
+  proposeDispatch,
+  proposeMerge,
+  dispatchItem,
+} from '../src/core/handoff-ops.js';
 import {
   runBusNotifyCli,
   runBusAskCli,
@@ -125,6 +116,7 @@ async function main() {
 
   switch (command) {
     case 'setup': {
+      const { runSetupWizard } = await import('../src/core/setup-wizard.js');
       const result = await runSetupWizard({ flags });
       if (flags.json) {
         console.log(JSON.stringify(result, null, 2));
@@ -177,6 +169,7 @@ async function main() {
     }
 
     case 'pair': {
+      const { runPairCommand } = await import('../src/core/setup-wizard.js');
       const tokenArg = args[0] || (typeof flags.token === 'string' ? flags.token : '');
       const serverUrlArg =
         typeof flags.url === 'string' && flags.url.trim() ? flags.url.trim() : args[1] || '';
@@ -209,6 +202,7 @@ async function main() {
     }
 
     case 'doctor': {
+      const { runDoctor, formatDoctorReport } = await import('../src/core/doctor.js');
       const report = await runDoctor({
         config: cfg,
         skipSsh: Boolean(flags['skip-ssh']),
@@ -247,6 +241,7 @@ async function main() {
     }
 
     case 'discover': {
+      const { scanWorkspaceRootsForGitRepos } = await import('../src/core/repo-discovery.js');
       const roots =
         typeof flags.roots === 'string' && flags.roots.trim()
           ? parseWorkspaceRootsInput(flags.roots)
@@ -275,6 +270,10 @@ async function main() {
     }
 
     case 'migrate': {
+      const [{ createPool }, { runMigrations }] = await Promise.all([
+        import('../src/db/pool.js'),
+        import('../src/db/migrate.js'),
+      ]);
       const pool = createPool(cfg.databaseUrl);
       try {
         const applied = await runMigrations(pool);
@@ -290,6 +289,13 @@ async function main() {
     }
 
     case 'import-markdown': {
+      const [{ createPool }, { runMigrations }, { DbStore }, { importMarkdownDataDir }] =
+        await Promise.all([
+          import('../src/db/pool.js'),
+          import('../src/db/migrate.js'),
+          import('../src/core/db-store.js'),
+          import('../src/core/import-markdown.js'),
+        ]);
       const dir = args[0] || './data';
       const pool = createPool(cfg.databaseUrl);
       try {
@@ -303,6 +309,10 @@ async function main() {
     }
 
     case 'set-password': {
+      const [{ default: readline }, { hashPassword, generateSessionSecret }] = await Promise.all([
+        import('node:readline'),
+        import('../src/core/auth.js'),
+      ]);
       const username = String(flags.user || cfg.auth?.username || 'admin').trim() || 'admin';
       let password = typeof flags.password === 'string' ? flags.password : '';
       if (!password) {
@@ -325,7 +335,7 @@ async function main() {
     }
 
     case 'projects': {
-      const { projects } = await api.request('/api/projects');
+      const { projects } = await listProjects(api);
       if (flags.json) {
         console.log(JSON.stringify(projects, null, 2));
       } else {
@@ -337,13 +347,13 @@ async function main() {
     }
 
     case 'list': {
-      const qs = new URLSearchParams();
-      if (flags.project) qs.set('project', flags.project);
-      if (flags.type) qs.set('type', flags.type);
-      if (flags.status) qs.set('status', flags.status);
-      if (flags.priority) qs.set('priority', flags.priority);
-      if (flags.q) qs.set('q', flags.q);
-      const { items } = await api.request(`/api/items${qs.toString() ? `?${qs}` : ''}`);
+      const { items } = await listItems(api, {
+        project: flags.project,
+        type: flags.type,
+        status: flags.status,
+        priority: flags.priority,
+        q: flags.q,
+      });
       if (flags.json) {
         console.log(JSON.stringify(items, null, 2));
       } else if (items.length === 0) {
@@ -362,7 +372,7 @@ async function main() {
     case 'show': {
       const id = args[0];
       if (!id) throw new Error('Usage: handoff show <ID>');
-      const data = await api.request(`/api/items/${encodeURIComponent(id)}/chat`);
+      const data = await getItemChat(api, id);
       if (flags.json) {
         console.log(JSON.stringify(data, null, 2));
       } else {
@@ -396,9 +406,7 @@ async function main() {
 
     case 'proposals': {
       const status = flags.status || 'pending';
-      const { proposals } = await api.request(
-        `/api/proposals?status=${encodeURIComponent(status)}`
-      );
+      const { proposals } = await listProposals(api, { status });
       if (flags.json) {
         console.log(JSON.stringify(proposals, null, 2));
       } else if (proposals.length === 0) {
@@ -420,23 +428,21 @@ async function main() {
       const text = flags.message || args.slice(1).join(' ') || '';
       const action = flags.action || (command === 'message' ? 'message' : 'plan');
       const fromItemId = flags['from-item'] || process.env.HANDOFF_ITEM_ID || '';
-      const res = await api.request(`/api/items/${encodeURIComponent(id)}/dispatch`, {
-        method: 'POST',
-        body: {
-          action,
-          message: text,
-          codeBranch: flags.branch,
-          codePr: flags['code-pr'],
-          chatId: flags['chat-id'],
-          harness: flags.harness || '',
-          model: flags.model || '',
-          effort: typeof flags.effort === 'string' ? flags.effort.trim() : '',
-          targetRunnerId: typeof flags.runner === 'string' ? flags.runner.trim() : undefined,
-          deliveryPolicy: flags['delivery-policy'] || undefined,
-          author: flags.author || undefined,
-          fromItemId: fromItemId && fromItemId.toLowerCase() !== id.toLowerCase() ? fromItemId : undefined,
-          sessionId: process.env.HANDOFF_SESSION_ID || null,
-        },
+      const res = await dispatchItem(api, {
+        itemId: id,
+        action,
+        message: text,
+        codeBranch: flags.branch,
+        codePr: flags['code-pr'],
+        chatId: flags['chat-id'],
+        harness: flags.harness || '',
+        model: flags.model || '',
+        effort: typeof flags.effort === 'string' ? flags.effort.trim() : '',
+        targetRunnerId: typeof flags.runner === 'string' ? flags.runner.trim() : undefined,
+        deliveryPolicy: flags['delivery-policy'] || undefined,
+        author: flags.author || undefined,
+        fromItemId,
+        sessionId: process.env.HANDOFF_SESSION_ID || null,
       });
       if (flags.json) {
         console.log(JSON.stringify(res, null, 2));
@@ -525,24 +531,20 @@ async function main() {
 
     case 'propose-create': {
       if (!flags.title) throw new Error('--title is required for propose-create.');
-      const res = await api.request('/api/proposals', {
-        method: 'POST',
-        body: {
-          mode: 'create',
-          itemId: flags['from-item'] || process.env.HANDOFF_ITEM_ID || null,
-          project: flags.project || 'general',
-          type: flags.type || 'bug',
-          title: flags.title,
-          status: flags.status || 'todo',
-          priority: flags.priority || 'medium',
-          labels: flags.labels || '',
-          codeBranch: flags.branch,
-          codePr: flags['code-pr'],
-          chatId: flags['chat-id'],
-          body: flags.body || '',
-          author: flags.author || 'agent',
-          sessionId: process.env.HANDOFF_SESSION_ID || null,
-        },
+      const res = await proposeCreate(api, {
+        itemId: flags['from-item'] || process.env.HANDOFF_ITEM_ID || null,
+        project: flags.project || 'general',
+        type: flags.type || 'bug',
+        title: flags.title,
+        status: flags.status || 'todo',
+        priority: flags.priority || 'medium',
+        labels: flags.labels || '',
+        codeBranch: flags.branch,
+        codePr: flags['code-pr'],
+        chatId: flags['chat-id'],
+        body: flags.body || '',
+        author: flags.author || 'agent',
+        sessionId: process.env.HANDOFF_SESSION_ID || null,
       });
       if (flags.json) console.log(JSON.stringify(res, null, 2));
       else console.log(`Submitted create proposal ${res.proposal.id}: ${res.proposal.title}`);
@@ -559,24 +561,20 @@ async function main() {
       const action = flags.action || 'plan';
       const message = flags.message || args.slice(1).join(' ') || '';
       const fromItemId = flags['from-item'] || process.env.HANDOFF_ITEM_ID || targetId;
-      const res = await api.request('/api/proposals', {
-        method: 'POST',
-        body: {
-          mode: 'dispatch',
-          itemId: fromItemId,
-          targetItemId: targetId,
-          action,
-          message,
-          harness: flags.harness || '',
-          model: flags.model || '',
-          effort: typeof flags.effort === 'string' ? flags.effort.trim() : '',
-          targetRunnerId: typeof flags.runner === 'string' ? flags.runner.trim() : undefined,
-          deliveryPolicy: flags['delivery-policy'] || undefined,
-          batchItems: flags['batch-items'] || undefined,
-          summary: flags.summary || '',
-          author: flags.author || 'agent:project',
-          sessionId: process.env.HANDOFF_SESSION_ID || null,
-        },
+      const res = await proposeDispatch(api, {
+        fromItemId,
+        targetItemId: targetId,
+        action,
+        message,
+        harness: flags.harness || '',
+        model: flags.model || '',
+        effort: typeof flags.effort === 'string' ? flags.effort.trim() : '',
+        targetRunnerId: typeof flags.runner === 'string' ? flags.runner.trim() : undefined,
+        deliveryPolicy: flags['delivery-policy'] || undefined,
+        batchItems: flags['batch-items'] || undefined,
+        summary: flags.summary || '',
+        author: flags.author || 'agent:project',
+        sessionId: process.env.HANDOFF_SESSION_ID || null,
       });
       if (flags.json) console.log(JSON.stringify(res, null, 2));
       else
@@ -589,25 +587,22 @@ async function main() {
     case 'propose-update': {
       const id = args[0];
       if (!id) throw new Error('Usage: handoff propose-update <ID> [--status ...] [--append-note ...]');
-      const res = await api.request('/api/proposals', {
-        method: 'POST',
-        body: {
-          mode: flags.mode || 'update',
-          itemId: id,
-          project: flags.project,
-          type: flags.type,
-          title: flags.title,
-          status: flags.status,
-          priority: flags.priority,
-          labels: flags.labels,
-          codeBranch: flags.branch,
-          codePr: flags['code-pr'],
-          chatId: flags['chat-id'],
-          body: flags.body,
-          appendNote: flags['append-note'],
-          author: flags.author || 'agent',
-          sessionId: process.env.HANDOFF_SESSION_ID || null,
-        },
+      const res = await proposeUpdate(api, {
+        mode: flags.mode || 'update',
+        itemId: id,
+        project: flags.project,
+        type: flags.type,
+        title: flags.title,
+        status: flags.status,
+        priority: flags.priority,
+        labels: flags.labels,
+        codeBranch: flags.branch,
+        codePr: flags['code-pr'],
+        chatId: flags['chat-id'],
+        body: flags.body,
+        appendNote: flags['append-note'],
+        author: flags.author || 'agent',
+        sessionId: process.env.HANDOFF_SESSION_ID || null,
       });
       if (flags.json) console.log(JSON.stringify(res, null, 2));
       else console.log(`Submitted update proposal ${res.proposal.id} for ${id}.`);
@@ -629,6 +624,7 @@ async function main() {
       const verification = strFlag(flags.verification) || strFlag(flags.verdict);
       let changeMap = null;
       try {
+        const { buildGitChangeMap } = await import('../src/core/git-delivery.js');
         changeMap = buildGitChangeMap({
           cwd: process.cwd(),
           targetBranch: target || 'main',
@@ -636,23 +632,19 @@ async function main() {
       } catch {
         changeMap = null;
       }
-      const res = await api.request('/api/proposals', {
-        method: 'POST',
-        body: {
-          mode: 'merge',
-          itemId: id,
-          title: strFlag(flags.title),
-          summary,
-          codeBranch: branch || undefined,
-          targetBranch: target || undefined,
-          codePr: pr || undefined,
-          batchItems: strFlag(flags['batch-items']) || undefined,
-          verification: verification || undefined,
-          chatId: strFlag(flags['chat-id']) || undefined,
-          ...(changeMap ? { changeMap } : {}),
-          author: strFlag(flags.author) || 'agent',
-          sessionId: process.env.HANDOFF_SESSION_ID || null,
-        },
+      const res = await proposeMerge(api, {
+        itemId: id,
+        title: strFlag(flags.title),
+        summary,
+        codeBranch: branch || undefined,
+        targetBranch: target || undefined,
+        codePr: pr || undefined,
+        batchItems: strFlag(flags['batch-items']) || undefined,
+        verification: verification || undefined,
+        chatId: strFlag(flags['chat-id']) || undefined,
+        changeMap,
+        author: strFlag(flags.author) || 'agent',
+        sessionId: process.env.HANDOFF_SESSION_ID || null,
       });
       if (flags.json) {
         console.log(JSON.stringify(res, null, 2));
@@ -671,6 +663,10 @@ async function main() {
     case 'new-project':
     case 'create-project':
     case 'start-project': {
+      const [{ slugify }, { detectGhCli, provisionLocalProject }] = await Promise.all([
+        import('../src/core/markdown.js'),
+        import('../src/core/project-provisioner.js'),
+      ]);
       const nameArg =
         (typeof flags.name === 'string' && flags.name.trim()) || args.join(' ').trim();
       if (!nameArg && !flags.slug) {
@@ -856,6 +852,7 @@ async function main() {
     }
 
     case 'provision-project': {
+      const { slugify } = await import('../src/core/markdown.js');
       const slugArg = args[0];
       if (!slugArg) {
         throw new Error(
@@ -895,6 +892,10 @@ async function main() {
     }
 
     case 'map-project': {
+      const [{ slugify }, { resolveProjectPath }] = await Promise.all([
+        import('../src/core/markdown.js'),
+        import('../src/core/repo-discovery.js'),
+      ]);
       if (flags.unmap) {
         const unmapSlug = slugify(typeof flags.unmap === 'string' ? flags.unmap : args[0] || '');
         if (!unmapSlug) throw new Error('Usage: handoff map-project --unmap <slug>');
@@ -945,6 +946,9 @@ async function main() {
     }
 
     case 'sync-skills': {
+      const { createDefaultHarnessRegistry, syncHarnessSkills } = await import(
+        '../src/core/harnesses/index.js'
+      );
       const registry = createDefaultHarnessRegistry({
         overrides: cfg.runner?.harnesses || {},
       });
@@ -984,11 +988,12 @@ async function main() {
     }
 
     case 'status': {
-      const { runners } = await api.request('/api/runners/dashboard');
+      const { runners } = await getStatus(api);
       if (flags.json) {
         console.log(JSON.stringify(runners, null, 2));
         return;
       }
+      const { formatCompactNumber, formatDuration } = await import('../src/core/stream-parser.js');
       console.log(
         `Online Runners: ${runners.onlineRunners}/${runners.runners.length} | Active: ${runners.active.length} | Queued: ${runners.queued.length}`
       );
@@ -1025,6 +1030,7 @@ async function main() {
 
     case 'runner':
     case 'watch': {
+      const { startRunnerLoop } = await import('../src/core/runner.js');
       const loopResult = await startRunnerLoop({
         config: cfg,
         reloadConfig: true,

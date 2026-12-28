@@ -1,12 +1,11 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn as nodeSpawn } from 'node:child_process';
-import { TOOL_ROOT, expandHome, loadConfig, getDefaultProjectsDir, getWorkspaceRoots } from './config.js';
-import { scanWorkspaceRootsForGitRepos } from './repo-discovery.js';
+import { TOOL_ROOT, loadConfig, getDefaultProjectsDir, getWorkspaceRoots } from './config.js';
+import { HandoffApiClient, isTransientRequestError, requestWithRetry } from './api-client.js';
+import { scanWorkspaceRootsForGitRepos, resolveProjectPath } from './repo-discovery.js';
 import {
-  slugify,
   ITEM_AGENT_TYPE,
   DEFAULT_DELIVERY_POLICY,
   normalizeDeliveryPolicy,
@@ -72,60 +71,19 @@ import {
   formatStallFailureMessage,
 } from './stall-recovery.js';
 
-export { buildAgyAcpArgs, spawnAcpAgent, buildAgyStreamArgs, spawnStreamingAgent };
+export {
+  buildAgyAcpArgs,
+  spawnAcpAgent,
+  buildAgyStreamArgs,
+  spawnStreamingAgent,
+  HandoffApiClient,
+  isTransientRequestError,
+  requestWithRetry,
+  resolveProjectPath,
+};
 
 export function getDefaultRunnerLogsDir() {
   return path.join(TOOL_ROOT, '.handoff-logs');
-}
-
-function extractRepoDirName(repoUrl) {
-  if (!repoUrl) return '';
-  const cleaned = String(repoUrl).trim().replace(/\/+$/, '').replace(/\.git$/i, '');
-  const parts = cleaned.split(/[/:]/).filter(Boolean);
-  return parts.length ? parts[parts.length - 1] : '';
-}
-
-/**
- * Resolve a Handoff project slug to a local working directory on this host machine.
- */
-export function resolveProjectPath(projectSlug, projectMeta, config = {}, searchRoot = null) {
-  const mapped = config.projectPaths && config.projectPaths[projectSlug];
-  if (mapped) {
-    const resolved = path.resolve(expandHome(mapped));
-    if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
-      return { path: resolved, source: 'config' };
-    }
-  }
-
-  if (projectMeta && projectMeta.repo && !/^https?:\/\/|^git@/i.test(projectMeta.repo)) {
-    const resolvedRepo = path.resolve(expandHome(projectMeta.repo));
-    if (fs.existsSync(resolvedRepo) && fs.statSync(resolvedRepo).isDirectory()) {
-      return { path: resolvedRepo, source: 'project_repo' };
-    }
-  }
-
-  const scanRoots = getWorkspaceRoots(config, { searchRoot });
-  const repoHint = extractRepoDirName(projectMeta?.repo || '');
-  const targetSlugs = new Set([slugify(projectSlug)]);
-  if (repoHint) targetSlugs.add(slugify(repoHint));
-  if (projectMeta?.name) targetSlugs.add(slugify(projectMeta.name));
-
-  for (const parentDir of scanRoots) {
-    if (!fs.existsSync(parentDir)) continue;
-    try {
-      const entries = fs.readdirSync(parentDir, { withFileTypes: true });
-      for (const entry of entries) {
-        if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
-        if (targetSlugs.has(slugify(entry.name))) {
-          return { path: path.join(parentDir, entry.name), source: 'auto_sibling' };
-        }
-      }
-    } catch {
-      // Ignore unreadable parent directory
-    }
-  }
-
-  return null;
 }
 
 export function buildRunnerPrompt({
@@ -306,89 +264,6 @@ Item Description:
 ${item.body || '(no description)'}${historyBlock}${unreadNotesBlock}
 
 ${actionInstructions}${busGuidanceBlock}${action === 'plan' ? '' : `\n\n${blockerRule}`}`;
-}
-
-export class HandoffApiClient {
-  constructor({ serverUrl, runnerToken = '', fetchImpl = fetch }) {
-    this.serverUrl = String(serverUrl || 'http://127.0.0.1:3456').replace(/\/+$/, '');
-    this.runnerToken = String(runnerToken || '').trim();
-    this.fetch = fetchImpl;
-  }
-
-  async request(apiPath, { method = 'GET', body = null, signal = undefined } = {}) {
-    const headers = {};
-    if (this.runnerToken) headers.Authorization = `Bearer ${this.runnerToken}`;
-    if (body !== null) headers['Content-Type'] = 'application/json';
-
-    const res = await this.fetch(`${this.serverUrl}${apiPath}`, {
-      method,
-      headers,
-      body: body !== null ? JSON.stringify(body) : undefined,
-      signal,
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const err = new Error(data.error || `HTTP ${res.status} on ${method} ${apiPath}`);
-      err.status = res.status;
-      throw err;
-    }
-    return data;
-  }
-}
-
-export function isTransientRequestError(err) {
-  if (!err) return false;
-  const status = Number(err.status || 0);
-  if ([408, 429, 502, 503, 504].includes(status)) return true;
-  if (!status) {
-    const msg = String(err.message || err.cause?.code || '').toLowerCase();
-    if (
-      msg.includes('fetch failed') ||
-      msg.includes('econnreset') ||
-      msg.includes('econnrefused') ||
-      msg.includes('etimedout') ||
-      msg.includes('eai_again') ||
-      msg.includes('socket') ||
-      msg.includes('network')
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export async function requestWithRetry(
-  fn,
-  {
-    maxAttempts = 12,
-    baseDelayMs = 1500,
-    maxDelayMs = 8000,
-    sleepFn = (ms) =>
-      new Promise((resolve) => {
-        const t = setTimeout(resolve, ms);
-        if (t.unref) t.unref();
-      }),
-    onRetry = null,
-  } = {}
-) {
-  const attempts = Math.max(1, Number(maxAttempts) || 1);
-  let lastErr;
-  for (let attempt = 1; attempt <= attempts; attempt++) {
-    try {
-      return await fn(attempt);
-    } catch (err) {
-      lastErr = err;
-      if (attempt >= attempts || !isTransientRequestError(err)) {
-        throw err;
-      }
-      const delayMs = Math.min(maxDelayMs, Math.round(baseDelayMs * Math.pow(1.5, attempt - 1)));
-      if (typeof onRetry === 'function') {
-        onRetry({ attempt, maxAttempts: attempts, delayMs, error: err });
-      }
-      await sleepFn(delayMs);
-    }
-  }
-  throw lastErr;
 }
 
 export async function startRunnerLoop({

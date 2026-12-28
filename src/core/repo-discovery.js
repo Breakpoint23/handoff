@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { expandHome, getWorkspaceRoots } from './config.js';
 import { slugify } from './markdown.js';
 
 const execFileAsync = promisify(execFile);
@@ -418,4 +419,54 @@ export function computeDiscoveredReposCatalog({ runners = [], projects = [] } = 
     runnersScanned,
     workspaceRootsByRunner,
   };
+}
+
+function extractRepoDirName(repoUrl) {
+  if (!repoUrl) return '';
+  const cleaned = String(repoUrl).trim().replace(/\/+$/, '').replace(/\.git$/i, '');
+  const parts = cleaned.split(/[/:]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : '';
+}
+
+/**
+ * Resolve a Handoff project slug to a local working directory on this host machine.
+ */
+export function resolveProjectPath(projectSlug, projectMeta, config = {}, searchRoot = null) {
+  const mapped = config.projectPaths && config.projectPaths[projectSlug];
+  if (mapped) {
+    const resolved = path.resolve(expandHome(mapped));
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+      return { path: resolved, source: 'config' };
+    }
+  }
+
+  if (projectMeta && projectMeta.repo && !/^https?:\/\/|^git@/i.test(projectMeta.repo)) {
+    const resolvedRepo = path.resolve(expandHome(projectMeta.repo));
+    if (fs.existsSync(resolvedRepo) && fs.statSync(resolvedRepo).isDirectory()) {
+      return { path: resolvedRepo, source: 'project_repo' };
+    }
+  }
+
+  const scanRoots = getWorkspaceRoots(config, { searchRoot });
+  const repoHint = extractRepoDirName(projectMeta?.repo || '');
+  const targetSlugs = new Set([slugify(projectSlug)]);
+  if (repoHint) targetSlugs.add(slugify(repoHint));
+  if (projectMeta?.name) targetSlugs.add(slugify(projectMeta.name));
+
+  for (const parentDir of scanRoots) {
+    if (!fs.existsSync(parentDir)) continue;
+    try {
+      const entries = fs.readdirSync(parentDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+        if (targetSlugs.has(slugify(entry.name))) {
+          return { path: path.join(parentDir, entry.name), source: 'auto_sibling' };
+        }
+      }
+    } catch {
+      // Ignore unreadable parent directory
+    }
+  }
+
+  return null;
 }

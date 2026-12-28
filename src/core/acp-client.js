@@ -9,6 +9,13 @@ import {
   parseNonNegativeNumber,
   formatIdleDuration,
 } from './stall-recovery.js';
+import {
+  normalizeAcpMcpServers,
+  buildAcpSessionParams,
+  establishAcpSession,
+} from './acp-session.js';
+
+export { normalizeAcpMcpServers, buildAcpSessionParams, establishAcpSession };
 
 const SUBAGENT_TOOL_NAMES = new Set([
   'invoke_subagent',
@@ -23,6 +30,7 @@ const SUBAGENT_TOOL_NAMES = new Set([
 export function buildAgyAcpArgs({
   addDir = '',
   addDirs = [],
+  mcpServers = [],
   sandbox = false,
   dangerouslySkipPermissions = false,
 } = {}) {
@@ -979,6 +987,7 @@ export async function spawnAcpAgent({
   resumeSessionId = '',
   addDir = '',
   addDirs = [],
+  mcpServers = [],
   sandbox = false,
   dangerouslySkipPermissions = false,
   timeoutSeconds = 0,
@@ -1423,62 +1432,25 @@ export async function spawnAcpAgent({
 
     const caps = initRes?.agentCapabilities || {};
     const sessCaps = caps.sessionCapabilities || caps.session_capabilities || {};
-    const extraDirs = [];
-    if (addDir && path.resolve(addDir) !== path.resolve(cwd)) extraDirs.push(addDir);
-    if (Array.isArray(addDirs)) {
-      for (const d of addDirs) {
-        if (d && path.resolve(d) !== path.resolve(cwd) && !extraDirs.includes(d)) {
-          extraDirs.push(d);
-        }
-      }
-    }
-    const baseSessionParams = {
+    const baseSessionParams = buildAcpSessionParams({
       cwd,
-      mcpServers: [],
-      ...(extraDirs.length > 0 && sessCaps.additionalDirectories
-        ? { additionalDirectories: extraDirs }
-        : {}),
-    };
+      addDir,
+      addDirs,
+      mcpServers,
+      agentCapabilities: caps,
+    });
 
     // 2. Resume existing conversation or start a new session
-    let sessionResult = null;
-    if (effectiveResumeId) {
-      if (sessCaps.resume !== undefined) {
-        try {
-          sessionResult = await sendRequest(
-            'session/resume',
-            { ...baseSessionParams, sessionId: effectiveResumeId },
-            30000
-          );
-          if (!sessionResult?.sessionId) {
-            sessionResult = { ...(sessionResult || {}), sessionId: effectiveResumeId };
-          }
-        } catch (err) {
-          logStream.write(`[runner] session/resume failed (${err.message}); falling back...\n`);
-        }
-      }
-      if (!sessionResult && (caps.loadSession || caps.load_session || sessCaps.load !== undefined)) {
-        try {
-          translator.suppressUpdates = true;
-          sessionResult = await sendRequest(
-            'session/load',
-            { ...baseSessionParams, sessionId: effectiveResumeId },
-            30000
-          );
-          if (!sessionResult?.sessionId) {
-            sessionResult = { ...(sessionResult || {}), sessionId: effectiveResumeId };
-          }
-        } catch (err) {
-          logStream.write(`[runner] session/load failed (${err.message}); starting fresh session...\n`);
-        } finally {
-          translator.suppressUpdates = false;
-        }
-      }
-    }
-
-    if (!sessionResult) {
-      sessionResult = await sendRequest('session/new', baseSessionParams, 60000);
-    }
+    const { sessionResult } = await establishAcpSession({
+      sendRequest,
+      baseSessionParams,
+      agentCapabilities: caps,
+      resumeSessionId: effectiveResumeId,
+      onSuppressUpdates: (suppress) => {
+        translator.suppressUpdates = Boolean(suppress);
+      },
+      log: (line) => logStream.write(line),
+    });
 
     activeSessionId = String(sessionResult?.sessionId || effectiveResumeId || '');
     permissionMode = String(sessionResult?.modes?.currentModeId || '');
