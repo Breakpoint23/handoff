@@ -1,0 +1,303 @@
+/**
+ * DB-Native Proposals HTTP routes (list, create, dismiss-stale, approve, reject).
+ * Extracted from src/server.js to keep server routing modular and cohesive.
+ */
+export function createProposalHandlers({
+  store,
+  hub = null,
+  sendJson,
+  readJsonBody,
+  resolveConfig = null,
+  getAuthState = null,
+  notifyPermissionWaiters = () => {},
+}) {
+  async function handleProposalRoutes(req, res, { method, pathname, urlObj, cfg, authState }) {
+    const effectiveCfg = cfg ?? (typeof resolveConfig === 'function' ? resolveConfig() : {});
+    const effectiveAuth =
+      authState ??
+      (typeof getAuthState === 'function' ? getAuthState(req, effectiveCfg) : { username: 'user' });
+
+    if (method === 'GET' && pathname === '/api/proposals') {
+      const status = urlObj.searchParams.get('status') || 'pending';
+      const itemId = urlObj.searchParams.get('itemId') || null;
+      const proposals = await store.listProposals({ status, itemId });
+      sendJson(res, 200, { proposals });
+      return true;
+    }
+
+    if (
+      method === 'POST' &&
+      (pathname === '/api/proposals' || pathname === '/api/proposals/create')
+    ) {
+      const body = await readJsonBody(req);
+      const payload = body.payload || {
+        project: body.project,
+        type: body.type,
+        title: body.title,
+        status: body.status,
+        priority: body.priority,
+        labels: body.labels,
+        code_branch: body.codeBranch ?? body.code_branch ?? body.branch,
+        target_branch: body.targetBranch ?? body.target_branch ?? body.target,
+        code_pr: body.codePr ?? body.code_pr ?? body.pr,
+        chat_id: body.chatId ?? body.chat_id,
+        body: body.body,
+        append_note: body.appendNote ?? body.append_note,
+        target_item_id: body.targetItemId ?? body.target_item_id,
+        action: body.action,
+        message: body.message,
+        harness: body.harness,
+        model: body.model,
+        effort: body.effort ?? body.reasoningEffort ?? body.reasoning_effort,
+        target_runner_id: body.targetRunnerId ?? body.target_runner_id,
+        batch_items: body.batchItems ?? body.batch_items,
+        verification: body.verification ?? body.verdict,
+        delivery_policy: body.deliveryPolicy ?? body.delivery_policy,
+        change_map: body.changeMap ?? body.change_map,
+      };
+      const result = await store.createProposal({
+        mode: body.mode || 'update',
+        itemId: body.itemId || body.item_id || body.fromItemId || body.from_item_id || null,
+        sessionId: body.sessionId || body.session_id || null,
+        title: body.proposalTitle || body.title || '',
+        summary: body.summary || body.appendNote || body.append_note || '',
+        author: body.author || 'agent',
+        payload,
+        postChatMessage: body.postChatMessage !== false,
+      });
+      if (result.proposal.item_id) {
+        hub?.emitItem(result.proposal.item_id, 'proposal_update', {
+          proposal: result.proposal,
+        });
+        if (result.message) {
+          hub?.emitItem(result.proposal.item_id, 'message', { message: result.message });
+        }
+        if (result.session) {
+          hub?.emitItem(result.proposal.item_id, 'session_update', { session: result.session });
+        }
+        hub?.emitGlobal(
+          'item_updated',
+          result.item ? { item: result.item } : { itemId: result.proposal.item_id }
+        );
+      }
+      hub?.emitGlobal('proposal_updated', { proposal: result.proposal });
+      sendJson(res, 201, result);
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/proposals/dismiss-stale') {
+      const body = await readJsonBody(req);
+      const rawProposalIds =
+        body.proposalIds !== undefined
+          ? body.proposalIds
+          : body.proposal_ids !== undefined
+            ? body.proposal_ids
+            : undefined;
+      let proposalIds = null;
+      if (rawProposalIds !== undefined && rawProposalIds !== null) {
+        if (!Array.isArray(rawProposalIds)) {
+          sendJson(res, 400, {
+            error: 'proposalIds must be an array of proposal ID strings',
+          });
+          return true;
+        }
+        const normalizedIds = [];
+        for (const rawId of rawProposalIds) {
+          if (typeof rawId !== 'string' || !rawId.trim()) {
+            sendJson(res, 400, {
+              error: 'proposalIds must contain only non-empty strings',
+            });
+            return true;
+          }
+          normalizedIds.push(rawId.trim());
+        }
+        proposalIds = normalizedIds;
+      }
+      const result = await store.dismissStaleProposals({
+        itemId: body.itemId || body.item_id || null,
+        proposalIds,
+        staleHours: body.staleHours ?? body.stale_hours ?? 24,
+        author: effectiveAuth.username || 'user',
+      });
+      const touchedItems = new Set();
+      for (const sp of result.proposals || []) {
+        if (sp.item_id) {
+          touchedItems.add(sp.item_id);
+          hub?.emitItem(sp.item_id, 'proposal_update', { proposal: sp });
+        }
+        hub?.emitGlobal('proposal_updated', { proposal: sp });
+      }
+      for (const touchedItemId of touchedItems) {
+        hub?.emitGlobal('item_updated', { itemId: touchedItemId });
+      }
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    const approveMatch = pathname.match(/^\/api\/proposals\/([^/]+)\/approve$/);
+    if (approveMatch && method === 'POST') {
+      const body = await readJsonBody(req);
+      const continueAgent =
+        body.continueAgent !== undefined
+          ? Boolean(body.continueAgent)
+          : body.continue_agent !== undefined
+            ? Boolean(body.continue_agent)
+            : undefined;
+      const startWork = Boolean(body.startWork ?? body.start_work);
+      const runPipeline = Boolean(body.runPipeline ?? body.run_pipeline);
+      const createTickets = Boolean(body.createTickets ?? body.create_tickets);
+      const rawFollowUpAction = body.followUpAction ?? body.follow_up_action ?? '';
+      const rawDeliveryPolicy = body.deliveryPolicy ?? body.delivery_policy ?? '';
+      const result = await store.approveProposal(approveMatch[1], {
+        note: body.note || '',
+        author: effectiveAuth.username || 'user',
+        optionId: body.optionId ?? body.option_id ?? '',
+        overrideAction: body.overrideAction ?? body.override_action ?? '',
+        overrideMessage: body.overrideMessage ?? body.override_message,
+        continueAgent,
+        startWork,
+        runPipeline,
+        createTickets,
+        followUpAction: rawFollowUpAction,
+        deliveryPolicy: rawDeliveryPolicy,
+        harness: body.harness !== undefined ? String(body.harness || '') : undefined,
+        model: body.model !== undefined ? String(body.model || '') : undefined,
+        effort:
+          body.effort !== undefined
+            ? String(body.effort || '')
+            : body.reasoningEffort !== undefined
+              ? String(body.reasoningEffort || '')
+              : body.reasoning_effort !== undefined
+                ? String(body.reasoning_effort || '')
+                : undefined,
+      });
+      notifyPermissionWaiters(result.proposal.id, result.proposal.session_id);
+      let followUp = result.followUp || null;
+      const isAgentPlanProp =
+        result.proposal?.mode === 'plan' &&
+        (result.proposal?.payload?.plan_scope === 'agent' ||
+          result.item?.type === 'agent' ||
+          result.sourceItem?.type === 'agent');
+      if (followUp && followUp.item && followUp.session) {
+        if (followUp.message) {
+          hub?.emitItem(followUp.item.id, 'message', { message: followUp.message });
+        }
+        hub?.emitItem(followUp.item.id, 'session_update', { session: followUp.session });
+        hub?.emitGlobal('runner_updated', { sessionId: followUp.session.id });
+      } else if (
+        continueAgent !== false &&
+        (startWork || runPipeline) &&
+        result.item &&
+        !result.dispatchedSession &&
+        !isAgentPlanProp
+      ) {
+        followUp = await store.enqueueSession({
+          itemId: result.item.id,
+          action: rawFollowUpAction || 'orchestrate',
+          message: body.note || 'Plan approved! Proceed with implementation.',
+          harness: body.harness || '',
+          model: body.model || '',
+          reasoningEffort: body.reasoningEffort ?? body.reasoning_effort ?? body.effort ?? '',
+          deliveryPolicy: rawDeliveryPolicy || 'pr_approval',
+          author: effectiveAuth.username || 'user',
+        });
+        hub?.emitItem(result.item.id, 'message', { message: followUp.message });
+        hub?.emitItem(result.item.id, 'session_update', { session: followUp.session });
+        for (const sp of followUp.supersededProposals || []) {
+          if (sp.item_id) hub?.emitItem(sp.item_id, 'proposal_update', { proposal: sp });
+          hub?.emitGlobal('proposal_updated', { proposal: sp });
+        }
+        hub?.emitGlobal('runner_updated', { sessionId: followUp.session.id });
+      }
+      for (const sp of result.supersededProposals || []) {
+        if (sp.item_id) hub?.emitItem(sp.item_id, 'proposal_update', { proposal: sp });
+        hub?.emitGlobal('proposal_updated', { proposal: sp });
+      }
+      const notifyChannelItem = result.sourceItem || result.item;
+      if (notifyChannelItem) {
+        hub?.emitItem(notifyChannelItem.id, 'proposal_update', { proposal: result.proposal });
+        if (result.message) {
+          hub?.emitItem(notifyChannelItem.id, 'message', { message: result.message });
+        }
+        if (result.session) {
+          hub?.emitItem(notifyChannelItem.id, 'session_update', { session: result.session });
+        }
+        hub?.emitGlobal('item_updated', { item: notifyChannelItem });
+      }
+      if (result.item && (!notifyChannelItem || result.item.id !== notifyChannelItem.id)) {
+        hub?.emitGlobal('item_updated', { item: result.item });
+      }
+      if (result.targetItem && result.dispatchedSession) {
+        if (result.dispatchedMessage) {
+          hub?.emitItem(result.targetItem.id, 'message', { message: result.dispatchedMessage });
+        }
+        hub?.emitItem(result.targetItem.id, 'session_update', {
+          session: result.dispatchedSession,
+        });
+        hub?.emitGlobal('item_updated', { item: result.targetItem });
+        hub?.emitGlobal('runner_updated', { sessionId: result.dispatchedSession.id });
+      }
+      if (result.session) {
+        hub?.emitGlobal('runner_updated', { sessionId: result.session.id });
+      }
+      hub?.emitGlobal('proposal_updated', { proposal: result.proposal });
+      sendJson(res, 200, { ...result, followUp });
+      return true;
+    }
+
+    const rejectMatch = pathname.match(/^\/api\/proposals\/([^/]+)\/reject$/);
+    if (rejectMatch && method === 'POST') {
+      const body = await readJsonBody(req);
+      const result = await store.rejectProposal(rejectMatch[1], {
+        note: body.note || body.comment || '',
+        author: effectiveAuth.username || 'user',
+        optionId: body.optionId ?? body.option_id ?? '',
+        dismiss: Boolean(body.dismiss),
+        requestChanges: Boolean(body.requestChanges ?? body.request_changes),
+        followUpAction: body.followUpAction ?? body.follow_up_action ?? '',
+        harness: body.harness || '',
+        model: body.model || '',
+        effort: body.effort ?? body.reasoningEffort ?? body.reasoning_effort ?? '',
+      });
+      notifyPermissionWaiters(result.proposal.id, result.proposal.session_id);
+      for (const sp of result.supersededProposals || []) {
+        if (sp.item_id) hub?.emitItem(sp.item_id, 'proposal_update', { proposal: sp });
+        hub?.emitGlobal('proposal_updated', { proposal: sp });
+      }
+      if (result.followUp && result.followUp.item && result.followUp.session) {
+        if (result.followUp.message) {
+          hub?.emitItem(result.followUp.item.id, 'message', { message: result.followUp.message });
+        }
+        hub?.emitItem(result.followUp.item.id, 'session_update', {
+          session: result.followUp.session,
+        });
+        hub?.emitGlobal('item_updated', { item: result.followUp.item });
+        hub?.emitGlobal('runner_updated', { sessionId: result.followUp.session.id });
+      }
+      if (result.proposal.item_id) {
+        hub?.emitItem(result.proposal.item_id, 'proposal_update', {
+          proposal: result.proposal,
+        });
+        if (result.message) {
+          hub?.emitItem(result.proposal.item_id, 'message', { message: result.message });
+        }
+        if (result.session) {
+          hub?.emitItem(result.proposal.item_id, 'session_update', { session: result.session });
+        }
+        hub?.emitGlobal('item_updated', { itemId: result.proposal.item_id });
+      }
+      if (result.session) {
+        hub?.emitGlobal('runner_updated', { sessionId: result.session.id });
+      }
+      hub?.emitGlobal('proposal_updated', { proposal: result.proposal });
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    return false;
+  }
+
+  return {
+    handleProposalRoutes,
+  };
+}
