@@ -47,7 +47,7 @@ test('FEAT-060: formatHandoffToolGuidance covers advisor role for mcpEnabled=fal
   assert.match(cliProject, /Do NOT call `handoff dispatch` directly/);
   assert.match(cliProject, /Unified 4-Mode Ticket Workflow/);
   assert.match(cliProject, /### Inter-Agent Bus \(Cross-Project Coordination\)/);
-  assert.doesNotMatch(cliProject, /handoff_list_projects/);
+  assert.doesNotMatch(cliProject, /handoff_projects/);
   assert.doesNotMatch(cliProject, /init-project --name/);
 
   const mcpProject = formatHandoffToolGuidance({
@@ -58,10 +58,11 @@ test('FEAT-060: formatHandoffToolGuidance covers advisor role for mcpEnabled=fal
     item: ALPHA_AGENT,
   });
   assert.match(mcpProject, /MCP Preferred, CLI Fallback/);
-  assert.match(mcpProject, /`handoff_list_projects`/);
-  assert.match(mcpProject, /`handoff_list_items`/);
-  assert.match(mcpProject, /`handoff_show_item`/);
+  assert.match(mcpProject, /`handoff_projects`/);
+  assert.match(mcpProject, /`handoff_list`/);
+  assert.match(mcpProject, /`handoff_show`/);
   assert.match(mcpProject, /`handoff_status`/);
+  assert.match(mcpProject, /`handoff_proposals`/);
   assert.match(mcpProject, /`handoff_propose_create`/);
   assert.match(mcpProject, /`handoff_propose_update`/);
   assert.match(mcpProject, /`handoff_propose_dispatch`/);
@@ -123,7 +124,7 @@ test('FEAT-060: formatHandoffToolGuidance enforces read-only restrictions on pla
   assert.match(cliPlan, /`notify` and `delegate` are blocked during Research & Plan/);
   assert.doesNotMatch(cliPlan, /Direct Dispatch Enabled/);
   assert.doesNotMatch(cliPlan, /init-project --name/);
-  assert.doesNotMatch(cliPlan, /handoff_list_projects/);
+  assert.doesNotMatch(cliPlan, /handoff_projects/);
 
   const mcpPlan = formatHandoffToolGuidance({
     cliRef: CLI_REF,
@@ -133,10 +134,11 @@ test('FEAT-060: formatHandoffToolGuidance enforces read-only restrictions on pla
     item: ALPHA_AGENT,
   });
   assert.match(mcpPlan, /Available Read-Only Handoff Tools \(MCP Preferred, CLI Fallback\)/);
-  assert.match(mcpPlan, /`handoff_list_projects`/);
-  assert.match(mcpPlan, /`handoff_list_items` \(project: `alpha`\)/);
-  assert.match(mcpPlan, /`handoff_show_item`/);
+  assert.match(mcpPlan, /`handoff_projects`/);
+  assert.match(mcpPlan, /`handoff_list` \(project: `alpha`\)/);
+  assert.match(mcpPlan, /`handoff_show`/);
   assert.match(mcpPlan, /`handoff_status`/);
+  assert.match(mcpPlan, /`handoff_proposals`/);
   assert.match(mcpPlan, /`handoff_ask`/);
   assert.match(mcpPlan, /Do NOT call `handoff_propose_create`/);
   assert.match(mcpPlan, /`handoff_notify` \/ `notify` and `handoff_delegate` \/ `delegate` are blocked/);
@@ -173,7 +175,8 @@ test('FEAT-060: formatHandoffToolGuidance covers ticket role (work, plan, merge)
     sourceBranch: 'feat/pre-mcp-modularization',
     authorTag: 'agent:claude',
   });
-  assert.match(mcpTicket, /`handoff_list_projects`/);
+  assert.match(mcpTicket, /`handoff_projects`/);
+  assert.match(mcpTicket, /`handoff_proposals`/);
   assert.match(mcpTicket, /`handoff_propose_update`/);
   assert.match(mcpTicket, /`handoff_propose_merge`/);
   assert.match(mcpTicket, /`handoff_notify`/);
@@ -253,7 +256,8 @@ test('FEAT-060: mcpEnabled propagates cleanly through buildProjectAgentPrompt an
     cliPath: CLI_REF,
     mcpEnabled: true,
   });
-  assert.match(ephemeralAskMcp, /`handoff_list_projects`/);
+  assert.match(ephemeralAskMcp, /`handoff_projects`/);
+  assert.match(ephemeralAskMcp, /`handoff_proposals`/);
   assert.match(ephemeralAskMcp, /EPHEMERAL READ-ONLY INTER-AGENT Q&A/);
 
   const ticketMsgMcp = buildRunnerPrompt({

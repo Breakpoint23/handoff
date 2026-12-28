@@ -97,7 +97,7 @@ export function formatHandoffToolGuidance({
 Prefer native Handoff MCP tools (\`handoff_*\`) when available; fall back to \`node ${ref} ...\` only if an MCP tool is unavailable.
 
 1. **Inspect any item, project, or status (read-only):**
-   - MCP: \`handoff_list_projects\`, \`handoff_list_items\`${isWorkspace ? '' : ` (project: \`${projectSlug}\`)`}, \`handoff_show_item\`, \`handoff_status\`
+   - MCP: \`handoff_projects\`, \`handoff_list\`${isWorkspace ? '' : ` (project: \`${projectSlug}\`)`}, \`handoff_show\`, \`handoff_status\`, \`handoff_proposals\`
    - CLI fallback:
      - node ${ref} list ${isWorkspace ? '' : `--project ${projectSlug} `}--json
      - node ${ref} show <ITEM-ID>
@@ -137,7 +137,7 @@ Prefer native Handoff MCP tools (\`handoff_*\`) when available; fall back to \`n
       if (mcpEnabled) {
         return `### Handoff Tools & Inter-Agent Bus (Read-Only Planning — MCP Preferred, CLI Fallback)
 Prefer native Handoff MCP read-only tools when available; fall back to \`node ${ref} ...\` only if an MCP tool is unavailable:
-- **Inspect:** \`handoff_list_projects\`, \`handoff_list_items\`, \`handoff_show_item\`, \`handoff_status\` (CLI fallback: \`node ${ref} list|show|status\`).
+- **Inspect:** \`handoff_projects\`, \`handoff_list\`, \`handoff_show\`, \`handoff_status\`, \`handoff_proposals\` (CLI fallback: \`node ${ref} list|show|status|proposals\`).
 - **ask (pull-on-ambiguity Q&A):** Stay zero-call by default; use \`handoff_ask\` (CLI fallback: \`node ${ref} ask <AGENT-ID> '<question>' [--timeout 90]\`) only to resolve genuine cross-project or parent-plan ambiguity.
 - Mutating, proposal, dispatch, and bus-write tools (\`handoff_propose_create\`, \`handoff_propose_update\`, \`handoff_propose_dispatch\`, \`handoff_propose_merge\`, \`handoff_dispatch\`, \`handoff_notify\`, \`handoff_delegate\`) and their CLI equivalents are blocked during read-only planning.`;
       }
@@ -155,7 +155,7 @@ Prefer native Handoff MCP read-only tools when available; fall back to \`node ${
       const proposeUpdateCli = `node ${ref} propose-update ${itemId}${chatIdFlag ? ` ${chatIdFlag}` : ''}${effectiveSourceBranch ? ` --branch ${effectiveSourceBranch}` : ''} --append-note '<concise summary>' --author ${effectiveAuthorTag}`;
       return `### Handoff Tools & Inter-Agent Bus (MCP Preferred, CLI Fallback)
 Prefer native Handoff MCP tools (\`handoff_*\`) when available; fall back to \`node ${ref} ...\` only if an MCP tool is unavailable:
-- **Inspect:** \`handoff_list_projects\`, \`handoff_list_items\`, \`handoff_show_item\`, \`handoff_status\` (CLI fallback: \`node ${ref} list|show|status\`).
+- **Inspect:** \`handoff_projects\`, \`handoff_list\`, \`handoff_show\`, \`handoff_status\`, \`handoff_proposals\` (CLI fallback: \`node ${ref} list|show|status|proposals\`).
 - **Propose updates / merge cards:** \`handoff_propose_update\` (\`itemId: "${itemId}"\`${effectiveSourceBranch ? `, branch: "${effectiveSourceBranch}"` : ''}), \`handoff_propose_merge\` (CLI fallback: \`${proposeUpdateCli}\`).
 - **notify (async default):** Leave a non-blocking peer note without waking target agents via \`handoff_notify\` (CLI fallback: \`node ${ref} notify <TARGET-ID> '<note>'\`).
 - **ask (pull-on-ambiguity Q&A):** Query an \`AGENT-*\` channel read-only only when cross-project details are unclear via \`handoff_ask\` (CLI fallback: \`node ${ref} ask <AGENT-ID> '<question>' [--timeout 90]\`).
@@ -202,7 +202,7 @@ ${TICKET_MODES_GUIDE}
 Prefer native Handoff MCP tools (\`handoff_*\`) when available; fall back to \`node ${ref} ...\` only if an MCP tool is unavailable (when using CLI fallback, use single quotes around text flags and avoid backticks or shell expansions inside single-quoted values; single-quoted multiline Markdown is allowed on standalone \`propose-*\` and \`dispatch\` commands; never chain/pipe multiline commands or use double-quoted newlines):
 
 1. **Inspect any item or project in detail:**
-   - MCP: \`handoff_list_projects\`, \`handoff_list_items\`${isWorkspace ? '' : ` (project: \`${projectSlug}\`)`}, \`handoff_show_item\`, \`handoff_status\`
+   - MCP: \`handoff_projects\`, \`handoff_list\`${isWorkspace ? '' : ` (project: \`${projectSlug}\`)`}, \`handoff_show\`, \`handoff_status\`, \`handoff_proposals\`
    - CLI fallback:
      - node ${ref} list ${isWorkspace ? '' : `--project ${projectSlug} `}--json
      - node ${ref} show <ITEM-ID>
