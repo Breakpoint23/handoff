@@ -1,7 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { DEFAULT_LOG_RETENTION_DAYS, DEFAULT_LOG_MAX_FILES } from './config.js';
 import { defaultExecCommand } from './harnesses/base.js';
 import { isProtectedBranchName } from './permissions/delivery-validators.js';
+
+export { DEFAULT_LOG_RETENTION_DAYS, DEFAULT_LOG_MAX_FILES };
 
 /**
  * Pure, dependency-injected Git branch hygiene & runner log retention module (FEAT-061).
@@ -17,8 +20,6 @@ import { isProtectedBranchName } from './permissions/delivery-validators.js';
  * - `inspectLegacyDataDir` is strictly read-only and never deletes user `data/`.
  */
 
-export const DEFAULT_LOG_RETENTION_DAYS = 14;
-export const DEFAULT_LOG_MAX_FILES = 200;
 export const DEFAULT_HYGIENE_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
 export const DAEMON_LOG_FILES = Object.freeze(
@@ -368,6 +369,18 @@ export async function pruneMergedBranches({
       continue;
     }
 
+    let localSha = '';
+    if (remote) {
+      const shaRes = await execFn(
+        'git',
+        ['-C', cwd, 'rev-parse', '--verify', '--quiet', `refs/heads/${name}`],
+        { timeoutMs, env }
+      );
+      if (isExecOk(shaRes)) {
+        localSha = String(shaRes.stdout || '').trim();
+      }
+    }
+
     // Strictly non-force `-d` — NEVER `-D`
     const delRes = await execFn('git', ['-C', cwd, 'branch', '-d', name], { timeoutMs, env });
     if (!isExecOk(delRes)) {
@@ -393,26 +406,47 @@ export async function pruneMergedBranches({
         ['-C', cwd, 'ls-remote', '--heads', 'origin', remoteRef],
         { timeoutMs, env }
       );
-      const hasRemoteHead =
-        isExecOk(lsRemote) &&
-        String(lsRemote.stdout || '')
-          .split(/\r?\n/)
-          .some((line) => line.trim().endsWith(`\t${remoteRef}`) || line.trim().endsWith(` ${remoteRef}`));
+      const matchLine = isExecOk(lsRemote)
+        ? String(lsRemote.stdout || '')
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .find((line) => line.endsWith(`\t${remoteRef}`) || line.endsWith(` ${remoteRef}`))
+        : '';
+      const remoteSha = matchLine ? matchLine.split(/\s+/)[0] : '';
 
-      if (hasRemoteHead) {
-        const pushDel = await execFn('git', ['-C', cwd, 'push', 'origin', '--delete', name], {
-          timeoutMs,
-          env,
-        });
-        if (isExecOk(pushDel)) {
-          remoteDeleted.push(name);
-        } else {
+      if (remoteSha) {
+        let remoteVerifiedMerged = Boolean(localSha && remoteSha === localSha);
+        if (!remoteVerifiedMerged && listed.targetBranch) {
+          const ancRes = await execFn(
+            'git',
+            ['-C', cwd, 'merge-base', '--is-ancestor', remoteSha, `origin/${listed.targetBranch}`],
+            { timeoutMs, env }
+          );
+          remoteVerifiedMerged = isExecOk(ancRes);
+        }
+
+        if (!remoteVerifiedMerged) {
           failed.push({
             name,
             scope: 'remote',
             source: candidate.source,
-            reason: pushDel?.stderr || 'Failed to delete remote branch on origin',
+            reason: `Refused remote delete: origin/${name} (${remoteSha.slice(0, 12)}) differs from merged local ref (${localSha ? localSha.slice(0, 12) : 'unknown'}) and is not verified as an ancestor of origin/${listed.targetBranch}`,
           });
+        } else {
+          const pushDel = await execFn('git', ['-C', cwd, 'push', 'origin', '--delete', name], {
+            timeoutMs,
+            env,
+          });
+          if (isExecOk(pushDel)) {
+            remoteDeleted.push(name);
+          } else {
+            failed.push({
+              name,
+              scope: 'remote',
+              source: candidate.source,
+              reason: pushDel?.stderr || 'Failed to delete remote branch on origin',
+            });
+          }
         }
       }
     }

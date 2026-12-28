@@ -436,7 +436,7 @@ test('config.js honors HANDOFF_LOG_RETENTION_DAYS and HANDOFF_LOG_MAX_FILES defa
   }
 });
 
-test('buildRunnerPrompt action=merge includes --delete-branch, fetch --prune, and non-force git branch -d', () => {
+test('buildRunnerPrompt action=merge includes --delete-branch and fetch --prune without pre-verification local deletion', () => {
   const prompt = buildRunnerPrompt({
     item: {
       id: 'FEAT-061',
@@ -454,8 +454,8 @@ test('buildRunnerPrompt action=merge includes --delete-branch, fetch --prune, an
 
   assert.match(prompt, /gh pr merge --delete-branch/);
   assert.match(prompt, /git pull --ff-only origin v2 && git fetch --prune origin/);
-  assert.match(prompt, /git branch -d feat\/git-hygiene-and-pruning/);
-  assert.match(prompt, /NEVER `-D`/);
+  assert.match(prompt, /Do \*\*NOT\*\* delete the local source branch before exiting/i);
+  assert.match(prompt, /runner will automatically run non-force `git branch -d` cleanup strictly after merge verification succeeds/i);
 });
 
 test('runner.js runs log retention on startup and non-fatal post-merge cleanup strictly AFTER verifyCompletedMerge', async () => {
@@ -713,6 +713,52 @@ test('CLI handoff prune-branches defaults to dry-run and prunes merged branches 
     assert.ok(applyParsed.deleted.includes('feat/merged-one'));
     assert.equal(git(repoDir, ['branch', '--list', 'feat/merged-one']), '');
     assert.ok(git(repoDir, ['branch', '--list', 'feat/unmerged-wip']).includes('feat/unmerged-wip'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('pruneMergedBranches with --apply --remote refuses deleting an ahead/diverged remote branch', async () => {
+  const { root, bareDir, repoDir } = initTempGitFixture();
+  const secondClone = path.join(root, 'second-clone');
+  try {
+    // Push a brand-new unmerged commit onto origin/feat/merged-one from another clone
+    // while local repoDir still has the stale already-merged local ref.
+    git(root, ['clone', bareDir, secondClone]);
+    git(secondClone, ['config', 'user.name', 'Colleague']);
+    git(secondClone, ['config', 'user.email', 'colleague@handoff.local']);
+    git(secondClone, ['checkout', 'feat/merged-one']);
+    fs.writeFileSync(path.join(secondClone, 'unmerged-remote.txt'), 'new remote work\n');
+    git(secondClone, ['add', 'unmerged-remote.txt']);
+    git(secondClone, ['commit', '-m', 'feat: newer unmerged remote commit']);
+    git(secondClone, ['push', 'origin', 'feat/merged-one']);
+
+    const remoteShaBefore = git(repoDir, ['ls-remote', '--heads', 'origin', 'refs/heads/feat/merged-one'])
+      .split(/\s+/)[0];
+    assert.ok(remoteShaBefore);
+
+    const res = await pruneMergedBranches({
+      cwd: repoDir,
+      targetBranch: 'v2',
+      apply: true,
+      remote: true,
+      activeBranches: ['feat/active-session'],
+    });
+
+    assert.equal(res.ok, true);
+    assert.deepEqual(res.deleted, ['feat/merged-one']);
+    assert.deepEqual(res.remoteDeleted, []);
+    assert.equal(res.failed.length, 1);
+    assert.equal(res.failed[0].name, 'feat/merged-one');
+    assert.equal(res.failed[0].scope, 'remote');
+    assert.match(res.failed[0].reason, /Refused remote delete/i);
+
+    // Remote branch with newer unmerged commit MUST remain intact on origin!
+    const remoteHeadsAfter = git(repoDir, ['ls-remote', '--heads', 'origin', 'refs/heads/feat/merged-one']);
+    assert.ok(
+      remoteHeadsAfter.startsWith(remoteShaBefore),
+      `Expected origin/feat/merged-one (${remoteShaBefore}) to remain intact, got: ${remoteHeadsAfter}`
+    );
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

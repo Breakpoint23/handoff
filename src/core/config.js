@@ -7,7 +7,9 @@ import {
   DEFAULT_ACP_MAX_STALL_RETRIES,
   parseNonNegativeNumber,
 } from './stall-recovery.js';
-import { DEFAULT_LOG_RETENTION_DAYS, DEFAULT_LOG_MAX_FILES } from './git-hygiene.js';
+
+export const DEFAULT_LOG_RETENTION_DAYS = 14;
+export const DEFAULT_LOG_MAX_FILES = 200;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const TOOL_ROOT = path.resolve(__dirname, '../..');
