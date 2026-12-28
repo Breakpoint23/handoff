@@ -11,6 +11,49 @@ export const HANDOFF_OPERATION_CATEGORIES = Object.freeze([
   'handoff_bus_ask',
 ]);
 
+/**
+ * Canonical mapping from native Handoff MCP tool names (13 tools) to their
+ * shared Handoff operation category & CLI-equivalent subcommand.
+ * Drives both MCP `tools/list` defense-in-depth filtering and ACP permission checks.
+ */
+export const HANDOFF_MCP_TOOL_OPERATIONS = Object.freeze({
+  handoff_list: Object.freeze({ category: 'read_only', subcommand: 'list' }),
+  handoff_show: Object.freeze({ category: 'read_only', subcommand: 'show' }),
+  handoff_status: Object.freeze({ category: 'read_only', subcommand: 'status' }),
+  handoff_projects: Object.freeze({ category: 'read_only', subcommand: 'projects' }),
+  handoff_proposals: Object.freeze({ category: 'read_only', subcommand: 'proposals' }),
+  handoff_propose_create: Object.freeze({ category: 'handoff_triage', subcommand: 'propose-create' }),
+  handoff_propose_update: Object.freeze({ category: 'handoff_triage', subcommand: 'propose-update' }),
+  handoff_propose_dispatch: Object.freeze({
+    category: 'handoff_triage',
+    subcommand: 'propose-dispatch',
+  }),
+  handoff_propose_merge: Object.freeze({ category: 'handoff_triage', subcommand: 'propose-merge' }),
+  handoff_dispatch: Object.freeze({ category: 'handoff_dispatch', subcommand: 'dispatch' }),
+  handoff_notify: Object.freeze({ category: 'handoff_bus_notify', subcommand: 'notify' }),
+  handoff_ask: Object.freeze({ category: 'handoff_bus_ask', subcommand: 'ask' }),
+  handoff_delegate: Object.freeze({ category: 'handoff_bus_delegate', subcommand: 'delegate' }),
+});
+
+/**
+ * Determine whether a canonical Handoff MCP tool is permitted to be exposed/invoked
+ * in the given session context (allowing both `'allow'` and `'ask'` decisions while
+ * hiding/blocking `'deny'` operations as defense-in-depth).
+ */
+export function isMcpToolPermittedInContext(toolName, context = {}) {
+  const key = String(toolName || '').trim().toLowerCase();
+  if (!key || !Object.hasOwn(HANDOFF_MCP_TOOL_OPERATIONS, key)) {
+    return false;
+  }
+  const op = HANDOFF_MCP_TOOL_OPERATIONS[key];
+  if (op.category === 'read_only') {
+    return true;
+  }
+  const verdict = evaluateHandoffOperationPolicy(op, context);
+  if (!verdict) return false;
+  return verdict.decision !== 'deny';
+}
+
 export function buildReadOnlyDenyReason({
   isAgent,
   isAgentPlan = false,

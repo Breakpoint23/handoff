@@ -311,6 +311,7 @@ function createStageExecutor({
   onEvents,
   onPermissionRequest,
   onDiscoveredConfig,
+  buildStageMcpServers = null,
   isCancelled = () => false,
   acpSpawnFn,
   streamSpawnFn,
@@ -415,6 +416,11 @@ function createStageExecutor({
             })
         : undefined;
 
+    const stageMcpServers =
+      typeof buildStageMcpServers === 'function'
+        ? buildStageMcpServers({ target, stageKey, role, stageMode, stageSandbox })
+        : [];
+
     let attemptPrompt = prompt;
     let attemptResumeId = stageResumeId;
     let retriesUsed = 0;
@@ -441,6 +447,7 @@ function createStageExecutor({
           resumeChatId: attemptResumeId,
           addDir: stageAddDir,
           addDirs: stageAddDirs,
+          mcpServers: Array.isArray(stageMcpServers) ? stageMcpServers : [],
           sandbox: stageSandbox,
           timeoutSeconds,
           idleTimeoutSeconds,
@@ -1020,6 +1027,7 @@ export async function runPlanWithReview({
   onEvents,
   onPermissionRequest,
   onDiscoveredConfig,
+  buildStageMcpServers = null,
   isCancelled = () => false,
   acpSpawnFn,
   streamSpawnFn,
@@ -1056,6 +1064,7 @@ export async function runPlanWithReview({
     onEvents,
     onPermissionRequest,
     onDiscoveredConfig,
+    buildStageMcpServers,
     isCancelled,
     acpSpawnFn,
     streamSpawnFn,
@@ -1195,6 +1204,7 @@ export async function runQuickWorkWithReview({
   onEvents,
   onPermissionRequest,
   onDiscoveredConfig,
+  buildStageMcpServers = null,
   inspectRepoStateFn = null,
   isCancelled = () => false,
   acpSpawnFn,
@@ -1230,6 +1240,7 @@ export async function runQuickWorkWithReview({
     onEvents,
     onPermissionRequest,
     onDiscoveredConfig,
+    buildStageMcpServers,
     isCancelled,
     acpSpawnFn,
     streamSpawnFn,
@@ -1503,6 +1514,7 @@ export async function runCrossHarnessOrchestration({
   onEvents,
   onPermissionRequest,
   onDiscoveredConfig,
+  buildStageMcpServers = null,
   onSubmitMergeProposal = null,
   inspectRepoStateFn = null,
   checkReadinessFn = null,
@@ -1543,6 +1555,7 @@ export async function runCrossHarnessOrchestration({
     onEvents,
     onPermissionRequest,
     onDiscoveredConfig,
+    buildStageMcpServers,
     isCancelled,
     acpSpawnFn,
     streamSpawnFn,

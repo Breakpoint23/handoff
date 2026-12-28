@@ -4,7 +4,8 @@
   "description": "PostgreSQL-backed AI agent workbench, feature & bug tracker, and live streaming chat hub",
   "type": "module",
   "bin": {
-    "handoff": "./bin/handoff.js"
+    "handoff": "./bin/handoff.js",
+    "handoff-mcp": "./bin/handoff-mcp.js"
   },
   "scripts": {
     "start": "node src/server.js",

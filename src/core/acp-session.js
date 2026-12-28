@@ -1,4 +1,10 @@
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_HANDOFF_MCP_SCRIPT = path.resolve(__dirname, '../../bin/handoff-mcp.js');
+
+export const HANDOFF_MCP_SERVER_NAME = 'handoff';
 
 /**
  * Normalize an env or HTTP headers map/array into ACP's strict
@@ -23,6 +29,93 @@ function normalizeNameValueList(entries) {
     }
   }
   return out;
+}
+
+/**
+ * Build an ACP-spec `McpServerStdio` descriptor for the native Handoff stdio MCP server.
+ * Always uses absolute `command` (`process.execPath`), absolute `bin/handoff-mcp.js` arg,
+ * and `env` formatted as `Array<{ name, value }>`.
+ */
+export function buildHandoffMcpServerConfig({
+  execPath = process.execPath,
+  mcpScriptPath = DEFAULT_HANDOFF_MCP_SCRIPT,
+  env = {},
+} = {}) {
+  const absCommand = path.resolve(String(execPath || process.execPath));
+  const absScript = path.resolve(String(mcpScriptPath || DEFAULT_HANDOFF_MCP_SCRIPT));
+  return {
+    name: HANDOFF_MCP_SERVER_NAME,
+    command: absCommand,
+    args: [absScript],
+    env: normalizeNameValueList(env),
+  };
+}
+
+/**
+ * Return true when a normalized `mcpServers` array contains the native `handoff` stdio MCP server.
+ */
+export function hasHandoffMcpServer(mcpServers = []) {
+  if (!Array.isArray(mcpServers)) return false;
+  return mcpServers.some(
+    (entry) =>
+      entry &&
+      typeof entry === 'object' &&
+      String(entry.name || '').trim().toLowerCase() === HANDOFF_MCP_SERVER_NAME &&
+      typeof entry.command === 'string' &&
+      entry.command.trim().length > 0
+  );
+}
+
+/**
+ * Clone and redact `params.mcpServers[*].env[*].value` and `headers[*].value`
+ * to `'[REDACTED]'` before writing `[client->acp]` debug log lines, preventing
+ * `HANDOFF_RUNNER_TOKEN` plaintext leaks in `.handoff-logs/*.log`.
+ * Returns the original object reference when no `mcpServers` are present.
+ */
+export function redactJsonRpcForLog(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  const params = obj.params;
+  if (
+    !params ||
+    typeof params !== 'object' ||
+    !Array.isArray(params.mcpServers) ||
+    params.mcpServers.length === 0
+  ) {
+    return obj;
+  }
+  const redactedServers = params.mcpServers.map((server) => {
+    if (!server || typeof server !== 'object') return server;
+    const next = { ...server };
+    if (Array.isArray(server.env)) {
+      next.env = server.env.map((entry) =>
+        entry && typeof entry === 'object' ? { ...entry, value: '[REDACTED]' } : entry
+      );
+    }
+    if (Array.isArray(server.headers)) {
+      next.headers = server.headers.map((entry) =>
+        entry && typeof entry === 'object' ? { ...entry, value: '[REDACTED]' } : entry
+      );
+    }
+    return next;
+  });
+  return {
+    ...obj,
+    params: {
+      ...params,
+      mcpServers: redactedServers,
+    },
+  };
+}
+
+/**
+ * Detect whether an ACP JSON-RPC error indicates rejection of `mcpServers`
+ * (standard JSON-RPC `-32602` Invalid Params or explicit `mcpServers` error text).
+ */
+export function isMcpServersRejectionError(err) {
+  if (!err) return false;
+  if (Number(err.code) === -32602) return true;
+  const msg = String(err.message || '');
+  return /mcpservers|mcp_servers|mcp server/i.test(msg);
 }
 
 /**
@@ -114,6 +207,13 @@ export function buildAcpSessionParams({
 /**
  * Negotiate an ACP session with fallback chain:
  * `session/resume` -> `session/load` (suppressing replay updates) -> `session/new`.
+ *
+ * Non-poisoning per-method `-32602` fallback:
+ * If a method fails with `-32602` (or an explicit `mcpServers` error) while `mcpServers`
+ * is non-empty, retries that same method once with `mcpServers: []`.
+ * - If the retry succeeds, returns `{ sessionResult, method, mcpServersAccepted: false }`.
+ * - If the retry also fails (e.g. stale `resumeSessionId`), does NOT strip `mcpServers`
+ *   for subsequent fallback methods (`session/load` / `session/new`).
  */
 export async function establishAcpSession({
   sendRequest,
@@ -131,18 +231,43 @@ export async function establishAcpSession({
   const effectiveResumeId = String(resumeSessionId || '').trim();
   const writeLog = typeof log === 'function' ? log : () => {};
   const setSuppress = typeof onSuppressUpdates === 'function' ? onSuppressUpdates : () => {};
+  const hasMcp =
+    Array.isArray(baseSessionParams?.mcpServers) && baseSessionParams.mcpServers.length > 0;
+
+  const tryWithMcpFallback = async (methodName, params, timeoutMs) => {
+    try {
+      const result = await sendRequest(methodName, params, timeoutMs);
+      return { result, mcpServersAccepted: hasMcp };
+    } catch (err) {
+      if (hasMcp && isMcpServersRejectionError(err)) {
+        writeLog(
+          `[runner] ${methodName} rejected mcpServers (${err.message}); retrying with mcpServers: []...\n`
+        );
+        const retryResult = await sendRequest(
+          methodName,
+          { ...params, mcpServers: [] },
+          timeoutMs
+        );
+        return { result: retryResult, mcpServersAccepted: false };
+      }
+      throw err;
+    }
+  };
 
   let sessionResult = null;
   let method = '';
+  let mcpServersAccepted = false;
 
   if (effectiveResumeId) {
     if (sessCaps.resume !== undefined) {
       try {
-        sessionResult = await sendRequest(
+        const attempt = await tryWithMcpFallback(
           'session/resume',
           { ...baseSessionParams, sessionId: effectiveResumeId },
           resumeTimeoutMs
         );
+        sessionResult = attempt.result;
+        mcpServersAccepted = attempt.mcpServersAccepted;
         if (!sessionResult?.sessionId) {
           sessionResult = { ...(sessionResult || {}), sessionId: effectiveResumeId };
         }
@@ -154,11 +279,13 @@ export async function establishAcpSession({
     if (!sessionResult && (caps.loadSession || caps.load_session || sessCaps.load !== undefined)) {
       try {
         setSuppress(true);
-        sessionResult = await sendRequest(
+        const attempt = await tryWithMcpFallback(
           'session/load',
           { ...baseSessionParams, sessionId: effectiveResumeId },
           loadTimeoutMs
         );
+        sessionResult = attempt.result;
+        mcpServersAccepted = attempt.mcpServersAccepted;
         if (!sessionResult?.sessionId) {
           sessionResult = { ...(sessionResult || {}), sessionId: effectiveResumeId };
         }
@@ -172,9 +299,11 @@ export async function establishAcpSession({
   }
 
   if (!sessionResult) {
-    sessionResult = await sendRequest('session/new', baseSessionParams, newTimeoutMs);
+    const attempt = await tryWithMcpFallback('session/new', baseSessionParams, newTimeoutMs);
+    sessionResult = attempt.result;
+    mcpServersAccepted = attempt.mcpServersAccepted;
     method = 'session/new';
   }
 
-  return { sessionResult, method };
+  return { sessionResult, method, mcpServersAccepted };
 }

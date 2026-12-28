@@ -10,12 +10,26 @@ import {
   formatIdleDuration,
 } from './stall-recovery.js';
 import {
+  HANDOFF_MCP_SERVER_NAME,
+  buildHandoffMcpServerConfig,
+  hasHandoffMcpServer,
+  redactJsonRpcForLog,
+  isMcpServersRejectionError,
   normalizeAcpMcpServers,
   buildAcpSessionParams,
   establishAcpSession,
 } from './acp-session.js';
 
-export { normalizeAcpMcpServers, buildAcpSessionParams, establishAcpSession };
+export {
+  HANDOFF_MCP_SERVER_NAME,
+  buildHandoffMcpServerConfig,
+  hasHandoffMcpServer,
+  redactJsonRpcForLog,
+  isMcpServersRejectionError,
+  normalizeAcpMcpServers,
+  buildAcpSessionParams,
+  establishAcpSession,
+};
 
 const SUBAGENT_TOOL_NAMES = new Set([
   'invoke_subagent',
@@ -1052,6 +1066,8 @@ export async function spawnAcpAgent({
   const activePermissionAborts = new Set();
   let activeSessionId = '';
   let permissionMode = '';
+  let mcpServersAccepted = false;
+  let handoffMcpActive = false;
   let cancelled = false;
   let closed = false;
   let exitCode = null;
@@ -1090,7 +1106,9 @@ export async function spawnAcpAgent({
   const writeJsonRpc = (obj) => {
     if (closed || !child.stdin || child.stdin.destroyed || !child.stdin.writable) return false;
     const line = JSON.stringify(obj) + '\n';
-    logStream.write(`[client->acp] ${line}`);
+    const logObj = redactJsonRpcForLog(obj);
+    const logLine = logObj === obj ? line : `${JSON.stringify(logObj)}\n`;
+    logStream.write(`[client->acp] ${logLine}`);
     try {
       child.stdin.write(line);
       return true;
@@ -1255,7 +1273,10 @@ export async function spawnAcpAgent({
         sendResponse(rpcId, { outcome: { outcome: 'cancelled' } });
         return;
       }
-      const decision = await onPermissionRequest(reqInfo, { signal: ac.signal });
+      const decision = await onPermissionRequest(reqInfo, {
+        signal: ac.signal,
+        handoffMcpEnabled: handoffMcpActive,
+      });
       if (cancelled || stalled || !decision || decision.outcome === 'cancelled' || !decision.optionId) {
         sendResponse(rpcId, { outcome: { outcome: 'cancelled' } });
       } else {
@@ -1441,7 +1462,7 @@ export async function spawnAcpAgent({
     });
 
     // 2. Resume existing conversation or start a new session
-    const { sessionResult } = await establishAcpSession({
+    const { sessionResult, mcpServersAccepted: accepted } = await establishAcpSession({
       sendRequest,
       baseSessionParams,
       agentCapabilities: caps,
@@ -1451,6 +1472,11 @@ export async function spawnAcpAgent({
       },
       log: (line) => logStream.write(line),
     });
+
+    mcpServersAccepted = Boolean(accepted);
+    handoffMcpActive = Boolean(
+      mcpServersAccepted && hasHandoffMcpServer(baseSessionParams.mcpServers)
+    );
 
     activeSessionId = String(sessionResult?.sessionId || effectiveResumeId || '');
     permissionMode = String(sessionResult?.modes?.currentModeId || '');
@@ -1724,6 +1750,7 @@ export async function spawnAcpAgent({
     stalled,
     idleDurationMs,
     lastToolCallTitle,
+    mcpServersAccepted,
     ...(discoveredConfig ? { discoveredConfig } : {}),
   };
 }

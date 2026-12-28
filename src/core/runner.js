@@ -26,6 +26,7 @@ import { buildRunnerPrompt, formatHandoffToolGuidance } from './agent-tools-prom
 import { detectGhCli, provisionLocalProject } from './project-provisioner.js';
 import { formatCompactNumber, formatDuration } from './stream-parser.js';
 import { spawnAcpAgent, buildAgyAcpArgs } from './acp-client.js';
+import { buildHandoffMcpServerConfig } from './acp-session.js';
 import {
   DEFAULT_HARNESS_ID,
   normalizeHarnessId,
@@ -921,22 +922,6 @@ export async function startRunnerLoop({
           ? resolvedModels.reviewModel
           : resolvedSubagentModels.reviewModel || config.runner?.reviewModel || 'flash';
 
-    const prompt = buildRunnerPrompt({
-      item,
-      project,
-      session,
-      recentMessages,
-      unreadAgentNotes: effectiveUnreadNotes,
-      projectContext,
-      gitSnapshot,
-      workspaceSnapshots,
-      dispatchPolicy,
-      cliPath,
-      researchModel: effectiveResearchModel,
-      reviewModel: effectiveReviewModel,
-      resumeChatId,
-    });
-
     const sessionMode = isAgentReadOnly ? 'plan' : session.mode || effectiveMode;
     const sessionAddDir = isPlan && !isAgent ? '' : TOOL_ROOT;
     const sessionAddDirs = isWorkspaceAgent
@@ -956,6 +941,30 @@ export async function startRunnerLoop({
       (sessionHarness === DEFAULT_HARNESS_ID ? agentCommand : '') ||
       adapter?.defaultCommand ||
       sessionHarness;
+
+    const isAcpTarget = (transport, targetAdapter) =>
+      String(transport || '').toLowerCase() === 'acp' &&
+      (!targetAdapter ||
+        !Array.isArray(targetAdapter.transports) ||
+        targetAdapter.transports.includes('acp'));
+    const sessionUsesAcp = isAcpTarget(sessionTransport, adapter);
+
+    const prompt = buildRunnerPrompt({
+      item,
+      project,
+      session,
+      recentMessages,
+      unreadAgentNotes: effectiveUnreadNotes,
+      projectContext,
+      gitSnapshot,
+      workspaceSnapshots,
+      dispatchPolicy,
+      cliPath,
+      researchModel: effectiveResearchModel,
+      reviewModel: effectiveReviewModel,
+      resumeChatId,
+      mcpEnabled: sessionUsesAcp,
+    });
 
     const logFile = path.join(logsDir, `${session.id}.log`);
     logger.log(
@@ -1046,6 +1055,45 @@ export async function startRunnerLoop({
       ),
     };
 
+    const mcpScriptPath = path.join(TOOL_ROOT, 'bin/handoff-mcp.js');
+    const buildMcpServersForTurn = ({
+      transport = sessionTransport,
+      adapter: turnAdapter = adapter,
+      stageMode = sessionMode,
+      stageSandbox: effectiveSandbox = sessionSandbox,
+      stageReadOnly: effectiveReadOnly = isReadOnlySession,
+    } = {}) => {
+      if (!isAcpTarget(transport, turnAdapter)) return [];
+      const mcpEnv = {
+        ...runEnv,
+        HANDOFF_MCP_IS_AGENT: isAgent ? '1' : '0',
+        HANDOFF_MCP_ACTION: String(session.action || 'message').trim().toLowerCase(),
+        HANDOFF_MCP_MODE: String(stageMode || 'auto').trim().toLowerCase(),
+        HANDOFF_MCP_SANDBOX: effectiveSandbox ? '1' : '0',
+        HANDOFF_MCP_READ_ONLY: effectiveReadOnly ? '1' : '0',
+        HANDOFF_MCP_EPHEMERAL_ASK: isEphemeralAsk ? '1' : '0',
+        HANDOFF_MCP_DISPATCH_POLICY:
+          String(dispatchPolicy || 'approval').trim().toLowerCase() === 'direct'
+            ? 'direct'
+            : 'approval',
+      };
+      return [
+        buildHandoffMcpServerConfig({
+          execPath: process.execPath,
+          mcpScriptPath,
+          env: mcpEnv,
+        }),
+      ];
+    };
+    const buildStageMcpServers = ({ target, stageMode, stageSandbox }) =>
+      buildMcpServersForTurn({
+        transport: target?.transport,
+        adapter: target?.adapter,
+        stageMode,
+        stageSandbox: Boolean(stageSandbox || sessionSandbox),
+        stageReadOnly: Boolean(stageSandbox || isReadOnlySession),
+      });
+
     const handleSpawn = (child, controller = null) => {
       const prev = activeChildren.get(session.id);
       const alreadyCancelled = Boolean(prev?.cancelled);
@@ -1108,7 +1156,14 @@ export async function startRunnerLoop({
 
     const handlePermissionRequest = async (
       reqInfo,
-      { signal, stageSandbox = false, stageKey = '', deliveryBranch = '', deliveryPr = '' } = {}
+      {
+        signal,
+        stageSandbox = false,
+        stageKey = '',
+        deliveryBranch = '',
+        deliveryPr = '',
+        handoffMcpEnabled = false,
+      } = {}
     ) => {
       const effectiveStageSandbox = Boolean(stageSandbox || sessionSandbox);
       const effectiveStageReadOnly = Boolean(stageSandbox || isReadOnlySession);
@@ -1140,6 +1195,7 @@ export async function startRunnerLoop({
         mergeContext: sessionMergeContext,
         deliveryContext: sessionDeliveryContext,
         dispatchPolicy,
+        handoffMcpEnabled: Boolean(handoffMcpEnabled),
         cliPath,
         cwd,
       });
@@ -1325,6 +1381,7 @@ export async function startRunnerLoop({
             onEvents: handleEvents,
             onPermissionRequest: handlePermissionRequest,
             onDiscoveredConfig: handleDiscoveredConfig,
+            buildStageMcpServers,
             onSubmitMergeProposal: submitMergeProposal,
             inspectRepoStateFn,
             checkReadinessFn,
@@ -1368,6 +1425,7 @@ export async function startRunnerLoop({
             onEvents: handleEvents,
             onPermissionRequest: handlePermissionRequest,
             onDiscoveredConfig: handleDiscoveredConfig,
+            buildStageMcpServers,
             isCancelled: () => Boolean(activeChildren.get(session.id)?.cancelled),
             acpSpawnFn,
             streamSpawnFn: effectiveSpawnFn,
@@ -1409,6 +1467,7 @@ export async function startRunnerLoop({
             onEvents: handleEvents,
             onPermissionRequest: handlePermissionRequest,
             onDiscoveredConfig: handleDiscoveredConfig,
+            buildStageMcpServers,
             inspectRepoStateFn,
             isCancelled: () => Boolean(activeChildren.get(session.id)?.cancelled),
             acpSpawnFn,
@@ -1436,6 +1495,7 @@ export async function startRunnerLoop({
               resumeChatId: attemptResumeId,
               addDir: sessionAddDir,
               addDirs: sessionAddDirs,
+              mcpServers: buildMcpServersForTurn(),
               sandbox: sessionSandbox,
               timeoutSeconds: effectiveTimeout,
               idleTimeoutSeconds: sessionIdleTimeout,
