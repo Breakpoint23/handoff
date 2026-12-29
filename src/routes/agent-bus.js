@@ -1,4 +1,5 @@
 import { ITEM_AGENT_TYPE } from '../core/markdown.js';
+import { isFeatureEnabled } from '../core/hardening.js';
 import {
   MAX_BUS_ASKS_PER_SESSION,
   MAX_BUS_NOTIFIES_PER_SESSION,
@@ -29,7 +30,7 @@ export function createAgentBusHandlers({
   createSessionWaiter,
   env = process.env,
 }) {
-  async function handleAgentBusRoutes(req, res, { method, pathname, urlObj }) {
+  async function handleAgentBusRoutes(req, res, { method, pathname, urlObj, cfg }) {
     if (method === 'POST' && pathname === '/api/agent-bus/notify') {
       let body;
       try {
@@ -463,15 +464,18 @@ export function createAgentBusHandlers({
         return true;
       }
 
+      const forceApproval = !isFeatureEnabled(cfg, 'directDispatch', env);
       const [callerPolicy, targetPolicy] = await Promise.all([
         typeof store.getEffectiveDispatchPolicy === 'function'
-          ? store.getEffectiveDispatchPolicy(provenance.sourceProject)
+          ? store.getEffectiveDispatchPolicy(provenance.sourceProject, { forceApproval })
           : 'approval',
         typeof store.getEffectiveDispatchPolicy === 'function'
-          ? store.getEffectiveDispatchPolicy(targetItem.project)
+          ? store.getEffectiveDispatchPolicy(targetItem.project, { forceApproval })
           : 'approval',
       ]);
-      const effectivePolicy = resolveDelegationPolicyIntersection(callerPolicy, targetPolicy);
+      const effectivePolicy = forceApproval
+        ? 'approval'
+        : resolveDelegationPolicyIntersection(callerPolicy, targetPolicy);
 
       const nextHop = provenance.hopCount + 1;
       const nextVisited = [...provenance.visitedItems, targetItem.id];

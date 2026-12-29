@@ -6,6 +6,23 @@ import {
   normalizeModelSettings,
   extractRunnerModelDefaults,
 } from '../core/model-policy.js';
+import { requireOperatorSession } from '../core/security.js';
+import { getClientIp } from '../core/auth.js';
+import { isFeatureEnabled, sendFeatureDisabled } from '../core/hardening.js';
+import { isEphemeralAskSession } from '../core/agent-bus.js';
+
+function coerceAgentPolicy(policy, directDispatchEnabled) {
+  const base = policy || { defaultDispatchPolicy: 'approval', byProject: {} };
+  if (directDispatchEnabled) return base;
+  const coercedByProject = {};
+  for (const slug of Object.keys(base.byProject || {})) {
+    coercedByProject[slug] = 'approval';
+  }
+  return {
+    defaultDispatchPolicy: 'approval',
+    byProject: coercedByProject,
+  };
+}
 
 /**
  * Board, Settings, Projects, Items, Chat, and Sessions HTTP routes.
@@ -23,12 +40,16 @@ export function createBoardHandlers({
   terminalRelay = null,
   computeDiscoveredReposCatalog = defaultComputeDiscoveredReposCatalog,
   resolveQuotaContext,
+  auditLogger = console.log,
+  nowFn = () => Date.now(),
 }) {
   async function handleBoardRoutes(req, res, { method, pathname, urlObj, cfg, authState }) {
     const effectiveCfg = cfg ?? (typeof resolveConfig === 'function' ? resolveConfig() : {});
     const effectiveAuth =
       authState ??
-      (typeof getAuthState === 'function' ? getAuthState(req, effectiveCfg) : { username: 'user' });
+      (typeof getAuthState === 'function'
+        ? await getAuthState(req, effectiveCfg)
+        : { username: 'user' });
 
     // ---- Bootstrap ----
     if (method === 'GET' && pathname === '/api/bootstrap') {
@@ -95,7 +116,7 @@ export function createBoardHandlers({
         projects,
         items,
         agents,
-        agentPolicy,
+        agentPolicy: coerceAgentPolicy(agentPolicy, isFeatureEnabled(effectiveCfg, 'directDispatch')),
         harnessSettings,
         modelSettings,
         harnesses,
@@ -183,6 +204,14 @@ export function createBoardHandlers({
         return true;
       }
       if (method === 'PUT' || method === 'PATCH') {
+        if (
+          !requireOperatorSession(effectiveAuth, res, {
+            sendJson,
+            message: 'Runner bearer tokens cannot modify model settings.',
+          })
+        ) {
+          return true;
+        }
         const body = await readJsonBody(req);
         const modelSettings = await store.updateModelSettings(body);
         hub?.emitGlobal('settings_updated', { modelSettings });
@@ -202,6 +231,14 @@ export function createBoardHandlers({
         return true;
       }
       if (method === 'PUT' || method === 'PATCH') {
+        if (
+          !requireOperatorSession(effectiveAuth, res, {
+            sendJson,
+            message: 'Runner bearer tokens cannot modify harness settings.',
+          })
+        ) {
+          return true;
+        }
         const body = await readJsonBody(req);
         const harnessSettings = await store.updateHarnessSettings({
           defaultHarness: body.defaultHarness ?? body.default_harness,
@@ -223,18 +260,46 @@ export function createBoardHandlers({
 
     // ---- Agent Policy Settings ----
     if (pathname === '/api/settings/agent-policy') {
+      const directDispatchEnabled = isFeatureEnabled(effectiveCfg, 'directDispatch');
       if (method === 'GET') {
-        const agentPolicy = await store.getAgentPolicy();
+        const agentPolicy = coerceAgentPolicy(await store.getAgentPolicy(), directDispatchEnabled);
         sendJson(res, 200, { agentPolicy });
         return true;
       }
       if (method === 'PUT' || method === 'PATCH') {
+        if (
+          !requireOperatorSession(effectiveAuth, res, {
+            sendJson,
+            message: 'Runner bearer tokens cannot modify agent dispatch policy.',
+          })
+        ) {
+          return true;
+        }
         const body = await readJsonBody(req);
-        const agentPolicy = await store.updateAgentPolicy({
-          defaultDispatchPolicy: body.defaultDispatchPolicy,
-          project: body.project,
-          dispatchPolicy: body.dispatchPolicy,
-        });
+        if (
+          !directDispatchEnabled &&
+          (String(body.defaultDispatchPolicy || '').trim() === 'direct' ||
+            String(body.dispatchPolicy || '').trim() === 'direct')
+        ) {
+          return sendFeatureDisabled(res, sendJson, 'directDispatch', {
+            cfg: effectiveCfg,
+            req,
+            authState: effectiveAuth,
+            pathname,
+            ip: getClientIp(req, { trustProxy: effectiveCfg?.trustProxy }),
+            logger: auditLogger,
+            nowFn,
+            message: 'Direct dispatch policy is disabled by server security profile.',
+          });
+        }
+        const agentPolicy = coerceAgentPolicy(
+          await store.updateAgentPolicy({
+            defaultDispatchPolicy: body.defaultDispatchPolicy,
+            project: body.project,
+            dispatchPolicy: body.dispatchPolicy,
+          }),
+          directDispatchEnabled
+        );
         hub?.emitGlobal('settings_updated', { agentPolicy });
         sendJson(res, 200, { agentPolicy });
         return true;
@@ -248,6 +313,18 @@ export function createBoardHandlers({
     }
     if (method === 'POST' && pathname === '/api/projects') {
       const body = await readJsonBody(req);
+      if (body.provision && !isFeatureEnabled(effectiveCfg, 'provisioning')) {
+        return sendFeatureDisabled(res, sendJson, 'provisioning', {
+          cfg: effectiveCfg,
+          req,
+          authState: effectiveAuth,
+          pathname,
+          ip: getClientIp(req, { trustProxy: effectiveCfg?.trustProxy }),
+          logger: auditLogger,
+          nowFn,
+          message: 'Project provisioning is disabled by server security profile.',
+        });
+      }
       let project = await store.createProject(body);
       let provision = null;
       if (body.provision && typeof store.createProjectProvision === 'function') {
@@ -283,6 +360,18 @@ export function createBoardHandlers({
 
     const projectProvisionMatch = pathname.match(/^\/api\/projects\/([^/]+)\/provision$/);
     if (projectProvisionMatch && method === 'POST') {
+      if (!isFeatureEnabled(effectiveCfg, 'provisioning')) {
+        return sendFeatureDisabled(res, sendJson, 'provisioning', {
+          cfg: effectiveCfg,
+          req,
+          authState: effectiveAuth,
+          pathname,
+          ip: getClientIp(req, { trustProxy: effectiveCfg?.trustProxy }),
+          logger: auditLogger,
+          nowFn,
+          message: 'Project provisioning is disabled by server security profile.',
+        });
+      }
       const slug = decodeURIComponent(projectProvisionMatch[1]);
       const body = await readJsonBody(req);
       const result = await store.createProjectProvision({
@@ -331,14 +420,16 @@ export function createBoardHandlers({
       }
       const limitParam = urlObj.searchParams.get('limit');
       const msgLimit = limitParam ? Math.min(1000, Math.max(1, Number(limitParam) || 300)) : 300;
-      const [messages, sessions, proposals, dispatchPolicy] = await Promise.all([
+      const forceApproval = !isFeatureEnabled(effectiveCfg, 'directDispatch');
+      const [messages, sessions, proposals, rawDispatchPolicy] = await Promise.all([
         store.listMessages(item.id, { limit: msgLimit }),
         store.listSessions({ itemId: item.id, limit: 100 }),
         store.listProposals({ status: 'all', itemId: item.id }),
         typeof store.getEffectiveDispatchPolicy === 'function'
-          ? store.getEffectiveDispatchPolicy(slug)
+          ? store.getEffectiveDispatchPolicy(slug, { forceApproval })
           : 'approval',
       ]);
+      const dispatchPolicy = forceApproval ? 'approval' : rawDispatchPolicy;
       const totalMessages = Math.max(Number(item.messages_count || 0), messages.length);
       const hasMoreMessages = totalMessages > messages.length;
       sendJson(res, 200, {
@@ -357,6 +448,14 @@ export function createBoardHandlers({
     if (projectMatch) {
       const slug = projectMatch[1];
       if (method === 'PATCH') {
+        if (
+          !requireOperatorSession(effectiveAuth, res, {
+            sendJson,
+            message: 'Runner bearer tokens cannot modify project settings.',
+          })
+        ) {
+          return true;
+        }
         const body = await readJsonBody(req);
         const project = await store.updateProject(slug, body);
         hub?.emitGlobal('projects_updated', { project });
@@ -364,6 +463,14 @@ export function createBoardHandlers({
         return true;
       }
       if (method === 'DELETE') {
+        if (
+          !requireOperatorSession(effectiveAuth, res, {
+            sendJson,
+            message: 'Runner bearer tokens cannot delete projects.',
+          })
+        ) {
+          return true;
+        }
         const result = await store.deleteProject(slug);
         hub?.emitGlobal('projects_updated', result);
         sendJson(res, 200, result);
@@ -385,6 +492,14 @@ export function createBoardHandlers({
       return true;
     }
     if (method === 'POST' && pathname === '/api/items') {
+      if (
+        !requireOperatorSession(effectiveAuth, res, {
+          sendJson,
+          message: 'Runner bearer tokens cannot directly create items. Use POST /api/proposals instead.',
+        })
+      ) {
+        return true;
+      }
       const body = await readJsonBody(req);
       const item = await store.createItem(body);
       hub?.emitGlobal('item_updated', { item });
@@ -496,9 +611,37 @@ export function createBoardHandlers({
         return true;
       }
       if (method === 'POST') {
+        if (
+          !requireOperatorSession(effectiveAuth, res, {
+            sendJson,
+            message: 'Runner bearer tokens cannot directly post operator messages. Use proposals or inter-agent bus.',
+          })
+        ) {
+          return true;
+        }
         const body = await readJsonBody(req);
         const dispatch = body.dispatch !== false;
         if (dispatch) {
+          const forceAgentSandbox = !isFeatureEnabled(effectiveCfg, 'handsOnAgents');
+          if (forceAgentSandbox) {
+            const targetItem = await store.getItem(itemId);
+            const reqAction = String(body.action || 'message').trim();
+            if (
+              targetItem?.type === 'agent' &&
+              (body.sandbox === false || ['work', 'orchestrate', 'merge'].includes(reqAction))
+            ) {
+              return sendFeatureDisabled(res, sendJson, 'handsOnAgents', {
+                cfg: effectiveCfg,
+                req,
+                authState: effectiveAuth,
+                pathname,
+                ip: getClientIp(req, { trustProxy: effectiveCfg?.trustProxy }),
+                logger: auditLogger,
+                nowFn,
+                message: 'Hands-on / mutating agent sessions are disabled by server security profile.',
+              });
+            }
+          }
           const result = await store.enqueueSession({
             itemId,
             action: body.action || 'message',
@@ -515,6 +658,7 @@ export function createBoardHandlers({
             targetRunnerId: body.targetRunnerId ?? body.target_runner_id,
             mode: body.mode || effectiveCfg.runner?.mode || 'auto',
             sandbox: body.sandbox,
+            forceAgentSandbox,
             deliveryPolicy: body.deliveryPolicy ?? body.delivery_policy,
             metadata:
               body.metadata || body.orchestration
@@ -565,6 +709,14 @@ export function createBoardHandlers({
 
     const chatPrefsMatch = pathname.match(/^\/api\/items\/([^/]+)\/chat-preferences$/);
     if (chatPrefsMatch && (method === 'PUT' || method === 'PATCH')) {
+      if (
+        !requireOperatorSession(effectiveAuth, res, {
+          sendJson,
+          message: 'Runner bearer tokens cannot update chat preferences.',
+        })
+      ) {
+        return true;
+      }
       const itemId = chatPrefsMatch[1];
       const body = await readJsonBody(req);
       const item = await store.updateItemChatPreferences(itemId, {
@@ -581,6 +733,14 @@ export function createBoardHandlers({
 
     const resetChatMatch = pathname.match(/^\/api\/items\/([^/]+)\/reset-chat$/);
     if (resetChatMatch && method === 'POST') {
+      if (
+        !requireOperatorSession(effectiveAuth, res, {
+          sendJson,
+          message: 'Runner bearer tokens cannot reset chat threads.',
+        })
+      ) {
+        return true;
+      }
       const itemId = resetChatMatch[1];
       const result = await store.resetItemChat(itemId, {
         author: effectiveAuth.username || 'user',
@@ -593,8 +753,44 @@ export function createBoardHandlers({
 
     const dispatchMatch = pathname.match(/^\/api\/items\/([^/]+)\/dispatch$/);
     if (dispatchMatch && method === 'POST') {
+      const isRunnerCaller = Boolean(
+        effectiveAuth.isRunnerToken || (effectiveAuth.authEnabled && effectiveAuth.isRunner)
+      );
+      if (!isFeatureEnabled(effectiveCfg, 'directDispatch') && isRunnerCaller) {
+        return sendFeatureDisabled(res, sendJson, 'directDispatch', {
+          cfg: effectiveCfg,
+          req,
+          authState: effectiveAuth,
+          pathname,
+          ip: getClientIp(req, { trustProxy: effectiveCfg?.trustProxy }),
+          logger: auditLogger,
+          nowFn,
+          message:
+            'Direct runner dispatch is disabled by server security profile. Use POST /api/proposals (propose-dispatch) instead.',
+        });
+      }
       const itemId = dispatchMatch[1];
       const body = await readJsonBody(req);
+      const forceAgentSandbox = !isFeatureEnabled(effectiveCfg, 'handsOnAgents');
+      if (forceAgentSandbox) {
+        const targetItem = await store.getItem(itemId);
+        const reqAction = String(body.action || 'plan').trim();
+        if (
+          targetItem?.type === 'agent' &&
+          (body.sandbox === false || ['work', 'orchestrate', 'merge'].includes(reqAction))
+        ) {
+          return sendFeatureDisabled(res, sendJson, 'handsOnAgents', {
+            cfg: effectiveCfg,
+            req,
+            authState: effectiveAuth,
+            pathname,
+            ip: getClientIp(req, { trustProxy: effectiveCfg?.trustProxy }),
+            logger: auditLogger,
+            nowFn,
+            message: 'Hands-on / mutating agent sessions are disabled by server security profile.',
+          });
+        }
+      }
       const result = await store.enqueueSession({
         itemId,
         action: body.action || 'plan',
@@ -609,6 +805,7 @@ export function createBoardHandlers({
         targetRunnerId: body.targetRunnerId ?? body.target_runner_id,
         mode: body.mode || effectiveCfg.runner?.mode || 'auto',
         sandbox: body.sandbox,
+        forceAgentSandbox,
         deliveryPolicy: body.deliveryPolicy ?? body.delivery_policy,
         metadata:
           body.metadata || body.orchestration
@@ -677,6 +874,14 @@ export function createBoardHandlers({
         return true;
       }
       if (method === 'PATCH') {
+        if (
+          !requireOperatorSession(effectiveAuth, res, {
+            sendJson,
+            message: 'Runner bearer tokens cannot directly modify items. Use POST /api/proposals instead.',
+          })
+        ) {
+          return true;
+        }
         const body = await readJsonBody(req);
         const supersededProposals = [];
         const item = await store.updateItem(id, body, null, {
@@ -691,6 +896,14 @@ export function createBoardHandlers({
         return true;
       }
       if (method === 'DELETE') {
+        if (
+          !requireOperatorSession(effectiveAuth, res, {
+            sendJson,
+            message: 'Runner bearer tokens cannot delete items.',
+          })
+        ) {
+          return true;
+        }
         const result = await store.deleteItem(id);
         hub?.emitGlobal('item_deleted', result);
         sendJson(res, 200, result);
@@ -711,8 +924,38 @@ export function createBoardHandlers({
     const sessionCancelMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/cancel$/);
     if (sessionCancelMatch && method === 'POST') {
       const body = await readJsonBody(req);
+      let force = Boolean(body?.force);
+      if (effectiveAuth?.authEnabled && (effectiveAuth?.isRunnerToken || effectiveAuth?.isRunner)) {
+        const callerSid = String(
+          body?.sourceSessionId ??
+            body?.source_session_id ??
+            req.headers?.['x-handoff-session-id'] ??
+            ''
+        ).trim();
+        let target = null;
+        try {
+          target = await store.getSession(sessionCancelMatch[1]);
+        } catch (err) {
+          if (err?.code !== '22P02') throw err;
+        }
+        const isOwnedAsk =
+          Boolean(target) &&
+          isEphemeralAskSession(target) &&
+          target.metadata?.bus_kind === 'agent_ask' &&
+          Boolean(callerSid) &&
+          String(target.metadata?.source_session_id || '').trim() === callerSid;
+        if (!isOwnedAsk) {
+          sendJson(res, 403, {
+            error:
+              'Runner bearer tokens may only cancel owned ephemeral inter-agent ask sessions.',
+            code: 'FORBIDDEN_RUNNER_SCOPE',
+          });
+          return true;
+        }
+        force = false;
+      }
       const result = await store.requestCancelSession(sessionCancelMatch[1], {
-        force: Boolean(body?.force),
+        force,
       });
       notifyPermissionWaiters(null, result.session.id);
       notifySessionWaiters(result.session.id);

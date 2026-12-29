@@ -8,11 +8,17 @@ export function setUnauthorizedHandler(fn) {
 }
 
 async function request(path, options = {}) {
+  const method = String(options.method || 'GET').toUpperCase();
+  const headers = {};
+  if (options.body) headers['Content-Type'] = 'application/json';
+  if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
+    headers['X-Handoff-CSRF'] = '1';
+  }
   const res = await fetch(path, {
-    method: options.method || 'GET',
+    method,
     cache: 'no-store',
     credentials: 'same-origin',
-    headers: options.body ? { 'Content-Type': 'application/json' } : undefined,
+    headers: Object.keys(headers).length > 0 ? headers : undefined,
     body: options.body ? JSON.stringify(options.body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
@@ -41,7 +47,7 @@ export async function initApi() {
     ok: Boolean(data.ok),
     authEnabled: Boolean(data.authEnabled),
     authenticated: data.authenticated !== false,
-    username: data.username || 'admin',
+    username: data.username || (data.authenticated === false ? '' : 'admin'),
   };
   return serverHealth;
 }

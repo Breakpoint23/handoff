@@ -347,7 +347,7 @@ test('Pairing HTTP API enforces auth, single-use exchange, revocation, install.s
     const created2 = await create2.json();
     const revRes = await fetch(`${baseUrl}/api/pairing-tokens/${created2.pairing.id}/revoke`, {
       method: 'POST',
-      headers: { Cookie: cookie },
+      headers: { Cookie: cookie, 'X-Handoff-CSRF': '1' },
     });
     assert.equal(revRes.status, 200);
     const revExch = await fetch(`${baseUrl}/api/pairing-tokens/exchange`, {

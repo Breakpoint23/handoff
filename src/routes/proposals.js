@@ -1,3 +1,6 @@
+import { requireOperatorSession } from '../core/security.js';
+import { isFeatureEnabled } from '../core/hardening.js';
+
 /**
  * DB-Native Proposals HTTP routes (list, create, dismiss-stale, approve, reject).
  * Extracted from src/server.js to keep server routing modular and cohesive.
@@ -15,7 +18,9 @@ export function createProposalHandlers({
     const effectiveCfg = cfg ?? (typeof resolveConfig === 'function' ? resolveConfig() : {});
     const effectiveAuth =
       authState ??
-      (typeof getAuthState === 'function' ? getAuthState(req, effectiveCfg) : { username: 'user' });
+      (typeof getAuthState === 'function'
+        ? await getAuthState(req, effectiveCfg)
+        : { username: 'user' });
 
     if (method === 'GET' && pathname === '/api/proposals') {
       const status = urlObj.searchParams.get('status') || 'pending';
@@ -86,6 +91,14 @@ export function createProposalHandlers({
     }
 
     if (method === 'POST' && pathname === '/api/proposals/dismiss-stale') {
+      if (
+        !requireOperatorSession(effectiveAuth, res, {
+          sendJson,
+          message: 'Runner bearer tokens cannot dismiss proposals. Approve or dismiss from the Web UI.',
+        })
+      ) {
+        return true;
+      }
       const body = await readJsonBody(req);
       const rawProposalIds =
         body.proposalIds !== undefined
@@ -136,6 +149,14 @@ export function createProposalHandlers({
 
     const approveMatch = pathname.match(/^\/api\/proposals\/([^/]+)\/approve$/);
     if (approveMatch && method === 'POST') {
+      if (
+        !requireOperatorSession(effectiveAuth, res, {
+          sendJson,
+          message: 'Runner bearer tokens cannot approve proposals. Sign in to the Web UI as an operator.',
+        })
+      ) {
+        return true;
+      }
       const body = await readJsonBody(req);
       const continueAgent =
         body.continueAgent !== undefined
@@ -148,6 +169,7 @@ export function createProposalHandlers({
       const createTickets = Boolean(body.createTickets ?? body.create_tickets);
       const rawFollowUpAction = body.followUpAction ?? body.follow_up_action ?? '';
       const rawDeliveryPolicy = body.deliveryPolicy ?? body.delivery_policy ?? '';
+      const forceAgentSandbox = !isFeatureEnabled(effectiveCfg, 'handsOnAgents');
       const result = await store.approveProposal(approveMatch[1], {
         note: body.note || '',
         author: effectiveAuth.username || 'user',
@@ -160,6 +182,7 @@ export function createProposalHandlers({
         createTickets,
         followUpAction: rawFollowUpAction,
         deliveryPolicy: rawDeliveryPolicy,
+        forceAgentSandbox,
         harness: body.harness !== undefined ? String(body.harness || '') : undefined,
         model: body.model !== undefined ? String(body.model || '') : undefined,
         effort:
@@ -199,6 +222,7 @@ export function createProposalHandlers({
           model: body.model || '',
           reasoningEffort: body.reasoningEffort ?? body.reasoning_effort ?? body.effort ?? '',
           deliveryPolicy: rawDeliveryPolicy || 'pr_approval',
+          forceAgentSandbox,
           author: effectiveAuth.username || 'user',
         });
         hub?.emitItem(result.item.id, 'message', { message: followUp.message });
@@ -247,6 +271,14 @@ export function createProposalHandlers({
 
     const rejectMatch = pathname.match(/^\/api\/proposals\/([^/]+)\/reject$/);
     if (rejectMatch && method === 'POST') {
+      if (
+        !requireOperatorSession(effectiveAuth, res, {
+          sendJson,
+          message: 'Runner bearer tokens cannot reject proposals. Sign in to the Web UI as an operator.',
+        })
+      ) {
+        return true;
+      }
       const body = await readJsonBody(req);
       const result = await store.rejectProposal(rejectMatch[1], {
         note: body.note || body.comment || '',

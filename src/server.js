@@ -20,6 +20,7 @@ import {
   getClientIp,
   createLoginRateLimiter,
   createStepUpRateLimiter,
+  createRevokedNonceStore,
   generateSessionSecret,
 } from './core/auth.js';
 import { createTerminalTicketStore } from './core/terminal-tickets.js';
@@ -27,8 +28,17 @@ import { createTerminalRelay } from './core/terminal-relay.js';
 import {
   buildSecurityHeaders,
   validateWebSocketOrigin,
+  validateRestCsrfOrigin,
   checkTerminalReadiness,
+  requireOperatorSession,
 } from './core/security.js';
+import {
+  resolveSecurityProfile,
+  validateHardenedStartupConfig,
+  isFeatureEnabled,
+  sendFeatureDisabled,
+  emitSecurityAuditEvent,
+} from './core/hardening.js';
 import { createAuthSecurityHandlers } from './routes/auth-security.js';
 import { createPairingHandlers } from './routes/pairing.js';
 import { createRepoDiscoveryHandlers } from './routes/repos.js';
@@ -185,6 +195,7 @@ export function createAppServer({
   onTerminalUpgrade = null,
   terminalRelayOptions = {},
   runnerLivenessIntervalMs = 30_000,
+  auditLogger = console.log,
 } = {}) {
   const loginLimiter = customLoginLimiter || createLoginRateLimiter({ nowFn });
   const stepUpLimiter = customStepUpLimiter || createStepUpRateLimiter({ nowFn });
@@ -192,6 +203,7 @@ export function createAppServer({
     customPairingLimiter ||
     createLoginRateLimiter({ maxAttempts: 10, windowMs: 15 * 60 * 1000, nowFn });
   const tickets = terminalTickets || createTerminalTicketStore({ nowFn });
+  const revokedNonces = createRevokedNonceStore({ nowFn });
   const ephemeralSecret = generateSessionSecret();
   const hub = sseHub || new SseHub();
   const terminalRelay = createTerminalRelay({
@@ -205,10 +217,12 @@ export function createAppServer({
     loginLimiter,
     stepUpLimiter,
     terminalTickets: tickets,
+    revokedNonces,
     sendJson,
     readJsonBody,
     nodeEnv,
     nowFn,
+    auditLogger,
   });
   const pairingHandlers = createPairingHandlers({
     store,
@@ -217,12 +231,15 @@ export function createAppServer({
     sendJson,
     readJsonBody,
     nowFn,
+    auditLogger,
   });
   const repoHandlers = createRepoDiscoveryHandlers({
     store,
     hub,
     sendJson,
     readJsonBody,
+    auditLogger,
+    nowFn,
   });
 
   // In-memory wakeups for long-polling ACP permission decisions
@@ -389,16 +406,71 @@ export function createAppServer({
   const runnerBootIds = new Map();
 
   const resolveConfig = () => {
-    if (!customConfig) return loadConfig();
     const base = loadConfig();
+    if (!customConfig) return base;
+    const rawProfile =
+      customConfig.profile !== undefined ? customConfig.profile : base.profile;
+    const rawFeatures =
+      customConfig.features !== undefined
+        ? customConfig.features
+        : customConfig.profile !== undefined
+          ? undefined
+          : base.features;
+    const rawAuditLog =
+      customConfig.securityAuditLog !== undefined
+        ? customConfig.securityAuditLog
+        : customConfig.profile !== undefined
+          ? undefined
+          : base.securityAuditLog;
+    const resolved = resolveSecurityProfile(
+      {
+        profile: rawProfile,
+        features: rawFeatures,
+        securityAuditLog: rawAuditLog,
+      },
+      process.env
+    );
+    const isHardened = resolved.profile === 'hardened';
+    const mergedAuth = {
+      ...(base.auth || {}),
+      ...(isHardened
+        ? {
+            sessionTtlHours:
+              process.env.HANDOFF_SESSION_TTL_HOURS !== undefined
+                ? base.auth?.sessionTtlHours
+                : 12,
+            cookieSameSite:
+              process.env.HANDOFF_COOKIE_SAMESITE !== undefined
+                ? base.auth?.cookieSameSite
+                : 'Strict',
+            requireCsrfHeaders:
+              process.env.HANDOFF_REQUIRE_CSRF_HEADERS !== undefined
+                ? base.auth?.requireCsrfHeaders
+                : true,
+          }
+        : {}),
+      ...(customConfig.auth || {}),
+    };
     return {
       ...base,
+      ...(isHardened
+        ? {
+            host: process.env.HANDOFF_HOST ? base.host : '127.0.0.1',
+            trustProxy:
+              process.env.HANDOFF_TRUST_PROXY !== undefined ? base.trustProxy : false,
+          }
+        : {}),
       ...customConfig,
-      auth: { ...(base.auth || {}), ...(customConfig.auth || {}) },
+      auth: mergedAuth,
       terminal: { ...(base.terminal || {}), ...(customConfig.terminal || {}) },
       runner: { ...(base.runner || {}), ...(customConfig.runner || {}) },
+      profile: resolved.profile,
+      features: resolved.features,
+      securityAuditLog: resolved.securityAuditLog,
     };
   };
+
+  validateHardenedStartupConfig(resolveConfig());
 
   const resolveEffectivePasswordHash = (cfg) => {
     if (cfg.auth?.passwordHash) return cfg.auth.passwordHash;
@@ -410,7 +482,7 @@ export function createAppServer({
     return plainHashCache.get(plain);
   };
 
-  const getAuthState = (req, cfg) => {
+  const getAuthState = async (req, cfg) => {
     const runnerAuthorized = verifyBearerToken(req, cfg.runnerToken);
     const passwordHash = resolveEffectivePasswordHash(cfg);
     const authEnabled = Boolean(passwordHash);
@@ -422,6 +494,8 @@ export function createAppServer({
         isRunner: true,
         isRunnerToken: true,
         username: 'runner',
+        sessionNonce: '',
+        sessionExp: 0,
         secret: cfg.auth?.sessionSecret || ephemeralSecret,
         passwordHash,
       };
@@ -434,6 +508,8 @@ export function createAppServer({
         isRunner: !cfg.runnerToken, // Open in local dev when no runner token configured
         isRunnerToken: false,
         username: cfg.auth?.username || 'admin',
+        sessionNonce: '',
+        sessionExp: 0,
         secret: cfg.auth?.sessionSecret || ephemeralSecret,
         passwordHash: '',
       };
@@ -442,7 +518,15 @@ export function createAppServer({
     const secret = cfg.auth?.sessionSecret || ephemeralSecret;
     const cookies = parseCookies(req.headers.cookie);
     const token = cookies[SESSION_COOKIE_NAME];
-    const session = verifySessionToken(token, secret);
+    const expectedEpoch =
+      typeof store?.getAuthSessionEpoch === 'function'
+        ? await store.getAuthSessionEpoch()
+        : 1;
+    const session = verifySessionToken(token, secret, {
+      expectedEpoch,
+      nowFn,
+      isNonceRevoked: (nonce) => revokedNonces.isRevoked(nonce),
+    });
     return {
       authEnabled: true,
       authenticated: Boolean(session),
@@ -450,6 +534,7 @@ export function createAppServer({
       isRunnerToken: false,
       username: session?.u || cfg.auth?.username || 'admin',
       sessionNonce: session?.n || '',
+      sessionExp: session?.exp || 0,
       secret,
       passwordHash,
     };
@@ -499,6 +584,8 @@ export function createAppServer({
     terminalRelay,
     computeDiscoveredReposCatalog,
     resolveQuotaContext,
+    auditLogger,
+    nowFn,
   });
   const proposalHandlers = createProposalHandlers({
     store,
@@ -523,11 +610,16 @@ export function createAppServer({
     terminalRelay,
     computeDiscoveredReposCatalog,
     resolveQuotaContext,
+    auditLogger,
+    nowFn,
   });
 
   const server = http.createServer(async (req, res) => {
     try {
-      const secHeaders = buildSecurityHeaders({ isHttps: isRequestHttps(req) });
+      const cfg = resolveConfig();
+      const secHeaders = buildSecurityHeaders({
+        isHttps: isRequestHttps(req, { trustProxy: cfg.trustProxy }),
+      });
       for (const [headerName, headerValue] of Object.entries(secHeaders)) {
         res.setHeader(headerName, headerValue);
       }
@@ -542,8 +634,7 @@ export function createAppServer({
       const method = req.method || 'GET';
 
       if (pathname.startsWith('/api/')) {
-        const cfg = resolveConfig();
-        const authState = getAuthState(req, cfg);
+        const authState = await getAuthState(req, cfg);
 
         // Health endpoint (used by Docker / Coolify healthchecks)
         if (method === 'GET' && pathname === '/api/health') {
@@ -555,14 +646,49 @@ export function createAppServer({
               dbOk = false;
             }
           }
-          return sendJson(res, dbOk ? 200 : 503, {
+          const healthPayload = {
             ok: dbOk,
             mode: 'db',
             version: '2.0.0',
             authEnabled: authState.authEnabled,
             authenticated: authState.authenticated,
-            username: authState.authEnabled ? cfg.auth?.username || 'admin' : undefined,
-          });
+          };
+          if (authState.authenticated && authState.authEnabled) {
+            healthPayload.username = authState.username || cfg.auth?.username || 'admin';
+          }
+          return sendJson(res, dbOk ? 200 : 503, healthPayload);
+        }
+
+        // REST CSRF / Origin validation on cookie-authenticated mutations & login
+        const isMutatingMethod =
+          method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
+        if (isMutatingMethod) {
+          const cookies = parseCookies(req.headers?.cookie);
+          const hasSessionCookie = Boolean(cookies[SESSION_COOKIE_NAME]);
+          const shouldCheckCsrf = pathname === '/api/auth/login' || hasSessionCookie;
+          if (shouldCheckCsrf) {
+            const csrfCheck = validateRestCsrfOrigin(req, {
+              allowedOrigins: cfg.auth?.allowedOrigins || [],
+              trustProxy: cfg.trustProxy,
+              requireCsrfHeaders: Boolean(cfg.auth?.requireCsrfHeaders),
+            });
+            if (!csrfCheck.ok) {
+              emitSecurityAuditEvent(
+                'csrf_rejected',
+                {
+                  method,
+                  path: pathname,
+                  reason: csrfCheck.reason || 'csrf_rejected',
+                  ip: getClientIp(req, { trustProxy: cfg.trustProxy }),
+                },
+                { cfg, logger: auditLogger, nowFn }
+              );
+              return sendJson(res, csrfCheck.status || 403, {
+                error: csrfCheck.error,
+                code: csrfCheck.code || 'CSRF_ORIGIN_REJECTED',
+              });
+            }
+          }
         }
 
         if (await authSecurity.handlePublicAuthRoutes(req, res, { method, pathname, cfg, authState })) {
@@ -575,9 +701,29 @@ export function createAppServer({
         // Runner endpoints strictly check runner token when configured
         if (pathname.startsWith('/api/runner/')) {
           if (cfg.runnerToken && !authState.isRunner) {
+            emitSecurityAuditEvent(
+              'auth_denied',
+              {
+                method,
+                path: pathname,
+                reason: 'invalid_runner_token',
+                ip: getClientIp(req, { trustProxy: cfg.trustProxy }),
+              },
+              { cfg, logger: auditLogger, nowFn }
+            );
             return sendJson(res, 401, { error: 'Valid runner Bearer token required.' });
           }
         } else if (authState.authEnabled && !authState.authenticated) {
+          emitSecurityAuditEvent(
+            'auth_denied',
+            {
+              method,
+              path: pathname,
+              reason: 'auth_required',
+              ip: getClientIp(req, { trustProxy: cfg.trustProxy }),
+            },
+            { cfg, logger: auditLogger, nowFn }
+          );
           return sendJson(res, 401, {
             error: 'Authentication required.',
             code: 'AUTH_REQUIRED',
@@ -645,6 +791,26 @@ export function createAppServer({
 
         // ---- Web Terminal Status & Audit Log ----
         if (method === 'GET' && pathname === '/api/terminal/status') {
+          if (!isFeatureEnabled(cfg, 'terminal')) {
+            return sendFeatureDisabled(res, sendJson, 'terminal', {
+              cfg,
+              req,
+              authState,
+              pathname,
+              ip: getClientIp(req, { trustProxy: cfg.trustProxy }),
+              logger: auditLogger,
+              nowFn,
+              message: 'Web Terminal is disabled by server security profile.',
+            });
+          }
+          if (
+            !requireOperatorSession(authState, res, {
+              sendJson,
+              message: 'Runner bearer tokens cannot inspect Web Terminal status.',
+            })
+          ) {
+            return;
+          }
           const effectiveNodeEnv = nodeEnv !== undefined ? nodeEnv : process.env.NODE_ENV;
           const totpRec =
             typeof store.getAuthTotpRecord === 'function'
@@ -653,6 +819,7 @@ export function createAppServer({
           const readiness = checkTerminalReadiness(req, cfg, authState, {
             nodeEnv: effectiveNodeEnv,
             totpEnabled: Boolean(totpRec?.enabled),
+            trustProxy: cfg.trustProxy,
           });
           const dashboard = await store.getRunnerDashboard();
           const runners = (dashboard?.runners || []).map((r) => {
@@ -681,6 +848,26 @@ export function createAppServer({
         }
 
         if (method === 'GET' && pathname === '/api/terminal/sessions') {
+          if (!isFeatureEnabled(cfg, 'terminal')) {
+            return sendFeatureDisabled(res, sendJson, 'terminal', {
+              cfg,
+              req,
+              authState,
+              pathname,
+              ip: getClientIp(req, { trustProxy: cfg.trustProxy }),
+              logger: auditLogger,
+              nowFn,
+              message: 'Web Terminal is disabled by server security profile.',
+            });
+          }
+          if (
+            !requireOperatorSession(authState, res, {
+              sendJson,
+              message: 'Runner bearer tokens cannot list Web Terminal sessions.',
+            })
+          ) {
+            return;
+          }
           const limit = Number(urlObj.searchParams.get('limit') || 50);
           const runnerId = urlObj.searchParams.get('runnerId') || '';
           const status = urlObj.searchParams.get('status') || '';
@@ -755,100 +942,152 @@ export function createAppServer({
     }
   };
 
-  server.on('upgrade', (req, socket, head) => {
-    const cfg = resolveConfig();
-
-    let urlObj;
-    let pathname;
+  server.on('upgrade', async (req, socket, head) => {
     try {
-      urlObj = new URL(req.url, 'http://localhost');
-      pathname = decodeURIComponent(urlObj.pathname);
-    } catch {
-      return rejectUpgrade(socket, 400, 'Bad Request', 'Malformed request URL.');
-    }
+      const cfg = resolveConfig();
 
-    // ---- Outbound-only Host Runner PTY Tunnel (non-browser, Bearer token auth) ----
-    if (pathname === '/api/runner/terminal/ws') {
-      const authState = getAuthState(req, cfg);
-      if (cfg.runnerToken) {
-        if (!verifyBearerToken(req, cfg.runnerToken)) {
-          return rejectUpgrade(socket, 401, 'Unauthorized', 'Valid runner Bearer token required.');
+      let urlObj;
+      let pathname;
+      try {
+        urlObj = new URL(req.url, 'http://localhost');
+        pathname = decodeURIComponent(urlObj.pathname);
+      } catch {
+        return rejectUpgrade(socket, 400, 'Bad Request', 'Malformed request URL.');
+      }
+
+      // ---- Outbound-only Host Runner PTY Tunnel (non-browser, Bearer token auth) ----
+      if (pathname === '/api/runner/terminal/ws') {
+        if (!isFeatureEnabled(cfg, 'terminal')) {
+          emitSecurityAuditEvent(
+            'feature_disabled',
+            {
+              feature: 'terminal',
+              transport: 'ws',
+              path: pathname,
+              ip: getClientIp(req, { trustProxy: cfg.trustProxy }),
+            },
+            { cfg, logger: auditLogger, nowFn }
+          );
+          return rejectUpgrade(
+            socket,
+            403,
+            'Forbidden',
+            'FEATURE_DISABLED: Web Terminal is disabled by server security profile.'
+          );
         }
-      } else if (authState.authEnabled) {
+        const authState = await getAuthState(req, cfg);
+        if (cfg.runnerToken) {
+          if (!verifyBearerToken(req, cfg.runnerToken)) {
+            return rejectUpgrade(socket, 401, 'Unauthorized', 'Valid runner Bearer token required.');
+          }
+        } else if (authState.authEnabled) {
+          return rejectUpgrade(
+            socket,
+            403,
+            'Forbidden',
+            'HANDOFF_RUNNER_TOKEN must be configured for Web Terminal runner tunnel.'
+          );
+        }
+
+        const runnerId = String(urlObj.searchParams.get('runnerId') || '').trim();
+        if (!runnerId) {
+          return rejectUpgrade(socket, 400, 'Bad Request', 'runnerId query parameter is required.');
+        }
+
+        terminalRelay.handleRunnerUpgrade(req, socket, head, { runnerId });
+        return;
+      }
+
+      if (pathname === '/api/terminal/ws' && !isFeatureEnabled(cfg, 'terminal')) {
+        emitSecurityAuditEvent(
+          'feature_disabled',
+          {
+            feature: 'terminal',
+            transport: 'ws',
+            path: pathname,
+            ip: getClientIp(req, { trustProxy: cfg.trustProxy }),
+          },
+          { cfg, logger: auditLogger, nowFn }
+        );
         return rejectUpgrade(
           socket,
           403,
           'Forbidden',
-          'HANDOFF_RUNNER_TOKEN must be configured for Web Terminal runner tunnel.'
+          'FEATURE_DISABLED: Web Terminal is disabled by server security profile.'
         );
       }
 
-      const runnerId = String(urlObj.searchParams.get('runnerId') || '').trim();
-      if (!runnerId) {
-        return rejectUpgrade(socket, 400, 'Bad Request', 'runnerId query parameter is required.');
+      // ---- Browser WebSocket Upgrade (Strict CSWSH Origin + Readiness + Single-Use Ticket) ----
+      const originCheck = validateWebSocketOrigin(req, {
+        allowedOrigins: cfg.auth?.allowedOrigins || [],
+        trustProxy: cfg.trustProxy,
+      });
+      if (!originCheck.ok) {
+        if (pathname === '/api/terminal/ws') {
+          emitSecurityAuditEvent(
+            'ws_rejected',
+            {
+              path: pathname,
+              reason: originCheck.reason || 'origin_rejected',
+              ip: getClientIp(req, { trustProxy: cfg.trustProxy }),
+            },
+            { cfg, logger: auditLogger, nowFn }
+          );
+          console.warn(
+            `[terminal] Rejected WS upgrade (${originCheck.reason}): origin=${originCheck.origin || req.headers?.origin || 'none'} expected=${originCheck.expectedOrigin || 'none'} proto=${req.headers?.['x-forwarded-proto'] || 'none'}`
+          );
+        }
+        return rejectUpgrade(socket, 403, 'Forbidden', originCheck.error);
       }
 
-      terminalRelay.handleRunnerUpgrade(req, socket, head, { runnerId });
-      return;
-    }
+      if (pathname !== '/api/terminal/ws') {
+        return rejectUpgrade(socket, 404, 'Not Found', 'WebSocket endpoint not found.');
+      }
 
-    // ---- Browser WebSocket Upgrade (Strict CSWSH Origin + Readiness + Single-Use Ticket) ----
-    const originCheck = validateWebSocketOrigin(req, {
-      allowedOrigins: cfg.auth?.allowedOrigins || [],
-    });
-    if (!originCheck.ok) {
-      if (pathname === '/api/terminal/ws') {
+      const authState = await getAuthState(req, cfg);
+      const effectiveNodeEnv = nodeEnv !== undefined ? nodeEnv : process.env.NODE_ENV;
+      const readiness = checkTerminalReadiness(req, cfg, authState, {
+        nodeEnv: effectiveNodeEnv,
+        trustProxy: cfg.trustProxy,
+      });
+      if (!readiness.ready) {
         console.warn(
-          `[terminal] Rejected WS upgrade (${originCheck.reason}): origin=${originCheck.origin || req.headers?.origin || 'none'} expected=${originCheck.expectedOrigin || 'none'} proto=${req.headers?.['x-forwarded-proto'] || 'none'}`
+          `[terminal] Rejected WS upgrade (${readiness.code}): isHttps=${readiness.isHttps} proto=${req.headers?.['x-forwarded-proto'] || 'none'}`
+        );
+        return rejectUpgrade(socket, readiness.status || 403, 'Forbidden', readiness.reason);
+      }
+
+      // Never grant terminal WebSocket upgrade on the 14-day cookie alone — require single-use ticket
+      const ticket = urlObj.searchParams.get('ticket') || '';
+      const runnerId = urlObj.searchParams.get('runnerId') || '';
+      const consumed = tickets.consume(ticket, { runnerId, origin: originCheck.origin });
+      if (!consumed.ok) {
+        console.warn(`[terminal] Rejected WS ticket (${consumed.reason}) for runner=${runnerId || 'none'}`);
+        return rejectUpgrade(
+          socket,
+          401,
+          'Unauthorized',
+          `Terminal ticket rejected (${consumed.reason}).`
         );
       }
-      return rejectUpgrade(socket, 403, 'Forbidden', originCheck.error);
-    }
 
-    if (pathname !== '/api/terminal/ws') {
-      return rejectUpgrade(socket, 404, 'Not Found', 'WebSocket endpoint not found.');
-    }
+      if (typeof onTerminalUpgrade === 'function') {
+        onTerminalUpgrade({ req, socket, head, ticket: consumed.ticket, origin: originCheck.origin });
+        return;
+      }
 
-    const authState = getAuthState(req, cfg);
-    const effectiveNodeEnv = nodeEnv !== undefined ? nodeEnv : process.env.NODE_ENV;
-    const readiness = checkTerminalReadiness(req, cfg, authState, {
-      nodeEnv: effectiveNodeEnv,
-    });
-    if (!readiness.ready) {
-      console.warn(
-        `[terminal] Rejected WS upgrade (${readiness.code}): isHttps=${readiness.isHttps} proto=${req.headers?.['x-forwarded-proto'] || 'none'}`
-      );
-      return rejectUpgrade(socket, readiness.status || 403, 'Forbidden', readiness.reason);
-    }
-
-    // Never grant terminal WebSocket upgrade on the 14-day cookie alone — require single-use ticket
-    const ticket = urlObj.searchParams.get('ticket') || '';
-    const runnerId = urlObj.searchParams.get('runnerId') || '';
-    const consumed = tickets.consume(ticket, { runnerId, origin: originCheck.origin });
-    if (!consumed.ok) {
-      console.warn(`[terminal] Rejected WS ticket (${consumed.reason}) for runner=${runnerId || 'none'}`);
-      return rejectUpgrade(
+      terminalRelay.handleBrowserUpgrade({
+        req,
         socket,
-        401,
-        'Unauthorized',
-        `Terminal ticket rejected (${consumed.reason}).`
-      );
+        head,
+        ticket: consumed.ticket,
+        origin: originCheck.origin,
+        ip: getClientIp(req, { trustProxy: cfg.trustProxy }),
+        urlObj,
+      });
+    } catch {
+      rejectUpgrade(socket, 500, 'Internal Server Error', 'WebSocket upgrade error.');
     }
-
-    if (typeof onTerminalUpgrade === 'function') {
-      onTerminalUpgrade({ req, socket, head, ticket: consumed.ticket, origin: originCheck.origin });
-      return;
-    }
-
-    terminalRelay.handleBrowserUpgrade({
-      req,
-      socket,
-      head,
-      ticket: consumed.ticket,
-      origin: originCheck.origin,
-      ip: getClientIp(req),
-      urlObj,
-    });
   });
 
   // Watch for runners crossing the 90s offline threshold or restart timeout so browsers update promptly
@@ -916,6 +1155,7 @@ export function createAppServer({
     sessionWaitersBySession.clear();
     terminalRelay.closeAll();
     tickets.clear();
+    revokedNonces.clear();
     hub?.closeAll?.();
   });
 
@@ -926,6 +1166,7 @@ export function createAppServer({
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const cfg = loadConfig();
+  validateHardenedStartupConfig(cfg);
   const pool = createPool(cfg.databaseUrl);
   await runMigrations(pool);
   const store = new DbStore(pool);

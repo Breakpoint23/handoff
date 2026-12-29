@@ -6,6 +6,13 @@ import {
   MAX_BUS_ANSWER_CHARS,
 } from '../core/agent-bus.js';
 import { computeDiscoveredReposCatalog as defaultComputeDiscoveredReposCatalog } from '../core/repo-discovery.js';
+import { requireOperatorSession } from '../core/security.js';
+import { getClientIp } from '../core/auth.js';
+import {
+  resolveSecurityProfile,
+  isFeatureEnabled,
+  sendFeatureDisabled,
+} from '../core/hardening.js';
 
 /**
  * Runners Dashboard & Host Runner Protocol HTTP routes.
@@ -25,12 +32,16 @@ export function createRunnerApiHandlers({
   terminalRelay = null,
   computeDiscoveredReposCatalog = defaultComputeDiscoveredReposCatalog,
   resolveQuotaContext,
+  auditLogger = console.log,
+  nowFn = () => Date.now(),
 }) {
   async function handleRunnerApiRoutes(req, res, { method, pathname, urlObj, cfg, authState }) {
     const effectiveCfg = cfg ?? (typeof resolveConfig === 'function' ? resolveConfig() : {});
     const effectiveAuth =
       authState ??
-      (typeof getAuthState === 'function' ? getAuthState(req, effectiveCfg) : { username: 'user' });
+      (typeof getAuthState === 'function'
+        ? await getAuthState(req, effectiveCfg)
+        : { username: 'user' });
 
     // Lightweight runner token verification endpoint (used by `handoff doctor`)
     if (method === 'GET' && pathname === '/api/runner/ping') {
@@ -79,8 +90,24 @@ export function createRunnerApiHandlers({
 
     const runnerRestartMatch = pathname.match(/^\/api\/runners\/([^/]+)\/restart$/);
     if (runnerRestartMatch && method === 'POST') {
-      if (effectiveAuth.authEnabled && effectiveAuth.isRunner) {
-        sendJson(res, 403, { error: 'Runner restart requires an authenticated web session.' });
+      if (!isFeatureEnabled(effectiveCfg, 'remoteRestart')) {
+        return sendFeatureDisabled(res, sendJson, 'remoteRestart', {
+          cfg: effectiveCfg,
+          req,
+          authState: effectiveAuth,
+          pathname,
+          ip: getClientIp(req, { trustProxy: effectiveCfg?.trustProxy }),
+          logger: auditLogger,
+          nowFn,
+          message: 'Remote runner restart is disabled by server security profile.',
+        });
+      }
+      if (
+        !requireOperatorSession(effectiveAuth, res, {
+          sendJson,
+          message: 'Runner restart requires an authenticated web session.',
+        })
+      ) {
         return true;
       }
       if (typeof store.requestRunnerRestart !== 'function') {
@@ -89,6 +116,18 @@ export function createRunnerApiHandlers({
       }
       const targetRunnerId = runnerRestartMatch[1];
       const body = await readJsonBody(req);
+      if (Boolean(body.update) && !isFeatureEnabled(effectiveCfg, 'runnerSelfUpdate')) {
+        return sendFeatureDisabled(res, sendJson, 'runnerSelfUpdate', {
+          cfg: effectiveCfg,
+          req,
+          authState: effectiveAuth,
+          pathname,
+          ip: getClientIp(req, { trustProxy: effectiveCfg?.trustProxy }),
+          logger: auditLogger,
+          nowFn,
+          message: 'Runner self-update is disabled by server security profile.',
+        });
+      }
       const { runner, command } = await store.requestRunnerRestart(targetRunnerId, {
         mode: body.mode || 'graceful',
         update: Boolean(body.update),
@@ -228,11 +267,17 @@ export function createRunnerApiHandlers({
           checkedAt: body.capabilities.quota.checkedAt || new Date().toISOString(),
         });
       }
+      const security =
+        effectiveCfg?.profile && effectiveCfg?.features && typeof effectiveCfg.features === 'object'
+          ? { profile: effectiveCfg.profile, features: { ...effectiveCfg.features } }
+          : resolveSecurityProfile(effectiveCfg || {});
       sendJson(res, 200, {
         ok: true,
         runner,
         cancelSessionIds,
         pendingCommand: controlRes?.pendingCommand || null,
+        serverProfile: security.profile,
+        serverFeatures: security.features,
       });
       return true;
     }
@@ -268,6 +313,7 @@ export function createRunnerApiHandlers({
         cwdByProject: body.cwdByProject || {},
         askOnly: Boolean(body.askOnly),
         excludeAsk: Boolean(body.excludeAsk),
+        forceApproval: !isFeatureEnabled(effectiveCfg, 'directDispatch'),
       });
       if (!claimed) {
         sendJson(res, 200, { claimed: null });
@@ -281,6 +327,10 @@ export function createRunnerApiHandlers({
     }
 
     if (method === 'POST' && pathname === '/api/runner/projects/claim') {
+      if (!isFeatureEnabled(effectiveCfg, 'provisioning')) {
+        sendJson(res, 200, { claimed: null, provision: null, disabled: true });
+        return true;
+      }
       if (typeof store.claimNextProjectProvision !== 'function') {
         sendJson(res, 200, { claimed: null });
         return true;
@@ -307,6 +357,18 @@ export function createRunnerApiHandlers({
 
     const runnerProjCompleteMatch = pathname.match(/^\/api\/runner\/projects\/([^/]+)\/complete$/);
     if (runnerProjCompleteMatch && method === 'POST') {
+      if (!isFeatureEnabled(effectiveCfg, 'provisioning')) {
+        return sendFeatureDisabled(res, sendJson, 'provisioning', {
+          cfg: effectiveCfg,
+          req,
+          authState: effectiveAuth,
+          pathname,
+          ip: getClientIp(req, { trustProxy: effectiveCfg?.trustProxy }),
+          logger: auditLogger,
+          nowFn,
+          message: 'Project provisioning is disabled by server security profile.',
+        });
+      }
       const provisionId = runnerProjCompleteMatch[1];
       const body = await readJsonBody(req);
       const result = await store.completeProjectProvision(provisionId, {

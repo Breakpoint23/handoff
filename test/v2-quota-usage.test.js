@@ -371,7 +371,10 @@ test('End-to-end: runner quota probes -> /api/quota -> 429/weekly quota alert in
     status: 'todo',
   });
 
-  const { server, baseUrl } = await startTestServer(store, { runnerToken: 'quota-secret' });
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken: 'quota-secret',
+    auth: { password: '', passwordHash: '' },
+  });
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-quota-test-'));
 
   try {

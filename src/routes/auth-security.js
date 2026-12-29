@@ -24,7 +24,13 @@ import {
   normalizeOrigin,
   getExpectedRequestOrigin,
   normalizeStepUpGraceMinutes,
+  requireOperatorSession,
 } from '../core/security.js';
+import {
+  isFeatureEnabled,
+  sendFeatureDisabled,
+  emitSecurityAuditEvent,
+} from '../core/hardening.js';
 
 /**
  * Auth, TOTP 2FA enrollment/management, and Web Terminal step-up ticket routes.
@@ -40,10 +46,12 @@ export function createAuthSecurityHandlers({
   loginLimiter,
   stepUpLimiter,
   terminalTickets,
+  revokedNonces = null,
   sendJson,
   readJsonBody,
   nodeEnv,
   nowFn = () => Date.now(),
+  auditLogger = console.log,
 }) {
   // In-memory replay guard mirrored with persisted lastUsedStep + per-user lock to prevent concurrent races
   const lastUsedStepMem = new Map();
@@ -336,9 +344,15 @@ export function createAuthSecurityHandlers({
         return true;
       }
 
-      const ip = getClientIp(req);
+      const trustProxy = cfg?.trustProxy;
+      const ip = getClientIp(req, { trustProxy });
       const rate = loginLimiter.check(ip);
       if (!rate.allowed) {
+        emitSecurityAuditEvent(
+          'login_rate_limited',
+          { ip, retryAfterSeconds: rate.retryAfterSeconds },
+          { cfg, logger: auditLogger, nowFn }
+        );
         sendJson(
           res,
           429,
@@ -357,6 +371,11 @@ export function createAuthSecurityHandlers({
         const passOk = verifyPassword(providedPass, authState.passwordHash);
         if (!userOk || !passOk) {
           loginLimiter.recordFailure(ip);
+          emitSecurityAuditEvent(
+            'login_failed',
+            { ip, username: providedUser, reason: 'invalid_credentials' },
+            { cfg, logger: auditLogger, nowFn }
+          );
           sendJson(res, 401, { error: 'Invalid username or password.' });
           return true;
         }
@@ -383,14 +402,42 @@ export function createAuthSecurityHandlers({
           });
           if (!factorRes.ok) {
             loginLimiter.recordFailure(ip);
+            emitSecurityAuditEvent(
+              'login_failed',
+              { ip, username: expectedUser, reason: factorRes.code || 'invalid_totp' },
+              { cfg, logger: auditLogger, nowFn }
+            );
             sendJson(res, 401, { error: factorRes.error, code: factorRes.code });
             return true;
           }
         }
 
         loginLimiter.reset(ip);
-        const token = signSessionToken(authState.secret, { username: expectedUser });
-        const cookie = buildSessionCookie(token, { secure: isRequestHttps(req) });
+        emitSecurityAuditEvent(
+          'login_success',
+          { ip, username: expectedUser, totpEnabled: Boolean(totpRecord?.enabled) },
+          { cfg, logger: auditLogger, nowFn }
+        );
+        const epoch =
+          typeof store?.getAuthSessionEpoch === 'function'
+            ? await store.getAuthSessionEpoch()
+            : 1;
+        const rawTtlHours = Number(cfg.auth?.sessionTtlHours);
+        const ttlHours = Number.isFinite(rawTtlHours) && rawTtlHours > 0 ? rawTtlHours : 336;
+        const ttlMs = Math.max(1000, Math.round(ttlHours * 3600 * 1000));
+        const maxAgeSeconds = Math.max(1, Math.floor(ttlMs / 1000));
+        const sameSite = cfg.auth?.cookieSameSite || 'Lax';
+        const token = signSessionToken(authState.secret, {
+          username: expectedUser,
+          ttlMs,
+          epoch,
+          nowFn,
+        });
+        const cookie = buildSessionCookie(token, {
+          secure: isRequestHttps(req, { trustProxy }),
+          maxAgeSeconds,
+          sameSite,
+        });
         sendJson(
           res,
           200,
@@ -410,11 +457,61 @@ export function createAuthSecurityHandlers({
     }
 
     if (method === 'POST' && pathname === '/api/auth/logout') {
+      const trustProxy = cfg?.trustProxy;
+      let body = {};
+      try {
+        body = await readJsonBody(req);
+      } catch {
+        body = {};
+      }
+      const allSessions = Boolean(body?.allSessions ?? body?.all_sessions);
+      if (allSessions) {
+        if (authState?.authEnabled) {
+          if (!authState.authenticated) {
+            sendJson(res, 401, {
+              error: 'Authentication required.',
+              code: 'AUTH_REQUIRED',
+            });
+            return true;
+          }
+          if (
+            !requireOperatorSession(authState, res, {
+              sendJson,
+              message: 'Runner bearer tokens cannot revoke all operator sessions.',
+            })
+          ) {
+            return true;
+          }
+        }
+        if (typeof store?.bumpAuthSessionEpoch === 'function') {
+          await store.bumpAuthSessionEpoch();
+        }
+        revokeAllStepUpGrace();
+        terminalTickets?.clear?.();
+      }
       if (authState?.authenticated && authState?.sessionNonce) {
+        revokedNonces?.revoke?.(authState.sessionNonce, authState.sessionExp);
         revokeSessionStepUpGrace(authState.username, authState.sessionNonce);
       }
-      const cookie = buildClearSessionCookie({ secure: isRequestHttps(req) });
-      sendJson(res, 200, { ok: true, authenticated: false }, { 'Set-Cookie': cookie });
+      const cookie = buildClearSessionCookie({
+        secure: isRequestHttps(req, { trustProxy }),
+        sameSite: cfg.auth?.cookieSameSite || 'Lax',
+      });
+      emitSecurityAuditEvent(
+        allSessions ? 'sessions_revoked_all' : 'logout',
+        {
+          ip: getClientIp(req, { trustProxy }),
+          username: authState?.username || '',
+          allSessions,
+        },
+        { cfg, logger: auditLogger, nowFn }
+      );
+      sendJson(
+        res,
+        200,
+        { ok: true, authenticated: false, ...(allSessions ? { allSessionsRevoked: true } : {}) },
+        { 'Set-Cookie': cookie }
+      );
       return true;
     }
 
@@ -442,6 +539,38 @@ export function createAuthSecurityHandlers({
       return false;
     }
 
+    // All 2FA & terminal readiness/step-up endpoints are operator browser-session-only
+    if (
+      !requireOperatorSession(authState, res, {
+        sendJson,
+        message: 'Runner bearer tokens cannot access interactive 2FA or terminal security endpoints.',
+      })
+    ) {
+      return true;
+    }
+
+    const trustProxy = cfg?.trustProxy;
+    const ip = getClientIp(req, { trustProxy });
+    const terminalFeatureEnabled = isFeatureEnabled(cfg, 'terminal');
+    if (
+      !terminalFeatureEnabled &&
+      (pathname === '/api/auth/terminal-readiness' ||
+        pathname === '/api/auth/terminal-ticket' ||
+        pathname === '/api/auth/terminal-security' ||
+        pathname === '/api/auth/terminal-grace/revoke')
+    ) {
+      return sendFeatureDisabled(res, sendJson, 'terminal', {
+        cfg,
+        req,
+        authState,
+        pathname,
+        ip,
+        logger: auditLogger,
+        nowFn,
+        message: 'Web Terminal is disabled by server security profile.',
+      });
+    }
+
     const effectiveNodeEnv = nodeEnv !== undefined ? nodeEnv : process.env.NODE_ENV;
     const record = await getTotpRecord(authState.username);
     const totpEnabled = Boolean(record?.enabled);
@@ -455,6 +584,7 @@ export function createAuthSecurityHandlers({
       const readiness = checkTerminalReadiness(req, cfg, authState, {
         nodeEnv: effectiveNodeEnv,
         totpEnabled,
+        trustProxy,
       });
       sendJson(res, 200, {
         ...readiness,
@@ -467,13 +597,27 @@ export function createAuthSecurityHandlers({
     }
 
     if (method === 'GET' && pathname === '/api/auth/2fa/status') {
-      const baseReadiness = checkTerminalReadiness(req, cfg, authState, {
-        nodeEnv: effectiveNodeEnv,
-        totpEnabled,
-      });
+      const baseReadiness = terminalFeatureEnabled
+        ? checkTerminalReadiness(req, cfg, authState, {
+            nodeEnv: effectiveNodeEnv,
+            totpEnabled,
+            trustProxy,
+          })
+        : {
+            ready: false,
+            status: 403,
+            code: 'FEATURE_DISABLED',
+            reason: 'Web Terminal is disabled by server security profile.',
+            authEnabled: Boolean(authState.authEnabled),
+            isHttps: isRequestHttps(req, { trustProxy }),
+            isProduction:
+              String(effectiveNodeEnv || '').toLowerCase() === 'production' ||
+              Boolean(cfg?.terminal?.requireHttps),
+            totpEnabled,
+          };
       const terminalReadiness = {
         ...baseReadiness,
-        stepUpGraceMinutes: graceMinutes,
+        stepUpGraceMinutes: terminalFeatureEnabled ? graceMinutes : 0,
         stepUpGraceActive: baseReadiness.ready ? activeGrace.active : false,
         stepUpGraceExpiresAt: baseReadiness.ready ? activeGrace.expiresAt : null,
         stepUpGraceRemainingSeconds: baseReadiness.ready ? activeGrace.remainingSeconds : 0,
@@ -489,7 +633,7 @@ export function createAuthSecurityHandlers({
           : 0,
         hasPersistentSessionSecret: Boolean(cfg.auth?.sessionSecret),
         terminalSecurity: {
-          stepUpGraceMinutes: graceMinutes,
+          stepUpGraceMinutes: terminalFeatureEnabled ? graceMinutes : 0,
           active: terminalReadiness.stepUpGraceActive,
           expiresAt: terminalReadiness.stepUpGraceExpiresAt,
           remainingSeconds: terminalReadiness.stepUpGraceRemainingSeconds,
@@ -498,17 +642,6 @@ export function createAuthSecurityHandlers({
       });
       return true;
     }
-
-    // All state-changing 2FA & terminal-ticket endpoints are browser-session-only
-    if (authState.isRunnerToken ?? (authState.isRunner && authState.authEnabled)) {
-      sendJson(res, 403, {
-        error: 'Runner bearer tokens cannot access interactive 2FA or terminal step-up endpoints.',
-        code: 'USER_SESSION_REQUIRED',
-      });
-      return true;
-    }
-
-    const ip = getClientIp(req);
 
     // ---- Web Terminal Step-Up Grace Policy Settings ----
     if (method === 'PUT' && pathname === '/api/auth/terminal-security') {
@@ -561,6 +694,7 @@ export function createAuthSecurityHandlers({
       const readiness = checkTerminalReadiness(req, cfg, authState, {
         nodeEnv: effectiveNodeEnv,
         totpEnabled,
+        trustProxy,
       });
       if (!readiness.ready) {
         sendJson(res, readiness.status, {
@@ -676,7 +810,9 @@ export function createAuthSecurityHandlers({
         resetStepUpRate(ip, authState.username);
       }
       const reqOrigin =
-        normalizeOrigin(req.headers?.origin) || getExpectedRequestOrigin(req) || '';
+        normalizeOrigin(req.headers?.origin) ||
+        getExpectedRequestOrigin(req, { trustProxy }) ||
+        '';
       const issued = terminalTickets.issue({
         username: authState.username,
         runnerId,
@@ -840,6 +976,11 @@ export function createAuthSecurityHandlers({
         })
       );
 
+      emitSecurityAuditEvent(
+        'totp_enabled',
+        { ip, username: authState.username },
+        { cfg, logger: auditLogger, nowFn }
+      );
       sendJson(res, 200, {
         ok: true,
         enabled: true,
@@ -919,7 +1060,16 @@ export function createAuthSecurityHandlers({
       clearUsedStepInMem(authState.username);
       revokeUserStepUpGrace(authState.username);
       await withUserLock(authState.username, () => deleteTotpRecord(authState.username));
+      if (typeof store?.bumpAuthSessionEpoch === 'function') {
+        await store.bumpAuthSessionEpoch();
+      }
+      terminalTickets?.clear?.();
 
+      emitSecurityAuditEvent(
+        'totp_disabled',
+        { ip, username: authState.username },
+        { cfg, logger: auditLogger, nowFn }
+      );
       sendJson(res, 200, { ok: true, enabled: false });
       return true;
     }

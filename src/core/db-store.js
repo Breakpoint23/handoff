@@ -1443,6 +1443,7 @@ export class DbStore {
       target_runner_id,
       mode = 'auto',
       sandbox,
+      forceAgentSandbox = false,
       author = 'user',
       deliveryPolicy,
       metadata = {},
@@ -1609,11 +1610,13 @@ export class DbStore {
     const sessionId = crypto.randomUUID();
     const isSandbox = isEphemeral
       ? true
-      : isAgent && action === 'plan'
+      : forceAgentSandbox && isAgent
         ? true
-        : sandbox !== undefined
-          ? Boolean(sandbox)
-          : isAgent && action === 'message';
+        : isAgent && action === 'plan'
+          ? true
+          : sandbox !== undefined
+            ? Boolean(sandbox)
+            : isAgent && action === 'message';
     const userText = String(message || '').trim();
 
     const sessionMeta =
@@ -2138,6 +2141,7 @@ export class DbStore {
     cwdByProject = {},
     askOnly = false,
     excludeAsk = false,
+    forceApproval = false,
   }) {
     return withTransaction(this.pool, async (client) => {
       const params = [];
@@ -2264,7 +2268,9 @@ export class DbStore {
       let dispatchPolicy = 'approval';
       if (item && item.type === ITEM_AGENT_TYPE) {
         projectContext = await this.getAgentContextSnapshot(item.project, client, session.id);
-        dispatchPolicy = await this.getEffectiveDispatchPolicy(item.project, client);
+        dispatchPolicy = await this.getEffectiveDispatchPolicy(item.project, client, {
+          forceApproval,
+        });
       }
 
       const harnessSettings = await this.getHarnessSettings(client);
@@ -3297,6 +3303,7 @@ export class DbStore {
       createTickets = false,
       followUpAction = '',
       deliveryPolicy = '',
+      forceAgentSandbox = false,
       harness,
       model,
       effort,
@@ -3394,6 +3401,7 @@ export class DbStore {
           action: effectiveAction,
           message: effectiveMessage,
           ...(interAgent ? { sandbox: effectiveAction === 'work' ? false : true } : {}),
+          forceAgentSandbox,
           harness: effectiveHarness,
           model: effectiveModel,
           reasoningEffort: effectiveEffort,
@@ -3492,6 +3500,7 @@ export class DbStore {
           message: mergeMessage,
           codeBranch: sourceBranch || undefined,
           codePr: codePr || undefined,
+          forceAgentSandbox,
           harness: harness || payload.harness || mergeTargetRow.chat_harness || '',
           model: model || payload.model || '',
           reasoningEffort:
@@ -3579,6 +3588,7 @@ export class DbStore {
               itemId: resultItem.id,
               action: 'message',
               sandbox: true,
+              forceAgentSandbox,
               message: ticketCreationPrompt,
               harness: harness || resultItem.chat_harness || '',
               model: model || '',
@@ -3642,6 +3652,7 @@ export class DbStore {
               itemId: resultItem.id,
               action: effectiveFollowUpAction,
               message: continueMessage,
+              forceAgentSandbox,
               harness: harness || resultItem.chat_harness || '',
               model: model || '',
               reasoningEffort: (reasoningEffort !== undefined ? reasoningEffort : effort) || '',
@@ -3693,6 +3704,7 @@ export class DbStore {
             ? followUpAction
             : 'message';
           if (
+            !forceAgentSandbox &&
             !VALID_DISPATCH_ACTIONS.includes(followUpAction) &&
             resultItem.type === ITEM_AGENT_TYPE &&
             prop.session_id
@@ -3713,6 +3725,7 @@ export class DbStore {
             itemId: resultItem.id,
             action: effectiveFollowUpAction,
             message: continueMessage,
+            forceAgentSandbox,
             harness: harness || resultItem.chat_harness || '',
             model: model || '',
             reasoningEffort: (reasoningEffort !== undefined ? reasoningEffort : effort) || '',
@@ -4439,7 +4452,14 @@ export class DbStore {
     return next;
   }
 
-  async getEffectiveDispatchPolicy(projectSlug, client = this.pool) {
+  async getEffectiveDispatchPolicy(projectSlug, clientOrOptions = this.pool, options = {}) {
+    const isOptionsArg =
+      clientOrOptions &&
+      typeof clientOrOptions === 'object' &&
+      typeof clientOrOptions.query !== 'function';
+    const client = isOptionsArg ? this.pool : clientOrOptions || this.pool;
+    const opts = isOptionsArg ? clientOrOptions : options || {};
+    if (opts?.forceApproval) return 'approval';
     const policy = await this.getAgentPolicy(client);
     const clean = slugify(projectSlug || 'general');
     return policy.byProject[clean] || policy.defaultDispatchPolicy || 'approval';
@@ -4527,6 +4547,35 @@ export class DbStore {
     delete next[key];
     await this.setSetting('auth_totp', next, client);
     return true;
+  }
+
+  async getAuthSessionEpoch(client = this.pool) {
+    const raw = await this.getSetting('auth_session_epoch', null, client);
+    const parsed = Number(typeof raw === 'object' && raw !== null ? raw.epoch : raw);
+    return Number.isInteger(parsed) && parsed >= 1 ? parsed : 1;
+  }
+
+  async bumpAuthSessionEpoch() {
+    return withTransaction(this.pool, async (client) => {
+      await client.query(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES ('auth_session_epoch', '{"epoch":1}'::jsonb, NOW())
+         ON CONFLICT (key) DO NOTHING`
+      );
+      const res = await client.query(
+        `SELECT value FROM app_settings WHERE key = 'auth_session_epoch' FOR UPDATE`
+      );
+      const raw = res.rows[0]?.value;
+      const current = Number(typeof raw === 'object' && raw !== null ? raw.epoch : raw);
+      const safeCurrent = Number.isInteger(current) && current >= 1 ? current : 1;
+      const next = safeCurrent + 1;
+      await this.setSetting(
+        'auth_session_epoch',
+        { epoch: next, updatedAt: new Date().toISOString() },
+        client
+      );
+      return next;
+    });
   }
 
   async getTerminalSecuritySettings({ defaultStepUpGraceMinutes = 20 } = {}, client = this.pool) {

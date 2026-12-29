@@ -223,7 +223,7 @@ test('End-to-end auth, runner token gating, live SSE streaming, sub-agent tracki
 
     const cancelRes = await fetch(`${baseUrl}/api/sessions/${approved.followUp.session.id}/cancel`, {
       method: 'POST',
-      headers: { Cookie: cookie },
+      headers: { Cookie: cookie, 'X-Handoff-CSRF': '1' },
     });
     assert.equal(cancelRes.status, 200);
 

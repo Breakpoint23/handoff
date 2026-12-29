@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { getClientIp } from '../core/auth.js';
-import { getExpectedRequestOrigin } from '../core/security.js';
+import { getExpectedRequestOrigin, requireOperatorSession } from '../core/security.js';
+import { isFeatureEnabled, sendFeatureDisabled } from '../core/hardening.js';
 import {
   normalizePairingTtlMinutes,
   generatePairingToken,
@@ -17,7 +18,7 @@ import {
  */
 
 function resolvePublicServerUrl(req, cfg) {
-  const origin = getExpectedRequestOrigin(req);
+  const origin = getExpectedRequestOrigin(req, { trustProxy: cfg?.trustProxy });
   if (origin) return normalizeServerUrl(origin);
   return normalizeServerUrl(cfg?.serverUrl || `http://127.0.0.1:${cfg?.port || 3456}`);
 }
@@ -46,9 +47,22 @@ export function createPairingHandlers({
   sendJson,
   readJsonBody,
   nowFn = () => Date.now(),
+  auditLogger = console.log,
 }) {
-  async function handlePublicPairingRoutes(req, res, { method, pathname, cfg }) {
+  async function handlePublicPairingRoutes(req, res, { method, pathname, cfg, authState }) {
     if (method === 'GET' && pathname === '/api/pairing/install.sh') {
+      if (!isFeatureEnabled(cfg, 'pairing')) {
+        return sendFeatureDisabled(res, sendJson, 'pairing', {
+          cfg,
+          req,
+          authState,
+          pathname,
+          ip: getClientIp(req, { trustProxy: cfg?.trustProxy }),
+          logger: auditLogger,
+          nowFn,
+          message: 'Runner pairing is disabled by server security profile.',
+        });
+      }
       const script = renderRunnerInstallScript();
       res.writeHead(200, {
         'Content-Type': 'text/x-shellscript; charset=utf-8',
@@ -59,12 +73,24 @@ export function createPairingHandlers({
     }
 
     if (method === 'POST' && pathname === '/api/pairing-tokens/exchange') {
+      if (!isFeatureEnabled(cfg, 'pairing')) {
+        return sendFeatureDisabled(res, sendJson, 'pairing', {
+          cfg,
+          req,
+          authState,
+          pathname,
+          ip: getClientIp(req, { trustProxy: cfg?.trustProxy }),
+          logger: auditLogger,
+          nowFn,
+          message: 'Runner pairing is disabled by server security profile.',
+        });
+      }
       if (!store || typeof store.consumeRunnerPairingToken !== 'function') {
         sendJson(res, 503, { error: 'Pairing store is not initialized.' });
         return true;
       }
 
-      const ip = getClientIp(req);
+      const ip = getClientIp(req, { trustProxy: cfg?.trustProxy });
       if (pairingLimiter) {
         const limitCheck = pairingLimiter.check(ip);
         if (!limitCheck.allowed) {
@@ -153,12 +179,26 @@ export function createPairingHandlers({
       /^\/api\/pairing-tokens\/[^/]+\/revoke$/.test(pathname);
     if (!isPairingEndpoint) return false;
 
-    // Runner Bearer tokens cannot mint, list, or revoke pairing tokens when web auth is active
-    if (authState?.authEnabled && authState?.isRunner) {
-      sendJson(res, 403, {
-        error: 'Runner tokens cannot manage pairing tokens. Sign in to the Web UI as an operator.',
-        code: 'FORBIDDEN_RUNNER_SCOPE',
+    if (!isFeatureEnabled(cfg, 'pairing')) {
+      return sendFeatureDisabled(res, sendJson, 'pairing', {
+        cfg,
+        req,
+        authState,
+        pathname,
+        ip: getClientIp(req, { trustProxy: cfg?.trustProxy }),
+        logger: auditLogger,
+        nowFn,
+        message: 'Runner pairing is disabled by server security profile.',
       });
+    }
+
+    // Runner Bearer tokens cannot mint, list, or revoke pairing tokens when web auth is active
+    if (
+      !requireOperatorSession(authState, res, {
+        sendJson,
+        message: 'Runner tokens cannot manage pairing tokens. Sign in to the Web UI as an operator.',
+      })
+    ) {
       return true;
     }
 

@@ -205,6 +205,7 @@ export function renderMultiRunnerOwnershipListHtml({
   projects = [],
   runners = [],
   getVpsStatus = null,
+  allowProvision = true,
 } = {}) {
   const nonGeneral = (Array.isArray(projects) ? projects : []).filter((p) => p && p.slug !== 'general');
   if (nonGeneral.length === 0) {
@@ -218,7 +219,7 @@ export function renderMultiRunnerOwnershipListHtml({
       const ownership = getProjectRunnerOwnership(p, allRunners);
       const vps = typeof getVpsStatus === 'function' ? getVpsStatus(p) : null;
       const provState = vps?.state || (ownership.owners.length > 0 ? 'mapped' : 'unmapped');
-      const canProvision = provState === 'unmapped' || provState === 'failed';
+      const canProvision = allowProvision && (provState === 'unmapped' || provState === 'failed');
 
       const ownerChipsHtml =
         ownership.owners.length > 0

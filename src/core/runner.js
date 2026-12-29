@@ -239,6 +239,8 @@ export async function startRunnerLoop({
   const provisionedPaths = {};
   const startedAt = new Date().toISOString();
   let latestCwdByProject = { ...liveProjectPaths };
+  let serverFeatures = null;
+  let terminalDisabledByServer = false;
   let latestProjectsDir = searchRoot || getDefaultProjectsDir(config);
   let runnerStatus = 'online';
   let restartInProgress = null;
@@ -544,6 +546,14 @@ export async function startRunnerLoop({
             maxDelayMs: 1500,
           })
         : await doHeartbeat();
+      if (res && res.serverFeatures && typeof res.serverFeatures === 'object') {
+        serverFeatures = { ...res.serverFeatures };
+        if (serverFeatures.terminal === false && !terminalDisabledByServer) {
+          terminalDisabledByServer = true;
+          terminalClient.stop('disabled_by_server');
+          logger.log('[runner] Server security policy disabled Web Terminal; terminal relay stopped.');
+        }
+      }
       // Honor any cancellation requests immediately (and reconcile orphaned sessions no longer running here)
       for (const sid of res.cancelSessionIds || []) {
         const entry = activeChildren.get(sid);
@@ -611,6 +621,24 @@ export async function startRunnerLoop({
     if (!command || restartInProgress) return restartPromise || Promise.resolve();
     restartInProgress = { ...command };
     restartPromise = (async () => {
+      if (serverFeatures?.remoteRestart === false) {
+        logger.log(
+          '[runner] Ignoring remote restart command (disabled by server security policy).'
+        );
+        runnerStatus = 'online';
+        restartInProgress = null;
+        restartPromise = null;
+        await sendHeartbeat(cwdByProject, liveCfg, {
+          commandAck: {
+            id: command.id,
+            status: 'failed',
+            bootId,
+            error: 'Remote restart is disabled by server security policy.',
+          },
+          retry: true,
+        });
+        return;
+      }
       const initialMode = command.mode === 'force' ? 'force' : 'graceful';
       logger.log(
         `[runner] Remote restart requested (id=${command.id.slice(0, 8)}, mode=${initialMode}, update=${Boolean(command.update)}, by=${command.requestedBy || 'user'}).`
@@ -677,7 +705,11 @@ export async function startRunnerLoop({
       const activeCmd = restartInProgress || command;
       const shouldUpdate = Boolean(activeCmd.update);
 
-      if (shouldUpdate && !dryRun) {
+      if (shouldUpdate && serverFeatures?.runnerSelfUpdate === false) {
+        logger.log(
+          '[runner] Skipping runner self-update before restart (disabled by server security policy).'
+        );
+      } else if (shouldUpdate && !dryRun) {
         try {
           logger.log('[runner] Pulling latest Handoff code before restart…');
           const upd = await updateRunnerFn({ repoRoot: TOOL_ROOT, logger });
@@ -738,7 +770,7 @@ export async function startRunnerLoop({
   }
 
   async function pollProjectProvisions() {
-    if (provisioningBusy || dryRun) return false;
+    if (provisioningBusy || dryRun || serverFeatures?.provisioning === false) return false;
     let processedAny = false;
     provisioningBusy = true;
     try {
@@ -754,6 +786,10 @@ export async function startRunnerLoop({
           if (err.status !== 404) {
             logger.error(`[runner] Project provision claim failed: ${err.message}`);
           }
+          break;
+        }
+        if (claimRes?.disabled === true) {
+          serverFeatures = { ...(serverFeatures || {}), provisioning: false };
           break;
         }
         if (!claimRes?.claimed) break;
@@ -2066,7 +2102,7 @@ export async function startRunnerLoop({
     logger.error(`[runner] Initial server connection failed: ${err.message}`);
   }
 
-  if (!once && !dryRun && terminalEnabledOpt) {
+  if (!once && !dryRun && terminalEnabledOpt && serverFeatures?.terminal !== false) {
     terminalClient.start();
   }
 

@@ -1,3 +1,4 @@
+import WsWebSocket from 'ws';
 import {
   createPtySessionManager,
   resolveSafeTerminalCwd,
@@ -8,6 +9,26 @@ import {
 } from './pty-bridge.js';
 
 const DEFAULT_RUNNER_TERMINAL_KEEPALIVE_MS = 25_000;
+const FORBIDDEN_UPGRADE_RE = /\b403\b|FEATURE_DISABLED|Forbidden/i;
+
+function isForbiddenUpgradeEvent(ev) {
+  if (!ev || typeof ev !== 'object') return false;
+  if (
+    ev.statusCode === 403 ||
+    ev.status === 403 ||
+    ev.code === 403 ||
+    ev.code === 'FEATURE_DISABLED'
+  ) {
+    return true;
+  }
+  const candidates = [
+    ev.message,
+    ev.reason,
+    ev.error?.message,
+    ev.error?.cause?.message,
+  ];
+  return candidates.some((text) => typeof text === 'string' && FORBIDDEN_UPGRADE_RE.test(text));
+}
 
 function buildRunnerTerminalWsUrl(serverUrl, runnerId) {
   const base = String(serverUrl || 'http://127.0.0.1:3456').replace(/\/+$/, '');
@@ -28,7 +49,7 @@ export function createRunnerTerminalClient({
   reconnectMaxMs = 30_000,
   getCwdContext = () => ({ cwdByProject: {}, projectsDir: '' }),
   logger = console,
-  WebSocketClass = globalThis.WebSocket,
+  WebSocketClass = WsWebSocket || globalThis.WebSocket,
   ptyManager: customPtyManager = null,
   ptyOptions = {},
   getUidFn = null,
@@ -53,6 +74,7 @@ export function createRunnerTerminalClient({
   let ws = null;
   let connected = false;
   let stopped = false;
+  let disabledByServer = false;
   let reconnectTimer = null;
   let keepaliveTimer = null;
   let reconnectAttempts = 0;
@@ -79,7 +101,7 @@ export function createRunnerTerminalClient({
   };
 
   const scheduleReconnect = () => {
-    if (stopped || !effectiveEnabled) return;
+    if (stopped || disabledByServer || !effectiveEnabled) return;
     if (reconnectTimer) return;
     const delay = Math.min(reconnectMaxMs, reconnectBaseMs * Math.pow(2, Math.min(reconnectAttempts, 6)));
     reconnectAttempts += 1;
@@ -88,6 +110,43 @@ export function createRunnerTerminalClient({
       connect();
     }, delay);
     if (reconnectTimer.unref) reconnectTimer.unref();
+  };
+
+  const haltOnForbidden = (detail = 'HTTP 403') => {
+    if (disabledByServer) return;
+    disabledByServer = true;
+    stopped = true;
+    connected = false;
+    clearTimers();
+    ptyManager.closeAll('disabled_by_server');
+    const closingSocket = ws;
+    ws = null;
+    if (closingSocket) {
+      try {
+        closingSocket._handoffDetach?.();
+      } catch {
+        // Ignore
+      }
+      if (typeof closingSocket.on === 'function') {
+        try {
+          closingSocket.on('error', () => {});
+        } catch {
+          // Ignore
+        }
+      }
+      try {
+        if (typeof closingSocket.terminate === 'function') {
+          closingSocket.terminate();
+        } else {
+          closingSocket.close?.();
+        }
+      } catch {
+        // Ignore
+      }
+    }
+    logger.log(
+      `[runner] Web Terminal disabled by server (${detail}); halting terminal relay reconnect loop.`
+    );
   };
 
   const handleServerMessage = (rawData) => {
@@ -197,7 +256,7 @@ export function createRunnerTerminalClient({
   };
 
   const connect = () => {
-    if (stopped || !effectiveEnabled) return;
+    if (stopped || disabledByServer || !effectiveEnabled) return;
     if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
     if (typeof WebSocketClass !== 'function') {
       logger.error('[runner] Built-in WebSocket client is unavailable in this Node runtime.');
@@ -212,6 +271,10 @@ export function createRunnerTerminalClient({
     try {
       socket = new WebSocketClass(wsUrl, { headers });
     } catch (err) {
+      if (isForbiddenUpgradeEvent(err)) {
+        haltOnForbidden('HTTP 403');
+        return;
+      }
       logger.error(`[runner] Failed to create terminal relay WebSocket: ${err.message}`);
       scheduleReconnect();
       return;
@@ -248,8 +311,48 @@ export function createRunnerTerminalClient({
       handleServerMessage(payload);
     };
 
-    const onClose = () => {
+    const onUnexpectedResponse = (_req, res) => {
       if (ws !== socket) return;
+      const statusCode = Number(res?.statusCode || 0);
+      try {
+        res?.resume?.();
+        res?.destroy?.();
+      } catch {
+        // Ignore
+      }
+      if (statusCode === 403) {
+        haltOnForbidden('HTTP 403');
+        return;
+      }
+      connected = false;
+      ws = null;
+      try {
+        socket._handoffDetach?.();
+        socket.terminate?.();
+      } catch {
+        // Ignore
+      }
+      if (!stopped && reconnectAttempts === 0) {
+        logger.error(`[runner] Web Terminal relay rejected upgrade with HTTP ${statusCode || 'unknown'}.`);
+      }
+      scheduleReconnect();
+    };
+
+    const onClose = (eventOrCode, reasonBuf) => {
+      if (ws !== socket) return;
+      const reasonStr =
+        typeof reasonBuf === 'string'
+          ? reasonBuf
+          : Buffer.isBuffer(reasonBuf)
+            ? reasonBuf.toString('utf8')
+            : '';
+      if (
+        isForbiddenUpgradeEvent(eventOrCode) ||
+        (reasonStr && FORBIDDEN_UPGRADE_RE.test(reasonStr))
+      ) {
+        haltOnForbidden('HTTP 403');
+        return;
+      }
       const wasConnected = connected;
       connected = false;
       ws = null;
@@ -258,20 +361,39 @@ export function createRunnerTerminalClient({
         keepaliveTimer = null;
       }
       ptyManager.closeAll('tunnel_disconnected');
-      if (wasConnected && !stopped) {
+      if (wasConnected && !stopped && !disabledByServer) {
         logger.log('[runner] Web Terminal relay disconnected; scheduling reconnect.');
       }
       scheduleReconnect();
     };
 
     const onError = (err) => {
-      if (!stopped && reconnectAttempts === 0) {
+      if (ws !== socket) return;
+      if (isForbiddenUpgradeEvent(err)) {
+        haltOnForbidden('HTTP 403');
+        return;
+      }
+      if (!stopped && !disabledByServer && reconnectAttempts === 0) {
         const msg = err?.message || err?.error?.message || 'connection error';
         logger.error(`[runner] Web Terminal relay error: ${msg}`);
       }
     };
 
-    if (typeof socket.addEventListener === 'function') {
+    if (typeof socket.on === 'function') {
+      socket.on('open', onOpen);
+      socket.on('message', onMessage);
+      socket.on('unexpected-response', onUnexpectedResponse);
+      socket.on('close', onClose);
+      socket.on('error', onError);
+      socket._handoffDetach = () => {
+        socket.off?.('open', onOpen) ?? socket.removeListener?.('open', onOpen);
+        socket.off?.('message', onMessage) ?? socket.removeListener?.('message', onMessage);
+        socket.off?.('unexpected-response', onUnexpectedResponse) ??
+          socket.removeListener?.('unexpected-response', onUnexpectedResponse);
+        socket.off?.('close', onClose) ?? socket.removeListener?.('close', onClose);
+        socket.off?.('error', onError) ?? socket.removeListener?.('error', onError);
+      };
+    } else if (typeof socket.addEventListener === 'function') {
       socket.addEventListener('open', onOpen);
       socket.addEventListener('message', onMessage);
       socket.addEventListener('close', onClose);
@@ -281,17 +403,6 @@ export function createRunnerTerminalClient({
         socket.removeEventListener?.('message', onMessage);
         socket.removeEventListener?.('close', onClose);
         socket.removeEventListener?.('error', onError);
-      };
-    } else if (typeof socket.on === 'function') {
-      socket.on('open', onOpen);
-      socket.on('message', onMessage);
-      socket.on('close', onClose);
-      socket.on('error', onError);
-      socket._handoffDetach = () => {
-        socket.off?.('open', onOpen) ?? socket.removeListener?.('open', onOpen);
-        socket.off?.('message', onMessage) ?? socket.removeListener?.('message', onMessage);
-        socket.off?.('close', onClose) ?? socket.removeListener?.('close', onClose);
-        socket.off?.('error', onError) ?? socket.removeListener?.('error', onError);
       };
     }
   };
@@ -304,7 +415,7 @@ export function createRunnerTerminalClient({
         );
         return false;
       }
-      if (!effectiveEnabled) return false;
+      if (!effectiveEnabled || disabledByServer) return false;
       stopped = false;
       connect();
       return true;
@@ -358,14 +469,15 @@ export function createRunnerTerminalClient({
 
     getCapabilities() {
       const limits = ptyManager.getLimits();
+      const effectiveBlockedReason = disabledByServer ? 'disabled_by_server' : blockedReason;
       return {
-        terminalEnabled: effectiveEnabled,
+        terminalEnabled: effectiveEnabled && !disabledByServer,
         terminalConnected: this.isConnected(),
         terminalMaxSessions: limits.maxSessions,
         terminalIdleTimeoutMs: limits.idleTimeoutMs,
         terminalMaxDurationMs: limits.maxDurationMs,
         terminalActiveSessions: ptyManager.activeCount(),
-        ...(blockedReason ? { terminalBlockedReason: blockedReason } : {}),
+        ...(effectiveBlockedReason ? { terminalBlockedReason: effectiveBlockedReason } : {}),
       };
     },
   };

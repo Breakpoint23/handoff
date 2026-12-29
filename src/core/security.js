@@ -1,9 +1,37 @@
-import { isRequestHttps } from './auth.js';
+import { isRequestHttps, isTrustedProxyRequest } from './auth.js';
 
 /**
- * Security helpers: CSWSH WebSocket Origin validation, fail-closed Web Terminal
- * readiness checks, step-up grace normalization, and strict CSP / HTTP security headers.
+ * Security helpers: operator scope guard, REST CSRF/Origin validation,
+ * CSWSH WebSocket Origin validation, fail-closed Web Terminal readiness checks,
+ * step-up grace normalization, and strict CSP / HTTP security headers.
  */
+
+export function requireOperatorSession(
+  authState,
+  res,
+  {
+    sendJson = null,
+    message = 'Operator web session required. Runner bearer tokens are not permitted for this endpoint.',
+  } = {}
+) {
+  if (authState?.authEnabled && (authState?.isRunnerToken || authState?.isRunner)) {
+    const payload = {
+      error: message,
+      code: 'FORBIDDEN_RUNNER_SCOPE',
+    };
+    if (typeof sendJson === 'function') {
+      sendJson(res, 403, payload);
+    } else if (res && typeof res.writeHead === 'function') {
+      res.writeHead(403, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
+      res.end(JSON.stringify(payload));
+    }
+    return false;
+  }
+  return true;
+}
 
 const DEFAULT_TERMINAL_STEPUP_GRACE_MINUTES = 20;
 const MAX_TERMINAL_STEPUP_GRACE_MINUTES = 60;
@@ -51,17 +79,130 @@ export function normalizeOrigin(raw) {
   return parsed.origin;
 }
 
-export function getExpectedRequestOrigin(req) {
-  const forwardedHost = String(req?.headers?.['x-forwarded-host'] || '')
-    .split(',')[0]
-    .trim();
+export function getExpectedRequestOrigin(req, { trustProxy = 'loopback' } = {}) {
+  const trusted = isTrustedProxyRequest(req, trustProxy);
+  const forwardedHost = trusted
+    ? String(req?.headers?.['x-forwarded-host'] || '')
+        .split(',')[0]
+        .trim()
+    : '';
   const host = forwardedHost || String(req?.headers?.host || '').trim();
   if (!host || /[\s/\\]/.test(host)) return null;
-  const proto = isRequestHttps(req) ? 'https:' : 'http:';
+  const proto = isRequestHttps(req, { trustProxy }) ? 'https:' : 'http:';
   return normalizeOrigin(`${proto}//${host}`);
 }
 
-export function validateWebSocketOrigin(req, { allowedOrigins = [] } = {}) {
+export function validateRestCsrfOrigin(
+  req,
+  { allowedOrigins = [], trustProxy = 'loopback', requireCsrfHeaders = false } = {}
+) {
+  const method = String(req?.method || 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return { ok: true };
+  }
+
+  const expectedOrigin = getExpectedRequestOrigin(req, { trustProxy });
+  const allowedSet = new Set();
+  if (expectedOrigin) allowedSet.add(expectedOrigin);
+  if (Array.isArray(allowedOrigins)) {
+    for (const candidate of allowedOrigins) {
+      const norm = normalizeOrigin(candidate);
+      if (norm) allowedSet.add(norm);
+    }
+  }
+
+  const headers = req?.headers || {};
+  const hasOriginHeader =
+    Object.prototype.hasOwnProperty.call(headers, 'origin') && headers.origin !== undefined;
+  let originMatched = false;
+
+  if (hasOriginHeader) {
+    const rawOrigin = String(headers.origin ?? '').trim();
+    const normOrigin = normalizeOrigin(rawOrigin);
+    if (!normOrigin || allowedSet.size === 0 || !allowedSet.has(normOrigin)) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'CSRF_ORIGIN_REJECTED',
+        reason: !normOrigin ? 'invalid_origin' : 'origin_mismatch',
+        error: 'Request rejected: Origin does not match allowed origins.',
+      };
+    }
+    originMatched = true;
+  }
+
+  const rawSfs = headers['sec-fetch-site'];
+  const hasSfsHeader =
+    rawSfs !== undefined && rawSfs !== null && String(rawSfs).trim() !== '';
+  const sfs = hasSfsHeader ? String(rawSfs).trim().toLowerCase() : '';
+
+  if (hasSfsHeader) {
+    if (sfs === 'cross-site') {
+      return {
+        ok: false,
+        status: 403,
+        code: 'CSRF_ORIGIN_REJECTED',
+        reason: 'cross_site',
+        error: 'Request rejected: cross-site mutations are not permitted.',
+      };
+    }
+    if (sfs === 'same-site') {
+      if (!originMatched) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'CSRF_ORIGIN_REJECTED',
+          reason: 'same_site_without_matching_origin',
+          error: 'Request rejected: same-site requests require a matching Origin header.',
+        };
+      }
+    } else if (sfs !== 'same-origin') {
+      if (!originMatched) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'CSRF_ORIGIN_REJECTED',
+          reason: 'untrusted_fetch_site',
+          error: 'Request rejected by Sec-Fetch-Site policy.',
+        };
+      }
+    }
+  }
+
+  if (!hasOriginHeader && !hasSfsHeader) {
+    const hasCsrfHeader = String(headers['x-handoff-csrf'] || '').trim() === '1';
+    if (requireCsrfHeaders) {
+      if (!hasCsrfHeader) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'CSRF_ORIGIN_REJECTED',
+          reason: 'missing_csrf_header',
+          error: 'Request rejected: Origin, Sec-Fetch-Site: same-origin, or X-Handoff-CSRF: 1 header is required.',
+        };
+      }
+    } else {
+      const contentType = String(headers['content-type'] || '').trim();
+      const isJsonContentType = /^application\/json(?:\s*;|$)/i.test(contentType);
+      if (!hasCsrfHeader && !isJsonContentType) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'CSRF_ORIGIN_REJECTED',
+          reason: 'missing_origin_or_json',
+          error: 'Request rejected: mutating requests without Origin require application/json or X-Handoff-CSRF: 1.',
+        };
+      }
+    }
+  }
+
+  return { ok: true };
+}
+
+export function validateWebSocketOrigin(
+  req,
+  { allowedOrigins = [], trustProxy = 'loopback' } = {}
+) {
   const rawOrigin = req?.headers?.origin;
   if (rawOrigin === undefined || rawOrigin === null || String(rawOrigin).trim() === '') {
     return {
@@ -89,7 +230,7 @@ export function validateWebSocketOrigin(req, { allowedOrigins = [] } = {}) {
     };
   }
 
-  const expectedOrigin = getExpectedRequestOrigin(req);
+  const expectedOrigin = getExpectedRequestOrigin(req, { trustProxy });
   const allowedSet = new Set();
   if (expectedOrigin) allowedSet.add(expectedOrigin);
 
@@ -121,9 +262,10 @@ export function checkTerminalReadiness(
   req,
   cfg,
   authState,
-  { nodeEnv = process.env.NODE_ENV, totpEnabled = false } = {}
+  { nodeEnv = process.env.NODE_ENV, totpEnabled = false, trustProxy = undefined } = {}
 ) {
-  const isHttps = isRequestHttps(req);
+  const effectiveTrustProxy = trustProxy !== undefined ? trustProxy : cfg?.trustProxy ?? 'loopback';
+  const isHttps = isRequestHttps(req, { trustProxy: effectiveTrustProxy });
   const isProduction =
     String(nodeEnv || '').toLowerCase() === 'production' || Boolean(cfg?.terminal?.requireHttps);
 

@@ -7,9 +7,28 @@ import {
   DEFAULT_ACP_MAX_STALL_RETRIES,
   parseNonNegativeNumber,
 } from './stall-recovery.js';
+import { resolveSecurityProfile } from './hardening.js';
 
 export const DEFAULT_LOG_RETENTION_DAYS = 14;
 export const DEFAULT_LOG_MAX_FILES = 200;
+const DEFAULT_SESSION_TTL_HOURS = 336; // 14 days
+const HARDENED_SESSION_TTL_HOURS = 12;
+
+function normalizeCookieSameSite(value, fallback = 'Lax') {
+  const clean = String(value ?? '').trim().toLowerCase();
+  if (clean === 'strict') return 'Strict';
+  if (clean === 'lax') return 'Lax';
+  return fallback === 'Strict' ? 'Strict' : 'Lax';
+}
+
+function parseSessionTtlHours(value, fallback = DEFAULT_SESSION_TTL_HOURS) {
+  if (value === undefined || value === null || String(value).trim() === '') {
+    return fallback;
+  }
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return n;
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const TOOL_ROOT = path.resolve(__dirname, '../..');
@@ -100,91 +119,112 @@ export function getWorkspaceRoots(
   return out;
 }
 
-export function getDefaultConfig() {
+export function getDefaultConfig({ env = process.env, profileOverride = '' } = {}) {
+  const security = resolveSecurityProfile(
+    profileOverride ? { profile: profileOverride } : {},
+    env
+  );
+  const isHardened = security.profile === 'hardened';
+  const defaultHost = isHardened ? '127.0.0.1' : '0.0.0.0';
+  const defaultTrustProxy = isHardened ? false : 'loopback';
+  const defaultTtlHours = isHardened ? HARDENED_SESSION_TTL_HOURS : DEFAULT_SESSION_TTL_HOURS;
+  const defaultSameSite = isHardened ? 'Strict' : 'Lax';
+
   return {
-    port: Number(process.env.HANDOFF_PORT || process.env.PORT || 3456),
-    host: process.env.HANDOFF_HOST || '0.0.0.0',
-    databaseUrl: process.env.DATABASE_URL || '',
-    serverUrl: process.env.HANDOFF_SERVER_URL || 'http://127.0.0.1:3456',
-    runnerToken: process.env.HANDOFF_RUNNER_TOKEN || '',
-    runnerId: process.env.HANDOFF_RUNNER_ID || os.hostname(),
-    runnerName: process.env.HANDOFF_RUNNER_NAME || os.hostname(),
-    projectsDir: process.env.HANDOFF_PROJECTS_DIR || path.dirname(TOOL_ROOT),
-    workspaceRoots: parseWorkspaceRootsInput(process.env.HANDOFF_WORKSPACE_ROOTS || ''),
+    profile: security.profile,
+    features: { ...security.features },
+    securityAuditLog: security.securityAuditLog,
+    port: Number(env.HANDOFF_PORT || env.PORT || 3456),
+    host: env.HANDOFF_HOST || defaultHost,
+    trustProxy:
+      env.HANDOFF_TRUST_PROXY !== undefined ? env.HANDOFF_TRUST_PROXY : defaultTrustProxy,
+    databaseUrl: env.DATABASE_URL || '',
+    serverUrl: env.HANDOFF_SERVER_URL || 'http://127.0.0.1:3456',
+    runnerToken: env.HANDOFF_RUNNER_TOKEN || '',
+    runnerId: env.HANDOFF_RUNNER_ID || os.hostname(),
+    runnerName: env.HANDOFF_RUNNER_NAME || os.hostname(),
+    projectsDir: env.HANDOFF_PROJECTS_DIR || path.dirname(TOOL_ROOT),
+    workspaceRoots: parseWorkspaceRootsInput(env.HANDOFF_WORKSPACE_ROOTS || ''),
     auth: {
-      username: process.env.HANDOFF_AUTH_USER || 'admin',
-      password: process.env.HANDOFF_AUTH_PASSWORD || '',
-      passwordHash: process.env.HANDOFF_AUTH_PASSWORD_HASH || '',
-      sessionSecret: process.env.HANDOFF_SESSION_SECRET || '',
-      allowedOrigins: String(process.env.HANDOFF_ALLOWED_ORIGINS || '')
+      username: env.HANDOFF_AUTH_USER || 'admin',
+      password: env.HANDOFF_AUTH_PASSWORD || '',
+      passwordHash: env.HANDOFF_AUTH_PASSWORD_HASH || '',
+      sessionSecret: env.HANDOFF_SESSION_SECRET || '',
+      sessionTtlHours: parseSessionTtlHours(env.HANDOFF_SESSION_TTL_HOURS, defaultTtlHours),
+      cookieSameSite: normalizeCookieSameSite(env.HANDOFF_COOKIE_SAMESITE, defaultSameSite),
+      requireCsrfHeaders:
+        env.HANDOFF_REQUIRE_CSRF_HEADERS !== undefined
+          ? env.HANDOFF_REQUIRE_CSRF_HEADERS === 'true'
+          : isHardened,
+      allowedOrigins: String(env.HANDOFF_ALLOWED_ORIGINS || '')
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean),
     },
     terminal: {
-      enabled: process.env.HANDOFF_ENABLE_TERMINAL === 'true',
-      requireHttps: process.env.HANDOFF_TERMINAL_REQUIRE_HTTPS === 'true',
-      idleTimeoutMs: Number(process.env.HANDOFF_TERMINAL_IDLE_TIMEOUT_MS || 15 * 60 * 1000),
-      maxDurationMs: Number(process.env.HANDOFF_TERMINAL_MAX_DURATION_MS || 60 * 60 * 1000),
-      maxSessions: Number(process.env.HANDOFF_TERMINAL_MAX_SESSIONS || 2),
+      enabled: env.HANDOFF_ENABLE_TERMINAL === 'true',
+      requireHttps: env.HANDOFF_TERMINAL_REQUIRE_HTTPS === 'true',
+      idleTimeoutMs: Number(env.HANDOFF_TERMINAL_IDLE_TIMEOUT_MS || 15 * 60 * 1000),
+      maxDurationMs: Number(env.HANDOFF_TERMINAL_MAX_DURATION_MS || 60 * 60 * 1000),
+      maxSessions: Number(env.HANDOFF_TERMINAL_MAX_SESSIONS || 2),
       stepUpGraceMinutes: Number(
-        process.env.HANDOFF_TERMINAL_STEPUP_GRACE_MINUTES !== undefined
-          ? process.env.HANDOFF_TERMINAL_STEPUP_GRACE_MINUTES
+        env.HANDOFF_TERMINAL_STEPUP_GRACE_MINUTES !== undefined
+          ? env.HANDOFF_TERMINAL_STEPUP_GRACE_MINUTES
           : 20
       ),
     },
     projectPaths: {},
     runner: {
-      pollIntervalMs: Number(process.env.HANDOFF_POLL_MS || 2500),
-      heartbeatIntervalMs: Number(process.env.HANDOFF_HEARTBEAT_MS || 20000),
-      maxConcurrency: Number(process.env.HANDOFF_CONCURRENCY || 2),
-      harness: process.env.HANDOFF_HARNESS || 'agy',
-      transport: process.env.HANDOFF_RUNNER_TRANSPORT || 'acp',
-      mode: process.env.HANDOFF_AGENT_MODE || 'auto',
-      model: process.env.HANDOFF_DEFAULT_MODEL || '',
-      researchModel: process.env.HANDOFF_RESEARCH_MODEL || 'flash',
-      reviewModel: process.env.HANDOFF_REVIEW_MODEL || 'flash',
-      timeoutSeconds: Number(process.env.HANDOFF_TIMEOUT_SECONDS || 0),
+      pollIntervalMs: Number(env.HANDOFF_POLL_MS || 2500),
+      heartbeatIntervalMs: Number(env.HANDOFF_HEARTBEAT_MS || 20000),
+      maxConcurrency: Number(env.HANDOFF_CONCURRENCY || 2),
+      harness: env.HANDOFF_HARNESS || 'agy',
+      transport: env.HANDOFF_RUNNER_TRANSPORT || 'acp',
+      mode: env.HANDOFF_AGENT_MODE || 'auto',
+      model: env.HANDOFF_DEFAULT_MODEL || '',
+      researchModel: env.HANDOFF_RESEARCH_MODEL || 'flash',
+      reviewModel: env.HANDOFF_REVIEW_MODEL || 'flash',
+      timeoutSeconds: Number(env.HANDOFF_TIMEOUT_SECONDS || 0),
       idleTimeoutSeconds: parseNonNegativeNumber(
-        process.env.HANDOFF_ACP_IDLE_TIMEOUT_SECONDS,
+        env.HANDOFF_ACP_IDLE_TIMEOUT_SECONDS,
         DEFAULT_ACP_IDLE_TIMEOUT_SECONDS
       ),
       maxStallRetries: parseNonNegativeNumber(
-        process.env.HANDOFF_ACP_MAX_STALL_RETRIES,
+        env.HANDOFF_ACP_MAX_STALL_RETRIES,
         DEFAULT_ACP_MAX_STALL_RETRIES,
         { integer: true }
       ),
       logRetentionDays: parseNonNegativeNumber(
-        process.env.HANDOFF_LOG_RETENTION_DAYS,
+        env.HANDOFF_LOG_RETENTION_DAYS,
         DEFAULT_LOG_RETENTION_DAYS
       ),
       logMaxFiles: parseNonNegativeNumber(
-        process.env.HANDOFF_LOG_MAX_FILES,
+        env.HANDOFF_LOG_MAX_FILES,
         DEFAULT_LOG_MAX_FILES,
         { integer: true }
       ),
       harnesses: {},
       orchestration: {
-        engine: process.env.HANDOFF_ORCHESTRATE_ENGINE || 'runner',
+        engine: env.HANDOFF_ORCHESTRATE_ENGINE || 'runner',
         maxReviewCycles:
-          process.env.HANDOFF_ORCHESTRATE_MAX_REVIEW_CYCLES !== undefined
-            ? Number(process.env.HANDOFF_ORCHESTRATE_MAX_REVIEW_CYCLES)
+          env.HANDOFF_ORCHESTRATE_MAX_REVIEW_CYCLES !== undefined
+            ? Number(env.HANDOFF_ORCHESTRATE_MAX_REVIEW_CYCLES)
             : 1,
         stages: {
           explore: {
             enabled: true,
-            harness: process.env.HANDOFF_EXPLORE_HARNESS || '',
-            model: process.env.HANDOFF_EXPLORE_MODEL || '',
+            harness: env.HANDOFF_EXPLORE_HARNESS || '',
+            model: env.HANDOFF_EXPLORE_MODEL || '',
           },
           implement: {
             enabled: true,
-            harness: process.env.HANDOFF_IMPLEMENT_HARNESS || '',
-            model: process.env.HANDOFF_IMPLEMENT_MODEL || '',
+            harness: env.HANDOFF_IMPLEMENT_HARNESS || '',
+            model: env.HANDOFF_IMPLEMENT_MODEL || '',
           },
           review: {
             enabled: true,
-            harness: process.env.HANDOFF_REVIEW_HARNESS || '',
-            model: process.env.HANDOFF_REVIEW_MODEL_STAGE || '',
+            harness: env.HANDOFF_REVIEW_HARNESS || '',
+            model: env.HANDOFF_REVIEW_MODEL_STAGE || '',
           },
         },
       },
@@ -193,7 +233,6 @@ export function getDefaultConfig() {
 }
 
 export function loadConfig() {
-  const defaults = getDefaultConfig();
   const cfgPath = getConfigPath();
   let fileCfg = {};
   if (fs.existsSync(cfgPath)) {
@@ -204,9 +243,29 @@ export function loadConfig() {
     }
   }
 
+  const envProfileRaw = String(process.env.HANDOFF_PROFILE || '').trim().toLowerCase();
+  const fileProfileRaw = String(fileCfg.profile || '').trim().toLowerCase();
+  const envUpgradedToHardened = envProfileRaw === 'hardened' && fileProfileRaw !== 'hardened';
+
+  const security = resolveSecurityProfile(
+    {
+      profile: fileCfg.profile,
+      features: envUpgradedToHardened ? undefined : fileCfg.features,
+      securityAuditLog: envUpgradedToHardened ? undefined : fileCfg.securityAuditLog,
+    },
+    process.env
+  );
+  const isHardened = security.profile === 'hardened';
+  const defaultTtlHours = isHardened ? HARDENED_SESSION_TTL_HOURS : DEFAULT_SESSION_TTL_HOURS;
+  const defaultSameSite = isHardened ? 'Strict' : 'Lax';
+  const defaults = getDefaultConfig({ env: process.env, profileOverride: security.profile });
+
   const merged = {
     ...defaults,
     ...fileCfg,
+    profile: security.profile,
+    features: { ...security.features },
+    securityAuditLog: security.securityAuditLog,
     auth: {
       ...(defaults.auth || {}),
       ...(fileCfg.auth || {}),
@@ -236,6 +295,9 @@ export function loadConfig() {
     merged.port = Number(process.env.HANDOFF_PORT || process.env.PORT);
   }
   if (process.env.HANDOFF_HOST) merged.host = process.env.HANDOFF_HOST;
+  if (process.env.HANDOFF_TRUST_PROXY !== undefined) {
+    merged.trustProxy = process.env.HANDOFF_TRUST_PROXY;
+  }
   if (process.env.HANDOFF_AUTH_USER) merged.auth.username = process.env.HANDOFF_AUTH_USER;
   if (process.env.HANDOFF_AUTH_PASSWORD) merged.auth.password = process.env.HANDOFF_AUTH_PASSWORD;
   if (process.env.HANDOFF_AUTH_PASSWORD_HASH) {
@@ -243,6 +305,36 @@ export function loadConfig() {
   }
   if (process.env.HANDOFF_SESSION_SECRET) {
     merged.auth.sessionSecret = process.env.HANDOFF_SESSION_SECRET;
+  }
+  merged.auth.sessionTtlHours = parseSessionTtlHours(
+    process.env.HANDOFF_SESSION_TTL_HOURS !== undefined
+      ? process.env.HANDOFF_SESSION_TTL_HOURS
+      : merged.auth.sessionTtlHours,
+    defaultTtlHours
+  );
+  merged.auth.cookieSameSite = normalizeCookieSameSite(
+    process.env.HANDOFF_COOKIE_SAMESITE !== undefined
+      ? process.env.HANDOFF_COOKIE_SAMESITE
+      : merged.auth.cookieSameSite,
+    defaultSameSite
+  );
+  if (process.env.HANDOFF_REQUIRE_CSRF_HEADERS !== undefined) {
+    merged.auth.requireCsrfHeaders = process.env.HANDOFF_REQUIRE_CSRF_HEADERS === 'true';
+  } else {
+    merged.auth.requireCsrfHeaders = Boolean(merged.auth.requireCsrfHeaders);
+  }
+  if (envUpgradedToHardened) {
+    if (!process.env.HANDOFF_HOST) merged.host = '127.0.0.1';
+    if (process.env.HANDOFF_TRUST_PROXY === undefined) merged.trustProxy = false;
+    if (process.env.HANDOFF_SESSION_TTL_HOURS === undefined) {
+      merged.auth.sessionTtlHours = HARDENED_SESSION_TTL_HOURS;
+    }
+    if (process.env.HANDOFF_COOKIE_SAMESITE === undefined) {
+      merged.auth.cookieSameSite = 'Strict';
+    }
+    if (process.env.HANDOFF_REQUIRE_CSRF_HEADERS === undefined) {
+      merged.auth.requireCsrfHeaders = true;
+    }
   }
   if (process.env.HANDOFF_ALLOWED_ORIGINS) {
     merged.auth.allowedOrigins = process.env.HANDOFF_ALLOWED_ORIGINS.split(',')
@@ -439,6 +531,9 @@ export function saveConfig(partial) {
     }
     next.projectPaths = normalizedPaths;
   }
+  if (partial.features === undefined) delete next.features;
+  if (partial.securityAuditLog === undefined) delete next.securityAuditLog;
+  if (partial.profile === undefined && !process.env.HANDOFF_PROFILE) delete next.profile;
   const cfgPath = getConfigPath();
   fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
   fs.writeFileSync(cfgPath, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
@@ -446,8 +541,14 @@ export function saveConfig(partial) {
 }
 
 export function sanitizeConfigForClient(cfg) {
+  const security =
+    cfg?.profile && cfg?.features && typeof cfg.features === 'object'
+      ? { profile: cfg.profile, features: { ...cfg.features } }
+      : resolveSecurityProfile(cfg || {});
   return {
     port: cfg.port,
+    profile: security.profile,
+    features: security.features,
     authEnabled: Boolean(cfg.auth && (cfg.auth.passwordHash || cfg.auth.password)),
     authUsername: (cfg.auth && cfg.auth.username) || 'admin',
     hasRunnerToken: Boolean(cfg.runnerToken),

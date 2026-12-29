@@ -417,10 +417,15 @@ export async function runBusAskCli({
   const cancelRemoteAsk = async () => {
     if (cancelSent) return;
     cancelSent = true;
+    const cleanSourceSid = String(sourceSessionId || '').trim();
     try {
       await api.request(`/api/sessions/${encodeURIComponent(askSessionId)}/cancel`, {
         method: 'POST',
-        body: { force: false },
+        body: {
+          force: false,
+          ...(cleanSourceSid ? { sourceSessionId: cleanSourceSid } : {}),
+        },
+        ...(cleanSourceSid ? { headers: { 'X-Handoff-Session-Id': cleanSourceSid } } : {}),
       });
     } catch {
       // Best-effort cancellation on timeout/signal

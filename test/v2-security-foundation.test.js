@@ -312,9 +312,37 @@ test('CSWSH Origin validation, fail-closed terminal readiness, and strict CSP/se
       'x-forwarded-proto': 'https',
       origin: 'https://handoff.example.com',
     },
-    socket: { encrypted: false },
+    socket: { encrypted: false, remoteAddress: '127.0.0.1' },
   };
   assert.equal(validateWebSocketOrigin(httpsReq).ok, true);
+
+  // Untrusted peer IP spoofing X-Forwarded-Proto/Host MUST be rejected (H1)
+  const untrustedSpoofReq = {
+    headers: {
+      host: 'handoff.example.com',
+      'x-forwarded-proto': 'https',
+      'x-forwarded-host': 'trusted.example.com',
+      origin: 'https://trusted.example.com',
+    },
+    socket: { encrypted: false, remoteAddress: '203.0.113.42' },
+  };
+  assert.equal(validateWebSocketOrigin(untrustedSpoofReq).ok, false);
+  assert.equal(
+    checkTerminalReadiness(untrustedSpoofReq, {}, { authEnabled: true }, { nodeEnv: 'production' }).code,
+    'TERMINAL_HTTPS_REQUIRED'
+  );
+
+  // Private Docker/Coolify bridge peer works when trustProxy = 'private'
+  const privateProxyReq = {
+    headers: {
+      host: 'handoff.example.com',
+      'x-forwarded-proto': 'https',
+      origin: 'https://handoff.example.com',
+    },
+    socket: { encrypted: false, remoteAddress: '172.18.0.2' },
+  };
+  assert.equal(validateWebSocketOrigin(privateProxyReq, { trustProxy: 'loopback' }).ok, false);
+  assert.equal(validateWebSocketOrigin(privateProxyReq, { trustProxy: 'private' }).ok, true);
 
   // Traefik / Coolify sends X-Forwarded-Proto: wss on TLS WebSocket Upgrade requests
   const traefikWssReq = {
@@ -323,11 +351,16 @@ test('CSWSH Origin validation, fail-closed terminal readiness, and strict CSP/se
       'x-forwarded-proto': 'wss',
       origin: 'https://handoff.example.com',
     },
-    socket: { encrypted: false },
+    socket: { encrypted: false, remoteAddress: '::ffff:172.17.0.2' },
   };
-  assert.equal(validateWebSocketOrigin(traefikWssReq).ok, true);
+  assert.equal(validateWebSocketOrigin(traefikWssReq, { trustProxy: 'private' }).ok, true);
   assert.equal(
-    checkTerminalReadiness(traefikWssReq, {}, { authEnabled: true }, { nodeEnv: 'production' }).ready,
+    checkTerminalReadiness(
+      traefikWssReq,
+      { trustProxy: 'private' },
+      { authEnabled: true },
+      { nodeEnv: 'production' }
+    ).ready,
     true
   );
   // Plain ws proxy header must still be rejected in production
@@ -337,7 +370,7 @@ test('CSWSH Origin validation, fail-closed terminal readiness, and strict CSP/se
       'x-forwarded-proto': 'ws',
       origin: 'http://handoff.example.com',
     },
-    socket: { encrypted: false },
+    socket: { encrypted: false, remoteAddress: '127.0.0.1' },
   };
   assert.equal(
     checkTerminalReadiness(plainWsReq, {}, { authEnabled: true }, { nodeEnv: 'production' }).code,
@@ -360,6 +393,7 @@ test('CSWSH Origin validation, fail-closed terminal readiness, and strict CSP/se
         'x-forwarded-proto': 'https',
         origin: 'http://handoff.example.com',
       },
+      socket: { remoteAddress: '127.0.0.1' },
     }).reason,
     'origin_mismatch'
   );
@@ -370,6 +404,7 @@ test('CSWSH Origin validation, fail-closed terminal readiness, and strict CSP/se
         'x-forwarded-proto': 'https',
         origin: 'https://evil.handoff.example.com',
       },
+      socket: { remoteAddress: '127.0.0.1' },
     }).reason,
     'origin_mismatch'
   );
@@ -979,7 +1014,7 @@ test('Configurable 20-minute Web Terminal step-up grace window supports multi-ta
 
     const revokeRes = await fetch(`${baseUrl}/api/auth/terminal-grace/revoke`, {
       method: 'POST',
-      headers: { Cookie: cookieA },
+      headers: { Cookie: cookieA, 'X-Handoff-CSRF': '1' },
     });
     assert.equal(revokeRes.status, 200);
     assert.equal((await revokeRes.json()).stepUpGraceActive, false);
@@ -1074,7 +1109,7 @@ test('Configurable 20-minute Web Terminal step-up grace window supports multi-ta
     // Logout immediately revokes grace for cookieA
     const logoutRes = await fetch(`${baseUrl}/api/auth/logout`, {
       method: 'POST',
-      headers: { Cookie: cookieA },
+      headers: { Cookie: cookieA, 'X-Handoff-CSRF': '1' },
     });
     assert.equal(logoutRes.status, 200);
 

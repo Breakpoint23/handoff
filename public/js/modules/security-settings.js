@@ -194,7 +194,8 @@ export function createSecuritySettingsController({
       manageBox.classList.toggle('hidden', !authEnabled || !enabled);
     }
     if (graceCard) {
-      graceCard.classList.toggle('hidden', !authEnabled);
+      const terminalDisabled = latestStatus?.terminalReadiness?.code === 'FEATURE_DISABLED';
+      graceCard.classList.toggle('hidden', !authEnabled || terminalDisabled);
       const sec = latestStatus?.terminalSecurity || latestStatus?.terminalReadiness || {};
       const mins = Number.isFinite(Number(sec.stepUpGraceMinutes))
         ? Number(sec.stepUpGraceMinutes)
@@ -247,17 +248,20 @@ export function createSecuritySettingsController({
   async function refreshStatus() {
     setError('');
     try {
-      const [statusRes, auditRes] = await Promise.all([
-        api.get2faStatus(),
-        typeof api.listTerminalSessions === 'function'
-          ? api.listTerminalSessions({ limit: 10 }).catch(() => ({ sessions: [] }))
-          : Promise.resolve({ sessions: [] }),
-      ]);
+      const statusRes = await api.get2faStatus();
+      const terminalDisabled = statusRes?.terminalReadiness?.code === 'FEATURE_DISABLED';
+      const auditRes =
+        !terminalDisabled && typeof api.listTerminalSessions === 'function'
+          ? await api.listTerminalSessions({ limit: 10 }).catch(() => ({ sessions: [] }))
+          : { sessions: [] };
       latestStatus = statusRes;
       renderView();
       const auditSlot = el('settingsTerminalAuditSlot');
       if (auditSlot) {
-        auditSlot.innerHTML = renderTerminalAuditHtml(auditRes?.sessions || [], { compact: true });
+        auditSlot.classList.toggle('hidden', terminalDisabled);
+        auditSlot.innerHTML = terminalDisabled
+          ? ''
+          : renderTerminalAuditHtml(auditRes?.sessions || [], { compact: true });
       }
     } catch (err) {
       setError(err.message || 'Failed to load security settings.');
