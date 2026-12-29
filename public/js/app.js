@@ -1717,10 +1717,17 @@ function renderSidebar() {
 
 function renderTopbar() {
   const projMap = getProjectMap();
+  const appShell = $('appShell');
+  if (appShell) appShell.dataset.view = state.view;
   const titleEl = $('pageTitle');
   const countEl = $('itemCountPill');
   const scoped = isScopedView(state.view);
-  const showFilters = state.view === 'inbox' || state.view === 'board' || state.view === 'list';
+  const isDesktopChats = isDesktopChatSplit({
+    view: state.view,
+    isCompactViewport: isCompactWorkbenchViewport(),
+  });
+  const showFilters =
+    (!isDesktopChats && state.view === 'inbox') || state.view === 'board' || state.view === 'list';
   if (!showFilters && state.mobileFiltersOpen) {
     state.mobileFiltersOpen = false;
   }
@@ -7557,6 +7564,16 @@ function bindEvents() {
       e.preventDefault();
       openCreateItemModal();
     } else if (e.key === '/') {
+      if (isDesktopChatSplit({ view: state.view, isCompactViewport: isCompactWorkbenchViewport() })) {
+        e.preventDefault();
+        const sidebarSearch = $('sidebarChatSearch');
+        if (!state.sidebarCollapsed && sidebarSearch) {
+          sidebarSearch.focus();
+        } else {
+          openChatSwitcher();
+        }
+        return;
+      }
       const showFilters = state.view === 'inbox' || state.view === 'board' || state.view === 'list';
       if (!showFilters) return;
       e.preventDefault();

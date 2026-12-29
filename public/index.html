@@ -49,7 +49,7 @@
   </div>
 
   <div class="sidebar-backdrop hidden" id="sidebarBackdrop"></div>
-  <div class="app-shell" id="appShell">
+  <div class="app-shell" id="appShell" data-view="inbox">
     <!-- Sidebar -->
     <aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
       <div class="brand">
@@ -297,8 +297,8 @@
                 <span class="agent-btn-short">Agent</span>
                 <span class="agent-btn-dot hidden" id="topbarAgentDot"></span>
               </button>
-              <button type="button" class="btn btn-primary btn-sm" id="btnNewItem">
-                <span class="new-item-full">+ New Item</span>
+              <button type="button" class="btn btn-primary btn-sm" id="btnNewItem" title="New Item (N)" aria-label="New Item">
+                <span class="new-item-full">+ New<span class="new-item-word"> Item</span></span>
                 <span class="new-item-short">+</span>
                 <kbd>N</kbd>
               </button>

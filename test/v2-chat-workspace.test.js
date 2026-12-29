@@ -669,3 +669,106 @@ test('BUG-012 static regression checks: quick status rollback/disable, Table cli
   assert.match(css, /@media\s*\(max-width:\s*768px\)[\s\S]*?\.card-status-select\s*\{[^}]*font-size\s*:\s*16px\b[^}]*height\s*:\s*auto\b/);
   assert.match(css, /@media\s*\(max-width:\s*768px\)[\s\S]*?#btnOpenProjectAgent\s*\{[^}]*height\s*:\s*36px\b/);
 });
+
+test('BUG-014 desktop Chats topbar decluttering, scope priority, and cascade-safe responsive compaction', () => {
+  const indexHtml = fs.readFileSync(path.resolve('public/index.html'), 'utf8');
+  const appJs = fs.readFileSync(path.resolve('public/js/app.js'), 'utf8');
+  const css = fs.readFileSync(path.resolve('public/styles.css'), 'utf8');
+
+  // 1. Preserve all required DOM IDs, initial data-view="inbox", and compactable #btnNewItem markup
+  assert.match(indexHtml, /<div class="app-shell" id="appShell" data-view="inbox">/);
+  for (const id of [
+    'topbarScopeIndicator',
+    'pageTitle',
+    'itemCountPill',
+    'topbarFilterAnchor',
+    'btnQuickChatSwitcher',
+    'btnOpenProjectAgent',
+    'btnNewItem',
+  ]) {
+    assert.ok(indexHtml.includes(`id="${id}"`), `Expected required topbar DOM id="#${id}"`);
+  }
+  assert.match(
+    indexHtml,
+    /id="btnNewItem"[^>]*>[\s\S]*?<span class="new-item-full">\+ New<span class="new-item-word"> Item<\/span><\/span>[\s\S]*?<span class="new-item-short">\+<\/span>[\s\S]*?<kbd>N<\/kbd>/
+  );
+  assert.equal(/\bon[a-z]+\s*=/i.test(indexHtml), false, 'index.html must preserve strict CSP (no inline handlers)');
+
+  // 2. renderTopbar syncs data-view, hides desktop Chats filters, and '/' shortcut routes to sidebar search / switcher
+  const renderTopbarStart = appJs.indexOf('function renderTopbar()');
+  const renderTopbarEnd = appJs.indexOf('function renderMobileProjectStrip(', renderTopbarStart);
+  assert.ok(renderTopbarStart > 0 && renderTopbarEnd > renderTopbarStart, 'Expected renderTopbar()');
+  const renderTopbarBody = appJs.slice(renderTopbarStart, renderTopbarEnd);
+  assert.match(renderTopbarBody, /appShell\.dataset\.view\s*=\s*state\.view/);
+  assert.match(
+    renderTopbarBody,
+    /const isDesktopChats\s*=\s*isDesktopChatSplit\(\{\s*view:\s*state\.view,\s*isCompactViewport:\s*isCompactWorkbenchViewport\(\),?\s*\}\)/
+  );
+  assert.match(
+    renderTopbarBody,
+    /const showFilters\s*=\s*\(!isDesktopChats && state\.view === 'inbox'\)\s*\|\|\s*state\.view === 'board'\s*\|\|\s*state\.view === 'list'/
+  );
+
+  const slashIdx = appJs.indexOf("else if (e.key === '/')");
+  const slashEnd = appJs.indexOf('function startLiveSyncLoop()', slashIdx);
+  assert.ok(slashIdx > 0 && slashEnd > slashIdx, 'Expected "/" keyboard shortcut handler');
+  const slashBody = appJs.slice(slashIdx, slashEnd);
+  assert.match(
+    slashBody,
+    /isDesktopChatSplit\(\{\s*view:\s*state\.view,\s*isCompactViewport:\s*isCompactWorkbenchViewport\(\)\s*\}\)/
+  );
+  assert.match(slashBody, /\$\('sidebarChatSearch'\)/);
+  assert.match(slashBody, /!state\.sidebarCollapsed/);
+  assert.match(slashBody, /openChatSwitcher\(\)/);
+
+  // 3. Scope-indicator min-width priority & mobile reset
+  assert.match(
+    css,
+    /\.topbar-scope-indicator\s*\{[^}]*min-width\s*:\s*88px\b[^}]*flex\s*:\s*0 1 auto\b/
+  );
+  assert.match(css, /\.page-title\s*\{[^}]*min-width\s*:\s*64px\b/);
+  assert.match(
+    css,
+    /@media\s*\(max-width:\s*768px\)\s*\{\s*\.topbar-scope-indicator\s*\{\s*min-width\s*:\s*0\s*;\s*\}\s*\.page-title\s*\{\s*min-width\s*:\s*0\s*;\s*\}/
+  );
+
+  // 4. Desktop (> 960px) Chats decluttering & cascade-safe progressive compaction
+  assert.match(
+    css,
+    /@media\s*\(min-width:\s*961px\)\s*\{[\s\S]*?\.app-shell\[data-view="inbox"\]\s+#itemCountPill,\s*\.app-shell\[data-view="inbox"\]\s+#topbarFilterAnchor\s*\{[^}]*display\s*:\s*none\b[\s\S]*?\.app-shell\[data-view="inbox"\]:not\(\.sidebar-collapsed\)\s+#btnOpenProjectAgent\s*\{[^}]*display\s*:\s*none\b/
+  );
+  assert.match(
+    css,
+    /@media\s*\(max-width:\s*1439px\)\s*\{[^}]*\.topbar-switcher-label\s*\{[^}]*display\s*:\s*none\b/
+  );
+  assert.match(
+    css,
+    /@media\s*\(min-width:\s*769px\)\s+and\s+\(max-width:\s*1439px\)\s*\{[^}]*\.topbar-switcher-btn\s*\{[^}]*gap\s*:\s*4px\b[^}]*padding\s*:\s*5px 7px\b/
+  );
+  assert.match(
+    css,
+    /@media\s*\(min-width:\s*769px\)\s+and\s+\(max-width:\s*1359px\)\s*\{[^}]*\.new-item-word\s*\{[^}]*display\s*:\s*none\b/
+  );
+  assert.match(
+    css,
+    /@media\s*\(min-width:\s*769px\)\s+and\s+\(max-width:\s*1280px\)\s*\{[^}]*#itemCountPill\s*\{[^}]*display\s*:\s*none\b/
+  );
+  assert.match(
+    css,
+    /@media\s*\(min-width:\s*769px\)\s+and\s+\(max-width:\s*1200px\)\s*\{[\s\S]*?\.agent-btn-full\s*\{[^}]*display\s*:\s*none\b[\s\S]*?\.agent-btn-short\s*\{[^}]*display\s*:\s*inline\b[\s\S]*?#btnNewItem kbd\s*\{[^}]*display\s*:\s*none\b/
+  );
+  assert.match(
+    css,
+    /@media\s*\(min-width:\s*769px\)\s+and\s+\(max-width:\s*1120px\)\s*\{[\s\S]*?\.filter-btn-label\s*\{[^}]*display\s*:\s*none\b/
+  );
+
+  // Cascade order guard: responsive overrides must appear AFTER base .btn-sm, .agent-btn-short, and .topbar-switcher-btn
+  const baseBtnSmIdx = css.indexOf('.btn-sm {');
+  const baseAgentShortIdx = css.indexOf('.agent-btn-short {');
+  const baseSwitcherBtnIdx = css.indexOf('.topbar-switcher-btn {');
+  const bug014CssIdx = css.indexOf('/* BUG-014:');
+  assert.ok(
+    bug014CssIdx > baseBtnSmIdx && bug014CssIdx > baseAgentShortIdx && bug014CssIdx > baseSwitcherBtnIdx,
+    'BUG-014 responsive overrides must follow base .btn-sm, .agent-btn-short, and .topbar-switcher-btn rules'
+  );
+});
