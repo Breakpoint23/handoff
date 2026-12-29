@@ -2610,7 +2610,6 @@ kbd {
 .drawer-back-btn,
 .drawer-delete-mobile,
 .mobile-board-tabs,
-.card-status-select,
 .mobile-list-cards {
   display: none;
 }
@@ -2644,7 +2643,79 @@ kbd {
 .card-top-right {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.card-status-select {
+  height: 22px;
+  max-width: 108px;
+  font-size: 11px;
+  font-family: inherit;
+  line-height: 1;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.card-status-select:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.card-status-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-color: var(--accent-border);
+  color: var(--text);
+}
+.card-status-select:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+.list-table .card-status-select {
+  height: 26px;
+  max-width: 128px;
+  font-size: 12px;
+  padding: 0 7px;
+}
+.list-actions-col {
+  width: 40px;
+}
+.card-details-btn,
+.table-details-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.table-details-btn {
+  width: 26px;
+  height: 26px;
+}
+.card-details-btn:hover,
+.table-details-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.card-details-btn:focus-visible,
+.table-details-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-color: var(--accent-border);
+  color: var(--text);
 }
 .column-empty-hint {
   padding: 10px 4px;
@@ -2772,14 +2843,6 @@ kbd {
   background: rgba(16, 185, 129, 0.14);
   color: #34d399;
   border: 1px solid rgba(16, 185, 129, 0.35);
-}
-.inbox-status-chip {
-  font-size: 11px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  color: var(--text-muted);
 }
 
 /* ---- Compact Chat Mode & Harness Popovers ---- */
@@ -3270,12 +3333,17 @@ kbd {
   .card-status-select {
     display: inline-block;
     font-size: 16px;
+    height: auto;
     padding: 4px 6px;
     border-radius: 6px;
     background: var(--bg);
     color: var(--text-muted);
     border: 1px solid var(--border);
     max-width: 124px;
+  }
+  .card-details-btn {
+    width: 28px;
+    height: 28px;
   }
 
   /* Mobile List: Stacked cards instead of wide table */

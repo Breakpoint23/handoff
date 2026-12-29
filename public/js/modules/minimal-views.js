@@ -9,6 +9,8 @@
  * and strictly CSP-compliant (zero inline on* handlers).
  */
 
+import { renderIcon } from './icons.js';
+
 export function escapeHtml(str) {
   return String(str ?? '')
     .replace(/&/g, '&amp;')
@@ -332,6 +334,37 @@ export function renderMinimalInboxRowHtml(
 
 // ---- Cleaner Board Cards & List View Indicators ----
 
+export function renderQuickStatusSelectHtml(
+  item,
+  statusColumns = [],
+  { className = 'card-status-select' } = {}
+) {
+  const hasWontFix = statusColumns.some((s) => s?.key === 'wont_fix');
+  const options = [
+    ...statusColumns.map(
+      (s) =>
+        `<option value="${escapeHtml(s.key)}"${item?.status === s.key ? ' selected' : ''}>${escapeHtml(s.label)}</option>`
+    ),
+    ...(hasWontFix
+      ? []
+      : [
+          `<option value="wont_fix"${item?.status === 'wont_fix' ? ' selected' : ''}>Won't Fix</option>`,
+        ]),
+  ].join('');
+  const id = escapeHtml(item?.id);
+  const cls = escapeHtml(className);
+  return `<select class="${cls}" data-quick-status="${id}" aria-label="Change status for ${id}">${options}</select>`;
+}
+
+export function renderQuickDetailsButtonHtml(
+  item,
+  { className = 'card-details-btn' } = {}
+) {
+  const id = escapeHtml(item?.id);
+  const cls = escapeHtml(className);
+  return `<button type="button" class="${cls}" data-open-details="${id}" title="Open Details" aria-label="Open details for ${id}">${renderIcon('panel-right', { size: 13 })}</button>`;
+}
+
 export function renderBoardCardHtml(
   item,
   {
@@ -385,14 +418,6 @@ export function renderBoardCardHtml(
     `
     : '';
 
-  const statusOptions = [
-    ...statusColumns.map(
-      (s) =>
-        `<option value="${escapeHtml(s.key)}" ${item.status === s.key ? 'selected' : ''}>${escapeHtml(s.label)}</option>`
-    ),
-    `<option value="wont_fix" ${item.status === 'wont_fix' ? 'selected' : ''}>Won't Fix</option>`,
-  ].join('');
-
   return `
     <article class="card ${cardStateClass}" draggable="true" data-item-id="${escapeHtml(item.id)}">
       <div class="card-top">
@@ -401,10 +426,9 @@ export function renderBoardCardHtml(
           <span class="item-id-chip">${escapeHtml(item.id)}</span>
         </span>
         <div class="card-top-right">
-          <select class="card-status-select" data-quick-status="${escapeHtml(item.id)}" aria-label="Change status for ${escapeHtml(item.id)}">
-            ${statusOptions}
-          </select>
+          ${renderQuickStatusSelectHtml(item, statusColumns)}
           <span class="card-type-tag type-${escapeHtml(item.type)}">${escapeHtml(item.type)}</span>
+          ${renderQuickDetailsButtonHtml(item)}
         </div>
       </div>
       <div class="card-title">${escapeHtml(item.title)}</div>

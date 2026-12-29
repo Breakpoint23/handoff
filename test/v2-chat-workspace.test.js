@@ -20,6 +20,11 @@ import {
   resolveAdjacentThreadId,
   renderProjectGroupedSidebarHtml,
 } from '../public/js/modules/chat-workspace.js';
+import {
+  renderQuickStatusSelectHtml,
+  renderQuickDetailsButtonHtml,
+  renderBoardCardHtml,
+} from '../public/js/modules/minimal-views.js';
 
 function createMemoryStorage() {
   const map = new Map();
@@ -495,4 +500,172 @@ test('FEAT-065 static regression checks: Style 3 nav, unified Tasks, docked draw
   );
   assert.match(css, /max-width\s*:\s*76ch\b/);
   assert.match(css, /min\(1040px,\s*100%\)/);
+});
+
+test('BUG-012 quick status dropdown and 1-click Details button renderers (Board & Table, CSP-safe)', () => {
+  const statusColumns = [
+    { key: 'backlog', label: 'Backlog' },
+    { key: 'todo', label: 'Todo' },
+    { key: 'in_progress', label: 'In Progress' },
+    { key: 'done', label: 'Done' },
+  ];
+
+  // 1. renderQuickStatusSelectHtml appends deduplicated wont_fix, marks selected status, and escapes HTML
+  const selectHtml = renderQuickStatusSelectHtml(
+    { id: 'BUG-012', status: 'in_progress' },
+    statusColumns
+  );
+  assert.ok(selectHtml.includes('class="card-status-select"'));
+  assert.ok(selectHtml.includes('data-quick-status="BUG-012"'));
+  assert.ok(selectHtml.includes('aria-label="Change status for BUG-012"'));
+  assert.ok(selectHtml.includes('<option value="in_progress" selected>In Progress</option>'));
+  assert.ok(selectHtml.includes('<option value="wont_fix">Won\'t Fix</option>'));
+  assert.equal((selectHtml.match(/value="wont_fix"/g) || []).length, 1);
+  assert.equal(/\sstyle\s*=/i.test(selectHtml), false);
+  assert.equal(/\son[a-z]+\s*=/i.test(selectHtml), false);
+
+  // Deduplicates wont_fix when already present in statusColumns
+  const dedupHtml = renderQuickStatusSelectHtml(
+    { id: 'BUG-"X"', status: 'wont_fix' },
+    [...statusColumns, { key: 'wont_fix', label: "Won't Fix" }]
+  );
+  assert.equal((dedupHtml.match(/value="wont_fix"/g) || []).length, 1);
+  assert.ok(dedupHtml.includes('<option value="wont_fix" selected>'));
+  assert.ok(dedupHtml.includes('data-quick-status="BUG-&quot;X&quot;"'));
+
+  // 2. renderQuickDetailsButtonHtml uses 1.5px Lucide panel-right SVG with zero inline style/on*
+  const cardBtnHtml = renderQuickDetailsButtonHtml({ id: 'BUG-012' });
+  assert.ok(cardBtnHtml.includes('type="button"'));
+  assert.ok(cardBtnHtml.includes('class="card-details-btn"'));
+  assert.ok(cardBtnHtml.includes('data-open-details="BUG-012"'));
+  assert.ok(cardBtnHtml.includes('title="Open Details"'));
+  assert.ok(cardBtnHtml.includes('aria-label="Open details for BUG-012"'));
+  assert.ok(cardBtnHtml.includes('ui-icon-panel-right'));
+  assert.ok(cardBtnHtml.includes('stroke-width="1.5"'));
+  assert.equal(/\sstyle\s*=/i.test(cardBtnHtml), false);
+  assert.equal(/\son[a-z]+\s*=/i.test(cardBtnHtml), false);
+
+  const tableBtnHtml = renderQuickDetailsButtonHtml(
+    { id: 'BUG-012' },
+    { className: 'table-details-btn' }
+  );
+  assert.ok(tableBtnHtml.includes('class="table-details-btn"'));
+  assert.ok(tableBtnHtml.includes('data-open-details="BUG-012"'));
+
+  // 3. Board cards render both quick status select and persistent Details button in .card-top-right
+  const boardCardHtml = renderBoardCardHtml(
+    {
+      id: 'BUG-012',
+      project: 'handoff',
+      type: 'bug',
+      status: 'todo',
+      priority: 'high',
+      title: 'Quick status & details button',
+      messages_count: 0,
+      labels: [],
+    },
+    { activeProject: 'handoff', statusColumns }
+  );
+  assert.match(
+    boardCardHtml,
+    /class="card-top-right"[\s\S]*?data-quick-status="BUG-012"[\s\S]*?data-open-details="BUG-012"/
+  );
+  assert.equal(/\son[a-z]+\s*=/i.test(boardCardHtml), false);
+});
+
+test('BUG-012 static regression checks: quick status rollback/disable, Table click guard, 1-click Details, unified docked chat routing & CSS parity', () => {
+  const appJs = fs.readFileSync(path.resolve('public/js/app.js'), 'utf8');
+  const rawCss = fs.readFileSync(path.resolve('public/styles.css'), 'utf8');
+  const css = rawCss.replace(/\/\*[\s\S]*?\*\//g, '');
+
+  // 1. Shared bindQuickStatusSelects handles in-flight disable, error rollback, and stopPropagation
+  const bindStatusStart = appJs.indexOf('function bindQuickStatusSelects(container)');
+  const bindStatusEnd = appJs.indexOf('function bindQuickDetailsButtons', bindStatusStart);
+  assert.ok(bindStatusStart > 0 && bindStatusEnd > bindStatusStart, 'Expected bindQuickStatusSelects helper');
+  const bindStatusBody = appJs.slice(bindStatusStart, bindStatusEnd);
+  assert.match(bindStatusBody, /let prevStatus\s*=\s*sel\.value/);
+  assert.match(bindStatusBody, /sel\.disabled\s*=\s*true/);
+  assert.match(bindStatusBody, /sel\.value\s*=\s*prevStatus/);
+  assert.match(bindStatusBody, /finally\s*\{[\s\S]*?sel\.disabled\s*=\s*false/);
+  assert.match(bindStatusBody, /e\.stopPropagation\(\)/);
+
+  // 2. Shared bindQuickDetailsButtons routes to openItemFromView(..., { fromView, initialPane: 'details' })
+  const bindDetailsStart = appJs.indexOf('function bindQuickDetailsButtons(container, fromView)');
+  const bindDetailsEnd = appJs.indexOf('function attachCardListeners', bindDetailsStart);
+  assert.ok(bindDetailsStart > 0 && bindDetailsEnd > bindDetailsStart, 'Expected bindQuickDetailsButtons helper');
+  const bindDetailsBody = appJs.slice(bindDetailsStart, bindDetailsEnd);
+  assert.match(bindDetailsBody, /e\.stopPropagation\(\)/);
+  assert.match(
+    bindDetailsBody,
+    /openItemFromView\([^,]+,\s*\{\s*fromView,\s*initialPane:\s*'details'\s*\}\)/
+  );
+
+  // 3. renderListView uses quick status select, 1-click details button, and click guard
+  const listStart = appJs.indexOf('function renderListView()');
+  const listEnd = appJs.indexOf('function renderProposalsView()', listStart);
+  assert.ok(listStart > 0 && listEnd > listStart, 'Expected renderListView');
+  const listBody = appJs.slice(listStart, listEnd);
+  assert.match(listBody, /renderQuickStatusSelectHtml\(item,\s*STATUS_COLUMNS\)/);
+  assert.match(listBody, /renderQuickDetailsButtonHtml\(item,\s*\{\s*className:\s*'table-details-btn'\s*\}\)/);
+  assert.match(listBody, /renderQuickDetailsButtonHtml\(item\)/);
+  assert.match(listBody, /bindQuickStatusSelects\(\$\('mainContent'\)\)/);
+  assert.match(listBody, /bindQuickDetailsButtons\(\$\('mainContent'\),\s*'list'\)/);
+  assert.match(listBody, /if\s*\(e\.target\.closest\(['"]select,\s*button,\s*a['"]\)\)\s*return;/);
+
+  // 4. Unified docked chat routing across openProjectAgent, Runners, Usage, and createItemForm
+  const openAgentStart = appJs.indexOf('async function openProjectAgent(');
+  const openAgentEnd = appJs.indexOf('async function loadItemChat(', openAgentStart);
+  const openAgentBody = appJs.slice(openAgentStart, openAgentEnd);
+  assert.match(openAgentBody, /openProjectAgent\(slug,\s*\{\s*fromView\s*=\s*state\.view\s*\}\s*=\s*\{\}\)/);
+  assert.match(
+    openAgentBody,
+    /return openItemFromView\(agentItem\.id,\s*\{\s*fromView,\s*initialPane:\s*'chat'\s*\}\)/
+  );
+  assert.equal(openAgentBody.includes('openItemDrawer('), false);
+
+  const jumpStart = appJs.indexOf('async function jumpToThreadInChats(');
+  const jumpEnd = appJs.indexOf('async function openItemDrawer(', jumpStart);
+  const jumpBody = appJs.slice(jumpStart, jumpEnd);
+  assert.match(jumpBody, /openProjectAgent\(projectSlug,\s*\{\s*fromView:\s*''\s*\}\)/);
+
+  const runnersStart = appJs.indexOf('function renderRunnersView()');
+  const runnersEnd = appJs.indexOf('function renderUsageView()', runnersStart);
+  const runnersBody = appJs.slice(runnersStart, runnersEnd);
+  assert.match(
+    runnersBody,
+    /openItemFromView\(el\.dataset\.openItem,\s*\{\s*fromView:\s*state\.view,\s*initialPane:\s*'chat'\s*\}\)/
+  );
+  assert.equal(runnersBody.includes('openItemDrawer('), false);
+
+  const usageStart = appJs.indexOf('function renderUsageView()');
+  const usageEnd = appJs.indexOf('function renderMain(', usageStart);
+  const usageBody = appJs.slice(usageStart, usageEnd);
+  assert.match(
+    usageBody,
+    /onOpenItem:\s*\(itemId\)\s*=>\s*openItemFromView\(itemId,\s*\{\s*fromView:\s*state\.view,\s*initialPane:\s*'chat'\s*\}\)/
+  );
+  assert.equal(usageBody.includes('openItemDrawer('), false);
+
+  const createFormStart = appJs.indexOf("$('createItemForm').addEventListener('submit'");
+  const createFormEnd = appJs.indexOf("$('projectName')?.addEventListener", createFormStart);
+  const createFormBody = appJs.slice(createFormStart, createFormEnd);
+  assert.match(
+    createFormBody,
+    /openItemFromView\(item\.id,\s*\{\s*fromView:\s*state\.view,\s*initialPane:\s*'chat'\s*\}\)/
+  );
+  assert.equal(createFormBody.includes('openItemDrawer('), false);
+
+  // 5. CSS: .card-status-select unhidden on desktop, styled for board & table, mobile rules preserved
+  const mobileHiddenBlock = /\.mobile-project-pill,[\s\S]*?display\s*:\s*none\s*;[\s\S]*?\}/.exec(css);
+  assert.ok(mobileHiddenBlock, 'Expected desktop mobile-only hidden selector block');
+  assert.equal(
+    mobileHiddenBlock[0].includes('.card-status-select'),
+    false,
+    '.card-status-select must not be hidden on desktop'
+  );
+  assert.match(css, /\.card-status-select\s*\{[^}]*height\s*:\s*22px\b[^}]*max-width\s*:\s*108px\b[^}]*font-size\s*:\s*11px\b/);
+  assert.match(css, /\.list-table\s+\.card-status-select\s*\{[^}]*height\s*:\s*26px\b/);
+  assert.match(css, /\.card-details-btn\s*,\s*\.table-details-btn\s*\{/);
+  assert.match(css, /@media\s*\(max-width:\s*768px\)[\s\S]*?\.card-status-select\s*\{[^}]*font-size\s*:\s*16px\b[^}]*height\s*:\s*auto\b/);
+  assert.match(css, /@media\s*\(max-width:\s*768px\)[\s\S]*?#btnOpenProjectAgent\s*\{[^}]*height\s*:\s*36px\b/);
 });
