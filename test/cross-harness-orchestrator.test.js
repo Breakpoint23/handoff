@@ -16,6 +16,10 @@ import {
   checkPrMergeReadiness,
   extractPrUrlFromText,
 } from '../src/core/cross-harness-orchestrator.js';
+import {
+  buildPlanReviewStagePrompt,
+  buildReviewStagePrompt,
+} from '../src/core/orchestrator.js';
 import { MemoryDbStore } from './helpers/memory-db-store.js';
 
 function makeMockAdapter(harnessId, handler) {
@@ -2498,6 +2502,679 @@ test('FEAT-052 runner single-turn stall recovery: auto-resumes once with externa
     assert.equal(doneCancel.status, 'cancelled');
   } finally {
     server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('BUG-015: runPlanWithReview recovers empty stage-plan-review (with and without deniedActions/ACP denials) via 1 resumed retry turn and falls back to SKIPPED with diagnostics on double-empty', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-bug015-plan-review-'));
+
+  try {
+    // Case A: Empty stage-plan-review WITHOUT deniedActions -> resumes externalSessionId and recovers
+    const callsA = [];
+    const targetsA = makeBaseTargets({
+      plannerHandler: async () => ({
+        ok: true,
+        code: 0,
+        externalSessionId: 'plan-a-1',
+        response: '### Stage 1 Plan A\n1. Update helper.',
+        durationMs: 20,
+      }),
+      reviewHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        callsA.push({ stage: st, resume: opts.resumeSessionId, prompt: opts.prompt });
+        if (st === 'stage-plan-review') {
+          return {
+            ok: true,
+            code: 0,
+            stopReason: 'end_turn',
+            externalSessionId: 'rev-a-sess-1',
+            response: '',
+            durationMs: 20,
+          };
+        }
+        if (st === 'stage-plan-review-retry') {
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'rev-a-sess-1',
+            model: 'gpt-5.1-codex-mini',
+            response: 'VERDICT: APPROVE\n- Recovered plan review cleanly.',
+            durationMs: 25,
+          };
+        }
+        throw new Error(`Unexpected review stage: ${st}`);
+      },
+    });
+
+    const resA = await runPlanWithReview({
+      plannerTarget: targetsA.plannerTarget,
+      reviewTarget: targetsA.reviewTarget,
+      planPrompt: 'Plan BUG-015 A',
+      session: { id: 's-bug015-pr-a', harness: 'claude', action: 'plan' },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(resA.ok, true);
+    assert.equal(resA.orchestrationMeta.reviewerVerdict, 'APPROVE');
+    assert.deepEqual(
+      callsA.map((c) => `${c.stage}:${c.resume}`),
+      ['stage-plan-review:', 'stage-plan-review-retry:rev-a-sess-1']
+    );
+    assert.match(callsA[1].prompt, /VERDICT: APPROVE/);
+    assert.match(resA.response, /Plan Review \(`APPROVE`\)/);
+
+    // Case B: Empty stage-plan-review WITH deniedActions + ACP onPermissionRequest denial -> names blocked commands and recovers without polluting deniedActions
+    const callsB = [];
+    const targetsB = makeBaseTargets({
+      plannerHandler: async () => ({
+        ok: true,
+        code: 0,
+        externalSessionId: 'plan-b-1',
+        response: '### Stage 1 Plan B\n1. Add du validator.',
+        durationMs: 20,
+      }),
+      reviewHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        callsB.push({ stage: st, resume: opts.resumeSessionId, prompt: opts.prompt });
+        if (st === 'stage-plan-review') {
+          await opts.onPermissionRequest?.(
+            {
+              toolName: 'run_command',
+              title: 'Run shell',
+              command: 'python3 -c "print(1)"',
+              options: [{ optionId: 'reject_once', kind: 'reject_once' }],
+            },
+            {}
+          );
+          return {
+            ok: true,
+            code: 0,
+            stopReason: 'end_turn',
+            externalSessionId: 'rev-b-sess-2',
+            deniedActions: [{ command: 'du -sh data/public_docs' }],
+            response: '',
+            durationMs: 25,
+          };
+        }
+        if (st === 'stage-plan-review-retry') {
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'rev-b-sess-2',
+            response: 'VERDICT: APPROVE\n- Verified without blocked shell calls.',
+            durationMs: 20,
+          };
+        }
+        throw new Error(`Unexpected review stage: ${st}`);
+      },
+    });
+
+    const resB = await runPlanWithReview({
+      plannerTarget: targetsB.plannerTarget,
+      reviewTarget: targetsB.reviewTarget,
+      planPrompt: 'Plan BUG-015 B',
+      session: { id: 's-bug015-pr-b', harness: 'claude', action: 'plan' },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      onPermissionRequest: async () => ({
+        outcome: 'selected',
+        optionId: 'reject_once',
+        optionKind: 'reject_once',
+        reason: 'Blocked in read-only sandbox mode',
+      }),
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(resB.ok, true);
+    assert.equal(resB.orchestrationMeta.reviewerVerdict, 'APPROVE');
+    assert.deepEqual(resB.deniedActions, []);
+    assert.equal(callsB.length, 2);
+    assert.equal(callsB[1].stage, 'stage-plan-review-retry');
+    assert.equal(callsB[1].resume, 'rev-b-sess-2');
+    assert.match(callsB[1].prompt, /du -sh data\/public_docs/);
+    assert.match(callsB[1].prompt, /python3 -c "print\(1\)"/);
+
+    // Case C: Double-empty stage-plan-review -> falls back to SKIPPED with diagnostic denied-command reason
+    const callsC = [];
+    const targetsC = makeBaseTargets({
+      plannerHandler: async () => ({
+        ok: true,
+        code: 0,
+        externalSessionId: 'plan-c-1',
+        response: '### Stage 1 Plan C\n1. Keep safe fallback.',
+        durationMs: 20,
+      }),
+      reviewHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        callsC.push({ stage: st, resume: opts.resumeSessionId, prompt: opts.prompt });
+        return {
+          ok: true,
+          code: 0,
+          stopReason: 'end_turn',
+          externalSessionId: '',
+          deniedActions: st === 'stage-plan-review' ? [{ command: 'curl https://example.com' }] : [],
+          response: '',
+          durationMs: 15,
+        };
+      },
+    });
+
+    const resC = await runPlanWithReview({
+      plannerTarget: targetsC.plannerTarget,
+      reviewTarget: targetsC.reviewTarget,
+      planPrompt: 'Plan BUG-015 C',
+      session: { id: 's-bug015-pr-c', harness: 'claude', action: 'plan' },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(resC.ok, true);
+    assert.equal(resC.orchestrationMeta.reviewerVerdict, 'SKIPPED');
+    assert.deepEqual(
+      callsC.map((c) => c.stage),
+      ['stage-plan-review', 'stage-plan-review-retry']
+    );
+    // Without externalSessionId, retry must inline the original review prompt
+    assert.match(callsC[1].prompt, /Stage 1 Plan C/);
+    assert.match(resC.orchestrationMeta.reviewSkippedReason, /empty reviewer output after 1 retry/i);
+    assert.match(resC.orchestrationMeta.reviewSkippedReason, /curl https:\/\/example\.com/);
+    assert.ok(resC.response.startsWith('### Stage 1 Plan C'));
+    assert.match(resC.response, /Plan Review \(`SKIPPED`\)/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('BUG-015: stage-plan-revise recovers empty output via stage-plan-revise-retry and falls back cleanly on double-empty', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-bug015-plan-revise-'));
+
+  try {
+    // Case A: Empty stage-plan-revise recovers via stage-plan-revise-retry
+    const plannerCallsA = [];
+    const targetsA = makeBaseTargets({
+      plannerHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        plannerCallsA.push({ stage: st, resume: opts.resumeSessionId, prompt: opts.prompt });
+        if (st === 'stage-plan') {
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'planner-rev-1',
+            response: '### Stage 1 Draft\n1. Initial step.',
+            durationMs: 20,
+          };
+        }
+        if (st === 'stage-plan-revise') {
+          return {
+            ok: true,
+            code: 0,
+            stopReason: 'end_turn',
+            externalSessionId: 'planner-rev-1',
+            deniedActions: [{ command: 'python3 -c "check()"' }],
+            response: '',
+            durationMs: 15,
+          };
+        }
+        if (st === 'stage-plan-revise-retry') {
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'planner-rev-1',
+            model: 'claude-sonnet-4-5',
+            response: '### Revised Plan After Retry\n1. Initial step.\n2. Address review finding.',
+            durationMs: 25,
+          };
+        }
+        throw new Error(`Unexpected planner stage: ${st}`);
+      },
+      reviewHandler: async () => ({
+        ok: true,
+        code: 0,
+        response: 'VERDICT: CHANGES_REQUESTED\n- Add finding #2.',
+        durationMs: 15,
+      }),
+    });
+
+    const resA = await runPlanWithReview({
+      plannerTarget: targetsA.plannerTarget,
+      reviewTarget: targetsA.reviewTarget,
+      planPrompt: 'Plan revision retry',
+      session: { id: 's-bug015-rev-a', harness: 'claude', action: 'plan' },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(resA.ok, true);
+    assert.equal(resA.externalSessionId, 'planner-rev-1');
+    assert.equal(resA.orchestrationMeta.reviewerVerdict, 'CHANGES_REQUESTED');
+    assert.equal(resA.orchestrationMeta.revised, true);
+    assert.deepEqual(
+      plannerCallsA.map((c) => `${c.stage}:${c.resume}`),
+      [
+        'stage-plan:',
+        'stage-plan-revise:planner-rev-1',
+        'stage-plan-revise-retry:planner-rev-1',
+      ]
+    );
+    assert.match(plannerCallsA[2].prompt, /python3 -c "check\(\)"/);
+    assert.ok(resA.response.startsWith('### Revised Plan After Retry'));
+    assert.match(resA.response, /Plan Review \(`CHANGES_REQUESTED` → Revised\)/);
+
+    // Case B: Double-empty stage-plan-revise falls back to Stage 1 plan with diagnostic revisionSkippedReason
+    const plannerCallsB = [];
+    const targetsB = makeBaseTargets({
+      plannerHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        plannerCallsB.push(st);
+        if (st === 'stage-plan') {
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'planner-rev-2',
+            response: '### Stage 1 Fallback Plan\n1. Safe baseline.',
+            durationMs: 20,
+          };
+        }
+        return {
+          ok: true,
+          code: 0,
+          stopReason: 'end_turn',
+          externalSessionId: 'planner-rev-2',
+          deniedActions: st === 'stage-plan-revise' ? [{ command: 'wget https://example.com' }] : [],
+          response: '',
+          durationMs: 15,
+        };
+      },
+      reviewHandler: async () => ({
+        ok: true,
+        code: 0,
+        response: 'VERDICT: CHANGES_REQUESTED\n- Missing detail.',
+        durationMs: 15,
+      }),
+    });
+
+    const resB = await runPlanWithReview({
+      plannerTarget: targetsB.plannerTarget,
+      reviewTarget: targetsB.reviewTarget,
+      planPrompt: 'Plan revision double empty',
+      session: { id: 's-bug015-rev-b', harness: 'claude', action: 'plan' },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(resB.ok, true);
+    assert.equal(resB.orchestrationMeta.reviewerVerdict, 'CHANGES_REQUESTED');
+    assert.equal(resB.orchestrationMeta.revised, false);
+    assert.deepEqual(plannerCallsB, ['stage-plan', 'stage-plan-revise', 'stage-plan-revise-retry']);
+    assert.match(resB.orchestrationMeta.revisionSkippedReason, /empty revision output after 1 retry/i);
+    assert.match(resB.orchestrationMeta.revisionSkippedReason, /wget https:\/\/example\.com/);
+    assert.ok(resB.response.startsWith('### Stage 1 Fallback Plan'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('BUG-015: runQuickWorkWithReview recovers empty stage-review via stage-review-retry and falls back to SKIPPED with ok:true on double-empty', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-bug015-quick-work-'));
+
+  try {
+    // Case A: Empty stage-review recovers via resumed stage-review-retry
+    const reviewCallsA = [];
+    const targetsA = makeBaseTargets({
+      implementHandler: async () => ({
+        ok: true,
+        code: 0,
+        externalSessionId: 'qw-impl-1',
+        response: 'Committed local changes on fix/bug-015.',
+        durationMs: 25,
+      }),
+      reviewHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        reviewCallsA.push({ stage: st, resume: opts.resumeSessionId, prompt: opts.prompt });
+        if (st === 'stage-review') {
+          return {
+            ok: true,
+            code: 0,
+            stopReason: 'end_turn',
+            externalSessionId: 'qw-rev-1',
+            deniedActions: [{ command: 'python3 -m json.tool package.json' }],
+            response: '',
+            durationMs: 15,
+          };
+        }
+        if (st === 'stage-review-retry') {
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'qw-rev-1',
+            response: 'VERDICT: APPROVE\n- Quick work diff verified cleanly.',
+            durationMs: 20,
+          };
+        }
+        throw new Error(`Unexpected review stage: ${st}`);
+      },
+    });
+
+    const resA = await runQuickWorkWithReview({
+      implementTarget: targetsA.plannerTarget,
+      reviewTarget: targetsA.reviewTarget,
+      implementPrompt: 'Quick fix',
+      session: { id: 's-bug015-qw-a', harness: 'claude', action: 'work' },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      inspectRepoStateFn: () => ({ branch: 'fix/bug-015', headSha: 'abc015' }),
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(resA.ok, true);
+    assert.equal(resA.orchestrationMeta.reviewerVerdict, 'APPROVE');
+    assert.deepEqual(resA.deniedActions, []);
+    assert.deepEqual(
+      reviewCallsA.map((c) => `${c.stage}:${c.resume}`),
+      ['stage-review:', 'stage-review-retry:qw-rev-1']
+    );
+    assert.match(reviewCallsA[1].prompt, /python3 -m json\.tool package\.json/);
+
+    // Case B: Double-empty stage-review -> SKIPPED with ok:true (stage-review-retry excluded from failedPrimary)
+    const reviewCallsB = [];
+    const targetsB = makeBaseTargets({
+      implementHandler: async () => ({
+        ok: true,
+        code: 0,
+        externalSessionId: 'qw-impl-2',
+        response: 'Committed local changes on fix/bug-015.',
+        durationMs: 25,
+      }),
+      reviewHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        reviewCallsB.push(st);
+        return {
+          ok: true,
+          code: 0,
+          stopReason: 'end_turn',
+          externalSessionId: 'qw-rev-2',
+          deniedActions: st === 'stage-review' ? [{ command: 'du --files0-from=list.txt' }] : [],
+          response: '',
+          durationMs: 15,
+        };
+      },
+    });
+
+    const resB = await runQuickWorkWithReview({
+      implementTarget: targetsB.plannerTarget,
+      reviewTarget: targetsB.reviewTarget,
+      implementPrompt: 'Quick fix double empty',
+      session: { id: 's-bug015-qw-b', harness: 'claude', action: 'work' },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      inspectRepoStateFn: () => ({ branch: 'fix/bug-015', headSha: 'def015' }),
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(resB.ok, true, 'Quick Work must still succeed when optional Code Reviewer falls back to SKIPPED');
+    assert.equal(resB.orchestrationMeta.reviewerVerdict, 'SKIPPED');
+    assert.deepEqual(reviewCallsB, ['stage-review', 'stage-review-retry']);
+    assert.match(resB.orchestrationMeta.reviewSkippedReason, /empty reviewer output after 1 retry/i);
+    assert.match(resB.orchestrationMeta.reviewSkippedReason, /du --files0-from=list\.txt/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('BUG-015: runCrossHarnessOrchestration recovers empty stage-review, blocks Stage 4 Delivery on double-empty instead of UNKNOWN bypass, and survives double-empty stage-plan-review', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-bug015-orch-'));
+
+  try {
+    // Case A: Empty stage-review with deniedActions recovers via stage-review-retry -> proceeds to Stage 4 Delivery & Merge Card
+    const stagesA = [];
+    const mergesA = [];
+    let retryPromptA = '';
+    const tA = makeBaseTargets({
+      implementHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        stagesA.push(st);
+        if (st === 'stage-implement') {
+          return { ok: true, code: 0, externalSessionId: 'impl-a', response: 'Committed locally.', durationMs: 20 };
+        }
+        if (st === 'stage-deliver') {
+          return { ok: true, code: 0, externalSessionId: 'impl-a', response: 'Opened https://github.com/Breakpoint23/handoff/pull/150', durationMs: 20 };
+        }
+        throw new Error(`Unexpected implement stage: ${st}`);
+      },
+      reviewHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        stagesA.push(st);
+        if (st === 'stage-review') {
+          return {
+            ok: true,
+            code: 0,
+            stopReason: 'end_turn',
+            externalSessionId: 'orch-rev-a',
+            deniedActions: [{ command: 'awk "{print $1}" src/server.js' }],
+            response: '',
+            durationMs: 15,
+          };
+        }
+        if (st === 'stage-review-retry') {
+          assert.equal(opts.resumeSessionId, 'orch-rev-a');
+          retryPromptA = opts.prompt;
+          return { ok: true, code: 0, externalSessionId: 'orch-rev-a', response: 'VERDICT: APPROVE\n- Clean diff.', durationMs: 20 };
+        }
+        throw new Error(`Unexpected review stage: ${st}`);
+      },
+    });
+
+    const resA = await runCrossHarnessOrchestration({
+      pipeline: {
+        engine: 'runner',
+        maxReviewCycles: 1,
+        stages: {
+          plan: { ...tA.plannerTarget, enabled: false },
+          explore: { ...tA.exploreTarget, enabled: false },
+          implement: tA.plannerTarget,
+          review: tA.reviewTarget,
+        },
+      },
+      session: { id: 's-bug015-orch-a', harness: 'claude', action: 'orchestrate', metadata: { delivery_policy: 'pr_approval', target_branch: 'v2' } },
+      item: { ...sampleItem, body: '### Proposed Plan\n1. Ready.' },
+      project: sampleProject,
+      recentMessages: [],
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      inspectRepoStateFn: async () => ({
+        branch: 'fix/bug-015-reviewer-empty-retry',
+        headSha: 'abc015a',
+        prUrl: 'https://github.com/Breakpoint23/handoff/pull/150',
+      }),
+      onSubmitMergeProposal: async (p) => { mergesA.push(p); return { proposal: { id: 'pm-150' } }; },
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(resA.ok, true);
+    assert.equal(resA.orchestrationMeta.reviewerVerdict, 'APPROVE');
+    assert.deepEqual(resA.deniedActions, [], 'Recovered read-only reviewer denials must not trigger needsApproval');
+    assert.deepEqual(stagesA, ['stage-implement', 'stage-review', 'stage-review-retry', 'stage-deliver']);
+    assert.match(retryPromptA, /awk "\{print \$1\}" src\/server\.js/);
+    assert.equal(mergesA.length, 1);
+
+    // Case B: Double-empty stage-review MUST fail with reviewerVerdict='ERROR' and block Stage 4 Delivery (no UNKNOWN bypass!)
+    const stagesB = [];
+    const mergesB = [];
+    const tB = makeBaseTargets({
+      implementHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        stagesB.push(st);
+        if (st === 'stage-implement') {
+          return { ok: true, code: 0, externalSessionId: 'impl-b', response: 'Committed locally.', durationMs: 20 };
+        }
+        throw new Error(`Stage ${st} must NOT run after empty Code Review retry failure`);
+      },
+      reviewHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        stagesB.push(st);
+        return {
+          ok: true,
+          code: 0,
+          stopReason: 'end_turn',
+          externalSessionId: 'orch-rev-b',
+          deniedActions: st === 'stage-review' ? [{ command: 'python3 -c "bad()"' }] : [],
+          response: '',
+          durationMs: 15,
+        };
+      },
+    });
+
+    const resB = await runCrossHarnessOrchestration({
+      pipeline: {
+        engine: 'runner',
+        maxReviewCycles: 1,
+        stages: {
+          plan: { ...tB.plannerTarget, enabled: false },
+          explore: { ...tB.exploreTarget, enabled: false },
+          implement: tB.plannerTarget,
+          review: tB.reviewTarget,
+        },
+      },
+      session: { id: 's-bug015-orch-b', harness: 'claude', action: 'orchestrate', metadata: { delivery_policy: 'pr_approval', target_branch: 'v2' } },
+      item: { ...sampleItem, body: '### Proposed Plan\n1. Ready.' },
+      project: sampleProject,
+      recentMessages: [],
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      inspectRepoStateFn: async () => ({
+        branch: 'fix/bug-015-reviewer-empty-retry',
+        headSha: 'abc015b',
+        prUrl: 'https://github.com/Breakpoint23/handoff/pull/151',
+      }),
+      onSubmitMergeProposal: async (p) => { mergesB.push(p); return { proposal: { id: 'pm-151' } }; },
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(resB.ok, false);
+    assert.equal(resB.code, 1);
+    assert.equal(resB.orchestrationMeta.reviewerVerdict, 'ERROR');
+    assert.equal(resB.orchestrationMeta.mergeProposalSubmitted, false);
+    assert.equal(mergesB.length, 0);
+    assert.deepEqual(stagesB, ['stage-implement', 'stage-review', 'stage-review-retry']);
+    assert.match(resB.error, /Review stage stage-review.*returned empty output after 1 retry/i);
+    assert.match(resB.error, /python3 -c "bad\(\)"/);
+
+    // Case C: Double-empty stage-plan-review in runCrossHarnessOrchestration falls back to SKIPPED and overall pipeline succeeds
+    const stagesC = [];
+    const tC = makeBaseTargets({
+      implementHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        stagesC.push(st);
+        if (st === 'stage-plan') {
+          return { ok: true, code: 0, externalSessionId: 'plan-c', response: '### Stage 1 Plan\n1. Build.', durationMs: 20 };
+        }
+        if (st === 'stage-implement') {
+          return { ok: true, code: 0, externalSessionId: 'impl-c', response: 'Committed locally.', durationMs: 20 };
+        }
+        if (st === 'stage-deliver') {
+          return { ok: true, code: 0, externalSessionId: 'impl-c', response: 'Opened https://github.com/Breakpoint23/handoff/pull/152', durationMs: 20 };
+        }
+        throw new Error(`Unexpected implement stage: ${st}`);
+      },
+      reviewHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        stagesC.push(st);
+        if (st === 'stage-plan-review' || st === 'stage-plan-review-retry') {
+          return { ok: true, code: 0, stopReason: 'end_turn', externalSessionId: 'pr-c', response: '', durationMs: 10 };
+        }
+        if (st === 'stage-review') {
+          return { ok: true, code: 0, response: 'VERDICT: APPROVE\n- LGTM.', durationMs: 15 };
+        }
+        throw new Error(`Unexpected review stage: ${st}`);
+      },
+    });
+
+    const resC = await runCrossHarnessOrchestration({
+      pipeline: {
+        engine: 'runner',
+        maxReviewCycles: 1,
+        stages: {
+          plan: { ...tC.plannerTarget, enabled: true },
+          explore: { ...tC.exploreTarget, enabled: true },
+          implement: tC.plannerTarget,
+          review: tC.reviewTarget,
+        },
+      },
+      session: { id: 's-bug015-orch-c', harness: 'claude', action: 'orchestrate', metadata: { delivery_policy: 'pr_approval', target_branch: 'v2' } },
+      item: sampleItem,
+      project: sampleProject,
+      recentMessages: [],
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      inspectRepoStateFn: async () => ({
+        branch: 'fix/bug-015-reviewer-empty-retry',
+        headSha: 'abc015c',
+        prUrl: 'https://github.com/Breakpoint23/handoff/pull/152',
+      }),
+      onSubmitMergeProposal: async () => ({ proposal: { id: 'pm-152' } }),
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(resC.ok, true, 'Double-empty stage-plan-review must not fail runCrossHarnessOrchestration');
+    assert.equal(resC.orchestrationMeta.planReviewVerdict, 'SKIPPED');
+    assert.match(resC.orchestrationMeta.planReviewSkippedReason, /empty reviewer output after 1 retry/i);
+    assert.equal(resC.orchestrationMeta.reviewerVerdict, 'APPROVE');
+    assert.deepEqual(stagesC, [
+      'stage-plan',
+      'stage-plan-review',
+      'stage-plan-review-retry',
+      'stage-implement',
+      'stage-review',
+      'stage-deliver',
+    ]);
+
+    // Case D: Reviewer prompts include concise read-only tool hygiene note
+    const codeReviewPrompt = buildReviewStagePrompt({
+      item: sampleItem,
+      project: sampleProject,
+      session: { id: 's-prompt-1' },
+      implementSummary: 'Done.',
+      targetBranch: 'v2',
+    });
+    const ticketPlanReviewPrompt = buildPlanReviewStagePrompt({
+      item: sampleItem,
+      project: sampleProject,
+      session: { id: 's-prompt-2' },
+      proposedPlan: '### Plan\n1. Step',
+      planScope: 'ticket',
+    });
+    const agentPlanReviewPrompt = buildPlanReviewStagePrompt({
+      item: { ...sampleItem, id: 'AGENT-HANDOFF', type: 'agent' },
+      project: sampleProject,
+      session: { id: 's-prompt-3' },
+      proposedPlan: '### Research\n1. Step',
+      planScope: 'agent',
+    });
+    for (const p of [codeReviewPrompt, ticketPlanReviewPrompt, agentPlanReviewPrompt]) {
+      assert.match(p, /read_file.*simple whitelisted read-only commands/i);
+      assert.match(p, /complex compound shell chains/i);
+    }
+  } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

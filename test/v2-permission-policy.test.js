@@ -2715,3 +2715,97 @@ test('FEAT-061: merge-session allows strictly non-force git branch -d <sourceBra
   const roBranchRes = evaluatePermissionRequest(shellReq('git branch --list'), mergeCtx);
   assert.equal(roBranchRes.decision, 'allow');
 });
+
+test('BUG-015: safe read-only du commands are allowed while file-reading du flags (--files0-from, --exclude-from, -X) fail closed', () => {
+  const safeDuCommands = [
+    'du -sh data/public_docs',
+    'du -h --max-depth=1 .',
+    'du -scakmbLx --apparent-size --exclude=node_modules .',
+    'du -d 2 -k src',
+    'du --max-depth 1 --exclude dist .',
+    'du -sh -- -X',
+    'du -sh src && ls -la',
+    'du -h -d1 src | sort -h',
+  ];
+
+  for (const cmd of safeDuCommands) {
+    const classified = classifyShellCommand(cmd, { cliPath: CLI_PATH, cwd: TOOL_ROOT });
+    assert.equal(
+      classified.category,
+      'read_only',
+      `Expected read_only classification for safe du command: ${cmd} (got ${classified.category}: ${classified.reason})`
+    );
+
+    const sandboxRes = evaluatePermissionRequest(shellReq(cmd), {
+      isAgent: false,
+      action: 'plan',
+      sandbox: true,
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+    });
+    assert.equal(
+      sandboxRes.decision,
+      'allow',
+      `Expected ALLOW in sandboxed read-only mode for: ${cmd} (got ${sandboxRes.decision}: ${sandboxRes.reason})`
+    );
+    assert.equal(sandboxRes.resolution?.optionId, 'allow_once');
+  }
+
+  const unsafeDuCommands = [
+    'du --files0-from=x',
+    'du --files0-from x',
+    'du --files0=x',
+    'du -X x',
+    'du -X/etc/passwd',
+    'du -sX x',
+    'du -hX x',
+    'du -shXfile',
+    'du --exclude-from=x',
+    'du --exclude-from x',
+    'du --exclude-f=x',
+    'du -d -X',
+    'du --exclude -X .',
+    'du -sh src && du -X /etc/passwd .',
+  ];
+
+  for (const cmd of unsafeDuCommands) {
+    const classified = classifyShellCommand(cmd, { cliPath: CLI_PATH, cwd: TOOL_ROOT });
+    assert.equal(
+      classified.category,
+      'mutating',
+      `Expected mutating classification for unsafe du command: ${cmd} (got ${classified.category}: ${classified.reason})`
+    );
+    assert.equal(
+      classified.rule,
+      'shell_mutating_flag',
+      `Expected shell_mutating_flag rule for unsafe du command: ${cmd} (got ${classified.rule})`
+    );
+
+    const sandboxRes = evaluatePermissionRequest(shellReq(cmd), {
+      isAgent: false,
+      action: 'plan',
+      sandbox: true,
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+    });
+    assert.equal(
+      sandboxRes.decision,
+      'deny',
+      `Expected DENY in sandboxed read-only mode for: ${cmd} (got ${sandboxRes.decision}: ${sandboxRes.reason})`
+    );
+    assert.equal(sandboxRes.resolution?.optionId, 'reject_once');
+
+    const workRes = evaluatePermissionRequest(shellReq(cmd), {
+      isAgent: false,
+      action: 'work',
+      sandbox: false,
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+    });
+    assert.equal(
+      workRes.decision,
+      'ask',
+      `Expected ASK in writable mode for: ${cmd} (got ${workRes.decision}: ${workRes.reason})`
+    );
+  }
+});

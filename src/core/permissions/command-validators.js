@@ -35,6 +35,7 @@ export const READ_ONLY_SHELL_COMMANDS = Object.freeze([
   'diff',
   'file',
   'tree',
+  'du',
   'pwd',
   'which',
   'jq',
@@ -608,6 +609,56 @@ function validateUniqArgs(args) {
         reason: 'uniq with an output file argument writes to disk and is disallowed',
         rule: 'shell_mutating_flag',
       };
+    }
+  }
+  return { ok: true };
+}
+
+function validateDuArgs(args) {
+  const LONG_VALUE_FLAGS = new Set([
+    '--max-depth',
+    '--block-size',
+    '--exclude',
+    '--threshold',
+    '--time-style',
+  ]);
+  const SHORT_VALUE_FLAGS = new Set(['d', 'B', 't']);
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--') break;
+    if (!arg.startsWith('-') || arg === '-') continue;
+
+    if (arg.startsWith('--')) {
+      const lower = arg.toLowerCase();
+      if (lower.startsWith('--f') || lower.startsWith('--exclude-')) {
+        return {
+          ok: false,
+          reason: `Disallowed file-reading du flag "${arg}"`,
+          rule: 'shell_mutating_flag',
+        };
+      }
+      if (LONG_VALUE_FLAGS.has(arg) && i + 1 < args.length && !args[i + 1].startsWith('-')) {
+        i++;
+      }
+      continue;
+    }
+
+    for (let j = 1; j < arg.length; j++) {
+      const ch = arg[j];
+      if (ch === 'X') {
+        return {
+          ok: false,
+          reason: `Disallowed file-reading du flag "${arg}"`,
+          rule: 'shell_mutating_flag',
+        };
+      }
+      if (SHORT_VALUE_FLAGS.has(ch)) {
+        if (j === arg.length - 1 && i + 1 < args.length && !args[i + 1].startsWith('-')) {
+          i++;
+        }
+        break;
+      }
     }
   }
   return { ok: true };
@@ -1873,6 +1924,11 @@ export function validateSingleSegment(
       }
     } else if (cmd === 'uniq') {
       const check = validateUniqArgs(args);
+      if (!check.ok) {
+        return { ok: false, category: 'mutating', reason: check.reason, rule: check.rule, commandName: cmd };
+      }
+    } else if (cmd === 'du') {
+      const check = validateDuArgs(args);
       if (!check.ok) {
         return { ok: false, category: 'mutating', reason: check.reason, rule: check.rule, commandName: cmd };
       }
