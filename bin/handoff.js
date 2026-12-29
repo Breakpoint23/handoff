@@ -81,7 +81,7 @@ Inter-Agent Bus (requires active agent session via HANDOFF_SESSION_ID):
 Host Runner & Setup:
   handoff setup [--mode all-in-one|connect-runner] [--tls caddy|tailscale|local] [--domain <host>] [--url <url>] [--pair <token>] [--name <runner-name>] [--install-service] [--start] [--non-interactive] [--json]
   handoff pair <pairing-token> --url <server-url> [--name <runner-name>] [--projects-dir <dir>] [--install-service] [--no-sync-skills] [--json]
-  handoff doctor [--skip-ssh] [--json]
+  handoff doctor [--security] [--skip-ssh] [--json]
   handoff prune-branches [--path <dir>|--project <slug>] [--target <branch>] [--apply] [--remote] [--include-squashed] [--json]
   handoff configure [--url https://handoff.example.com] [--token <runner-token>] [--name <runner-name>] [--projects-dir <dir>] [--workspace-roots <dir1,dir2>]
   handoff discover [--roots <dir1,dir2>] [--json]
@@ -205,7 +205,27 @@ async function main() {
     }
 
     case 'doctor': {
-      const { runDoctor, formatDoctorReport } = await import('../src/core/doctor.js');
+      const {
+        runDoctor,
+        formatDoctorReport,
+        runSecurityDoctor,
+        formatSecurityDoctorReport,
+      } = await import('../src/core/doctor.js');
+      if (flags.security) {
+        const report = runSecurityDoctor({
+          config: cfg,
+          env: process.env,
+        });
+        if (flags.json) {
+          console.log(JSON.stringify(report, null, 2));
+        } else {
+          console.log(formatSecurityDoctorReport(report));
+        }
+        if (!report.ok) {
+          process.exitCode = 1;
+        }
+        return;
+      }
       const report = await runDoctor({
         config: cfg,
         skipSsh: Boolean(flags['skip-ssh']),

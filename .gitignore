@@ -6,6 +6,7 @@
 .fbt-config.json
 SESSION_HANDOFF.md
 .env
+.env.hardened
 Caddyfile
 docker-compose.caddy.yml
 docker-compose.tailscale.yml

@@ -6,6 +6,7 @@ import { createPool } from '../db/pool.js';
 import { resolveProjectPath, getDefaultRunnerLogsDir } from './runner.js';
 import { createDefaultHarnessRegistry, defaultExecCommand } from './harnesses/index.js';
 import { normalizeServerUrl } from './pairing.js';
+import { resolveSecurityProfile, MIN_HARDENED_SECRET_LENGTH } from './hardening.js';
 import {
   DEFAULT_LOG_RETENTION_DAYS,
   DEFAULT_LOG_MAX_FILES,
@@ -719,6 +720,442 @@ export function formatDoctorReport(report) {
   lines.push(
     '',
     `Summary: ${s.pass} passed, ${s.warn} warning(s), ${s.fail} failed (${report.ok ? 'HEALTHY' : 'ACTION REQUIRED'})`
+  );
+
+  return lines.join('\n');
+}
+
+const PLACEHOLDER_SECRET_RE =
+  /(?:change[_-]?me|handoff_change_me|replace[_-]?me|placeholder|changeme|your[_-]?(?:secret|token|password))/i;
+
+const SCRYPT_HASH_RE = /^scrypt\$[^$]+\$[^$]+$/;
+
+function isLoopbackHost(rawHost) {
+  const clean = String(rawHost || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '');
+  if (!clean) return false;
+  if (clean === 'localhost' || clean === '::1') return true;
+  if (/^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/.test(clean)) {
+    return true;
+  }
+  return false;
+}
+
+function inspectSecretStrength(name, rawValue) {
+  const val = String(rawValue || '').trim();
+  if (!val) return `${name} is not set`;
+  if (PLACEHOLDER_SECRET_RE.test(val)) return `${name} uses an insecure placeholder value`;
+  if (val.length < MIN_HARDENED_SECRET_LENGTH) {
+    return `${name} is too short (${val.length} chars, minimum ${MIN_HARDENED_SECRET_LENGTH})`;
+  }
+  return '';
+}
+
+/**
+ * Offline security posture audit for `handoff doctor --security [--json]` (FEAT-064).
+ */
+export function runSecurityDoctor({
+  config = null,
+  configPath = null,
+  fsImpl = fs,
+  env = null,
+  platform = process.platform,
+} = {}) {
+  const cfg = config || loadConfig();
+  const effectiveEnv = env !== null ? env : config ? {} : process.env;
+  const cfgPath = configPath !== null ? configPath : getConfigPath();
+  const security = resolveSecurityProfile(cfg, effectiveEnv);
+  const checks = [];
+
+  // 1. Config file permissions (0600)
+  const hasConfigFile = Boolean(cfgPath && fsImpl.existsSync(cfgPath));
+  if (!hasConfigFile) {
+    checks.push({
+      id: 'config_permissions',
+      label: 'Config File Permissions',
+      status: 'pass',
+      detail: 'No local config file (using environment variables)',
+      hint: '',
+    });
+  } else if (platform === 'win32') {
+    checks.push({
+      id: 'config_permissions',
+      label: 'Config File Permissions',
+      status: 'pass',
+      detail: `${cfgPath} (POSIX mode check skipped on win32)`,
+      hint: '',
+    });
+  } else {
+    try {
+      const stat = fsImpl.statSync(cfgPath);
+      const mode = typeof stat.mode === 'number' ? stat.mode & 0o777 : null;
+      if (mode === null) {
+        checks.push({
+          id: 'config_permissions',
+          label: 'Config File Permissions',
+          status: 'warn',
+          detail: `${cfgPath} (unable to read file mode)`,
+          hint: `Ensure ${cfgPath} is readable only by the owner (\`chmod 600 ${cfgPath}\`).`,
+        });
+      } else {
+        const modeStr = `0${mode.toString(8).padStart(3, '0')}`;
+        if ((mode & 0o077) !== 0) {
+          checks.push({
+            id: 'config_permissions',
+            label: 'Config File Permissions',
+            status: 'fail',
+            detail: `${cfgPath} has mode ${modeStr} (group/other access permitted)`,
+            hint: `Run \`chmod 600 ${cfgPath}\` to protect stored secrets and tokens.`,
+          });
+        } else {
+          checks.push({
+            id: 'config_permissions',
+            label: 'Config File Permissions',
+            status: 'pass',
+            detail: `${cfgPath} (mode ${modeStr})`,
+            hint: '',
+          });
+        }
+      }
+    } catch (err) {
+      checks.push({
+        id: 'config_permissions',
+        label: 'Config File Permissions',
+        status: 'warn',
+        detail: `Could not stat ${cfgPath}: ${err?.message || String(err)}`,
+        hint: `Verify ownership and permissions (\`chmod 600 ${cfgPath}\`).`,
+      });
+    }
+  }
+
+  // 2. Security Profile
+  checks.push({
+    id: 'profile',
+    label: 'Security Profile',
+    status: security.profile === 'hardened' ? 'pass' : 'warn',
+    detail:
+      security.profile === 'hardened'
+        ? 'HANDOFF_PROFILE=hardened (fail-closed)'
+        : 'HANDOFF_PROFILE=standard (permissive defaults)',
+    hint:
+      security.profile === 'hardened'
+        ? ''
+        : 'Set HANDOFF_PROFILE=hardened for work servers and shared/untrusted networks.',
+  });
+
+  // 3. Web Authentication
+  const passwordHash = String(cfg.auth?.passwordHash || '').trim();
+  const plaintextPassword = String(cfg.auth?.password || '').trim();
+  if (!passwordHash && !plaintextPassword) {
+    checks.push({
+      id: 'web_auth',
+      label: 'Web Authentication',
+      status: 'fail',
+      detail: 'Disabled (neither HANDOFF_AUTH_PASSWORD_HASH nor HANDOFF_AUTH_PASSWORD is set)',
+      hint: 'Run `handoff set-password` and configure HANDOFF_AUTH_PASSWORD_HASH.',
+    });
+  } else if (passwordHash) {
+    if (!SCRYPT_HASH_RE.test(passwordHash)) {
+      checks.push({
+        id: 'web_auth',
+        label: 'Web Authentication',
+        status: 'fail',
+        detail: 'HANDOFF_AUTH_PASSWORD_HASH is not a valid scrypt$ hash',
+        hint: 'Regenerate a valid scrypt hash with `handoff set-password`.',
+      });
+    } else if (plaintextPassword) {
+      checks.push({
+        id: 'web_auth',
+        label: 'Web Authentication',
+        status: 'warn',
+        detail: 'scrypt hash configured, but plaintext HANDOFF_AUTH_PASSWORD is also set',
+        hint: 'Unset plaintext HANDOFF_AUTH_PASSWORD and rely solely on HANDOFF_AUTH_PASSWORD_HASH.',
+      });
+    } else {
+      checks.push({
+        id: 'web_auth',
+        label: 'Web Authentication',
+        status: 'pass',
+        detail: 'Enabled with scrypt$ password hash',
+        hint: '',
+      });
+    }
+  } else if (plaintextPassword.length < 8 || PLACEHOLDER_SECRET_RE.test(plaintextPassword)) {
+    checks.push({
+      id: 'web_auth',
+      label: 'Web Authentication',
+      status: 'fail',
+      detail: 'Plaintext HANDOFF_AUTH_PASSWORD is weak or uses a placeholder',
+      hint: 'Run `handoff set-password` with a strong password and switch to HANDOFF_AUTH_PASSWORD_HASH.',
+    });
+  } else {
+    checks.push({
+      id: 'web_auth',
+      label: 'Web Authentication',
+      status: 'warn',
+      detail: 'Enabled with plaintext HANDOFF_AUTH_PASSWORD (scrypt$ hash recommended)',
+      hint: 'Run `handoff set-password` and migrate to HANDOFF_AUTH_PASSWORD_HASH.',
+    });
+  }
+
+  // 4. Session Secret & Runner Token Strength
+  const sessionSecret = String(cfg.auth?.sessionSecret || '').trim();
+  const runnerToken = String(cfg.runnerToken || '').trim();
+  const secretIssues = [
+    inspectSecretStrength('HANDOFF_SESSION_SECRET', sessionSecret),
+    inspectSecretStrength('HANDOFF_RUNNER_TOKEN', runnerToken),
+  ].filter(Boolean);
+  if (sessionSecret && runnerToken && sessionSecret === runnerToken) {
+    secretIssues.push('HANDOFF_SESSION_SECRET and HANDOFF_RUNNER_TOKEN must be distinct values');
+  }
+  checks.push({
+    id: 'secrets',
+    label: 'Session & Runner Secrets',
+    status: secretIssues.length > 0 ? 'fail' : 'pass',
+    detail:
+      secretIssues.length > 0
+        ? secretIssues.join('; ')
+        : `Both set and >= ${MIN_HARDENED_SECRET_LENGTH} chars (session=${sessionSecret.length}, runner=${runnerToken.length})`,
+    hint:
+      secretIssues.length > 0
+        ? 'Generate distinct random secrets with `openssl rand -hex 32` (minimum 32 chars each).'
+        : '',
+  });
+
+  // 5. Trusted Proxy Policy
+  const rawTrustProxy = cfg.trustProxy;
+  if (rawTrustProxy === false || rawTrustProxy === null || rawTrustProxy === undefined) {
+    checks.push({
+      id: 'trust_proxy',
+      label: 'Trusted Proxy Policy',
+      status: 'pass',
+      detail: 'Disabled (false — forwarded headers ignored)',
+      hint: '',
+    });
+  } else if (rawTrustProxy === true) {
+    checks.push({
+      id: 'trust_proxy',
+      label: 'Trusted Proxy Policy',
+      status: 'fail',
+      detail: 'HANDOFF_TRUST_PROXY=true trusts X-Forwarded-* from any client IP',
+      hint: 'Set HANDOFF_TRUST_PROXY=false, loopback, or an explicit reverse-proxy IP/CIDR (e.g. 127.0.0.1/32).',
+    });
+  } else {
+    const tokens = (Array.isArray(rawTrustProxy)
+      ? rawTrustProxy
+      : String(rawTrustProxy).split(',')
+    )
+      .map((t) => String(t || '').trim())
+      .filter(Boolean);
+    const lowerTokens = tokens.map((t) => t.toLowerCase());
+    const joined = tokens.join(', ');
+
+    if (
+      tokens.length === 0 ||
+      lowerTokens.every((t) => t === 'false' || t === '0' || t === 'off' || t === 'none')
+    ) {
+      checks.push({
+        id: 'trust_proxy',
+        label: 'Trusted Proxy Policy',
+        status: 'pass',
+        detail: 'Disabled (forwarded headers ignored)',
+        hint: '',
+      });
+    } else if (lowerTokens.some((t) => t === 'true' || t === 'all' || t === '*')) {
+      checks.push({
+        id: 'trust_proxy',
+        label: 'Trusted Proxy Policy',
+        status: 'fail',
+        detail: `HANDOFF_TRUST_PROXY="${joined}" trusts X-Forwarded-* from any client IP`,
+        hint: 'Restrict HANDOFF_TRUST_PROXY to false, loopback, or your reverse proxy IP/CIDR.',
+      });
+    } else if (lowerTokens.includes('private')) {
+      checks.push({
+        id: 'trust_proxy',
+        label: 'Trusted Proxy Policy',
+        status: 'warn',
+        detail: `HANDOFF_TRUST_PROXY="${joined}" trusts all RFC1918/private peers`,
+        hint: 'Narrow HANDOFF_TRUST_PROXY to false (SSH tunnel), loopback, or an explicit proxy CIDR (e.g. 172.18.0.2/32).',
+      });
+    } else {
+      checks.push({
+        id: 'trust_proxy',
+        label: 'Trusted Proxy Policy',
+        status: 'pass',
+        detail: `Restricted (${joined})`,
+        hint: '',
+      });
+    }
+  }
+
+  // 6. High-Risk Feature Kill-Switches
+  const enabledFeatures = [];
+  for (const [featureName, enabled] of Object.entries(security.features || {})) {
+    if (enabled) enabledFeatures.push(featureName);
+  }
+  if (cfg.terminal?.enabled && !enabledFeatures.includes('terminal')) {
+    enabledFeatures.push('terminal.enabled (HANDOFF_ENABLE_TERMINAL)');
+  }
+  checks.push({
+    id: 'features',
+    label: 'High-Risk Features',
+    status: enabledFeatures.length === 0 ? 'pass' : 'warn',
+    detail:
+      enabledFeatures.length === 0
+        ? 'All 7 high-risk features disabled'
+        : `${enabledFeatures.length} enabled: ${enabledFeatures.join(', ')}`,
+    hint:
+      enabledFeatures.length === 0
+        ? ''
+        : 'Use HANDOFF_PROFILE=hardened or disable unused HANDOFF_FEATURE_* flags (and HANDOFF_ENABLE_TERMINAL=false).',
+  });
+
+  // 7. Network Binding & Transport TLS
+  const bindHost = String(cfg.host || '').trim();
+  const serverUrl = normalizeServerUrl(cfg.serverUrl || '');
+  let isPlaintextRemote = false;
+  let parsedUrlHostname = '';
+  let parsedUrlProtocol = '';
+  if (serverUrl) {
+    try {
+      const u = new URL(serverUrl);
+      parsedUrlHostname = u.hostname;
+      parsedUrlProtocol = u.protocol;
+      if (u.protocol === 'http:' && !isLoopbackHost(u.hostname)) {
+        isPlaintextRemote = true;
+      }
+    } catch {
+      // Ignore unparseable serverUrl here; handled by standard doctor
+    }
+  }
+  const isWildcardBind = !bindHost || bindHost === '0.0.0.0' || bindHost === '::' || bindHost === '[::]';
+  const isLoopbackBind = isLoopbackHost(bindHost);
+
+  if (isPlaintextRemote) {
+    checks.push({
+      id: 'bind_tls',
+      label: 'Bind & Transport TLS',
+      status: 'fail',
+      detail: `serverUrl (${serverUrl}) uses plaintext HTTP to non-loopback host "${parsedUrlHostname}"`,
+      hint: 'Switch HANDOFF_SERVER_URL to https:// behind a TLS reverse proxy, or tunnel to http://127.0.0.1:3456 over SSH.',
+    });
+  } else if (isWildcardBind) {
+    checks.push({
+      id: 'bind_tls',
+      label: 'Bind & Transport TLS',
+      status: 'warn',
+      detail: `Server binds all interfaces (${bindHost || '0.0.0.0'})${serverUrl ? ` · serverUrl=${serverUrl}` : ''}`,
+      hint: 'Bind HANDOFF_HOST=127.0.0.1 on bare metal (or publish only 127.0.0.1:3456:3456 in Docker Compose) behind SSH/TLS.',
+    });
+  } else if (!isLoopbackBind) {
+    checks.push({
+      id: 'bind_tls',
+      label: 'Bind & Transport TLS',
+      status: 'warn',
+      detail: `Server binds non-loopback address (${bindHost})${serverUrl ? ` · serverUrl=${serverUrl}` : ''}`,
+      hint: 'Prefer HANDOFF_HOST=127.0.0.1 with an SSH tunnel or TLS-terminating reverse proxy.',
+    });
+  } else {
+    checks.push({
+      id: 'bind_tls',
+      label: 'Bind & Transport TLS',
+      status: 'pass',
+      detail: `Loopback bind (${bindHost})${
+        serverUrl
+          ? ` · serverUrl=${serverUrl}${parsedUrlProtocol === 'https:' ? ' (TLS)' : ' (loopback)'}`
+          : ''
+      }`,
+      hint: '',
+    });
+  }
+
+  // 8. Session Hardening & Security Audit Log
+  const cookieSameSite =
+    cfg.auth?.cookieSameSite || (security.profile === 'hardened' ? 'Strict' : 'Lax');
+  const sessionTtlHours =
+    cfg.auth?.sessionTtlHours !== undefined
+      ? Number(cfg.auth.sessionTtlHours)
+      : security.profile === 'hardened'
+        ? 12
+        : 336;
+  const requireCsrfHeaders =
+    cfg.auth?.requireCsrfHeaders !== undefined
+      ? Boolean(cfg.auth.requireCsrfHeaders)
+      : security.profile === 'hardened';
+  const auditLogOn = Boolean(security.securityAuditLog);
+
+  const sessionGaps = [];
+  if (cookieSameSite !== 'Strict') {
+    sessionGaps.push(`cookieSameSite=${cookieSameSite} (recommend Strict)`);
+  }
+  if (!Number.isFinite(sessionTtlHours) || sessionTtlHours > 24) {
+    sessionGaps.push(`sessionTtlHours=${sessionTtlHours}h (recommend <= 24h)`);
+  }
+  if (!requireCsrfHeaders) {
+    sessionGaps.push('requireCsrfHeaders=false');
+  }
+  if (!auditLogOn) {
+    sessionGaps.push('securityAuditLog=false');
+  }
+
+  checks.push({
+    id: 'session_audit',
+    label: 'Session & Audit Controls',
+    status: sessionGaps.length === 0 ? 'pass' : 'warn',
+    detail:
+      sessionGaps.length === 0
+        ? `SameSite=${cookieSameSite}, TTL=${sessionTtlHours}h, CSRF headers=on, audit log=on`
+        : sessionGaps.join('; '),
+    hint:
+      sessionGaps.length === 0
+        ? ''
+        : 'Enable HANDOFF_PROFILE=hardened (or set HANDOFF_COOKIE_SAMESITE=Strict, HANDOFF_SESSION_TTL_HOURS=12, HANDOFF_REQUIRE_CSRF_HEADERS=true, HANDOFF_SECURITY_AUDIT_LOG=true).',
+  });
+
+  const summary = {
+    pass: checks.filter((c) => c.status === 'pass').length,
+    warn: checks.filter((c) => c.status === 'warn').length,
+    fail: checks.filter((c) => c.status === 'fail').length,
+    total: checks.length,
+  };
+  const status = summary.fail > 0 ? 'fail' : summary.warn > 0 ? 'warn' : 'pass';
+
+  return {
+    ok: summary.fail === 0,
+    mode: 'security',
+    profile: security.profile,
+    status,
+    timestamp: new Date().toISOString(),
+    summary,
+    checks,
+  };
+}
+
+export function formatSecurityDoctorReport(report) {
+  const lines = [
+    `Handoff v2 Security Doctor — Posture Audit (profile=${report.profile || 'standard'})`,
+    '================================================================',
+    '',
+  ];
+
+  for (const check of report.checks || []) {
+    lines.push(`  [${statusIcon(check.status)}] ${check.label.padEnd(28)} ${check.detail}`);
+    if (check.hint) {
+      lines.push(`      ↳ ${check.hint}`);
+    }
+  }
+
+  const s = report.summary || { pass: 0, warn: 0, fail: 0, total: 0 };
+  const verdict = !report.ok
+    ? 'ACTION REQUIRED'
+    : s.warn > 0
+      ? 'WARNINGS PRESENT'
+      : 'HARDENED';
+  lines.push(
+    '',
+    `Summary: ${s.pass} passed, ${s.warn} warning(s), ${s.fail} failed (${verdict})`
   );
 
   return lines.join('\n');

@@ -1,0 +1,75 @@
+# CIS-Hardened Work-Server Docker Compose Overlay for Handoff v2 (FEAT-064)
+#
+# Usage:
+#   cp .env.hardened.example .env.hardened
+#   chmod 600 .env.hardened
+#   # Populate all required secrets in .env.hardened
+#   docker compose -f docker-compose.yml -f docker-compose.hardened.yml --env-file .env.hardened up -d
+#
+# Security controls enforced by this overlay:
+#   - handoff runs as non-root `node` with read-only rootfs, all Linux capabilities dropped,
+#     no-new-privileges, bounded /tmp tmpfs, and host port bound strictly to 127.0.0.1.
+#   - HANDOFF_PROFILE=hardened fails closed unless auth + 32-char secrets are set,
+#     disables all 7 high-risk features by default, and enables JSON security audit logging.
+#   - postgres runs on an internal-only Docker network (zero host ports published) with
+#     read-only rootfs, no-new-privileges, and tmpfs mounts for /tmp and /var/run/postgresql.
+#   - Zero insecure default passwords or secrets: missing required vars fail Compose interpolation.
+
+services:
+  postgres:
+    networks:
+      - handoff_internal
+    ports: []
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    # Note: cap_drop: [ALL] is intentionally omitted on postgres so postgres:16-alpine's
+    # docker-entrypoint.sh can initialize/chown handoff_pgdata on first boot.
+    tmpfs:
+      - /tmp:size=64M
+      - /var/run/postgresql:size=16M
+    volumes:
+      - handoff_pgdata:/var/lib/postgresql/data
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-handoff}
+      POSTGRES_USER: ${POSTGRES_USER:-handoff}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in hardened mode}
+
+  handoff:
+    user: "node"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64M
+    # Container binds 0.0.0.0 so Docker port forwarding works; host publishing is strictly loopback.
+    ports:
+      - "127.0.0.1:${HANDOFF_HOST_PORT:-3456}:3456"
+    networks:
+      - handoff_edge
+      - handoff_internal
+    environment:
+      NODE_ENV: production
+      HANDOFF_PROFILE: hardened
+      HANDOFF_HOST: 0.0.0.0
+      HANDOFF_PORT: 3456
+      HANDOFF_TRUST_PROXY: ${HANDOFF_TRUST_PROXY:-false}
+      HANDOFF_SECURITY_AUDIT_LOG: "true"
+      HANDOFF_SESSION_TTL_HOURS: ${HANDOFF_SESSION_TTL_HOURS:-12}
+      HANDOFF_COOKIE_SAMESITE: ${HANDOFF_COOKIE_SAMESITE:-Strict}
+      HANDOFF_REQUIRE_CSRF_HEADERS: "true"
+      DATABASE_URL: postgresql://${POSTGRES_USER:-handoff}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required in hardened mode}@postgres:5432/${POSTGRES_DB:-handoff}
+      HANDOFF_AUTH_USER: ${HANDOFF_AUTH_USER:-admin}
+      HANDOFF_AUTH_PASSWORD: ""
+      HANDOFF_AUTH_PASSWORD_HASH: ${HANDOFF_AUTH_PASSWORD_HASH:?HANDOFF_AUTH_PASSWORD_HASH is required in hardened mode}
+      HANDOFF_SESSION_SECRET: ${HANDOFF_SESSION_SECRET:?HANDOFF_SESSION_SECRET is required in hardened mode}
+      HANDOFF_RUNNER_TOKEN: ${HANDOFF_RUNNER_TOKEN:?HANDOFF_RUNNER_TOKEN is required in hardened mode}
+      HANDOFF_ALLOWED_ORIGINS: ${HANDOFF_ALLOWED_ORIGINS:-}
+
+networks:
+  handoff_internal:
+    internal: true
+  handoff_edge:
+    driver: bridge
