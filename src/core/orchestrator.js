@@ -530,6 +530,7 @@ export function buildReviewStagePrompt({
 
   return `You are the **Independent Code Reviewer** (Stage 3 of Handoff Code Review, session: ${session?.id || 'local'}) for item ${item.id}.
 This stage is strictly **READ-ONLY** — do NOT edit files or modify git state.
+Prefer \`read_file\` and simple whitelisted read-only commands (e.g. \`git status\`, \`git diff\`, \`rg\`, \`ls\`, \`du -sh\`) over complex compound shell chains so tool calls are not denied.
 
 ${ctx.summaryBlock}
 
@@ -698,6 +699,7 @@ export function buildPlanReviewStagePrompt({
   if (isAgentPlan) {
     return `You are the **Independent Plan Reviewer** (Stage 2 of Handoff Agent Research & Plan Review, session: ${session?.id || 'local'}) for ${item.id}.
 This stage is strictly **READ-ONLY** — do NOT edit files, create branches, modify git state, or call Handoff triage/dispatch CLI commands (\`propose-create\`, \`propose-update\`, \`propose-dispatch\`, \`dispatch\`).
+Prefer \`read_file\` and simple whitelisted read-only commands (e.g. \`ls\`, \`rg\`, \`find\`, \`du -sh\`, \`git log\`) over complex compound shell chains so tool calls are not denied.
 
 ${ctx.summaryBlock}
 
@@ -724,6 +726,7 @@ ${getDesignRubric('agent_plan_review')}`;
 
   return `You are the **Independent Plan Reviewer** (Stage 1b/2 of Handoff Plan Review, session: ${session?.id || 'local'}) for item ${item.id}.
 This stage is strictly **READ-ONLY** — do NOT edit files, create branches, or modify git state.
+Prefer \`read_file\` and simple whitelisted read-only commands (e.g. \`ls\`, \`rg\`, \`find\`, \`du -sh\`, \`git log\`) over complex compound shell chains so tool calls are not denied.
 
 ${ctx.summaryBlock}
 
