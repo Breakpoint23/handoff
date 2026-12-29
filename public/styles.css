@@ -1033,14 +1033,15 @@ html, body {
   display: flex;
   align-items: center;
   gap: 7px;
-  min-width: 0;
-  flex-shrink: 1;
+  min-width: 88px;
+  flex: 0 1 auto;
 }
 .page-title {
   margin: 0;
   font-size: 14px;
   font-weight: 650;
   letter-spacing: -0.02em;
+  min-width: 64px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2610,7 +2611,6 @@ kbd {
 .drawer-back-btn,
 .drawer-delete-mobile,
 .mobile-board-tabs,
-.card-status-select,
 .mobile-list-cards {
   display: none;
 }
@@ -2644,7 +2644,79 @@ kbd {
 .card-top-right {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.card-status-select {
+  height: 22px;
+  max-width: 108px;
+  font-size: 11px;
+  font-family: inherit;
+  line-height: 1;
+  padding: 0 6px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.card-status-select:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.card-status-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-color: var(--accent-border);
+  color: var(--text);
+}
+.card-status-select:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+.list-table .card-status-select {
+  height: 26px;
+  max-width: 128px;
+  font-size: 12px;
+  padding: 0 7px;
+}
+.list-actions-col {
+  width: 40px;
+}
+.card-details-btn,
+.table-details-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+.table-details-btn {
+  width: 26px;
+  height: 26px;
+}
+.card-details-btn:hover,
+.table-details-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.card-details-btn:focus-visible,
+.table-details-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  border-color: var(--accent-border);
+  color: var(--text);
 }
 .column-empty-hint {
   padding: 10px 4px;
@@ -2772,14 +2844,6 @@ kbd {
   background: rgba(16, 185, 129, 0.14);
   color: #34d399;
   border: 1px solid rgba(16, 185, 129, 0.35);
-}
-.inbox-status-chip {
-  font-size: 11px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  color: var(--text-muted);
 }
 
 /* ---- Compact Chat Mode & Harness Popovers ---- */
@@ -3270,12 +3334,17 @@ kbd {
   .card-status-select {
     display: inline-block;
     font-size: 16px;
+    height: auto;
     padding: 4px 6px;
     border-radius: 6px;
     background: var(--bg);
     color: var(--text-muted);
     border: 1px solid var(--border);
     max-width: 124px;
+  }
+  .card-details-btn {
+    width: 28px;
+    height: 28px;
   }
 
   /* Mobile List: Stacked cards instead of wide table */
@@ -3589,6 +3658,14 @@ kbd {
   font-weight: 650;
   letter-spacing: -0.015em;
 }
+.agent-ov-desc {
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 .agent-ov-stats {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
@@ -3694,6 +3771,97 @@ kbd {
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--bg-card);
+}
+.agent-ov-plans-disclosure {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  overflow: hidden;
+}
+.agent-ov-plans-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  transition: background 120ms ease, color 120ms ease;
+}
+.agent-ov-plans-summary::-webkit-details-marker {
+  display: none;
+}
+.agent-ov-plans-summary:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.agent-ov-plans-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: transform 140ms ease;
+}
+.agent-ov-plans-disclosure[open] > .agent-ov-plans-summary .agent-ov-plans-chevron {
+  transform: rotate(90deg);
+}
+.agent-ov-plans-disclosure[open] > .agent-ov-plans-summary {
+  border-bottom: 1px solid var(--border);
+}
+.agent-ov-plans-label {
+  flex: 1;
+  min-width: 0;
+}
+.agent-ov-plans-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  background: var(--surface-subtle);
+}
+.agent-ov-plan-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  font-size: 12.5px;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+.agent-ov-plan-row:hover,
+.agent-ov-plan-row:focus-visible {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+  outline: none;
+}
+.agent-ov-plan-title {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.agent-ov-plan-time {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+[data-theme-mode="light"] .agent-ov-plans-list {
+  background: var(--bg-elev);
 }
 
 /* Quick Action Chips & Composer Controls */
@@ -4074,6 +4242,9 @@ kbd {
 
 @media (max-width: 768px) {
   .topbar-scope-indicator {
+    min-width: 0;
+  }
+  .page-title {
     min-width: 0;
   }
   #btnOpenProjectAgent {
@@ -10306,8 +10477,67 @@ body.terminal-resizing .drawer-workbench {
   background: var(--kbd-bg);
   color: var(--text-muted);
 }
-@media (max-width: 1080px) {
+/* BUG-014: Desktop Chats topbar decluttering & progressive responsive compaction */
+@media (min-width: 961px) {
+  .app-shell[data-view="inbox"] #itemCountPill,
+  .app-shell[data-view="inbox"] #topbarFilterAnchor {
+    display: none;
+  }
+  .app-shell[data-view="inbox"]:not(.sidebar-collapsed) #btnOpenProjectAgent {
+    display: none;
+  }
+}
+@media (max-width: 1439px) {
   .topbar-switcher-label {
+    display: none;
+  }
+}
+@media (min-width: 769px) and (max-width: 1439px) {
+  .topbar-switcher-btn {
+    gap: 4px;
+    padding: 5px 7px;
+  }
+}
+@media (min-width: 769px) and (max-width: 1359px) {
+  .new-item-word {
+    display: none;
+  }
+}
+@media (min-width: 769px) and (max-width: 1280px) {
+  #itemCountPill {
+    display: none;
+  }
+}
+@media (min-width: 769px) and (max-width: 1200px) {
+  .agent-btn-full {
+    display: none;
+  }
+  .agent-btn-short {
+    display: inline;
+  }
+  #btnNewItem kbd {
+    display: none;
+  }
+}
+@media (min-width: 769px) and (max-width: 1120px) {
+  .topbar-main-row,
+  .topbar-left {
+    gap: 8px;
+  }
+  .topbar-right {
+    gap: 6px;
+  }
+  .topbar-actions {
+    gap: 4px;
+  }
+  .topbar-view-tabs {
+    padding-left: 8px;
+    gap: 2px;
+  }
+  .topbar-view-tabs .view-tab {
+    padding: 0 7px;
+  }
+  .filter-btn-label {
     display: none;
   }
 }

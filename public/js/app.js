@@ -65,6 +65,9 @@ import {
   renderChatMessageMetaHtml,
   renderDrawerHeaderSummaryHtml,
   shouldHandleInspectorShortcut,
+  parseAgentOverviewBody,
+  extractApprovedPlanMarkdown,
+  renderApprovedPlansDisclosureHtml,
 } from './modules/chat-workbench.js';
 import {
   defaultActionLabel,
@@ -72,6 +75,8 @@ import {
   collectLiveNowEntries,
   renderLiveNowStripHtml,
   renderMinimalInboxRowHtml,
+  renderQuickStatusSelectHtml,
+  renderQuickDetailsButtonHtml,
   renderBoardCardHtml,
   renderListLiveIndicatorHtml,
   createRunnersPanelState,
@@ -1712,10 +1717,17 @@ function renderSidebar() {
 
 function renderTopbar() {
   const projMap = getProjectMap();
+  const appShell = $('appShell');
+  if (appShell) appShell.dataset.view = state.view;
   const titleEl = $('pageTitle');
   const countEl = $('itemCountPill');
   const scoped = isScopedView(state.view);
-  const showFilters = state.view === 'inbox' || state.view === 'board' || state.view === 'list';
+  const isDesktopChats = isDesktopChatSplit({
+    view: state.view,
+    isCompactViewport: isCompactWorkbenchViewport(),
+  });
+  const showFilters =
+    (!isDesktopChats && state.view === 'inbox') || state.view === 'board' || state.view === 'list';
   if (!showFilters && state.mobileFiltersOpen) {
     state.mobileFiltersOpen = false;
   }
@@ -2436,9 +2448,10 @@ function renderListView() {
         <td>
           <span class="project-tag"><span class="project-dot" style="background:${sanitizeHexColor(proj?.color)}"></span>${escapeHtml(proj?.name || item.project)}</span>
         </td>
-        <td>${escapeHtml(formatStatusLabel(item.status))}</td>
+        <td>${renderQuickStatusSelectHtml(item, STATUS_COLUMNS)}</td>
         <td>${item.priority === 'critical' || item.priority === 'high' ? `<span class="priority-pill priority-${escapeHtml(item.priority)}">${escapeHtml(item.priority)}</span>` : `<span class="muted small">${escapeHtml(item.priority)}</span>`}</td>
         <td class="muted small">${item.messages_count || 0} msgs · ${formatRelative(getItemActivityIso(item))}</td>
+        <td>${renderQuickDetailsButtonHtml(item, { className: 'table-details-btn' })}</td>
       </tr>
     `;
     })
@@ -2457,12 +2470,15 @@ function renderListView() {
             ${meta.isActive ? `<span class="status-dot ${escapeHtml(meta.dotClass)}" aria-hidden="true"></span>` : ''}
             <span class="item-id-chip">${escapeHtml(item.id)}</span>
           </span>
-          <span class="card-type-tag type-${escapeHtml(item.type)}">${escapeHtml(item.type)}</span>
+          <div class="card-top-right">
+            ${renderQuickStatusSelectHtml(item, STATUS_COLUMNS)}
+            <span class="card-type-tag type-${escapeHtml(item.type)}">${escapeHtml(item.type)}</span>
+            ${renderQuickDetailsButtonHtml(item)}
+          </div>
         </div>
         <div class="card-title">${escapeHtml(item.title)}</div>
         <div class="card-meta">
           ${livePill}
-          <span class="inbox-status-chip">${escapeHtml(formatStatusLabel(item.status))}</span>
           ${item.priority === 'critical' || item.priority === 'high' ? `<span class="priority-pill priority-${escapeHtml(item.priority)}">${escapeHtml(item.priority)}</span>` : ''}
           ${state.project === 'all' ? `<span class="project-tag"><span class="project-dot" style="background:${sanitizeHexColor(proj?.color)}"></span>${escapeHtml(proj?.name || item.project)}</span>` : ''}
           <span class="muted small" style="margin-left:auto;">${formatRelative(getItemActivityIso(item))}</span>
@@ -2475,16 +2491,19 @@ function renderListView() {
   $('mainContent').innerHTML = `
     <div class="list-table-wrap">
       <table class="list-table">
-        <thead><tr><th>ID</th><th>Type</th><th>Title</th><th>Project</th><th>Status</th><th>Priority</th><th>Activity</th></tr></thead>
+        <thead><tr><th>ID</th><th>Type</th><th>Title</th><th>Project</th><th>Status</th><th>Priority</th><th>Activity</th><th class="list-actions-col"></th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
     </div>
     <div class="mobile-list-cards">${mobileCards}</div>
   `;
+  bindQuickStatusSelects($('mainContent'));
+  bindQuickDetailsButtons($('mainContent'), 'list');
   $('mainContent').querySelectorAll('[data-item-id]').forEach((el) => {
-    el.addEventListener('click', () =>
-      openItemFromView(el.dataset.itemId, { fromView: 'list', initialPane: 'chat' })
-    );
+    el.addEventListener('click', (e) => {
+      if (e.target.closest('select, button, a')) return;
+      openItemFromView(el.dataset.itemId, { fromView: 'list', initialPane: 'chat' });
+    });
   });
 }
 
@@ -3026,7 +3045,9 @@ function renderRunnersView() {
   });
 
   $('mainContent').querySelectorAll('[data-open-item]').forEach((el) => {
-    el.addEventListener('click', () => openItemDrawer(el.dataset.openItem));
+    el.addEventListener('click', () =>
+      openItemFromView(el.dataset.openItem, { fromView: state.view, initialPane: 'chat' })
+    );
   });
   $('mainContent').querySelectorAll('[data-cancel-session]').forEach((btn) => {
     btn.addEventListener('click', async () => {
@@ -3118,7 +3139,7 @@ function renderUsageView() {
         .catch((err) => showToast(err.message, 'error'));
     },
     onSetDefaultHarness: (harnessId, modelId) => handleSetDefaultHarness(harnessId, modelId),
-    onOpenItem: (itemId) => openItemDrawer(itemId),
+    onOpenItem: (itemId) => openItemFromView(itemId, { fromView: state.view, initialPane: 'chat' }),
   });
 }
 
@@ -3152,6 +3173,45 @@ function renderMain({ skipAutoOpenThread = false } = {}) {
   else if (state.view === 'usage') renderUsageView();
 }
 
+function bindQuickStatusSelects(container) {
+  if (!container) return;
+  container.querySelectorAll('[data-quick-status]').forEach((sel) => {
+    let prevStatus = sel.value;
+    sel.addEventListener('click', (e) => e.stopPropagation());
+    sel.addEventListener('change', async (e) => {
+      e.stopPropagation();
+      if (sel.disabled) return;
+      const itemId = sel.dataset.quickStatus;
+      const nextStatus = sel.value;
+      if (!itemId || nextStatus === prevStatus) return;
+      sel.disabled = true;
+      try {
+        await api.updateItem(itemId, { status: nextStatus });
+        prevStatus = nextStatus;
+        showToast(`Moved ${itemId} to ${formatStatusLabel(nextStatus)}`, 'success');
+        await refreshData();
+      } catch (err) {
+        sel.value = prevStatus;
+        showToast(err.message, 'error');
+      } finally {
+        sel.disabled = false;
+      }
+    });
+  });
+}
+
+function bindQuickDetailsButtons(container, fromView) {
+  if (!container) return;
+  container.querySelectorAll('[data-open-details]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const itemId = btn.dataset.openDetails;
+      if (!itemId) return;
+      openItemFromView(itemId, { fromView, initialPane: 'details' });
+    });
+  });
+}
+
 function attachCardListeners() {
   document.querySelectorAll('#mobileBoardTabs [data-board-status]').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -3160,21 +3220,8 @@ function attachCardListeners() {
     });
   });
 
-  document.querySelectorAll('.card-status-select').forEach((sel) => {
-    sel.addEventListener('click', (e) => e.stopPropagation());
-    sel.addEventListener('change', async (e) => {
-      e.stopPropagation();
-      const itemId = sel.dataset.quickStatus;
-      const nextStatus = sel.value;
-      try {
-        await api.updateItem(itemId, { status: nextStatus });
-        showToast(`Moved ${itemId} to ${formatStatusLabel(nextStatus)}`, 'success');
-        await refreshData();
-      } catch (err) {
-        showToast(err.message, 'error');
-      }
-    });
-  });
+  bindQuickStatusSelects($('mainContent'));
+  bindQuickDetailsButtons($('mainContent'), 'board');
 
   document.querySelectorAll('.card').forEach((card) => {
     card.addEventListener('click', (e) => {
@@ -4517,11 +4564,18 @@ function renderAgentOverviewPane(item) {
     formatRelative,
     formatDuration,
   });
+  const approvedPlansHtml = renderApprovedPlansDisclosureHtml(
+    state.activeChat?.proposals || [],
+    {
+      escapeHtml,
+      formatRelative,
+    }
+  );
 
   pane.innerHTML = `
     <div class="agent-ov-header">
       <div class="agent-ov-title">${renderIcon('sparkles', { size: 15 })} ${escapeHtml(item.title)}</div>
-      <div class="muted small">${escapeHtml(item.body || '')}</div>
+      <div class="agent-ov-desc muted small">${escapeHtml(parseAgentOverviewBody(item.body))}</div>
     </div>
 
     <div class="agent-ov-stats">
@@ -4593,6 +4647,16 @@ function renderAgentOverviewPane(item) {
         : ''
     }
 
+    ${
+      approvedPlansHtml
+        ? `
+          <div class="agent-ov-section">
+            ${approvedPlansHtml}
+          </div>
+        `
+        : ''
+    }
+
     <div class="agent-ov-section agent-ov-footer-tools">
       <div class="agent-ov-label">Conversation Context</div>
       <div class="agent-ov-context-row">
@@ -4607,6 +4671,25 @@ function renderAgentOverviewPane(item) {
 
   pane.querySelectorAll('[data-open-item]').forEach((btn) => {
     btn.addEventListener('click', () => openItemDrawer(btn.dataset.openItem, 'chat'));
+  });
+  pane.querySelectorAll('[data-open-approved-plan]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const proposalId = btn.dataset.openApprovedPlan || '';
+      if (!proposalId) return;
+      const prop = (state.activeChat?.proposals || []).find((p) => p && p.id === proposalId);
+      if (!prop) return;
+      const title = String(prop.title || 'Approved Plan').trim() || 'Approved Plan';
+      const markdown = extractApprovedPlanMarkdown(prop) || title;
+      const opened = openCanvasArtifact({
+        kind: 'markdown',
+        title,
+        lang: 'markdown',
+        markdown,
+      });
+      if (!opened) {
+        openApprovalDetailModal({ proposalId: prop.id, queueMode: false });
+      }
+    });
   });
   pane.querySelectorAll('[data-switch-agent-project]').forEach((btn) => {
     btn.addEventListener('click', () => openProjectAgent(btn.dataset.switchAgentProject));
@@ -5189,11 +5272,11 @@ async function ensureProjectAgentMaterialized(slug) {
   return null;
 }
 
-async function openProjectAgent(slug) {
+async function openProjectAgent(slug, { fromView = state.view } = {}) {
   try {
     const agentItem = await ensureProjectAgentMaterialized(slug);
     if (agentItem?.id) {
-      return openItemDrawer(agentItem.id, 'chat');
+      return openItemFromView(agentItem.id, { fromView, initialPane: 'chat' });
     }
   } catch (err) {
     showToast(err.message, 'error');
@@ -5509,7 +5592,7 @@ async function jumpToThreadInChats(itemId, { projectSlug = '', isAgent = false }
     renderMain({ skipAutoOpenThread: true });
   }
   if (isAgent && projectSlug) {
-    await openProjectAgent(projectSlug);
+    await openProjectAgent(projectSlug, { fromView: '' });
   } else {
     await openItemDrawer(itemId, 'chat');
   }
@@ -6212,11 +6295,6 @@ function bindEvents() {
     e.stopPropagation();
     $('sidebar').classList.remove('open');
     $('sidebarBackdrop').classList.add('hidden');
-    if (isDesktopChatSplit({ view: state.view, isCompactViewport: isCompactWorkbenchViewport() }) && state.project !== 'all') {
-      state.project = 'all';
-      renderSidebar();
-      renderTopbar();
-    }
     openProjectAgent('general');
   });
   $('btnSheetWorkspaceAgent')?.addEventListener('click', () => {
@@ -6713,7 +6791,7 @@ function bindEvents() {
       closeModal('itemModal');
       showToast(`Created ${item.id}`, 'success');
       await refreshData();
-      openItemDrawer(item.id);
+      await openItemFromView(item.id, { fromView: state.view, initialPane: 'chat' });
     } catch (err) {
       showToast(err.message, 'error');
     }
@@ -7486,6 +7564,16 @@ function bindEvents() {
       e.preventDefault();
       openCreateItemModal();
     } else if (e.key === '/') {
+      if (isDesktopChatSplit({ view: state.view, isCompactViewport: isCompactWorkbenchViewport() })) {
+        e.preventDefault();
+        const sidebarSearch = $('sidebarChatSearch');
+        if (!state.sidebarCollapsed && sidebarSearch) {
+          sidebarSearch.focus();
+        } else {
+          openChatSwitcher();
+        }
+        return;
+      }
       const showFilters = state.view === 'inbox' || state.view === 'board' || state.view === 'list';
       if (!showFilters) return;
       e.preventDefault();

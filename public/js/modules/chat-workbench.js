@@ -766,3 +766,87 @@ export function shouldHandleInspectorShortcut(
   if (isTypingTarget(event.target) || isTypingTarget(activeElement)) return false;
   return true;
 }
+
+const DEFAULT_AGENT_OVERVIEW_BODY = 'Persistent coordinator and repository assistant.';
+
+export function parseAgentOverviewBody(body, fallback = DEFAULT_AGENT_OVERVIEW_BODY) {
+  const normalized = String(body ?? '').replace(/\r\n?/g, '\n');
+  let cleaned = normalized;
+  if (/^\s*### Update \(/.test(cleaned)) {
+    cleaned = '';
+  } else {
+    const markerIdx = cleaned.indexOf('\n### Update (');
+    if (markerIdx >= 0) {
+      cleaned = cleaned.slice(0, markerIdx);
+    }
+  }
+  const trimmed = cleaned.trim();
+  return trimmed || fallback;
+}
+
+export function extractApprovedPlanMarkdown(proposal) {
+  if (!proposal || typeof proposal !== 'object') return '';
+  const payload = proposal.payload && typeof proposal.payload === 'object' ? proposal.payload : {};
+  const candidates = [
+    payload.append_note,
+    payload.appendNote,
+    payload.plan,
+    payload.body,
+    proposal.summary,
+    proposal.title,
+  ];
+  for (const candidate of candidates) {
+    const text = typeof candidate === 'string' ? candidate.trim() : '';
+    if (text) return text;
+  }
+  return '';
+}
+
+function getProposalSortTimestamp(proposal) {
+  const raw = proposal?.resolved_at || proposal?.created_at || '';
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+export function renderApprovedPlansDisclosureHtml(
+  proposals = [],
+  {
+    escapeHtml = defaultEscapeHtml,
+    formatRelative = (ts) => String(ts || ''),
+    limit = 10,
+  } = {}
+) {
+  const approvedPlans = (Array.isArray(proposals) ? proposals : [])
+    .filter((p) => p && p.mode === 'plan' && p.status === 'approved')
+    .sort((a, b) => getProposalSortTimestamp(b) - getProposalSortTimestamp(a));
+
+  if (approvedPlans.length === 0) return '';
+
+  const totalCount = approvedPlans.length;
+  const visible = approvedPlans.slice(0, Math.max(1, Number(limit) || 10));
+  const rowsHtml = visible
+    .map((p) => {
+      const id = String(p.id || '').trim();
+      const title = String(p.title || 'Approved Plan').trim() || 'Approved Plan';
+      const timeText = formatRelative(p.resolved_at || p.created_at || '');
+      return `
+        <button type="button" class="agent-ov-plan-row" data-open-approved-plan="${escapeHtml(id)}" title="${escapeHtml(title)}">
+          <span class="agent-ov-plan-title">${escapeHtml(title)}</span>
+          ${timeText ? `<span class="agent-ov-plan-time">${escapeHtml(timeText)}</span>` : ''}
+        </button>
+      `;
+    })
+    .join('');
+
+  return `
+    <details class="agent-ov-plans-disclosure">
+      <summary class="agent-ov-plans-summary">
+        <span class="agent-ov-plans-chevron" aria-hidden="true">${renderIcon('chevron-right', { size: 13 })}</span>
+        <span class="agent-ov-plans-label">Approved Plans (${totalCount})</span>
+      </summary>
+      <div class="agent-ov-plans-list">
+        ${rowsHtml}
+      </div>
+    </details>
+  `;
+}

@@ -289,7 +289,7 @@ function mapProposalRow(row, currentItem = null) {
 export function applyPayloadToItem(existing, payload = {}) {
   const nextBodyBase = payload.body !== undefined ? String(payload.body) : existing.body || '';
   let nextBody = nextBodyBase;
-  if (payload.append_note || payload.appendNote) {
+  if (existing?.type !== ITEM_AGENT_TYPE && (payload.append_note || payload.appendNote)) {
     const note = String(payload.append_note || payload.appendNote).trim();
     if (note) {
       const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
