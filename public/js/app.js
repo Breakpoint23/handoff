@@ -65,6 +65,9 @@ import {
   renderChatMessageMetaHtml,
   renderDrawerHeaderSummaryHtml,
   shouldHandleInspectorShortcut,
+  parseAgentOverviewBody,
+  extractApprovedPlanMarkdown,
+  renderApprovedPlansDisclosureHtml,
 } from './modules/chat-workbench.js';
 import {
   defaultActionLabel,
@@ -4554,11 +4557,18 @@ function renderAgentOverviewPane(item) {
     formatRelative,
     formatDuration,
   });
+  const approvedPlansHtml = renderApprovedPlansDisclosureHtml(
+    state.activeChat?.proposals || [],
+    {
+      escapeHtml,
+      formatRelative,
+    }
+  );
 
   pane.innerHTML = `
     <div class="agent-ov-header">
       <div class="agent-ov-title">${renderIcon('sparkles', { size: 15 })} ${escapeHtml(item.title)}</div>
-      <div class="muted small">${escapeHtml(item.body || '')}</div>
+      <div class="agent-ov-desc muted small">${escapeHtml(parseAgentOverviewBody(item.body))}</div>
     </div>
 
     <div class="agent-ov-stats">
@@ -4630,6 +4640,16 @@ function renderAgentOverviewPane(item) {
         : ''
     }
 
+    ${
+      approvedPlansHtml
+        ? `
+          <div class="agent-ov-section">
+            ${approvedPlansHtml}
+          </div>
+        `
+        : ''
+    }
+
     <div class="agent-ov-section agent-ov-footer-tools">
       <div class="agent-ov-label">Conversation Context</div>
       <div class="agent-ov-context-row">
@@ -4644,6 +4664,25 @@ function renderAgentOverviewPane(item) {
 
   pane.querySelectorAll('[data-open-item]').forEach((btn) => {
     btn.addEventListener('click', () => openItemDrawer(btn.dataset.openItem, 'chat'));
+  });
+  pane.querySelectorAll('[data-open-approved-plan]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const proposalId = btn.dataset.openApprovedPlan || '';
+      if (!proposalId) return;
+      const prop = (state.activeChat?.proposals || []).find((p) => p && p.id === proposalId);
+      if (!prop) return;
+      const title = String(prop.title || 'Approved Plan').trim() || 'Approved Plan';
+      const markdown = extractApprovedPlanMarkdown(prop) || title;
+      const opened = openCanvasArtifact({
+        kind: 'markdown',
+        title,
+        lang: 'markdown',
+        markdown,
+      });
+      if (!opened) {
+        openApprovalDetailModal({ proposalId: prop.id, queueMode: false });
+      }
+    });
   });
   pane.querySelectorAll('[data-switch-agent-project]').forEach((btn) => {
     btn.addEventListener('click', () => openProjectAgent(btn.dataset.switchAgentProject));

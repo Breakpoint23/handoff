@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { DbStore } from '../src/core/db-store.js';
+import { DbStore, applyPayloadToItem } from '../src/core/db-store.js';
 import { MemoryDbStore, startTestServer } from './helpers/memory-db-store.js';
 import {
   formatAcpOptionLabel,
@@ -1174,7 +1174,7 @@ test('DbStore SQL contract: Agent plan Create Tickets from Plan enqueues Advisor
         return { rows: [], rowCount: 0 };
       }
       if (normalized.startsWith('UPDATE items SET')) {
-        return { rows: [{ ...fakeAgentRow, body: 'Workspace channel\n\n#### Research & Plan' }], rowCount: 1 };
+        return { rows: [{ ...fakeAgentRow, body: params[7] }], rowCount: 1 };
       }
       if (normalized.startsWith('INSERT INTO agent_sessions')) {
         return {
@@ -1271,6 +1271,132 @@ test('DbStore SQL contract: Agent plan Create Tickets from Plan enqueues Advisor
   assert.match(res.followUp.session.user_message, /### Implementation Plan/);
   assert.match(res.followUp.session.user_message, /hasExistingPlan\(\)/);
   assert.ok(executedQueries.some((q) => q.sql.startsWith('INSERT INTO agent_sessions')));
+  const updateItemsQuery = executedQueries.find((q) => q.sql.startsWith('UPDATE items SET'));
+  assert.ok(updateItemsQuery, 'Expected UPDATE items query during plan approval');
+  assert.equal(
+    updateItemsQuery.params[7],
+    fakeAgentRow.body,
+    'BUG-013: Agent channel items.body must not be polluted by append_note on plan approval'
+  );
+  assert.equal(updateItemsQuery.params[7].includes('### Update ('), false);
+});
+
+test('BUG-013: applyPayloadToItem and MemoryDbStore block append_note bloat on agent channels while preserving proposals and explicit body edits', async () => {
+  const agentExisting = {
+    id: 'AGENT-HANDOFF',
+    project: 'handoff',
+    type: 'agent',
+    title: 'Handoff Project Agent',
+    status: 'in_progress',
+    priority: 'medium',
+    labels: [],
+    body: 'Persistent project coordinator for Handoff.',
+    code_branch: '',
+    code_pr: '',
+    chat_id: '',
+  };
+
+  // 1. Direct applyPayloadToItem guard on agent channels (both snake_case and camelCase)
+  const withSnakeNote = applyPayloadToItem(agentExisting, {
+    append_note: '#### Research & Plan\nHuge plan wall',
+    author: 'agent:agy',
+  });
+  assert.equal(withSnakeNote.body, agentExisting.body);
+
+  const withCamelNote = applyPayloadToItem(agentExisting, {
+    appendNote: 'Another appended note',
+    author: 'agent:agy',
+  });
+  assert.equal(withCamelNote.body, agentExisting.body);
+
+  // Explicit payload.body edits on agent channels still apply (while append_note is still ignored)
+  const withExplicitBody = applyPayloadToItem(agentExisting, {
+    body: 'Updated concise agent description.',
+    append_note: 'Should not be appended',
+    author: 'user',
+  });
+  assert.equal(withExplicitBody.body, 'Updated concise agent description.');
+
+  // Normal feature/bug items still append ### Update (...)
+  const ticketExisting = {
+    ...agentExisting,
+    id: 'FEAT-999',
+    type: 'feature',
+    body: 'Initial ticket spec.',
+  };
+  const ticketWithNote = applyPayloadToItem(ticketExisting, {
+    append_note: 'Implementation progress note.',
+    author: 'agent:agy',
+  });
+  assert.ok(ticketWithNote.body.includes('Initial ticket spec.'));
+  assert.ok(ticketWithNote.body.includes('### Update (agent:agy · '));
+  assert.ok(ticketWithNote.body.includes('Implementation progress note.'));
+
+  // 2. End-to-end MemoryDbStore parity across updateItem, createProposal itemDiffs, and approveProposal
+  const store = new MemoryDbStore();
+  await store.createProject({ name: 'Handoff', slug: 'handoff' });
+  const agentItem = await store.ensureProjectAgent('handoff');
+  const originalBody = agentItem.body;
+
+  // PATCH/updateItem with append_note does not pollute agent body
+  const afterUpdate = await store.updateItem(agentItem.id, {
+    append_note: 'Should never append to agent body',
+    author: 'agent:agy',
+  });
+  assert.equal(afterUpdate.body, originalBody);
+
+  // Plan proposal preserves payload.append_note but emits zero body diff changes
+  const planNote = '#### Research & Plan\n1. Step one\n2. Step two';
+  const createdPlan = await store.createProposal({
+    mode: 'plan',
+    itemId: agentItem.id,
+    title: 'Architecture Plan',
+    summary: 'Proposed plan',
+    author: 'agent:agy',
+    payload: { plan_scope: 'agent', append_note: planNote },
+  });
+  assert.equal(createdPlan.proposal.payload.append_note, planNote);
+  const bodyDiff = createdPlan.proposal.itemDiffs
+    .flatMap((d) => d?.changes || [])
+    .find((c) => c.field === 'body');
+  assert.equal(bodyDiff, undefined, 'Agent plan proposal should not emit a body itemDiff for append_note');
+
+  // Approving the plan proposal keeps agentItem.body clean and preserves proposal.payload.append_note
+  const approved = await store.approveProposal(createdPlan.proposal.id, {
+    author: 'admin',
+  });
+  assert.equal(approved.proposal.status, 'approved');
+  assert.equal(approved.proposal.payload.append_note, planNote);
+  const reloadedAgent = await store.getItem(agentItem.id);
+  assert.equal(reloadedAgent.body, originalBody);
+  assert.equal(reloadedAgent.body.includes('### Update ('), false);
+
+  // Explicit body update on agent channel still works
+  const explicitUpdated = await store.updateItem(agentItem.id, {
+    body: 'Custom project coordinator description.',
+  });
+  assert.equal(explicitUpdated.body, 'Custom project coordinator description.');
+});
+
+test('BUG-013: migration 010_clean_agent_channel_bodies.sql is idempotent and strictly scoped to type = agent', () => {
+  const migrationPath = path.join(ROOT, 'src/db/migrations/010_clean_agent_channel_bodies.sql');
+  assert.ok(fs.existsSync(migrationPath), 'Expected migration 010_clean_agent_channel_bodies.sql to exist');
+  const sql = fs.readFileSync(migrationPath, 'utf8');
+
+  assert.match(sql, /UPDATE\s+items\b/i);
+  assert.match(sql, /WHERE\s+type\s*=\s*'agent'/i);
+  assert.match(sql, /body\s+LIKE\s+E'%\\n### Update \(%'/);
+  assert.match(sql, /body\s+LIKE\s+'### Update \(%'/);
+  assert.match(sql, /split_part\(\s*body\s*,\s*E'\\n### Update \('\s*,\s*1\s*\)/);
+  assert.match(sql, /BTRIM\(/i);
+  assert.match(sql, /COALESCE\(/i);
+  assert.match(sql, /NULLIF\(/i);
+  assert.ok(sql.includes('Persistent coordinator and repository assistant.'));
+  // Ensure no unconditional or non-agent UPDATE/DELETE exists in executable SQL
+  const sqlNoComments = sql.replace(/--[^\n]*/g, '');
+  const updateMatches = sqlNoComments.match(/\bUPDATE\s+\w+/gi) || [];
+  assert.equal(updateMatches.length, 1, 'Migration 010 must contain exactly one scoped UPDATE statement');
+  assert.equal(/\bDELETE\s+FROM\b/i.test(sqlNoComments), false);
 });
 
 test('FEAT-047: renderMergeProposalMetaHtml renders Layered Change Map, risk callouts, filter tabs, hunks, truncation, and Plan-vs-Diff drift badges with strict CSP/XSS safety', () => {

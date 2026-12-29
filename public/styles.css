@@ -3657,6 +3657,14 @@ kbd {
   font-weight: 650;
   letter-spacing: -0.015em;
 }
+.agent-ov-desc {
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
 .agent-ov-stats {
   display: grid;
   grid-template-columns: repeat(4, 1fr);
@@ -3762,6 +3770,97 @@ kbd {
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--bg-card);
+}
+.agent-ov-plans-disclosure {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  overflow: hidden;
+}
+.agent-ov-plans-summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  transition: background 120ms ease, color 120ms ease;
+}
+.agent-ov-plans-summary::-webkit-details-marker {
+  display: none;
+}
+.agent-ov-plans-summary:hover {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.agent-ov-plans-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: transform 140ms ease;
+}
+.agent-ov-plans-disclosure[open] > .agent-ov-plans-summary .agent-ov-plans-chevron {
+  transform: rotate(90deg);
+}
+.agent-ov-plans-disclosure[open] > .agent-ov-plans-summary {
+  border-bottom: 1px solid var(--border);
+}
+.agent-ov-plans-label {
+  flex: 1;
+  min-width: 0;
+}
+.agent-ov-plans-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  background: var(--surface-subtle);
+}
+.agent-ov-plan-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+  font-size: 12.5px;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+.agent-ov-plan-row:hover,
+.agent-ov-plan-row:focus-visible {
+  border-color: var(--accent);
+  background: var(--bg-hover);
+  outline: none;
+}
+.agent-ov-plan-title {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.agent-ov-plan-time {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+[data-theme-mode="light"] .agent-ov-plans-list {
+  background: var(--bg-elev);
 }
 
 /* Quick Action Chips & Composer Controls */

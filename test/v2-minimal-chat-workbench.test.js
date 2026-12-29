@@ -26,6 +26,9 @@ import {
   renderChatMessageMetaHtml,
   renderDrawerHeaderSummaryHtml,
   shouldHandleInspectorShortcut,
+  parseAgentOverviewBody,
+  extractApprovedPlanMarkdown,
+  renderApprovedPlansDisclosureHtml,
 } from '../public/js/modules/chat-workbench.js';
 import { renderComposerQuotaBannerHtml } from '../public/js/modules/quota-dashboard.js';
 import { defaultActionLabel } from '../public/js/modules/minimal-views.js';
@@ -609,4 +612,157 @@ test('public/index.html enforces strict CSP and minimalist Phase 1 drawer/compos
     appSrc.indexOf('// Connect SSE stream before fetching initial chat')
   );
   assert.ok(openBlock.includes("$('chatSubagentsBar')?.classList.add('hidden')"), 'openItemDrawer must reset live subagents strip on drawer switch');
+
+  // BUG-013: Agent Overview pane strips legacy update walls and surfaces collapsed Approved Plans into Canvas Artifact viewer
+  const overviewBlock = appSrc.slice(
+    appSrc.indexOf('function renderAgentOverviewPane'),
+    appSrc.indexOf('function getChatAutoModelInfo')
+  );
+  assert.ok(overviewBlock.includes('parseAgentOverviewBody(item.body)'));
+  assert.ok(overviewBlock.includes('renderApprovedPlansDisclosureHtml('));
+  assert.ok(overviewBlock.includes('openCanvasArtifact('));
+  assert.ok(overviewBlock.includes('openApprovalDetailModal('));
+  assert.ok(css.includes('.agent-ov-plans-disclosure'));
+  assert.ok(css.includes('.agent-ov-plan-row'));
+});
+
+test('BUG-013: parseAgentOverviewBody strips legacy update walls while preserving clean descriptions and fallback', () => {
+  assert.equal(
+    parseAgentOverviewBody('Persistent coordinator for the Handoff repo.'),
+    'Persistent coordinator for the Handoff repo.'
+  );
+
+  // Strips single and repeated ### Update (...) blocks
+  assert.equal(
+    parseAgentOverviewBody(
+      'Persistent project coordinator.\n\n### Update (agent:agy · 2026-12-20 10:00)\nLong plan wall\n\n### Update (agent:agy · 2026-12-21 12:00)\nAnother wall'
+    ),
+    'Persistent project coordinator.'
+  );
+
+  // Handles Windows CRLF line endings cleanly
+  assert.equal(
+    parseAgentOverviewBody(
+      'Workspace coordinator.\r\n\r\n### Update (agent:agy · 2026-12-20 10:00)\r\nPlan body'
+    ),
+    'Workspace coordinator.'
+  );
+
+  // Leading ### Update ( falls back to default description
+  assert.equal(
+    parseAgentOverviewBody('### Update (agent:agy · 2026-12-20 10:00)\nOnly update content'),
+    'Persistent coordinator and repository assistant.'
+  );
+  assert.equal(
+    parseAgentOverviewBody('   \n### Update (agent:agy · 2026-12-20 10:00)\nOnly update content'),
+    'Persistent coordinator and repository assistant.'
+  );
+
+  // Empty/null/undefined fallback
+  assert.equal(parseAgentOverviewBody(''), 'Persistent coordinator and repository assistant.');
+  assert.equal(parseAgentOverviewBody('   \n\t  '), 'Persistent coordinator and repository assistant.');
+  assert.equal(parseAgentOverviewBody(null), 'Persistent coordinator and repository assistant.');
+  assert.equal(parseAgentOverviewBody(undefined, 'Custom fallback.'), 'Custom fallback.');
+
+  // Does not falsely strip headings like "### Updates" without "("
+  assert.equal(
+    parseAgentOverviewBody('Coordinator overview.\n\n### Updates\nNot a legacy append_note marker.'),
+    'Coordinator overview.\n\n### Updates\nNot a legacy append_note marker.'
+  );
+});
+
+test('BUG-013: extractApprovedPlanMarkdown and renderApprovedPlansDisclosureHtml filter, sort, escape, and stay collapsed by default', () => {
+  assert.equal(extractApprovedPlanMarkdown(null), '');
+  assert.equal(
+    extractApprovedPlanMarkdown({
+      title: 'Fallback Title',
+      summary: 'Summary text',
+      payload: { append_note: '  ## Plan Details\n- Item 1  ' },
+    }),
+    '## Plan Details\n- Item 1'
+  );
+  assert.equal(
+    extractApprovedPlanMarkdown({
+      title: 'Fallback Title',
+      summary: 'Summary text',
+      payload: { appendNote: 'CamelCase note' },
+    }),
+    'CamelCase note'
+  );
+  assert.equal(
+    extractApprovedPlanMarkdown({
+      title: 'Fallback Title',
+      summary: 'Summary fallback',
+      payload: {},
+    }),
+    'Summary fallback'
+  );
+
+  // Empty when no approved plans exist
+  assert.equal(
+    renderApprovedPlansDisclosureHtml([
+      { id: 'p-pending', mode: 'plan', status: 'pending', title: 'Pending Plan' },
+      { id: 'p-rejected', mode: 'plan', status: 'rejected', title: 'Rejected Plan' },
+      { id: 'p-update', mode: 'update', status: 'approved', title: 'Approved Update' },
+    ]),
+    ''
+  );
+
+  const proposals = [
+    {
+      id: 'plan-old',
+      mode: 'plan',
+      status: 'approved',
+      title: 'Older Architecture Plan',
+      created_at: '2026-12-10T10:00:00Z',
+      resolved_at: '2026-12-10T11:00:00Z',
+    },
+    {
+      id: 'plan-new',
+      mode: 'plan',
+      status: 'approved',
+      title: 'Latest <script>alert(1)</script> Plan',
+      created_at: '2026-12-20T10:00:00Z',
+      resolved_at: '2026-12-20T12:00:00Z',
+    },
+    {
+      id: 'plan-mid',
+      mode: 'plan',
+      status: 'approved',
+      title: 'Middle Plan',
+      created_at: '2026-12-15T10:00:00Z',
+      resolved_at: '2026-12-15T12:00:00Z',
+    },
+    {
+      id: 'plan-pending',
+      mode: 'plan',
+      status: 'pending',
+      title: 'Unapproved Plan',
+      created_at: '2026-12-25T10:00:00Z',
+    },
+  ];
+
+  const html = renderApprovedPlansDisclosureHtml(proposals, {
+    formatRelative: (ts) => (ts ? ts.slice(0, 10) : ''),
+    limit: 2,
+  });
+
+  // Collapsed by default (no `open` attribute on <details>)
+  assert.ok(html.includes('<details class="agent-ov-plans-disclosure">'));
+  assert.equal(/<details[^>]*\bopen\b/i.test(html), false);
+  assert.ok(html.includes('Approved Plans (3)'));
+
+  // Newest-first ordering and limit respected (plan-new before plan-mid, plan-old excluded by limit=2)
+  const newIdx = html.indexOf('data-open-approved-plan="plan-new"');
+  const midIdx = html.indexOf('data-open-approved-plan="plan-mid"');
+  assert.ok(newIdx > 0 && midIdx > newIdx, 'Expected newest approved plan before older plan');
+  assert.equal(html.includes('plan-old'), false);
+  assert.equal(html.includes('plan-pending'), false);
+
+  // Strict XSS & CSP safety
+  assert.equal(html.includes('<script>alert(1)</script>'), false);
+  assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+  const withoutQuotedVals = html.replace(/"[^"]*"/g, '""');
+  assert.equal(/\son[a-z]+\s*=/i.test(withoutQuotedVals), false);
+  assert.equal(/\sstyle\s*=/i.test(withoutQuotedVals), false);
 });
