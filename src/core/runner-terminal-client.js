@@ -10,6 +10,103 @@ import {
 
 const DEFAULT_RUNNER_TERMINAL_KEEPALIVE_MS = 25_000;
 const FORBIDDEN_UPGRADE_RE = /\b403\b|FEATURE_DISABLED|Forbidden/i;
+const NOOP = () => {};
+
+function clamp01(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  if (n >= 1) return 1;
+  return n;
+}
+
+function computeReconnectDelayMs({ attempt, baseMs, maxMs, randomFn }) {
+  const safeBase = Math.max(1, Number(baseMs) || 1);
+  const safeMax = Math.max(1, Number(maxMs) || safeBase);
+  const expDelay = Math.min(safeMax, safeBase * Math.pow(2, Math.min(Math.max(0, attempt), 6)));
+  const r = clamp01(typeof randomFn === 'function' ? randomFn() : Math.random());
+  const jittered = Math.round(expDelay * 0.5 + r * (expDelay * 0.5));
+  return Math.max(1, Math.min(safeMax, jittered));
+}
+
+function safeTeardownSocket(
+  socket,
+  {
+    mode = 'terminate',
+    closeCode = 1001,
+    closeReason = 'Runner shutting down',
+    killFallbackMs = 250,
+    setTimeoutFn = setTimeout,
+    clearTimeoutFn = clearTimeout,
+  } = {}
+) {
+  if (!socket) return;
+  try {
+    socket._handoffDetach?.();
+  } catch {
+    // Ignore
+  }
+  // Keep a no-op error listener on EventEmitter sockets so close()/terminate()
+  // (e.g. ws.terminate() during CONNECTING) never triggers an unhandled 'error' crash
+  if (typeof socket.on === 'function') {
+    try {
+      socket.on('error', NOOP);
+    } catch {
+      // Ignore
+    }
+  }
+  if (mode === 'close') {
+    try {
+      if (typeof socket.close === 'function') {
+        socket.close(closeCode, closeReason);
+      } else if (typeof socket.terminate === 'function') {
+        socket.terminate();
+      }
+    } catch {
+      // Ignore
+    }
+    if (killFallbackMs > 0 && socket.readyState !== 3) {
+      // Fallback hard-terminate so a half-open socket never keeps the Node event loop alive
+      const killTimer = setTimeoutFn(() => {
+        try {
+          if (typeof socket.terminate === 'function') {
+            socket.terminate();
+          } else if (typeof socket.abort === 'function') {
+            socket.abort();
+          }
+        } catch {
+          // Ignore
+        }
+      }, killFallbackMs);
+      killTimer?.unref?.();
+      if (typeof socket.once === 'function') {
+        try {
+          socket.once('close', () => {
+            try {
+              clearTimeoutFn(killTimer);
+            } catch {
+              // Ignore
+            }
+          });
+        } catch {
+          // Ignore
+        }
+      }
+    }
+    return;
+  }
+
+  try {
+    if (typeof socket.terminate === 'function') {
+      socket.terminate();
+    } else if (typeof socket.close === 'function') {
+      socket.close();
+    } else if (typeof socket.abort === 'function') {
+      socket.abort();
+    }
+  } catch {
+    // Ignore
+  }
+}
 
 function isForbiddenUpgradeEvent(ev) {
   if (!ev || typeof ev !== 'object') return false;
@@ -54,6 +151,9 @@ export function createRunnerTerminalClient({
   ptyOptions = {},
   getUidFn = null,
   getEuidFn = null,
+  randomFn = Math.random,
+  setTimeoutFn = setTimeout,
+  clearTimeoutFn = clearTimeout,
 } = {}) {
   const runningAsRoot = isRunningAsRoot({ getUidFn, getEuidFn });
   const blockedReason = enabled && runningAsRoot ? 'root_forbidden' : '';
@@ -91,7 +191,7 @@ export function createRunnerTerminalClient({
 
   const clearTimers = () => {
     if (reconnectTimer) {
-      clearTimeout(reconnectTimer);
+      clearTimeoutFn(reconnectTimer);
       reconnectTimer = null;
     }
     if (keepaliveTimer) {
@@ -103,13 +203,18 @@ export function createRunnerTerminalClient({
   const scheduleReconnect = () => {
     if (stopped || disabledByServer || !effectiveEnabled) return;
     if (reconnectTimer) return;
-    const delay = Math.min(reconnectMaxMs, reconnectBaseMs * Math.pow(2, Math.min(reconnectAttempts, 6)));
+    const delay = computeReconnectDelayMs({
+      attempt: reconnectAttempts,
+      baseMs: reconnectBaseMs,
+      maxMs: reconnectMaxMs,
+      randomFn,
+    });
     reconnectAttempts += 1;
-    reconnectTimer = setTimeout(() => {
+    reconnectTimer = setTimeoutFn(() => {
       reconnectTimer = null;
       connect();
     }, delay);
-    if (reconnectTimer.unref) reconnectTimer.unref();
+    reconnectTimer?.unref?.();
   };
 
   const haltOnForbidden = (detail = 'HTTP 403') => {
@@ -121,29 +226,11 @@ export function createRunnerTerminalClient({
     ptyManager.closeAll('disabled_by_server');
     const closingSocket = ws;
     ws = null;
-    if (closingSocket) {
-      try {
-        closingSocket._handoffDetach?.();
-      } catch {
-        // Ignore
-      }
-      if (typeof closingSocket.on === 'function') {
-        try {
-          closingSocket.on('error', () => {});
-        } catch {
-          // Ignore
-        }
-      }
-      try {
-        if (typeof closingSocket.terminate === 'function') {
-          closingSocket.terminate();
-        } else {
-          closingSocket.close?.();
-        }
-      } catch {
-        // Ignore
-      }
-    }
+    safeTeardownSocket(closingSocket, {
+      mode: 'terminate',
+      setTimeoutFn,
+      clearTimeoutFn,
+    });
     logger.log(
       `[runner] Web Terminal disabled by server (${detail}); halting terminal relay reconnect loop.`
     );
@@ -315,6 +402,7 @@ export function createRunnerTerminalClient({
       if (ws !== socket) return;
       const statusCode = Number(res?.statusCode || 0);
       try {
+        res?.on?.('error', NOOP);
         res?.resume?.();
         res?.destroy?.();
       } catch {
@@ -326,12 +414,11 @@ export function createRunnerTerminalClient({
       }
       connected = false;
       ws = null;
-      try {
-        socket._handoffDetach?.();
-        socket.terminate?.();
-      } catch {
-        // Ignore
-      }
+      safeTeardownSocket(socket, {
+        mode: 'terminate',
+        setTimeoutFn,
+        clearTimeoutFn,
+      });
       if (!stopped && reconnectAttempts === 0) {
         logger.error(`[runner] Web Terminal relay rejected upgrade with HTTP ${statusCode || 'unknown'}.`);
       }
@@ -426,41 +513,16 @@ export function createRunnerTerminalClient({
       connected = false;
       clearTimers();
       ptyManager.closeAll(reason);
-      if (ws) {
-        const closingSocket = ws;
-        ws = null;
-        try {
-          closingSocket._handoffDetach?.();
-        } catch {
-          // Ignore
-        }
-        // Keep a no-op error listener on EventEmitter sockets so close()/terminate() never triggers an unhandled 'error' crash
-        if (typeof closingSocket.on === 'function') {
-          try {
-            closingSocket.on('error', () => {});
-          } catch {
-            // Ignore
-          }
-        }
-        try {
-          closingSocket.close?.(1001, 'Runner shutting down');
-        } catch {
-          // Ignore
-        }
-        // Fallback hard-terminate so a half-open socket never keeps the Node event loop alive
-        const killTimer = setTimeout(() => {
-          try {
-            if (typeof closingSocket.terminate === 'function') {
-              closingSocket.terminate();
-            } else if (typeof closingSocket.abort === 'function') {
-              closingSocket.abort();
-            }
-          } catch {
-            // Ignore
-          }
-        }, 250);
-        if (killTimer.unref) killTimer.unref();
-      }
+      const closingSocket = ws;
+      ws = null;
+      safeTeardownSocket(closingSocket, {
+        mode: 'close',
+        closeCode: 1001,
+        closeReason: 'Runner shutting down',
+        killFallbackMs: 250,
+        setTimeoutFn,
+        clearTimeoutFn,
+      });
     },
 
     isConnected() {
