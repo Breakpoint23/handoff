@@ -3788,3 +3788,193 @@ test('FEAT-086 runner single-turn recovery: policy_denied_abort recovery, exhaus
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('FEAT-086 regression: attempt-0 recovery (with and without partial text) followed by attempt-1 human_rejected empty abort fails closed in both orchestrator and single-turn runner', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-feat086-retry-human-rej-'));
+
+  try {
+    // 1. Orchestrator writable stage-implement: attempt 0 transient_crash (no partial text) -> attempt 1 human_rejected empty ok:true
+    for (const partialText of ['', 'Partial work before crash...']) {
+      let implCalls = 0;
+      let reviewCalled = false;
+      const targets = makeBaseTargets({
+        implementHandler: async (opts) => {
+          implCalls += 1;
+          if (implCalls === 1) {
+            return {
+              ok: false,
+              code: 1,
+              error: 'write EPIPE: ACP process exited unexpectedly',
+              externalSessionId: 'retry-human-orch-1',
+              response: partialText,
+              durationMs: 25,
+            };
+          }
+          await opts.onPermissionRequest?.(
+            {
+              toolName: 'run_command',
+              command: 'rm -rf tmp_build',
+              options: [{ optionId: 'reject_once', kind: 'reject_once' }],
+            },
+            {}
+          );
+          return {
+            ok: true,
+            code: 0,
+            stopReason: 'end_turn',
+            externalSessionId: 'retry-human-orch-1',
+            response: '',
+            durationMs: 20,
+          };
+        },
+        reviewHandler: async () => {
+          reviewCalled = true;
+          return { ok: true, code: 0, response: 'VERDICT: APPROVE', durationMs: 10 };
+        },
+      });
+
+      const res = await runQuickWorkWithReview({
+        implementTarget: targets.plannerTarget,
+        reviewTarget: targets.reviewTarget,
+        implementPrompt: 'Implement with retry then human rejection',
+        session: { id: `s-retry-human-${partialText ? 'partial' : 'empty'}`, harness: 'claude', action: 'work' },
+        item: sampleItem,
+        project: sampleProject,
+        cwd: tmpDir,
+        logsDir: tmpDir,
+        sleepFn: async () => {},
+        onPermissionRequest: async () => ({
+          outcome: 'selected',
+          optionId: 'reject_once',
+          optionKind: 'reject_once',
+          decidedBy: 'user',
+          reason: 'Rejected by user',
+        }),
+        inspectRepoStateFn: () => ({ branch: 'feat/feat-086', headSha: 'abc086' }),
+        logger: { log() {}, error() {} },
+      });
+
+      assert.equal(implCalls, 2);
+      assert.equal(res.ok, false, 'Attempt-1 human_rejected empty abort must fail closed even after retry');
+      assert.equal(reviewCalled, false, 'Subsequent stages must NOT run after attempt-1 human_rejected abort');
+      assert.equal(res.orchestrationMeta.stages[0].status, 'failed');
+      assert.equal(res.recoveryMeta.category, 'human_rejected');
+      assert.equal(res.recoveryMeta.retries, 1);
+      assert.equal(res.recoveryMeta.recovered, false);
+      assert.equal(res.response, '');
+      assert.match(res.error, /interactive permission rejection by user/i);
+    }
+
+    // 2. Single-turn runner: attempt 0 transient_crash (with partial text) -> attempt 1 interactive human rejection + empty ok:true -> session MUST fail closed
+    const store = new MemoryDbStore();
+    await store.createProject({ slug: 'handoff', name: 'Handoff', default_branch: 'v2' });
+    const runnerToken = 'test-retry-human-token';
+    const { server, baseUrl } = await startTestServer(store, {
+      runnerToken,
+      auth: { password: '', passwordHash: '' },
+    });
+
+    try {
+      const { session: sSingle } = await store.enqueueSession({
+        itemId: 'AGENT-HANDOFF',
+        action: 'message',
+        harness: 'agy',
+        sandbox: false,
+        message: 'Edit a file after recovering from crash',
+      });
+
+      let singleCalls = 0;
+      const runnerPromise = startRunnerLoop({
+        config: {
+          serverUrl: baseUrl,
+          runnerToken,
+          runnerId: 'runner-retry-human',
+          runnerName: 'runner-retry-human',
+          projectPaths: { handoff: tmpDir },
+          runner: { harness: 'agy', transport: 'acp', maxRecoveryRetries: 1 },
+        },
+        once: true,
+        permissionWaitMs: 5000,
+        enableTerminal: false,
+        detectHarnessesFn: async () => ({
+          defaultHarness: 'agy',
+          installedIds: ['agy'],
+          harnesses: createDefaultHarnessRegistry()
+            .getStaticCatalog()
+            .map((h) => ({ ...h, installed: h.id === 'agy', authenticated: h.id === 'agy' })),
+        }),
+        detectGhFn: async () => ({ installed: false, authenticated: false, version: '' }),
+        probeQuotasFn: async () => [],
+        discoverReposFn: async () => [],
+        sleepFn: async () => {},
+        logsDir: tmpDir,
+        acpSpawnFn: async (opts) => {
+          singleCalls += 1;
+          if (singleCalls === 1) {
+            return {
+              ok: false,
+              code: 1,
+              error: 'write EPIPE: broken pipe',
+              externalSessionId: 'single-retry-human-1',
+              response: 'Partial output before EPIPE...',
+              durationMs: 25,
+            };
+          }
+          await opts.onPermissionRequest?.({
+            toolName: 'edit_file',
+            kind: 'edit',
+            filePath: 'README.md',
+            title: 'Edit README.md',
+            options: [
+              { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+              { optionId: 'reject_once', name: 'Reject once', kind: 'reject_once' },
+            ],
+          });
+          return {
+            ok: true,
+            code: 0,
+            stopReason: 'end_turn',
+            externalSessionId: 'single-retry-human-1',
+            response: '',
+            durationMs: 20,
+          };
+        },
+        logger: { log() {}, error() {} },
+      });
+
+      // Wait for interactive permission proposal on attempt 1, then reject it as user
+      let permProposal = null;
+      for (let i = 0; i < 60; i++) {
+        const { proposals } = await (await fetch(`${baseUrl}/api/proposals?status=pending`)).json();
+        permProposal = proposals.find((p) => p.session_id === sSingle.id);
+        if (permProposal) break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.ok(permProposal, 'Expected interactive permission card on attempt 1');
+
+      const rejRes = await fetch(`${baseUrl}/api/proposals/${permProposal.id}/reject`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ optionId: 'reject_once' }),
+      });
+      assert.equal(rejRes.status, 200);
+      await runnerPromise;
+
+      assert.equal(singleCalls, 2);
+      const doneSingle = await store.getSession(sSingle.id);
+      assert.equal(doneSingle.status, 'failed', 'Single-turn runner must fail closed on attempt-1 human_rejected empty abort');
+      assert.equal(doneSingle.metadata?.recovery?.category, 'human_rejected');
+      assert.equal(doneSingle.metadata?.recovery?.retries, 1);
+      assert.equal(doneSingle.metadata?.recovery?.recovered, false);
+      const msgs = await store.listMessages('AGENT-HANDOFF');
+      const finalAgentMsg = msgs.filter((m) => m.sender_type === 'agent' && m.kind === 'text').pop();
+      assert.ok(finalAgentMsg, 'Expected failure diagnostic agent message');
+      assert.doesNotMatch(finalAgentMsg.content, /Partial output before EPIPE/);
+      assert.match(finalAgentMsg.content, /interactive permission rejection by user/i);
+    } finally {
+      server.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

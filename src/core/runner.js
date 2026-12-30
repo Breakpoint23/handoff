@@ -1733,8 +1733,40 @@ export async function startRunnerLoop({
                   handleEvents([exhaustedEv]);
                   await flushEvents();
                 }
+              } else if (
+                !cancelledNow &&
+                classification.category === 'human_rejected' &&
+                !String(attemptWithDenials.response || '').trim()
+              ) {
+                runRes = {
+                  ...runRes,
+                  ok: false,
+                  code: runRes.code || 1,
+                  response: '',
+                  error:
+                    runRes.error || 'Turn aborted after interactive permission rejection by user.',
+                };
+                recoveryMeta = buildRecoveryMeta({
+                  category: 'human_rejected',
+                  retriesUsed,
+                  recovered: false,
+                  skipReason: 'human_rejected',
+                  backoffMs: lastBackoffMs,
+                  deniedPermissions: runRes.deniedPermissions,
+                });
+                if (lastRecoveryCategory === 'idle_stall') {
+                  stallRecoveryMeta = {
+                    stalled: false,
+                    retries: Number(runRes.stallRetries || retriesUsed || 0),
+                    recovered: false,
+                  };
+                }
               } else if (retriesUsed > 0) {
-                const didRecover = Boolean(runRes.ok && String(runRes.response || '').trim());
+                const didRecover = Boolean(
+                  runRes.ok &&
+                    String(attemptWithDenials.response || '').trim() &&
+                    classification.category === 'none'
+                );
                 recoveryMeta = buildRecoveryMeta({
                   category: lastRecoveryCategory,
                   retriesUsed,
@@ -1750,25 +1782,6 @@ export async function startRunnerLoop({
                     recovered: didRecover,
                   };
                 }
-              } else if (
-                !cancelledNow &&
-                classification.category === 'human_rejected' &&
-                !String(runRes.response || '').trim()
-              ) {
-                runRes = {
-                  ...runRes,
-                  ok: false,
-                  code: runRes.code || 1,
-                  error:
-                    runRes.error || 'Turn aborted after interactive permission rejection by user.',
-                };
-                recoveryMeta = buildRecoveryMeta({
-                  category: 'human_rejected',
-                  retriesUsed: 0,
-                  recovered: false,
-                  skipReason: 'human_rejected',
-                  deniedPermissions: runRes.deniedPermissions,
-                });
               }
               break;
             }

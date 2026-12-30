@@ -145,7 +145,7 @@ function isTransientCrashResult(result) {
   }
 
   const code = Number(result.code);
-  if (Number.isFinite(code) && code >= 128 && code !== 127) {
+  if (Number.isFinite(code) && code >= 128) {
     return true;
   }
   if (result.stopReason === 'error') {
@@ -177,7 +177,7 @@ function extractEntryLabel(entry) {
   return '';
 }
 
-function formatDeniedSummary(entries = [], { maxItems = 3, maxEntryLen = 90 } = {}) {
+export function formatDeniedSummary(entries = [], { maxItems = 3, maxEntryLen = 90 } = {}) {
   if (!Array.isArray(entries) || entries.length === 0) return '';
   const seen = new Set();
   const labels = [];

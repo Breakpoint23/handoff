@@ -50,6 +50,7 @@ import {
   DEFAULT_MAX_RECOVERY_RETRIES,
   recordDeniedPermission,
   defaultSleep,
+  formatDeniedSummary,
   classifyTurnFailure,
   evaluateTurnRecovery,
   buildGuidedRecoveryPrompt,
@@ -615,35 +616,41 @@ function createStageExecutor({
             logger.log(`${logPrefix} ${exhaustedEv.content}`);
             emitEvents([exhaustedEv]);
           }
-        } else if (retriesUsed > 0) {
-          const didRecover = Boolean(res.ok && String(res.response || '').trim());
-          stageRecoveryMeta = buildRecoveryMeta({
-            category: lastRecoveryCategory,
-            retriesUsed,
-            recovered: didRecover,
-            skipReason: didRecover ? '' : classification.reason,
-            backoffMs: lastBackoffMs,
-            deniedPermissions: res.deniedPermissions,
-            stageKey: activeStageKey,
-          });
         } else if (
           !cancelledNowCheck &&
           classification.category === 'human_rejected' &&
-          !String(res.response || '').trim()
+          !String(attemptRes.response || '').trim()
         ) {
           res = {
             ...res,
             ok: false,
             code: res.code || 1,
+            response: '',
             error:
               res.error ||
               `Stage ${activeStageKey} (${target.harness}) aborted after interactive permission rejection by user.`,
           };
           stageRecoveryMeta = buildRecoveryMeta({
             category: 'human_rejected',
-            retriesUsed: 0,
+            retriesUsed,
             recovered: false,
             skipReason: 'human_rejected',
+            backoffMs: lastBackoffMs,
+            deniedPermissions: res.deniedPermissions,
+            stageKey: activeStageKey,
+          });
+        } else if (retriesUsed > 0) {
+          const didRecover = Boolean(
+            res.ok &&
+              String(attemptRes.response || '').trim() &&
+              classification.category === 'none'
+          );
+          stageRecoveryMeta = buildRecoveryMeta({
+            category: lastRecoveryCategory,
+            retriesUsed,
+            recovered: didRecover,
+            skipReason: didRecover ? '' : classification.reason,
+            backoffMs: lastBackoffMs,
             deniedPermissions: res.deniedPermissions,
             stageKey: activeStageKey,
           });
@@ -846,26 +853,6 @@ function createStageExecutor({
   return { state, runStage };
 }
 
-function extractDeniedEntryLabel(entry) {
-  if (!entry) return '';
-  if (typeof entry === 'string') return entry.replace(/\s+/g, ' ').trim();
-  if (typeof entry === 'object') {
-    const raw =
-      entry.command ||
-      entry.label ||
-      entry.tool_input?.command ||
-      entry.tool_input?.CommandLine ||
-      entry.rawInput?.CommandLine ||
-      entry.rawInput?.command ||
-      entry.title ||
-      entry.tool_name ||
-      entry.toolName ||
-      '';
-    return String(raw).replace(/\s+/g, ' ').trim();
-  }
-  return '';
-}
-
 function collectDeniedEntries(...results) {
   const combined = [];
   for (const r of results) {
@@ -878,22 +865,6 @@ function collectDeniedEntries(...results) {
     }
   }
   return combined;
-}
-
-function formatDeniedActionsSummary(deniedList = [], { maxItems = 3, maxEntryLen = 90 } = {}) {
-  if (!Array.isArray(deniedList) || deniedList.length === 0) return '';
-  const seen = new Set();
-  const labels = [];
-  for (const entry of deniedList) {
-    const label = extractDeniedEntryLabel(entry);
-    if (!label) continue;
-    const clipped = label.length > maxEntryLen ? `${label.slice(0, maxEntryLen - 1)}…` : label;
-    if (seen.has(clipped)) continue;
-    seen.add(clipped);
-    labels.push(clipped);
-    if (labels.length >= maxItems) break;
-  }
-  return labels.join(', ');
 }
 
 function formatSkippedDiagnosticReason({
@@ -1060,7 +1031,7 @@ async function executePlanAndReviewStages({
       requireNonEmptyResponse: true,
     });
     const reviewerText = (reviewRes.response || '').trim();
-    const reviewDeniedSummary = formatDeniedActionsSummary(collectDeniedEntries(reviewRes));
+    const reviewDeniedSummary = formatDeniedSummary(collectDeniedEntries(reviewRes));
 
     if (isCancelled()) {
       return {
@@ -1143,7 +1114,7 @@ async function executePlanAndReviewStages({
         requireNonEmptyResponse: true,
       });
       const revisedText = (revRes.response || '').trim();
-      const revDeniedSummary = formatDeniedActionsSummary(collectDeniedEntries(revRes));
+      const revDeniedSummary = formatDeniedSummary(collectDeniedEntries(revRes));
 
       if (isCancelled()) {
         return {
@@ -1592,7 +1563,7 @@ export async function runQuickWorkWithReview({
       requireNonEmptyResponse: true,
     });
     const reviewerText = (reviewRes.response || '').trim();
-    const reviewDeniedSummary = formatDeniedActionsSummary(collectDeniedEntries(reviewRes));
+    const reviewDeniedSummary = formatDeniedSummary(collectDeniedEntries(reviewRes));
 
     if (isCancelled()) return buildQuickWorkResult();
 
@@ -2031,7 +2002,7 @@ export async function runCrossHarnessOrchestration({
         requireNonEmptyResponse: true,
       });
       const reviewerText = (reviewRes.response || '').trim();
-      const reviewDeniedSummary = formatDeniedActionsSummary(collectDeniedEntries(reviewRes));
+      const reviewDeniedSummary = formatDeniedSummary(collectDeniedEntries(reviewRes));
 
       if (reviewRes.stageQuota || isCancelled()) {
         lastExitCode = reviewRes.code;
