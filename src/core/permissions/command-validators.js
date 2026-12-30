@@ -1,6 +1,12 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { TOOL_ROOT } from '../config.js';
 import { tokenizeShellCommand } from './shell-parser.js';
+import {
+  ENV_PREFIX_RE,
+  isPythonVerifyExecutable,
+  validatePythonVerifySegment,
+} from './python-validators.js';
 import {
   parsePrIdentity,
   validateGitMergeSessionSubcommand,
@@ -1639,7 +1645,17 @@ function validateGhSegment(tokens, { mergeContext = null, deliveryContext = null
   };
 }
 
-function validateNpmSegment(tokens) {
+function validateNpmSegment(tokens, { cliPath, cwd, npmScriptDepth = 0 } = {}) {
+  if (npmScriptDepth >= 1) {
+    return {
+      ok: false,
+      category: 'mutating',
+      reason: 'Nested npm script invocation is disallowed',
+      rule: 'npm_script_recursion',
+      commandName: 'npm',
+    };
+  }
+
   const args = tokens.slice(1);
   if (args.length === 0) {
     return {
@@ -1660,7 +1676,7 @@ function validateNpmSegment(tokens) {
       return {
         ok: false,
         category: 'mutating',
-        reason: 'Pass-through "--" arguments to npm test are disallowed to prevent runner flag injection',
+        reason: 'Pass-through "--" arguments to npm are disallowed to prevent runner flag injection',
         rule: 'npm_mutating_subcommand',
         commandName: 'npm',
       };
@@ -1682,24 +1698,167 @@ function validateNpmSegment(tokens) {
     (positionals.length === 1 && (positionals[0] === 'test' || positionals[0] === 't')) ||
     (positionals.length === 2 && positionals[0] === 'run' && positionals[1] === 'test');
 
-  if (!isNpmTest) {
+  if (isNpmTest) {
     return {
-      ok: false,
-      category: 'mutating',
-      reason: `npm command "npm ${positionals.join(' ')}" is not allowed; only \`npm test\` is verification-eligible`,
-      rule: 'npm_mutating_subcommand',
+      ok: true,
+      category: 'read_only_verify',
+      rule: 'stage_verify_npm_test',
+      reason: 'Verification test command (npm test)',
       commandName: 'npm',
-      subcommand: positionals.join(' '),
+      subcommand: 'test',
+    };
+  }
+
+  if (positionals.length === 2 && positionals[0] === 'run') {
+    const scriptName = positionals[1];
+    if (!scriptName || /[\x00-\x20\x7f]/.test(scriptName)) {
+      return {
+        ok: false,
+        category: 'mutating',
+        reason: `Invalid npm script name "${scriptName}"`,
+        rule: 'npm_mutating_subcommand',
+        commandName: 'npm',
+        subcommand: `run ${scriptName}`,
+      };
+    }
+
+    if (!cwd || typeof cwd !== 'string') {
+      return {
+        ok: false,
+        category: 'mutating',
+        reason: `Cannot verify "npm run ${scriptName}" without a workspace cwd`,
+        rule: 'npm_script_missing_package_json',
+        commandName: 'npm',
+        subcommand: `run ${scriptName}`,
+      };
+    }
+
+    let pkg;
+    try {
+      const realCwd = fs.realpathSync(cwd);
+      const pkgPath = path.join(realCwd, 'package.json');
+      const realPkg = fs.realpathSync(pkgPath);
+      if (realPkg !== pkgPath && !realPkg.startsWith(realCwd + path.sep)) {
+        return {
+          ok: false,
+          category: 'mutating',
+          reason: `package.json resolves outside workspace "${cwd}"`,
+          rule: 'npm_script_unsafe_package_json',
+          commandName: 'npm',
+          subcommand: `run ${scriptName}`,
+        };
+      }
+      if (!fs.statSync(realPkg).isFile()) {
+        return {
+          ok: false,
+          category: 'mutating',
+          reason: 'package.json is not a regular file',
+          rule: 'npm_script_unsafe_package_json',
+          commandName: 'npm',
+          subcommand: `run ${scriptName}`,
+        };
+      }
+      pkg = JSON.parse(fs.readFileSync(realPkg, 'utf8'));
+    } catch {
+      return {
+        ok: false,
+        category: 'mutating',
+        reason: `Unable to read or parse package.json at "${cwd}" for "npm run ${scriptName}"`,
+        rule: 'npm_script_missing_package_json',
+        commandName: 'npm',
+        subcommand: `run ${scriptName}`,
+      };
+    }
+
+    if (!pkg || typeof pkg !== 'object' || Array.isArray(pkg)) {
+      return {
+        ok: false,
+        category: 'mutating',
+        reason: 'Invalid package.json root object',
+        rule: 'npm_script_missing_package_json',
+        commandName: 'npm',
+        subcommand: `run ${scriptName}`,
+      };
+    }
+
+    const scripts = pkg.scripts;
+    if (!scripts || typeof scripts !== 'object' || Array.isArray(scripts)) {
+      return {
+        ok: false,
+        category: 'mutating',
+        reason: `package.json has no valid scripts map for "npm run ${scriptName}"`,
+        rule: 'npm_script_not_found',
+        commandName: 'npm',
+        subcommand: `run ${scriptName}`,
+      };
+    }
+
+    if (
+      !Object.hasOwn(scripts, scriptName) ||
+      typeof scripts[scriptName] !== 'string' ||
+      !scripts[scriptName].trim()
+    ) {
+      return {
+        ok: false,
+        category: 'mutating',
+        reason: `npm script "${scriptName}" is not defined in package.json`,
+        rule: 'npm_script_not_found',
+        commandName: 'npm',
+        subcommand: `run ${scriptName}`,
+      };
+    }
+
+    const preHook = `pre${scriptName}`;
+    const postHook = `post${scriptName}`;
+    if (Object.hasOwn(scripts, preHook) || Object.hasOwn(scripts, postHook)) {
+      const hookName = Object.hasOwn(scripts, preHook) ? preHook : postHook;
+      return {
+        ok: false,
+        category: 'mutating',
+        reason: `npm script "${scriptName}" has lifecycle hook "${hookName}" and is disallowed`,
+        rule: 'npm_script_lifecycle_hook',
+        commandName: 'npm',
+        subcommand: `run ${scriptName}`,
+      };
+    }
+
+    // Validate resolved script body at depth 1 without mergeContext/deliveryContext leakage
+    const bodyRes = classifyShellCommand(scripts[scriptName], {
+      cliPath,
+      cwd,
+      npmScriptDepth: npmScriptDepth + 1,
+    });
+    if (bodyRes.category !== 'read_only' && bodyRes.category !== 'read_only_verify') {
+      return {
+        ok: false,
+        category: 'mutating',
+        reason: `npm script "${scriptName}" body failed read-only verification (${bodyRes.rule || bodyRes.category}: ${bodyRes.reason})`,
+        rule:
+          bodyRes.rule === 'npm_script_recursion'
+            ? 'npm_script_recursion'
+            : 'npm_script_unsafe_body',
+        commandName: 'npm',
+        subcommand: `run ${scriptName}`,
+      };
+    }
+
+    return {
+      ok: true,
+      category: 'read_only_verify',
+      rule: 'stage_verify_npm_script',
+      reason: `Verification npm script (npm run ${scriptName})`,
+      commandName: 'npm',
+      subcommand: `run ${scriptName}`,
     };
   }
 
   return {
-    ok: true,
-    category: 'read_only_verify',
-    rule: 'stage_verify_npm_test',
-    reason: 'Verification test command (npm test)',
+    ok: false,
+    category: 'mutating',
+    reason: `npm command "npm ${positionals.join(' ')}" is not allowed; only \`npm test\` and verified read-only \`npm run <script>\` are verification-eligible`,
+    rule: 'npm_mutating_subcommand',
     commandName: 'npm',
-    subcommand: 'test',
+    subcommand: positionals.join(' '),
   };
 }
 
@@ -1741,6 +1900,7 @@ export function validateSingleSegment(
     mergeContext = null,
     deliveryContext = null,
     xargsDepth = 0,
+    npmScriptDepth = 0,
   } = {}
 ) {
   if (!Array.isArray(tokens) || tokens.length === 0) {
@@ -1749,6 +1909,13 @@ export function validateSingleSegment(
 
   const cmd = tokens[0];
   const args = tokens.slice(1);
+
+  // Scoped read-only Python verification commands & leading env-var prefixes
+  // (must run before path-qualified guard & interpreter denylist so `.venv/bin/pytest`
+  // and `python3 [-B] -m pytest|unittest` are validated strictly while arbitrary python stays denied)
+  if (ENV_PREFIX_RE.test(cmd) || isPythonVerifyExecutable(cmd)) {
+    return validatePythonVerifySegment(tokens, { cwd });
+  }
 
   // Path-qualified executable guard: reject any '/' except exact process.execPath
   if (cmd.includes('/') && cmd !== process.execPath) {
@@ -1890,9 +2057,9 @@ export function validateSingleSegment(
     return validateGhSegment(tokens, { mergeContext, deliveryContext });
   }
 
-  // 6. npm (only `npm test` / `npm run test` for verification-eligible stages / merge)
+  // 6. npm (`npm test` / `npm run test` and verified read-only `npm run <script>`)
   if (cmd === 'npm') {
-    return validateNpmSegment(tokens);
+    return validateNpmSegment(tokens, { cliPath, cwd, npmScriptDepth });
   }
 
   // 7. Strict inspection command validators & curated read-only shell registry
@@ -1987,7 +2154,7 @@ function isQuotedNewlineAllowed(res) {
  */
 export function classifyShellCommand(
   command,
-  { cliPath, cwd, mergeContext = null, deliveryContext = null } = {}
+  { cliPath, cwd, mergeContext = null, deliveryContext = null, npmScriptDepth = 0 } = {}
 ) {
   const parsed = tokenizeShellCommand(command);
   if (!parsed.ok) {
@@ -2006,6 +2173,7 @@ export function classifyShellCommand(
       inPipeline: false,
       mergeContext,
       deliveryContext,
+      npmScriptDepth,
     });
     if (hasQuotedNewline && res.ok && !isQuotedNewlineAllowed(res)) {
       return {
@@ -2051,6 +2219,7 @@ export function classifyShellCommand(
       prevPipeSegment,
       mergeContext,
       deliveryContext,
+      npmScriptDepth,
     });
 
     const segmentAllowed =

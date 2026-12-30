@@ -10,7 +10,9 @@ import { spawnAcpAgent, normalizePermissionRequest } from '../src/core/acp-clien
 import {
   tokenizeShellCommand,
   tokenizeShellPipeline,
+  VERIFICATION_ELIGIBLE_STAGE_PREFIXES,
   validateSingleSegment,
+  validatePythonVerifySegment,
   classifyShellCommand,
   classifyToolRequest,
   selectPermissionOption,
@@ -3229,5 +3231,564 @@ test('BUG-016: anti-spoofing Case C, foreign call_mcp_tool guard, malformed call
     const wRes = evaluatePermissionRequest({ ...payload, options: STD_OPTIONS }, workCtx);
     assert.equal(wRes.decision, 'ask');
     assert.notEqual(wRes.rule, 'handoff_mcp_readonly');
+  }
+});
+
+test('BUG-017: safe Python verification commands (pytest, unittest, scoped leading env vars) obey BUG-005 verification-stage invariants', () => {
+  // Preserve BUG-005 VERIFICATION_ELIGIBLE_STAGE_PREFIXES verbatim (never include stage-deliver)
+  assert.deepEqual(VERIFICATION_ELIGIBLE_STAGE_PREFIXES, [
+    'stage-explore',
+    'stage-plan',
+    'stage-plan-revise',
+    'stage-plan-review',
+    'stage-review',
+  ]);
+  assert.equal(VERIFICATION_ELIGIBLE_STAGE_PREFIXES.includes('stage-deliver'), false);
+
+  const positiveCommands = [
+    'pytest',
+    '.venv/bin/pytest',
+    './.venv/bin/pytest',
+    'venv/bin/pytest',
+    './venv/bin/pytest',
+    'python -m pytest',
+    'python3 -m pytest',
+    'python3 -B -m pytest',
+    '.venv/bin/python3 -B -m pytest',
+    './.venv/bin/python -m pytest',
+    'venv/bin/python3 -m pytest',
+    'python -m unittest',
+    'python3 -m unittest',
+    'python3 -B -m unittest',
+    '.venv/bin/python3 -B -m unittest',
+    './venv/bin/python3 -B -m unittest',
+    'PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=. python3 -B -m unittest',
+    'PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONPATH=src python3 -B -m unittest',
+    'PYTHONPATH=.:src python3 -B -m unittest discover -s . -t . -p "test_*.py"',
+    'python3 -m unittest discover --start-directory tests --top-level-directory . --pattern "test_*.py" -vf',
+    'python3 -m unittest tests.test_app tests/test_unit.py -k foo --durations 5 --locals',
+    'pytest -ra --tb short --maxfail 1',
+    'pytest -r a --tb=short --maxfail=1 tests/test_a.py::TestX::test_y',
+    'pytest -qvsxl --durations=10 --color=no --capture=no --show-capture=all --assert=plain --ignore=tests/slow --ignore-glob="tests/e2e/*.py" -k "not slow" -m unit tests/test_a.py::TestX::test_y[param-1]',
+    'git status && PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src .venv/bin/pytest -q 2>&1 | tail -n 30',
+  ];
+
+  // Direct validatePythonVerifySegment sanity check
+  const directPy = validatePythonVerifySegment(
+    ['PYTHONDONTWRITEBYTECODE=1', 'PYTHONPATH=src', 'python3', '-B', '-m', 'unittest'],
+    { cwd: TOOL_ROOT }
+  );
+  assert.equal(directPy.ok, true);
+  assert.equal(directPy.category, 'read_only_verify');
+  assert.equal(directPy.rule, 'stage_verify_python_unittest');
+
+  for (const cmd of positiveCommands) {
+    const classified = classifyShellCommand(cmd, { cliPath: CLI_PATH, cwd: TOOL_ROOT });
+    assert.equal(
+      classified.category,
+      'read_only_verify',
+      `Expected read_only_verify for "${cmd}", got ${classified.category} (${classified.rule}: ${classified.reason})`
+    );
+
+    // 1. Ticket verification stages (isAgent=false) -> auto-ALLOW with allow_once
+    for (const stageKey of [
+      'stage-explore',
+      'stage-plan',
+      'stage-plan-revise',
+      'stage-plan-review',
+      'stage-review',
+      'stage-review-2',
+    ]) {
+      const res = evaluatePermissionRequest(shellReq(cmd), {
+        isAgent: false,
+        action: 'orchestrate',
+        sandbox: true,
+        readOnly: true,
+        stageKey,
+        cliPath: CLI_PATH,
+        cwd: TOOL_ROOT,
+      });
+      assert.equal(
+        res.decision,
+        'allow',
+        `Expected ALLOW in ${stageKey} for "${cmd}", got ${res.decision} (${res.rule}: ${res.reason})`
+      );
+      assert.equal(res.resolution?.optionId, 'allow_once');
+    }
+
+    // 2. Approved merge session (isAgent=false, readOnly=false) -> auto-ALLOW
+    const mergeRes = evaluatePermissionRequest(shellReq(cmd), {
+      isAgent: false,
+      action: 'merge',
+      sandbox: false,
+      readOnly: false,
+      mergeContext: {
+        approved: true,
+        mergeProposalId: 'prop-merge-17',
+        targetBranch: 'v2',
+        sourceBranch: 'fix/bug-017',
+        codePr: 'https://github.com/Breakpoint23/handoff/pull/17',
+      },
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+    });
+    assert.equal(mergeRes.decision, 'allow', `Expected ALLOW in approved merge for "${cmd}"`);
+    assert.equal(mergeRes.resolution?.optionId, 'allow_once');
+
+    // 3. Agent Advisor & Agent Research & Plan (isAgent=true) -> DENIED (readonly_deny_verify)
+    for (const agentCtx of [
+      { isAgent: true, action: 'message', sandbox: true, readOnly: true, stageKey: 'stage-review' },
+      { isAgent: true, action: 'plan', sandbox: true, readOnly: true, stageKey: 'stage-plan' },
+    ]) {
+      const res = evaluatePermissionRequest(shellReq(cmd), {
+        ...agentCtx,
+        cliPath: CLI_PATH,
+        cwd: TOOL_ROOT,
+      });
+      assert.equal(res.decision, 'deny', `Expected DENY in Agent mode for "${cmd}"`);
+      assert.equal(res.rule, 'readonly_deny_verify');
+      assert.equal(res.resolution?.optionId, 'reject_once');
+    }
+
+    // 4. Ephemeral ask -> DENIED (readonly_deny_verify)
+    const ephRes = evaluatePermissionRequest(shellReq(cmd), {
+      isAgent: true,
+      isEphemeralAsk: true,
+      action: 'message',
+      sandbox: true,
+      stageKey: 'stage-review',
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+    });
+    assert.equal(ephRes.decision, 'deny', `Expected DENY in ephemeral ask for "${cmd}"`);
+    assert.equal(ephRes.rule, 'readonly_deny_verify');
+
+    // 5. Generic sandboxed plan (empty stageKey) -> DENIED (readonly_deny_verify)
+    const genericSandboxRes = evaluatePermissionRequest(shellReq(cmd), {
+      isAgent: false,
+      action: 'plan',
+      sandbox: true,
+      readOnly: true,
+      stageKey: '',
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+    });
+    assert.equal(genericSandboxRes.decision, 'deny', `Expected DENY in generic sandbox for "${cmd}"`);
+    assert.equal(genericSandboxRes.rule, 'readonly_deny_verify');
+
+    // 6. Writable stage-deliver & work -> ASK (writable_ask_verify)
+    for (const writableCtx of [
+      { isAgent: false, action: 'orchestrate', sandbox: false, readOnly: false, stageKey: 'stage-deliver' },
+      { isAgent: false, action: 'work', sandbox: false, readOnly: false, stageKey: '' },
+    ]) {
+      const res = evaluatePermissionRequest(shellReq(cmd), {
+        ...writableCtx,
+        cliPath: CLI_PATH,
+        cwd: TOOL_ROOT,
+      });
+      assert.equal(res.decision, 'ask', `Expected ASK in writable ${writableCtx.stageKey || writableCtx.action} for "${cmd}"`);
+      assert.equal(res.rule, 'writable_ask_verify');
+    }
+  }
+});
+
+test('BUG-017: unsafe Python executables, env vars, modules, flags, and paths fail closed everywhere', () => {
+  const negativeCases = [
+    // Disallowed executable paths & versioned interpreters
+    ['./pytest', 'shell_denied_path_exec'],
+    ['./python3 -m unittest', 'shell_denied_path_exec'],
+    ['./python -m pytest', 'shell_denied_path_exec'],
+    ['../.venv/bin/pytest', 'shell_denied_path_exec'],
+    ['/usr/bin/python3 -m unittest', 'shell_denied_path_exec'],
+    ['python3.12 -m unittest', 'shell_denied_interpreter'],
+    // Unsafe / unscoped leading env vars
+    ['PYTHONSTARTUP=/tmp/evil.py python3 -m unittest', 'shell_env_prefix'],
+    ['LD_PRELOAD=/tmp/evil.so pytest', 'shell_env_prefix'],
+    ['NODE_OPTIONS=--require=/tmp/evil.js pytest', 'shell_env_prefix'],
+    ['PATH=/tmp pytest', 'shell_env_prefix'],
+    ['PYTHONPATH=../x python3 -m unittest', 'shell_env_prefix'],
+    ['PYTHONPATH=/etc python3 -m unittest', 'shell_env_prefix'],
+    ['PYTHONPATH=~/src python3 -m unittest', 'shell_env_prefix'],
+    ['PYTHONPATH=src: python3 -m unittest', 'shell_env_prefix'],
+    ['PYTHONPATH=:src python3 -m unittest', 'shell_env_prefix'],
+    ['PYTHONPATH=a::b python3 -m unittest', 'shell_env_prefix'],
+    ['PYTHONPATH=-foo python3 -m unittest', 'shell_env_prefix'],
+    ['PYTHONDONTWRITEBYTECODE=2 pytest', 'shell_env_prefix'],
+    ['PYTHONUNBUFFERED=yes pytest', 'shell_env_prefix'],
+    ['PYTHONDONTWRITEBYTECODE=1 PYTHONDONTWRITEBYTECODE=1 pytest', 'shell_env_prefix'],
+    ['PYTHONDONTWRITEBYTECODE=1', 'shell_env_prefix'],
+    ['PYTHONDONTWRITEBYTECODE=1 ls', 'shell_env_prefix'],
+    ['PYTHONDONTWRITEBYTECODE=1 npm test', 'shell_env_prefix'],
+    // Disallowed Python execution & modules (including compileall / py_compile)
+    ['python3 -c "import os"', 'python_disallowed_exec'],
+    ['python3 -B -c "import os"', 'python_disallowed_exec'],
+    ['python3 foo.py', 'python_disallowed_exec'],
+    ['python3 -u -m unittest', 'python_disallowed_exec'],
+    ['python3 -m', 'python_disallowed_module'],
+    ['python3 -m pip install requests', 'python_disallowed_module'],
+    ['python3 -m http.server 8000', 'python_disallowed_module'],
+    ['python3 -m compileall .', 'python_disallowed_module'],
+    ['python3 -B -m compileall .', 'python_disallowed_module'],
+    ['python3 -m py_compile src/a.py', 'python_disallowed_module'],
+    ['python3 -B -m py_compile src/a.py', 'python_disallowed_module'],
+    ['PYTHONDONTWRITEBYTECODE=1 python3 -c "import os"', 'python_disallowed_exec'],
+    // Unsafe pytest flags, bundles, and path traversal
+    ['pytest -o addopts=x', 'python_pytest_unsafe_flag'],
+    ['pytest --override-ini=addopts=x', 'python_pytest_unsafe_flag'],
+    ['pytest -vc', 'python_pytest_unsafe_flag'],
+    ['pytest -vo addopts=x', 'python_pytest_unsafe_flag'],
+    ['pytest -vp evil', 'python_pytest_unsafe_flag'],
+    ['pytest -c evil.ini', 'python_pytest_unsafe_flag'],
+    ['pytest --config-file=evil.ini', 'python_pytest_unsafe_flag'],
+    ['pytest --rootdir=/tmp', 'python_pytest_unsafe_flag'],
+    ['pytest --confcutdir=/tmp', 'python_pytest_unsafe_flag'],
+    ['pytest --basetemp=/tmp/bt', 'python_pytest_unsafe_flag'],
+    ['pytest -p evil', 'python_pytest_unsafe_flag'],
+    ['pytest --junitxml=out.xml', 'python_pytest_unsafe_flag'],
+    ['pytest --junit-xml=out.xml', 'python_pytest_unsafe_flag'],
+    ['pytest --html=out.html', 'python_pytest_unsafe_flag'],
+    ['pytest --cov=src', 'python_pytest_unsafe_flag'],
+    ['pytest --cov-report=html', 'python_pytest_unsafe_flag'],
+    ['pytest --log-file=out.log', 'python_pytest_unsafe_flag'],
+    ['pytest --result-log=out.log', 'python_pytest_unsafe_flag'],
+    ['pytest --cache-clear', 'python_pytest_unsafe_flag'],
+    ['pytest --pdb', 'python_pytest_unsafe_flag'],
+    ['pytest --trace', 'python_pytest_unsafe_flag'],
+    ['pytest --maxfail=0', 'python_pytest_unsafe_flag'],
+    ['pytest --tb=evil', 'python_pytest_unsafe_flag'],
+    ['pytest --quiet=1', 'python_pytest_unsafe_flag'],
+    ['pytest ../x.py', 'python_unsafe_path'],
+    ['pytest /etc/passwd', 'python_unsafe_path'],
+    ['pytest ~/test.py', 'python_unsafe_path'],
+    ['pytest -- -o', 'python_unsafe_path'],
+    ['pytest --ignore=../outside', 'python_unsafe_path'],
+    ['pytest --ignore-glob="../**/*.py"', 'python_unsafe_path'],
+    // Unsafe unittest flags & path traversal
+    ['python3 -m unittest discover -s -x', 'python_unsafe_path'],
+    ['python3 -m unittest discover -s ../tests', 'python_unsafe_path'],
+    ['python3 -m unittest discover -t /etc', 'python_unsafe_path'],
+    ['python3 -m unittest discover -p "../evil.py"', 'python_unittest_unsafe_flag'],
+    ['python3 -m unittest discover -p "a/b.py"', 'python_unittest_unsafe_flag'],
+    ['python3 -m unittest discover extra_pos', 'python_unittest_unsafe_flag'],
+    ['python3 -m unittest ../evil.py', 'python_unsafe_path'],
+    ['python3 -m unittest --verbose=1', 'python_unittest_unsafe_flag'],
+    ['python3 -m unittest --unknown', 'python_unittest_unsafe_flag'],
+  ];
+
+  for (const [cmd, expectedRule] of negativeCases) {
+    const classified = classifyShellCommand(cmd, { cliPath: CLI_PATH, cwd: TOOL_ROOT });
+    assert.ok(
+      classified.category === 'unsafe' || classified.category === 'mutating',
+      `Expected unsafe/mutating for "${cmd}", got ${classified.category}`
+    );
+    assert.equal(
+      classified.rule,
+      expectedRule,
+      `Expected rule "${expectedRule}" for "${cmd}", got "${classified.rule}" (${classified.reason})`
+    );
+
+    const reviewRes = evaluatePermissionRequest(shellReq(cmd), {
+      isAgent: false,
+      action: 'orchestrate',
+      sandbox: true,
+      readOnly: true,
+      stageKey: 'stage-review',
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+    });
+    assert.equal(reviewRes.decision, 'deny', `Expected DENY in stage-review for "${cmd}"`);
+    assert.equal(reviewRes.rule, expectedRule);
+    assert.equal(reviewRes.resolution?.optionId, 'reject_once');
+
+    const workRes = evaluatePermissionRequest(shellReq(cmd), {
+      isAgent: false,
+      action: 'work',
+      sandbox: false,
+      readOnly: false,
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+    });
+    assert.equal(workRes.decision, 'ask', `Expected ASK in writable work for "${cmd}"`);
+  }
+
+  // Defense-in-depth: direct validateSingleSegment rejects env-var prefix on non-Python command
+  const directEnv = validateSingleSegment(['PYTHONDONTWRITEBYTECODE=1', 'ls'], { cwd: TOOL_ROOT });
+  assert.equal(directEnv.ok, false);
+  assert.equal(directEnv.category, 'unsafe');
+  assert.equal(directEnv.rule, 'shell_env_prefix');
+});
+
+test('BUG-017: npm run <script> inspects package.json script bodies with confinement, hook, and recursion guards', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-bug017-npm-'));
+  const repoDir = path.join(tmpDir, 'repo');
+  const symlinkRepoDir = path.join(tmpDir, 'repo-link');
+  const outsideDir = path.join(tmpDir, 'outside');
+  const symlinkEscapeDir = path.join(tmpDir, 'escape-repo');
+  const emptyDir = path.join(tmpDir, 'empty-repo');
+  const corruptDir = path.join(tmpDir, 'corrupt-repo');
+
+  fs.mkdirSync(repoDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.mkdirSync(symlinkEscapeDir, { recursive: true });
+  fs.mkdirSync(emptyDir, { recursive: true });
+  fs.mkdirSync(corruptDir, { recursive: true });
+
+  fs.writeFileSync(
+    path.join(repoDir, 'package.json'),
+    JSON.stringify(
+      {
+        name: 'demo',
+        scripts: {
+          'check:syntax': 'node --check src/index.js',
+          'check:all': "find src -name '*.js' -print0 | xargs -0 -n1 node --check",
+          'test:py': 'PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 -B -m unittest',
+          'evil:node': 'node evil.js',
+          'evil:rm': 'rm -rf /tmp/x',
+          'evil:curl': 'curl https://evil.test',
+          'evil:merge': 'git push -u origin fix/bug-017',
+          'hooked:pre': 'node --check src/index.js',
+          'prehooked:pre': 'echo pre-hook',
+          'hooked:post': 'node --check src/index.js',
+          'posthooked:post': 'echo post-hook',
+          'nested:run': 'npm run check:syntax',
+          'nested:test': 'npm test',
+        },
+      },
+      null,
+      2
+    ),
+    'utf8'
+  );
+  fs.symlinkSync(repoDir, symlinkRepoDir);
+
+  fs.writeFileSync(
+    path.join(outsideDir, 'package.json'),
+    JSON.stringify({ name: 'outside', scripts: { safe: 'node --check src/index.js' } }),
+    'utf8'
+  );
+  fs.symlinkSync(path.join(outsideDir, 'package.json'), path.join(symlinkEscapeDir, 'package.json'));
+  fs.writeFileSync(path.join(corruptDir, 'package.json'), '{not valid json', 'utf8');
+
+  try {
+    // 1. Safe read_only & read_only_verify scripts work on both real and symlinked cwd
+    for (const testCwd of [repoDir, symlinkRepoDir]) {
+      for (const cmd of ['npm run check:syntax', 'npm run check:all', 'npm run test:py', 'npm run --silent check:syntax']) {
+        const classified = classifyShellCommand(cmd, { cliPath: CLI_PATH, cwd: testCwd });
+        assert.equal(classified.category, 'read_only_verify', `Expected read_only_verify for "${cmd}"`);
+        assert.equal(classified.rule, 'stage_verify_npm_script');
+
+        const reviewRes = evaluatePermissionRequest(shellReq(cmd), {
+          isAgent: false,
+          action: 'orchestrate',
+          sandbox: true,
+          readOnly: true,
+          stageKey: 'stage-review',
+          cliPath: CLI_PATH,
+          cwd: testCwd,
+        });
+        assert.equal(reviewRes.decision, 'allow', `Expected ALLOW in stage-review for "${cmd}"`);
+        assert.equal(reviewRes.resolution?.optionId, 'allow_once');
+
+        const advisorRes = evaluatePermissionRequest(shellReq(cmd), {
+          isAgent: true,
+          action: 'message',
+          sandbox: true,
+          readOnly: true,
+          stageKey: 'stage-review',
+          cliPath: CLI_PATH,
+          cwd: testCwd,
+        });
+        assert.equal(advisorRes.decision, 'deny');
+        assert.equal(advisorRes.rule, 'readonly_deny_verify');
+
+        const genericRes = evaluatePermissionRequest(shellReq(cmd), {
+          isAgent: false,
+          action: 'plan',
+          sandbox: true,
+          readOnly: true,
+          stageKey: '',
+          cliPath: CLI_PATH,
+          cwd: testCwd,
+        });
+        assert.equal(genericRes.decision, 'deny');
+        assert.equal(genericRes.rule, 'readonly_deny_verify');
+
+        const deliverRes = evaluatePermissionRequest(shellReq(cmd), {
+          isAgent: false,
+          action: 'orchestrate',
+          sandbox: false,
+          readOnly: false,
+          stageKey: 'stage-deliver',
+          cliPath: CLI_PATH,
+          cwd: testCwd,
+        });
+        assert.equal(deliverRes.decision, 'ask');
+        assert.equal(deliverRes.rule, 'writable_ask_verify');
+      }
+    }
+
+    // 2. Tampered scripts, lifecycle hooks, recursion, pass-through args, missing/prototype keys -> DENIED
+    const rejectedInRepo = [
+      ['npm run evil:node', 'npm_script_unsafe_body'],
+      ['npm run evil:rm', 'npm_script_unsafe_body'],
+      ['npm run evil:curl', 'npm_script_unsafe_body'],
+      ['npm run evil:merge', 'npm_script_unsafe_body'],
+      ['npm run hooked:pre', 'npm_script_lifecycle_hook'],
+      ['npm run hooked:post', 'npm_script_lifecycle_hook'],
+      ['npm run nested:run', 'npm_script_recursion'],
+      ['npm run nested:test', 'npm_script_recursion'],
+      ['npm run check:syntax -- --require=/tmp/evil.js', 'npm_mutating_subcommand'],
+      ['npm run nonexistent', 'npm_script_not_found'],
+      ['npm run toString', 'npm_script_not_found'],
+      ['npm run __proto__', 'npm_script_not_found'],
+    ];
+    for (const [cmd, expectedRule] of rejectedInRepo) {
+      const res = evaluatePermissionRequest(shellReq(cmd), {
+        isAgent: false,
+        action: 'orchestrate',
+        sandbox: true,
+        readOnly: true,
+        stageKey: 'stage-review',
+        deliveryContext: {
+          approved: true,
+          deliveryPolicy: 'pr_approval',
+          targetBranch: 'v2',
+          sourceBranch: 'fix/bug-017',
+        },
+        cliPath: CLI_PATH,
+        cwd: repoDir,
+      });
+      assert.equal(res.decision, 'deny', `Expected DENY for "${cmd}"`);
+      assert.equal(res.rule, expectedRule, `Expected rule ${expectedRule} for "${cmd}", got ${res.rule}`);
+    }
+
+    // 3. Confinement & missing/corrupt package.json checks
+    const escapeRes = classifyShellCommand('npm run safe', { cliPath: CLI_PATH, cwd: symlinkEscapeDir });
+    assert.equal(escapeRes.category, 'mutating');
+    assert.equal(escapeRes.rule, 'npm_script_unsafe_package_json');
+
+    const missingRes = classifyShellCommand('npm run safe', { cliPath: CLI_PATH, cwd: emptyDir });
+    assert.equal(missingRes.category, 'mutating');
+    assert.equal(missingRes.rule, 'npm_script_missing_package_json');
+
+    const corruptRes = classifyShellCommand('npm run safe', { cliPath: CLI_PATH, cwd: corruptDir });
+    assert.equal(corruptRes.category, 'mutating');
+    assert.equal(corruptRes.rule, 'npm_script_missing_package_json');
+
+    // 4. Handoff's own `npm run audit:unused` (`node scripts/audit-unused.mjs`) stays denied (arbitrary node script)
+    const handoffAuditRes = evaluatePermissionRequest(shellReq('npm run audit:unused'), {
+      isAgent: false,
+      action: 'orchestrate',
+      sandbox: true,
+      readOnly: true,
+      stageKey: 'stage-review',
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+    });
+    assert.equal(handoffAuditRes.decision, 'deny');
+    assert.equal(handoffAuditRes.rule, 'npm_script_unsafe_body');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('BUG-017: runner permission-denial logs and session notices surface exact policy rule and stage diagnostics', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-bug017-diag-'));
+  const projectDir = path.join(tmpDir, 'demo-app');
+  fs.mkdirSync(projectDir, { recursive: true });
+  const mockScript = createSequenceMockAcpScript(tmpDir);
+
+  const store = new MemoryDbStore();
+  await store.createProject({ name: 'Demo App', slug: 'demo-app' });
+  await store.updateHarnessSettings({
+    orchestration: { stages: { explore: { enabled: false }, review: { enabled: true } } },
+  });
+  const item = await store.createItem({
+    project: 'demo-app',
+    type: 'bug',
+    title: 'Runner denial diagnostics verification',
+  });
+
+  const runnerToken = 'bug017-diag-secret';
+  const server = createAppServer({
+    store,
+    customConfig: { runnerToken, auth: { password: '', passwordHash: '' } },
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const logs = [];
+  try {
+    const disp = await fetch(`${baseUrl}/api/items/${item.id}/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'orchestrate', message: 'Run verification' }),
+    });
+    assert.equal(disp.status, 201);
+
+    const reviewSteps = [
+      { toolName: 'run_command', kind: 'execute', command: 'PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src python3 -B -m unittest' },
+      { toolName: 'run_command', kind: 'execute', command: 'pytest -o addopts=x' },
+      { toolName: 'run_command', kind: 'execute', command: 'python3 -c "import os"' },
+    ];
+
+    await startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerToken,
+        runnerId: 'bug017-diag-runner',
+        projectPaths: { 'demo-app': projectDir },
+        runner: { maxConcurrency: 1, mode: 'auto', transport: 'acp' },
+      },
+      once: true,
+      transport: 'acp',
+      logsDir: path.join(tmpDir, 'logs'),
+      acpSpawnFn: (opts) => {
+        const stage = opts.env?.HANDOFF_ORCHESTRATE_STAGE || '';
+        const steps = stage === 'stage-review' ? reviewSteps : [];
+        return spawnAcpAgent({
+          ...opts,
+          command: process.execPath,
+          args: [mockScript],
+          env: { ...opts.env, MOCK_PERM_STEPS: JSON.stringify(steps) },
+        });
+      },
+      logger: {
+        log(...args) {
+          logs.push(args.join(' '));
+        },
+        error() {},
+      },
+    });
+
+    // Runner logs surface exact rule + stage on allow and rule + stage + ro on deny
+    assert.ok(
+      logs.some((l) => l.includes('Auto-allowed permission') && l.includes('[rule=stage_verify_python_unittest, stage=stage-review]')),
+      `Expected allow diagnostic log with rule & stage, got:\n${logs.join('\n')}`
+    );
+    assert.ok(
+      logs.some((l) => l.includes('Auto-denied permission') && l.includes('[rule=python_pytest_unsafe_flag, stage=stage-review, ro=1]')),
+      `Expected deny diagnostic log for python_pytest_unsafe_flag, got:\n${logs.join('\n')}`
+    );
+    assert.ok(
+      logs.some((l) => l.includes('Auto-denied permission') && l.includes('[rule=python_disallowed_exec, stage=stage-review, ro=1]')),
+      `Expected deny diagnostic log for python_disallowed_exec, got:\n${logs.join('\n')}`
+    );
+
+    // Session permission-gate tool_result notices include exact [policy rule: ...] text + metadata
+    const chat = await (await fetch(`${baseUrl}/api/items/${item.id}/chat`)).json();
+    const deniedMsgs = chat.messages.filter(
+      (m) => m.sender_name === 'permission gate' && m.kind === 'tool_result' && m.metadata?.auto_denied === true
+    );
+    assert.equal(deniedMsgs.length, 2);
+    assert.equal(deniedMsgs[0].metadata.policy_rule, 'python_pytest_unsafe_flag');
+    assert.equal(deniedMsgs[0].metadata.stage_key, 'stage-review');
+    assert.ok(deniedMsgs[0].content.includes('[policy rule: python_pytest_unsafe_flag]'));
+    assert.equal(deniedMsgs[1].metadata.policy_rule, 'python_disallowed_exec');
+    assert.equal(deniedMsgs[1].metadata.stage_key, 'stage-review');
+    assert.ok(deniedMsgs[1].content.includes('[policy rule: python_disallowed_exec]'));
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

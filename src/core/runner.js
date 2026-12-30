@@ -1268,7 +1268,7 @@ export async function startRunnerLoop({
 
       if (policyDecision.decision === 'allow') {
         logger.log(
-          `[runner] Auto-allowed permission on ${item.id} (${reqInfo.title || reqInfo.toolName}): ${policyDecision.reason}`
+          `[runner] Auto-allowed permission on ${item.id} (${reqInfo.title || reqInfo.toolName}) [rule=${policyDecision.rule}${stageKey ? `, stage=${stageKey}` : ''}]: ${policyDecision.reason}`
         );
         return policyDecision.resolution;
       }
@@ -1284,8 +1284,9 @@ export async function startRunnerLoop({
           policyDecision.decision === 'deny'
             ? policyDecision.resolution
             : selectPermissionOption(reqInfo?.options, 'deny', { reason: denyReason });
+        const denyDiag = `rule=${denyRule}${stageKey ? `, stage=${stageKey}` : ''}, ro=${effectiveStageReadOnly ? 1 : 0}${isAgent ? ', agent=1' : ''}`;
         logger.log(
-          `[runner] Auto-denied permission on ${item.id} (${reqInfo.title || reqInfo.toolName}): ${denyReason}`
+          `[runner] Auto-denied permission on ${item.id} (${reqInfo.title || reqInfo.toolName}) [${denyDiag}]: ${denyReason}`
         );
         handleEvents([
           {
@@ -1293,12 +1294,13 @@ export async function startRunnerLoop({
             senderType: 'agent',
             senderName: 'permission gate',
             kind: 'tool_result',
-            content: denyReason,
+            content: `${denyReason} [policy rule: ${denyRule}]`,
             metadata: {
               call_id: reqInfo.toolCallId || undefined,
               is_error: true,
               auto_denied: true,
               policy_rule: denyRule,
+              stage_key: stageKey || undefined,
             },
           },
         ]);
