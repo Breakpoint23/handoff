@@ -96,6 +96,7 @@ test('FEAT-063: resolveSecurityProfile, getDefaultConfig, and sanitizeConfigForC
     directDispatch: true,
     handsOnAgents: true,
     autoTriage: true,
+    qaPlugins: true,
   });
 
   const stdCfg = getDefaultConfig({ env: {} });
@@ -123,6 +124,7 @@ test('FEAT-063: resolveSecurityProfile, getDefaultConfig, and sanitizeConfigForC
     directDispatch: false,
     handsOnAgents: false,
     autoTriage: false,
+    qaPlugins: false,
   });
 
   // Granular HANDOFF_FEATURE_* overrides in hardened profile
@@ -140,7 +142,35 @@ test('FEAT-063: resolveSecurityProfile, getDefaultConfig, and sanitizeConfigForC
   assert.equal(overridden.features.pairing, false);
   assert.equal(overridden.features.handsOnAgents, false);
   assert.equal(overridden.features.autoTriage, false);
+  assert.equal(overridden.features.qaPlugins, false);
   assert.equal(overridden.securityAuditLog, false);
+
+  const qaPluginsEnabledInHardened = resolveSecurityProfile(
+    { profile: 'hardened' },
+    {
+      HANDOFF_PROFILE: 'hardened',
+      HANDOFF_FEATURE_QA_PLUGINS: 'true',
+    }
+  );
+  assert.equal(qaPluginsEnabledInHardened.features.qaPlugins, true);
+  assert.equal(isFeatureEnabled(hardCfg, 'qaPlugins', {}), false);
+  assert.equal(
+    isFeatureEnabled(stdCfg, 'qaPlugins', { HANDOFF_PROFILE: 'hardened' }),
+    false,
+    'HANDOFF_PROFILE=hardened must override pre-populated standard cfg.features.qaPlugins=true'
+  );
+  assert.equal(
+    isFeatureEnabled(stdCfg, 'qaPlugins', { HANDOFF_FEATURE_QA_PLUGINS: 'false' }),
+    false,
+    'Explicit HANDOFF_FEATURE_QA_PLUGINS=false must override pre-populated cfg.features.qaPlugins=true'
+  );
+  assert.equal(
+    isFeatureEnabled(hardCfg, 'qaPlugins', {
+      HANDOFF_PROFILE: 'hardened',
+      HANDOFF_FEATURE_QA_PLUGINS: 'true',
+    }),
+    true
+  );
 
   const autoTriageEnabledInHardened = resolveSecurityProfile(
     { profile: 'hardened' },
@@ -439,6 +469,7 @@ test('FEAT-063: Hardened server enforces all 7 fail-closed kill-switches across 
       directDispatch: false,
       handsOnAgents: false,
       autoTriage: false,
+      qaPlugins: false,
     });
     assert.equal(boot.agentPolicy.defaultDispatchPolicy, 'approval');
     assert.equal(boot.agentPolicy.byProject.alpha, 'approval');

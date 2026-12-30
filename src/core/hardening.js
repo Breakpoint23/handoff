@@ -15,6 +15,7 @@ const FEATURE_ENV_MAP = Object.freeze({
   directDispatch: 'HANDOFF_FEATURE_DIRECT_DISPATCH',
   handsOnAgents: 'HANDOFF_FEATURE_HANDS_ON_AGENTS',
   autoTriage: 'HANDOFF_FEATURE_AUTO_TRIAGE',
+  qaPlugins: 'HANDOFF_FEATURE_QA_PLUGINS',
 });
 
 const SENSITIVE_AUDIT_KEY_RE =
@@ -124,6 +125,19 @@ export function validateHardenedStartupConfig(cfg = {}, env = process.env) {
 export function isFeatureEnabled(cfg, featureName, env = process.env) {
   if (!Object.prototype.hasOwnProperty.call(FEATURE_ENV_MAP, featureName)) {
     return false;
+  }
+  const envKey = FEATURE_ENV_MAP[featureName];
+  const envOverride = parseOptionalBoolean(env?.[envKey]);
+  if (envOverride !== undefined) {
+    return envOverride;
+  }
+  const rawEnvProfile =
+    env && env.HANDOFF_PROFILE !== undefined ? String(env.HANDOFF_PROFILE).trim() : '';
+  if (rawEnvProfile && normalizeProfile(rawEnvProfile) === 'hardened') {
+    const cfgProfile = normalizeProfile(cfg?.profile || 'standard');
+    if (cfgProfile !== 'hardened') {
+      return false;
+    }
   }
   if (cfg?.features && typeof cfg.features[featureName] === 'boolean') {
     return cfg.features[featureName];

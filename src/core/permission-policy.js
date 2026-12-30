@@ -26,9 +26,12 @@ import {
   isMcpToolPermittedInContext,
 } from './permissions/handoff-policy.js';
 import {
+  QA_MCP_TOOL_NAMES,
   stripToolNamespace,
   isHandoffMcpNamespace,
+  isQaMcpNamespace,
   matchQualifiedHandoffMcpTool,
+  matchQualifiedQaMcpTool,
   extractMcpToolInvocation,
 } from './permissions/mcp-policy.js';
 import { validatePythonVerifySegment } from './permissions/python-validators.js';
@@ -53,10 +56,12 @@ export {
   classifyShellCommand,
   HANDOFF_OPERATION_CATEGORIES,
   HANDOFF_MCP_TOOL_OPERATIONS,
+  QA_MCP_TOOL_NAMES,
   evaluateHandoffOperationPolicy,
   isMcpToolPermittedInContext,
   stripToolNamespace,
   matchQualifiedHandoffMcpTool,
+  matchQualifiedQaMcpTool,
   extractMcpToolInvocation,
 };
 
@@ -197,9 +202,9 @@ export function classifyToolRequest(reqInfo = {}) {
     return { category: 'shell', toolName, rawToolName, kind, command };
   }
 
-  // Native lazy MCP wrapper (`call_mcp_tool`) or canonical qualified Handoff MCP invocation
+  // Native lazy MCP wrapper (`call_mcp_tool`) or canonical qualified Handoff/QA MCP invocation
   const mcp = extractMcpToolInvocation(reqInfo);
-  if (mcp && (mcp.source === 'call_mcp_tool' || mcp.matched)) {
+  if (mcp && (mcp.source === 'call_mcp_tool' || mcp.matched || mcp.qaMatched || mcp.isQaNamespace)) {
     return { category: 'mcp', toolName, rawToolName, kind, command: '', mcp };
   }
 
@@ -393,6 +398,9 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       ? 'direct'
       : 'approval';
   const stageKey = String(context.stageKey || '').trim().toLowerCase();
+  const qaMode = String(context.qaMode || '').trim().toLowerCase();
+  const isQaAuthorizedContext =
+    isReadOnly && !isEphemeralAsk && (stageKey === 'stage-qa' || qaMode === 'bug-hunt');
   const mergeContext = normalizeMergeContext(context, { action, isReadOnly, isAgent });
   const deliveryContext = normalizeDeliveryContext(context, {
     action,
@@ -404,13 +412,15 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
 
   const classified = classifyToolRequest(reqInfo);
 
-  // 0. Native Handoff MCP qualified-namespace gate & anti-spoofing guard
+  // 0. Native Handoff & Handoff QA MCP qualified-namespace gate & anti-spoofing guard
   //    Evaluated BEFORE Step 1 read_only so spoofed or unverified tools cannot bypass via kind='read'.
   //    Skipped when classified as a shell/command payload so shell commands ALWAYS go through Step 3.
   if (classified.category !== 'shell' && !classified.command) {
     const mcp = classified.mcp || extractMcpToolInvocation(reqInfo);
     const isHandoffNs = Boolean(mcp?.isHandoffNamespace);
     const matched = mcp?.matched || null;
+    const isQaNs = Boolean(mcp?.isQaNamespace);
+    const qaMatched = mcp?.qaMatched || null;
     const candidateTool = mcp?.candidateToolName || classified.toolName;
     const displayTool = mcp?.displayName || classified.rawToolName || candidateTool;
 
@@ -454,6 +464,36 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       }
     }
 
+    // Case A-QA: Verified qualified Handoff QA MCP tool in an authorized read-only QA context
+    if (qaMatched && context.qaMcpEnabled === true && isQaAuthorizedContext) {
+      const reason = `Auto-approved Handoff QA MCP tool (${qaMatched.toolName})`;
+      return allowOnceOrAsk(options, 'qa_mcp_allowed', reason, { isEphemeralAsk });
+    }
+
+    // Case C: Foreign/cross-server namespace or bare spoof attempting to impersonate canonical Handoff or QA MCP tools
+    //         Evaluated BEFORE Case B unknown-tool fallback so cross-server spoofs (e.g. handoff/qa_http_probe) hard-deny.
+    if (!isHandoffNs && Object.hasOwn(HANDOFF_MCP_TOOL_OPERATIONS, candidateTool)) {
+      const denyRule = 'handoff_mcp_spoof_denied';
+      const reason = `Blocked spoofed Handoff MCP tool "${displayTool}": Handoff MCP tools must originate from the verified \`handoff\` MCP server namespace.`;
+      return {
+        decision: 'deny',
+        rule: denyRule,
+        reason,
+        resolution: selectPermissionOption(options, 'deny', { reason, policyRule: denyRule }),
+      };
+    }
+
+    if (!qaMatched && Object.hasOwn(QA_MCP_TOOL_NAMES, candidateTool)) {
+      const denyRule = 'qa_mcp_spoof_denied';
+      const reason = `Blocked spoofed Handoff QA MCP tool "${displayTool}": QA MCP tools must originate from the verified \`handoff-qa\` MCP server namespace.`;
+      return {
+        decision: 'deny',
+        rule: denyRule,
+        reason,
+        resolution: selectPermissionOption(options, 'deny', { reason, policyRule: denyRule }),
+      };
+    }
+
     // Case B: Handoff MCP namespace used for an unknown tool OR when Handoff MCP is not enabled
     if (isHandoffNs) {
       if (isEphemeralAsk) {
@@ -480,9 +520,50 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       };
     }
 
-    // Case C: Foreign namespace or bare spoof attempting to impersonate a canonical Handoff MCP tool
-    if (Object.hasOwn(HANDOFF_MCP_TOOL_OPERATIONS, candidateTool)) {
+    // Case B-QA: Handoff QA MCP namespace used for an unknown tool, when disabled, or outside authorized read-only QA context
+    if (isQaNs) {
+      if (isEphemeralAsk) {
+        const denyRule = 'ephemeral_ask_deny_other_tool';
+        const reason = `Blocked in ephemeral read-only ask session (non-interactive): Handoff QA MCP tool "${displayTool}" is denied.`;
+        return {
+          decision: 'deny',
+          rule: denyRule,
+          reason,
+          resolution: selectPermissionOption(options, 'deny', { reason, policyRule: denyRule }),
+        };
+      }
+      if (!qaMatched) {
+        return {
+          decision: 'ask',
+          rule: 'qa_mcp_unknown_tool',
+          reason: `Unknown Handoff QA MCP tool "${displayTool}" requires user approval`,
+        };
+      }
+      if (context.qaMcpEnabled !== true) {
+        return {
+          decision: 'ask',
+          rule: 'qa_mcp_not_enabled',
+          reason: `Handoff QA MCP tool "${displayTool}" requested while Handoff QA MCP is not enabled for this session`,
+        };
+      }
+      const denyRule = 'qa_mcp_unauthorized_context';
+      const reason = `Blocked Handoff QA MCP tool "${displayTool}": QA MCP tools are only permitted in read-only QA stages (stage-qa or bug-hunt).`;
+      return {
+        decision: 'deny',
+        rule: denyRule,
+        reason,
+        resolution: selectPermissionOption(options, 'deny', { reason, policyRule: denyRule }),
+      };
+    }
+  } else if (!classified.command && !SHELL_TOOL_NAMES.has(classified.toolName)) {
+    // Defense-in-depth Case C for commandless kind='execute' spoofs (e.g. mcp(evil/handoff_propose_create), mcp(evil/qa_http_probe))
+    // so writable sessions still hard-deny instead of falling back to writable_ask_empty_shell.
+    if (
+      !isHandoffMcpNamespace(classified.rawToolName) &&
+      Object.hasOwn(HANDOFF_MCP_TOOL_OPERATIONS, classified.toolName)
+    ) {
       const denyRule = 'handoff_mcp_spoof_denied';
+      const displayTool = classified.rawToolName || classified.toolName;
       const reason = `Blocked spoofed Handoff MCP tool "${displayTool}": Handoff MCP tools must originate from the verified \`handoff\` MCP server namespace.`;
       return {
         decision: 'deny',
@@ -491,23 +572,20 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
         resolution: selectPermissionOption(options, 'deny', { reason, policyRule: denyRule }),
       };
     }
-  } else if (
-    !classified.command &&
-    !SHELL_TOOL_NAMES.has(classified.toolName) &&
-    !isHandoffMcpNamespace(classified.rawToolName) &&
-    Object.hasOwn(HANDOFF_MCP_TOOL_OPERATIONS, classified.toolName)
-  ) {
-    // Defense-in-depth Case C for commandless kind='execute' spoofs (e.g. mcp(evil/handoff_propose_create))
-    // so writable sessions still hard-deny instead of falling back to writable_ask_empty_shell.
-    const denyRule = 'handoff_mcp_spoof_denied';
-    const displayTool = classified.rawToolName || classified.toolName;
-    const reason = `Blocked spoofed Handoff MCP tool "${displayTool}": Handoff MCP tools must originate from the verified \`handoff\` MCP server namespace.`;
-    return {
-      decision: 'deny',
-      rule: denyRule,
-      reason,
-      resolution: selectPermissionOption(options, 'deny', { reason, policyRule: denyRule }),
-    };
+    if (
+      !isQaMcpNamespace(classified.rawToolName) &&
+      Object.hasOwn(QA_MCP_TOOL_NAMES, classified.toolName)
+    ) {
+      const denyRule = 'qa_mcp_spoof_denied';
+      const displayTool = classified.rawToolName || classified.toolName;
+      const reason = `Blocked spoofed Handoff QA MCP tool "${displayTool}": QA MCP tools must originate from the verified \`handoff-qa\` MCP server namespace.`;
+      return {
+        decision: 'deny',
+        rule: denyRule,
+        reason,
+        resolution: selectPermissionOption(options, 'deny', { reason, policyRule: denyRule }),
+      };
+    }
   }
 
   // 1. Read-only non-shell tools (read_file, grep_search, list_dir, kind='read'|'search')
