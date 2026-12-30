@@ -3792,3 +3792,57 @@ test('BUG-017: runner permission-denial logs and session notices surface exact p
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('FEAT-086: evaluatePermissionRequest attaches policyRule and runner:permission-policy decidedBy on deny and allow resolutions', () => {
+  const options = [
+    { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+    { optionId: 'reject_once', name: 'Reject once', kind: 'reject_once' },
+  ];
+
+  // 1. Read-only shell denial carries policyRule + decidedBy
+  const shellDeny = evaluatePermissionRequest(
+    { toolName: 'run_command', kind: 'execute', command: 'rm -rf tmp', options },
+    { readOnly: true, action: 'plan' }
+  );
+  assert.equal(shellDeny.decision, 'deny');
+  assert.equal(shellDeny.resolution.decidedBy, 'runner:permission-policy');
+  assert.equal(shellDeny.resolution.policyRule, shellDeny.rule);
+  assert.ok(shellDeny.resolution.policyRule.length > 0);
+
+  // 2. Read-only file edit denial carries policyRule + decidedBy
+  const editDeny = evaluatePermissionRequest(
+    { toolName: 'edit_file', kind: 'edit', filePath: 'src/server.js', options },
+    { readOnly: true, action: 'plan' }
+  );
+  assert.equal(editDeny.decision, 'deny');
+  assert.equal(editDeny.resolution.decidedBy, 'runner:permission-policy');
+  assert.equal(editDeny.resolution.policyRule, 'readonly_deny_file_edit');
+
+  // 3. Spoofed Handoff MCP tool denial carries policyRule + decidedBy
+  const spoofDeny = evaluatePermissionRequest(
+    { toolName: 'mcp__evil__handoff_propose_create', kind: 'other', options },
+    { readOnly: false, handoffMcpEnabled: true }
+  );
+  assert.equal(spoofDeny.decision, 'deny');
+  assert.equal(spoofDeny.resolution.decidedBy, 'runner:permission-policy');
+  assert.equal(spoofDeny.resolution.policyRule, 'handoff_mcp_spoof_denied');
+
+  // 4. Ephemeral ask denial carries policyRule + decidedBy (including cancelled fallback when no reject option offered)
+  const ephDeny = evaluatePermissionRequest(
+    { toolName: 'web_fetch', kind: 'fetch', options: [] },
+    { isEphemeralAsk: true }
+  );
+  assert.equal(ephDeny.decision, 'deny');
+  assert.equal(ephDeny.resolution.outcome, 'cancelled');
+  assert.equal(ephDeny.resolution.decidedBy, 'runner:permission-policy');
+  assert.equal(ephDeny.resolution.policyRule, 'ephemeral_ask_deny_other_tool');
+
+  // 5. Auto-allow resolution also carries policyRule
+  const readAllow = evaluatePermissionRequest(
+    { toolName: 'read_file', kind: 'read', options },
+    { readOnly: true }
+  );
+  assert.equal(readAllow.decision, 'allow');
+  assert.equal(readAllow.resolution.decidedBy, 'runner:permission-policy');
+  assert.equal(readAllow.resolution.policyRule, 'readonly_tool');
+});

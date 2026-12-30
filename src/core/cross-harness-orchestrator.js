@@ -38,17 +38,27 @@ import {
   resolveEffectiveEffort,
   resolveOrchestratorSubagentModels,
 } from './model-policy.js';
+import { isEphemeralAskSession } from './agent-bus.js';
 import {
   DEFAULT_ACP_IDLE_TIMEOUT_SECONDS,
   DEFAULT_ACP_MAX_STALL_RETRIES,
   parseNonNegativeNumber,
   mergeUsage,
-  mergeStallAttemptResults,
-  canAutoResumeStall,
-  buildStallRecoveryPrompt,
-  buildStallStatusEvent,
-  formatStallFailureMessage,
+  mergeRecoveryAttemptResults,
 } from './stall-recovery.js';
+import {
+  DEFAULT_MAX_RECOVERY_RETRIES,
+  recordDeniedPermission,
+  defaultSleep,
+  formatDeniedSummary,
+  classifyTurnFailure,
+  evaluateTurnRecovery,
+  buildGuidedRecoveryPrompt,
+  buildRecoveryStatusEvent,
+  buildRecoveryExhaustedEvent,
+  formatRecoveryFailureMessage,
+  buildRecoveryMeta,
+} from './turn-recovery.js';
 
 export {
   extractPrUrlFromText,
@@ -304,6 +314,9 @@ function createStageExecutor({
   timeoutSeconds = 0,
   idleTimeoutSeconds = DEFAULT_ACP_IDLE_TIMEOUT_SECONDS,
   maxStallRetries = DEFAULT_ACP_MAX_STALL_RETRIES,
+  maxRecoveryRetries = DEFAULT_MAX_RECOVERY_RETRIES,
+  sleepFn = defaultSleep,
+  randomFn = Math.random,
   sessionHarness,
   primaryStageKeys,
   logPrefix = '[runner][orchestrate]',
@@ -322,11 +335,20 @@ function createStageExecutor({
     DEFAULT_ACP_MAX_STALL_RETRIES,
     { integer: true }
   );
+  const effectiveMaxRecoveryRetries = parseNonNegativeNumber(
+    maxRecoveryRetries,
+    DEFAULT_MAX_RECOVERY_RETRIES,
+    { integer: true }
+  );
+  const isEphemeralAsk = isEphemeralAskSession(session);
+  const isFailureTriage = Boolean(session?.metadata?.is_failure_triage);
   const state = {
     stageRecords: [],
     totalUsage: null,
     totalTurns: 0,
     allDeniedActions: [],
+    allDeniedPermissions: [],
+    recoveryStages: [],
     quotaAlert: null,
     quotaHarness: '',
   };
@@ -351,6 +373,9 @@ function createStageExecutor({
     suppressQuotaPropagation = false,
     ignoreDeniedActions = false,
     requireNonEmptyResponse = false,
+    retryStageKey = '',
+    retryRole = '',
+    planScope = '',
   }) => {
     if (!target?.adapter) {
       const errorMsg = `Harness adapter "${target?.harness || 'unknown'}" not available on this runner.`;
@@ -381,6 +406,9 @@ function createStageExecutor({
         externalSessionId: '',
         stageStatus: 'failed',
         stageQuota: null,
+        retried: false,
+        recoveryRetries: 0,
+        recoveryMeta: null,
       };
     }
 
@@ -392,21 +420,26 @@ function createStageExecutor({
       `${logPrefix} Stage ${stageKey} (${role}) -> ${target.harness}/${target.transport}${target.model ? ` · ${target.model}` : ''}${stageSandbox ? ' [read-only]' : ''}`
     );
 
-    emitEvents([
-      {
-        type: 'subagent',
-        subagentKey: stageKey,
-        role,
-        harness: target.harness,
-        model: target.model || '',
-        status: 'running',
-        prompt: `${role} running on ${target.harness}${target.model ? ` (${target.model})` : ''}${target.fallbackReason ? ` — ${target.fallbackReason}` : ''}`,
-        postMessage: true,
-      },
-    ]);
+    const emitStageRunning = (key, stageRoleLabel) => {
+      emitEvents([
+        {
+          type: 'subagent',
+          subagentKey: key,
+          role: stageRoleLabel,
+          harness: target.harness,
+          model: target.model || '',
+          status: 'running',
+          prompt: `${stageRoleLabel} running on ${target.harness}${target.model ? ` (${target.model})` : ''}${target.fallbackReason ? ` — ${target.fallbackReason}` : ''}`,
+          postMessage: true,
+        },
+      ]);
+    };
 
-    const stageLogFile = path.join(logsDir, `${session.id}-${stageKey}.log`);
-    let stageDeniedPermissions = [];
+    let activeStageKey = stageKey;
+    let activeRole = role;
+    emitStageRunning(activeStageKey, activeRole);
+
+    let currentAttemptDeniedPermissions = [];
     const stagePermissionHandler =
       typeof onPermissionRequest === 'function'
         ? async (reqInfo, opts) => {
@@ -414,37 +447,9 @@ function createStageExecutor({
               ...(opts || {}),
               ...(stageMeta && typeof stageMeta === 'object' ? stageMeta : {}),
               stageSandbox,
-              stageKey,
+              stageKey: activeStageKey,
             });
-            const outcome = String(decision?.outcome || '').toLowerCase();
-            const optionKind = String(decision?.optionKind || '').toLowerCase();
-            const optionId = String(decision?.optionId || '').toLowerCase();
-            const isDenied =
-              !decision ||
-              outcome === 'cancelled' ||
-              optionKind.startsWith('reject') ||
-              optionKind.startsWith('deny') ||
-              optionId.startsWith('reject') ||
-              optionId.startsWith('deny');
-            if (isDenied) {
-              const cmd = String(
-                reqInfo?.command ||
-                  reqInfo?.rawInput?.CommandLine ||
-                  reqInfo?.rawInput?.command ||
-                  ''
-              ).trim();
-              const label =
-                cmd ||
-                String(reqInfo?.title || reqInfo?.toolName || '').trim() ||
-                'blocked tool call';
-              stageDeniedPermissions.push({
-                toolName: String(reqInfo?.toolName || '').trim(),
-                title: String(reqInfo?.title || '').trim(),
-                command: cmd,
-                label,
-                reason: String(decision?.reason || '').trim(),
-              });
-            }
+            recordDeniedPermission(currentAttemptDeniedPermissions, reqInfo, decision);
             return decision;
           }
         : undefined;
@@ -457,10 +462,16 @@ function createStageExecutor({
     let attemptPrompt = prompt;
     let attemptResumeId = stageResumeId;
     let retriesUsed = 0;
+    let lastRecoveryCategory = '';
+    let lastBackoffMs = 0;
+    let stageRecoveryMeta = null;
+    let lastAttemptRes = null;
+    let splitStageRecord = false;
     let res = null;
 
     while (true) {
-      stageDeniedPermissions = [];
+      currentAttemptDeniedPermissions = [];
+      const stageLogFile = path.join(logsDir, `${session.id}-${activeStageKey}.log`);
       let rawRes;
       try {
         rawRes = await target.adapter.runTurn({
@@ -470,7 +481,7 @@ function createStageExecutor({
           logFile: stageLogFile,
           env: {
             ...env,
-            HANDOFF_ORCHESTRATE_STAGE: stageKey,
+            HANDOFF_ORCHESTRATE_STAGE: activeStageKey,
           },
           prompt: attemptPrompt,
           mode: stageMode,
@@ -491,14 +502,18 @@ function createStageExecutor({
             const tagged = (Array.isArray(evList) ? evList : [])
               .map((ev) => {
                 if (ev.type === 'delta' || ev.type === 'thought_delta') {
-                  return { ...ev, subagentKey: stageKey, senderName: `${role} (${target.harness})` };
+                  return {
+                    ...ev,
+                    subagentKey: activeStageKey,
+                    senderName: `${activeRole} (${target.harness})`,
+                  };
                 }
                 if (
                   ev.type === 'conversation_id' ||
                   ev.type === 'model_resolved' ||
                   ev.type === 'effort_resolved'
                 ) {
-                  if (primaryStageKeys.has(stageKey) && target.harness === sessionHarness) {
+                  if (primaryStageKeys.has(activeStageKey) && target.harness === sessionHarness) {
                     return ev;
                   }
                   return null;
@@ -517,7 +532,7 @@ function createStageExecutor({
         rawRes = {
           ok: false,
           code: 1,
-          error: err?.message || `Stage ${stageKey} threw an error`,
+          error: err?.message || `Stage ${activeStageKey} threw an error`,
           response: '',
           stderr: '',
           durationMs: 0,
@@ -525,64 +540,204 @@ function createStageExecutor({
       }
 
       const attemptRes = normalizeTurnResult(rawRes, target.harness);
-      res = res ? mergeStallAttemptResults(res, attemptRes) : attemptRes;
+      attemptRes.deniedPermissions = currentAttemptDeniedPermissions;
+      lastAttemptRes = attemptRes;
+      res = res
+        ? mergeRecoveryAttemptResults(res, attemptRes, { reason: lastRecoveryCategory })
+        : attemptRes;
 
       const cancelledNowCheck = Boolean(isCancelled());
-      const stallCheck = canAutoResumeStall({
+      const classification = classifyTurnFailure({
         result: attemptRes,
+        deniedPermissions: currentAttemptDeniedPermissions,
         cancelled: cancelledNowCheck,
+        isEphemeralAsk,
         action: session?.action || '',
-        isEphemeralAsk: false,
+        isFailureTriage,
+        ignoreDeniedActions,
+        harness: target.harness,
+        model: target.model,
+        randomFn,
+      });
+      const recoveryDecision = evaluateTurnRecovery({
+        classification,
         retriesUsed,
+        maxRecoveryRetries: effectiveMaxRecoveryRetries,
         maxStallRetries: effectiveMaxStallRetries,
       });
 
-      if (!stallCheck.allowed) {
-        if (attemptRes.stalled && !cancelledNowCheck) {
+      if (!recoveryDecision.allowed) {
+        const shouldFailOnExhaustion =
+          !cancelledNowCheck && (classification.recoverable || Boolean(attemptRes.stalled));
+        if (shouldFailOnExhaustion) {
+          const failCategory = attemptRes.stalled ? 'idle_stall' : classification.category;
+          const failErr = formatRecoveryFailureMessage({
+            category: failCategory,
+            result: attemptRes,
+            deniedPermissions: res.deniedPermissions,
+            retriesUsed,
+            maxRetries:
+              failCategory === 'idle_stall'
+                ? Math.min(effectiveMaxRecoveryRetries, effectiveMaxStallRetries)
+                : effectiveMaxRecoveryRetries,
+            skipReason: recoveryDecision.reason,
+            stageKey: activeStageKey,
+            stageRole: activeRole,
+            harness: target.harness,
+          });
           res = {
             ...res,
             ok: false,
             code: res.code || 1,
-            stalled: true,
-            error: formatStallFailureMessage({
-              idleDurationMs: attemptRes.idleDurationMs,
-              lastToolCallTitle: attemptRes.lastToolCallTitle,
-              retriesUsed,
-              maxRetries: effectiveMaxStallRetries,
-              skipReason: stallCheck.reason,
-              stageRole: role,
-            }),
+            ...(attemptRes.stalled ? { stalled: true } : {}),
+            error: failErr,
           };
+          stageRecoveryMeta = buildRecoveryMeta({
+            category: failCategory,
+            retriesUsed,
+            recovered: false,
+            skipReason: recoveryDecision.reason,
+            backoffMs: lastBackoffMs,
+            deniedPermissions: res.deniedPermissions,
+            stageKey: activeStageKey,
+          });
+          if (failCategory === 'transient_crash' || failCategory === 'policy_denied_abort') {
+            const exhaustedEv = buildRecoveryExhaustedEvent({
+              category: failCategory,
+              retriesUsed,
+              maxRetries: effectiveMaxRecoveryRetries,
+              skipReason: recoveryDecision.reason,
+              errorMessage: failErr,
+              stageKey: activeStageKey,
+              stageRole: activeRole,
+              harness: target.harness,
+              deniedPermissions: res.deniedPermissions,
+            });
+            logger.log(`${logPrefix} ${exhaustedEv.content}`);
+            emitEvents([exhaustedEv]);
+          }
+        } else if (
+          !cancelledNowCheck &&
+          classification.category === 'human_rejected' &&
+          !String(attemptRes.response || '').trim()
+        ) {
+          res = {
+            ...res,
+            ok: false,
+            code: res.code || 1,
+            response: '',
+            error:
+              res.error ||
+              `Stage ${activeStageKey} (${target.harness}) aborted after interactive permission rejection by user.`,
+          };
+          stageRecoveryMeta = buildRecoveryMeta({
+            category: 'human_rejected',
+            retriesUsed,
+            recovered: false,
+            skipReason: 'human_rejected',
+            backoffMs: lastBackoffMs,
+            deniedPermissions: res.deniedPermissions,
+            stageKey: activeStageKey,
+          });
+        } else if (retriesUsed > 0) {
+          const didRecover = Boolean(
+            res.ok &&
+              String(attemptRes.response || '').trim() &&
+              classification.category === 'none'
+          );
+          stageRecoveryMeta = buildRecoveryMeta({
+            category: lastRecoveryCategory,
+            retriesUsed,
+            recovered: didRecover,
+            skipReason: didRecover ? '' : classification.reason,
+            backoffMs: lastBackoffMs,
+            deniedPermissions: res.deniedPermissions,
+            stageKey: activeStageKey,
+          });
         }
         break;
       }
 
       retriesUsed += 1;
+      lastRecoveryCategory = recoveryDecision.category;
+      lastBackoffMs = recoveryDecision.backoffMs;
       const resumeExternalId = String(
         res.externalSessionId || attemptRes.externalSessionId || attemptResumeId || ''
       ).trim();
-      const statusEv = buildStallStatusEvent({
+
+      if (retryStageKey && activeStageKey !== retryStageKey) {
+        splitStageRecord = true;
+        const attemptModel = attemptRes.model || target.model || '';
+        const attemptEffort = attemptRes.reasoningEffort || target.reasoningEffort || '';
+        state.stageRecords.push({
+          stage: activeStageKey,
+          role: activeRole,
+          harness: target.harness,
+          model: attemptModel,
+          reasoningEffort: attemptEffort,
+          transport: target.transport,
+          status: 'retrying',
+          durationMs: attemptRes.durationMs || 0,
+          tokens: attemptRes.usage?.total_tokens || 0,
+          externalSessionId: attemptRes.externalSessionId || '',
+          fallbackReason: target.fallbackReason || '',
+          recoveryCategory: recoveryDecision.category,
+        });
+        emitEvents([
+          {
+            type: 'subagent',
+            subagentKey: activeStageKey,
+            role: activeRole,
+            harness: target.harness,
+            model: attemptModel,
+            status: 'retrying',
+            conversationId: attemptRes.externalSessionId || '',
+            externalSessionId: attemptRes.externalSessionId || '',
+            summary: `Auto-recovering (${recoveryDecision.category}) via ${retryStageKey}`,
+            usage: attemptRes.usage || null,
+            durationMs: attemptRes.durationMs || 0,
+            postMessage: false,
+          },
+        ]);
+        activeStageKey = retryStageKey;
+        activeRole = retryRole || `${role} (Retry)`;
+        emitStageRunning(activeStageKey, activeRole);
+      }
+
+      const statusEv = buildRecoveryStatusEvent({
+        category: recoveryDecision.category,
         attempt: retriesUsed,
-        maxRetries: effectiveMaxStallRetries,
-        idleDurationMs: attemptRes.idleDurationMs,
-        lastToolCallTitle: attemptRes.lastToolCallTitle,
+        maxRetries: recoveryDecision.maxRetries,
+        backoffMs: recoveryDecision.backoffMs,
+        result: attemptRes,
+        deniedPermissions: res.deniedPermissions,
         externalSessionId: resumeExternalId,
-        stageKey,
+        stageKey: activeStageKey,
         stageRole: role,
         harness: target.harness,
       });
       logger.log(`${logPrefix} ${statusEv.content}`);
       emitEvents([statusEv]);
 
+      if (recoveryDecision.backoffMs > 0) {
+        if (isCancelled()) break;
+        await sleepFn(recoveryDecision.backoffMs, isCancelled);
+        if (isCancelled()) break;
+      }
+
       attemptResumeId = resumeExternalId;
-      attemptPrompt = buildStallRecoveryPrompt({
+      attemptPrompt = buildGuidedRecoveryPrompt({
+        category: recoveryDecision.category,
         itemId: item?.id || session?.item_id || '',
+        stageKey,
         stageRole: role,
-        idleDurationMs: attemptRes.idleDurationMs,
-        lastToolCallTitle: attemptRes.lastToolCallTitle,
         readOnly: Boolean(stageSandbox || String(stageMode || '').toLowerCase() === 'plan'),
+        planScope,
         hasResumeSession: Boolean(resumeExternalId),
         originalPrompt: prompt,
+        result: attemptRes,
+        deniedPermissions: res.deniedPermissions,
+        deniedActions: res.deniedActions,
       });
     }
 
@@ -590,6 +745,15 @@ function createStageExecutor({
     state.totalTurns += Number(res.numTurns || 0);
     if (!ignoreDeniedActions && Array.isArray(res.deniedActions) && res.deniedActions.length > 0) {
       state.allDeniedActions = state.allDeniedActions.concat(res.deniedActions);
+    }
+    const mergedDeniedPermissions = Array.isArray(res.deniedPermissions)
+      ? res.deniedPermissions
+      : [];
+    if (mergedDeniedPermissions.length > 0) {
+      state.allDeniedPermissions = state.allDeniedPermissions.concat(mergedDeniedPermissions);
+    }
+    if (stageRecoveryMeta) {
+      state.recoveryStages.push(stageRecoveryMeta);
     }
 
     const cancelledNow = Boolean(isCancelled());
@@ -618,7 +782,7 @@ function createStageExecutor({
     const effectiveError =
       res.error ||
       (emptyRequiredResponse
-        ? `Stage ${stageKey} (${target.harness}) returned empty output (stopReason=${res.stopReason || 'end_turn'}). Possible cause: blocked/denied tool call or interrupted ACP turn.`
+        ? `Stage ${activeStageKey} (${target.harness}) returned empty output (stopReason=${res.stopReason || 'end_turn'}). Possible cause: blocked/denied tool call or interrupted ACP turn.`
         : '');
 
     const stageStatus = cancelledNow
@@ -629,35 +793,45 @@ function createStageExecutor({
 
     const resolvedStageModel = res.model || target.model || '';
     const resolvedStageEffort = res.reasoningEffort || target.reasoningEffort || '';
+    const recordDurationMs = splitStageRecord
+      ? lastAttemptRes?.durationMs || 0
+      : res.durationMs || 0;
+    const recordTokens = splitStageRecord
+      ? lastAttemptRes?.usage?.total_tokens || 0
+      : res.usage?.total_tokens || 0;
+    const stallRetriesCount = Number(res.stallRetries || 0);
+
     state.stageRecords.push({
-      stage: stageKey,
-      role,
+      stage: activeStageKey,
+      role: activeRole,
       harness: target.harness,
       model: resolvedStageModel,
       reasoningEffort: resolvedStageEffort,
       transport: target.transport,
       status: stageStatus,
-      durationMs: res.durationMs || 0,
-      tokens: res.usage?.total_tokens || 0,
+      durationMs: recordDurationMs,
+      tokens: recordTokens,
       externalSessionId: res.externalSessionId || '',
       fallbackReason: target.fallbackReason || '',
-      ...(retriesUsed > 0 ? { stallRetries: retriesUsed } : {}),
+      ...(stallRetriesCount > 0 ? { stallRetries: stallRetriesCount } : {}),
+      ...(retriesUsed > 0 ? { recoveryRetries: retriesUsed } : {}),
+      ...(stageRecoveryMeta ? { recoveryCategory: stageRecoveryMeta.category } : {}),
       ...(res.stalled ? { stalled: true } : {}),
     });
 
     emitEvents([
       {
         type: 'subagent',
-        subagentKey: stageKey,
-        role,
+        subagentKey: activeStageKey,
+        role: activeRole,
         harness: target.harness,
         model: resolvedStageModel,
         status: stageStatus,
         conversationId: res.externalSessionId || '',
         externalSessionId: res.externalSessionId || '',
         summary: (res.response || effectiveError || '').slice(0, 1200),
-        usage: res.usage || null,
-        durationMs: res.durationMs || 0,
+        usage: splitStageRecord ? lastAttemptRes?.usage || null : res.usage || null,
+        durationMs: recordDurationMs,
         postMessage: Boolean(res.response || effectiveError),
       },
     ]);
@@ -667,33 +841,16 @@ function createStageExecutor({
       ok: Boolean(res.ok && !emptyRequiredResponse),
       code: emptyRequiredResponse ? res.code || 1 : res.code,
       error: effectiveError,
-      deniedPermissions: stageDeniedPermissions,
+      deniedPermissions: mergedDeniedPermissions,
       stageStatus,
       stageQuota,
+      retried: retriesUsed > 0,
+      recoveryRetries: retriesUsed,
+      recoveryMeta: stageRecoveryMeta,
     };
   };
 
   return { state, runStage };
-}
-
-function extractDeniedEntryLabel(entry) {
-  if (!entry) return '';
-  if (typeof entry === 'string') return entry.replace(/\s+/g, ' ').trim();
-  if (typeof entry === 'object') {
-    const raw =
-      entry.command ||
-      entry.label ||
-      entry.tool_input?.command ||
-      entry.tool_input?.CommandLine ||
-      entry.rawInput?.CommandLine ||
-      entry.rawInput?.command ||
-      entry.title ||
-      entry.tool_name ||
-      entry.toolName ||
-      '';
-    return String(raw).replace(/\s+/g, ' ').trim();
-  }
-  return '';
 }
 
 function collectDeniedEntries(...results) {
@@ -708,22 +865,6 @@ function collectDeniedEntries(...results) {
     }
   }
   return combined;
-}
-
-function formatDeniedActionsSummary(deniedList = [], { maxItems = 3, maxEntryLen = 90 } = {}) {
-  if (!Array.isArray(deniedList) || deniedList.length === 0) return '';
-  const seen = new Set();
-  const labels = [];
-  for (const entry of deniedList) {
-    const label = extractDeniedEntryLabel(entry);
-    if (!label) continue;
-    const clipped = label.length > maxEntryLen ? `${label.slice(0, maxEntryLen - 1)}…` : label;
-    if (seen.has(clipped)) continue;
-    seen.add(clipped);
-    labels.push(clipped);
-    if (labels.length >= maxItems) break;
-  }
-  return labels.join(', ');
 }
 
 function formatSkippedDiagnosticReason({
@@ -755,155 +896,6 @@ function formatSkippedDiagnosticReason({
     raw = res?.error || `exit code ${res?.code ?? 1}`;
   }
   return String(raw).replace(/\s+/g, ' ').trim().slice(0, 180);
-}
-
-function buildEmptyReviewRetryPrompt({
-  item,
-  role = 'Independent Reviewer',
-  originalPrompt = '',
-  resuming = false,
-  deniedActions = [],
-}) {
-  const itemId = item?.id || 'this item';
-  const deniedSummary = formatDeniedActionsSummary(deniedActions);
-  const sections = [
-    `Your previous read-only ${role} turn for ${itemId} ended with an empty response (for example, after a permission denial or aborted parallel tool call).`,
-  ];
-  if (deniedSummary) {
-    sections.push(
-      `Blocked command(s)/tool(s) from the previous turn: ${deniedSummary}. Do NOT re-run those blocked commands or complex compound shell chains.`
-    );
-  } else {
-    sections.push('Do NOT run blocked, mutating, or complex compound shell commands.');
-  }
-  sections.push(
-    'Using the files and context you already inspected (and only `read_file` or simple whitelisted read-only commands if strictly necessary), immediately output your review starting with `VERDICT: APPROVE` or `VERDICT: CHANGES_REQUESTED` followed by concise bulleted findings.'
-  );
-  if (!resuming && originalPrompt && String(originalPrompt).trim()) {
-    sections.push('', '---', '', 'Original review task:', String(originalPrompt).trim());
-  }
-  return sections.join('\n');
-}
-
-function buildEmptyRevisionRetryPrompt({
-  item,
-  originalPrompt = '',
-  resuming = false,
-  deniedActions = [],
-  planScope = 'ticket',
-}) {
-  const itemId = item?.id || 'this item';
-  const isAgentPlan = planScope === 'agent';
-  const deniedSummary = formatDeniedActionsSummary(deniedActions);
-  const sections = [
-    `Your previous read-only Plan Revision turn for ${itemId} ended with an empty response (for example, after a permission denial or aborted parallel tool call).`,
-  ];
-  if (deniedSummary) {
-    sections.push(
-      `Blocked command(s)/tool(s) from the previous turn: ${deniedSummary}. Do NOT re-run those blocked commands or complex compound shell chains.`
-    );
-  } else {
-    sections.push(
-      isAgentPlan
-        ? 'Do NOT run blocked, mutating, or Handoff triage/dispatch CLI commands (propose-create, propose-update, propose-dispatch, dispatch).'
-        : 'Do NOT run blocked, mutating, or complex compound shell commands.'
-    );
-  }
-  sections.push(
-    isAgentPlan
-      ? `Immediately output the complete revised Markdown Research & Plan and Proposed Ticket Breakdown for ${itemId} addressing the reviewer's blocking findings, using your already-inspected context.`
-      : `Immediately output the complete revised Markdown implementation plan for ${itemId} addressing the reviewer's blocking findings, using your already-inspected context.`
-  );
-  if (!resuming && originalPrompt && String(originalPrompt).trim()) {
-    sections.push('', '---', '', 'Original revision task:', String(originalPrompt).trim());
-  }
-  return sections.join('\n');
-}
-
-async function runStageWithEmptyRetry({
-  runStage,
-  stageOptions,
-  buildRetryPrompt,
-  isCancelled = () => false,
-  logger = console,
-  logPrefix = '[runner][orchestrate]',
-}) {
-  const initialRes = await runStage(stageOptions);
-  const initialText = (initialRes.response || '').trim();
-  const initialDenied = collectDeniedEntries(initialRes);
-
-  const shouldRetry =
-    !isCancelled() && !initialRes.stageQuota && initialRes.ok && !initialText;
-
-  if (!shouldRetry) {
-    return {
-      res: initialRes,
-      text: initialText,
-      retried: false,
-      deniedSummary: formatDeniedActionsSummary(initialDenied),
-    };
-  }
-
-  const retryResumeId = String(
-    initialRes.externalSessionId || stageOptions.stageResumeId || ''
-  ).trim();
-  const initialDeniedSummary = formatDeniedActionsSummary(initialDenied);
-  logger.log(
-    `${logPrefix} Stage ${stageOptions.stageKey} (${stageOptions.target?.harness || 'unknown'}) returned empty output (stopReason=${initialRes.stopReason || 'end_turn'}${initialDeniedSummary ? `; denied: ${initialDeniedSummary}` : ''}); running 1 bounded recovery turn${retryResumeId ? ` (resuming ${retryResumeId})` : ''}.`
-  );
-
-  const retryPrompt = buildRetryPrompt({
-    originalPrompt: stageOptions.prompt,
-    resuming: Boolean(retryResumeId),
-    deniedActions: initialDenied,
-  });
-
-  const retryRes = await runStage({
-    ...stageOptions,
-    stageKey: `${stageOptions.stageKey}-retry`,
-    role: `${stageOptions.role} (Retry)`,
-    prompt: retryPrompt,
-    stageResumeId: retryResumeId,
-    requireNonEmptyResponse: true,
-  });
-
-  const retryText = (retryRes.response || '').trim();
-  const combinedDenied = collectDeniedEntries(initialRes, retryRes);
-  const mergedExternalSessionId =
-    retryRes.externalSessionId || initialRes.externalSessionId || '';
-
-  return {
-    res: {
-      ...retryRes,
-      externalSessionId: mergedExternalSessionId,
-    },
-    text: retryText,
-    retried: true,
-    deniedSummary: formatDeniedActionsSummary(combinedDenied),
-  };
-}
-
-function buildEmptyPlanRetryPrompt({
-  item,
-  originalPrompt = '',
-  resuming = false,
-  planScope = 'ticket',
-}) {
-  const itemId = item?.id || 'this item';
-  const isAgentPlan = planScope === 'agent';
-  const sections = [
-    `Your previous Stage 1 ${isAgentPlan ? 'Research & Plan' : 'planning'} turn for ${itemId} ended with an empty response (for example, after a blocked or denied tool call or an interrupted parallel tool execution).`,
-    isAgentPlan
-      ? 'Do NOT run blocked, mutating, or Handoff triage/dispatch CLI commands (propose-create, propose-update, propose-dispatch, dispatch).'
-      : 'Do NOT run blocked, mutating, or non-read-only commands.',
-    isAgentPlan
-      ? `Immediately output the complete Markdown Research & Plan and Proposed Ticket Breakdown for ${itemId} using your already-inspected context (and strictly read-only file reads only if still needed).`
-      : `Immediately output the complete, file-exact Markdown implementation plan for ${itemId} using your already-inspected context (and strictly read-only file reads only if still needed).`,
-  ];
-  if (!resuming && originalPrompt && String(originalPrompt).trim()) {
-    sections.push('', '---', '', 'Original planning task:', String(originalPrompt).trim());
-  }
-  return sections.join('\n');
 }
 
 /**
@@ -954,6 +946,9 @@ async function executePlanAndReviewStages({
   const planRes = await runStage({
     stageKey: 'stage-plan',
     role: isAgentPlan ? 'Deep Researcher & Planner' : 'Planner',
+    retryStageKey: 'stage-plan-retry',
+    retryRole: isAgentPlan ? 'Deep Researcher & Planner (Retry)' : 'Planner (Retry)',
+    planScope: effectivePlanScope,
     target: plannerTarget,
     prompt: effectivePlanPrompt,
     stageMode: effectiveStageMode,
@@ -961,10 +956,9 @@ async function executePlanAndReviewStages({
     stageResumeId: resumeChatId,
     stageAddDir: addDir,
     stageAddDirs: addDirs,
+    requireNonEmptyResponse: true,
   });
 
-  let effectivePlanRes = planRes;
-  let retriedEmptyPlan = false;
   stage1Plan = (planRes.response || '').trim();
   finalPlanText = stage1Plan;
   plannerExternalSessionId = planRes.externalSessionId || '';
@@ -972,62 +966,20 @@ async function executePlanAndReviewStages({
   lastError = planRes.error || '';
   lastStderr = planRes.stderr || '';
 
-  const initialHasDenied = Boolean(planRes.deniedActions && planRes.deniedActions.length > 0);
-  const canRetryEmptyPlan =
-    !isCancelled() && !planRes.stageQuota && planRes.ok && !stage1Plan && !initialHasDenied;
-
-  if (canRetryEmptyPlan) {
-    retriedEmptyPlan = true;
-    const retryResumeId = plannerExternalSessionId || resumeChatId || '';
-    logger.log(
-      `${logPrefix} Stage 1 Planner (${plannerTarget?.harness || 'unknown'}) returned empty output (stopReason=${planRes.stopReason || 'end_turn'}); running 1 bounded recovery turn${retryResumeId ? ` (resuming ${retryResumeId})` : ''}.`
-    );
-    const retryRes = await runStage({
-      stageKey: 'stage-plan-retry',
-      role: isAgentPlan ? 'Deep Researcher & Planner (Retry)' : 'Planner (Retry)',
-      target: plannerTarget,
-      prompt: buildEmptyPlanRetryPrompt({
-        item,
-        originalPrompt: effectivePlanPrompt,
-        resuming: Boolean(retryResumeId),
-        planScope: effectivePlanScope,
-      }),
-      stageMode: effectiveStageMode,
-      stageSandbox: effectiveStageSandbox,
-      stageResumeId: retryResumeId,
-      stageAddDir: addDir,
-      stageAddDirs: addDirs,
-      requireNonEmptyResponse: true,
-    });
-
-    effectivePlanRes = retryRes;
-    stage1Plan = (retryRes.response || '').trim();
-    finalPlanText = stage1Plan;
-    if (retryRes.externalSessionId) {
-      plannerExternalSessionId = retryRes.externalSessionId;
-    }
-    lastExitCode = retryRes.code;
-    lastError = retryRes.error || '';
-    lastStderr = retryRes.stderr || '';
-  }
-
-  const hasDenied = Boolean(
-    initialHasDenied ||
-      (effectivePlanRes.deniedActions && effectivePlanRes.deniedActions.length > 0)
-  );
+  const hasDenied = Boolean(planRes.deniedActions && planRes.deniedActions.length > 0);
 
   if (
     isCancelled() ||
-    effectivePlanRes.stageQuota ||
-    !effectivePlanRes.ok ||
+    planRes.stageQuota ||
+    !planRes.ok ||
     !stage1Plan ||
     hasDenied
   ) {
-    if (!isCancelled() && !effectivePlanRes.stageQuota && !hasDenied) {
+    if (!isCancelled() && !planRes.stageQuota && !hasDenied) {
       if (!lastError) {
         const harnessLabel = plannerTarget?.harness || 'unknown';
-        const stopLabel = effectivePlanRes.stopReason || 'end_turn';
-        lastError = retriedEmptyPlan
+        const stopLabel = planRes.stopReason || 'end_turn';
+        lastError = planRes.retried
           ? `Stage 1 Planner (${harnessLabel}) returned empty output after 1 recovery retry turn (stopReason=${stopLabel}). Possible cause: blocked/denied tool call or interrupted ACP turn.`
           : `Stage 1 Planner (${harnessLabel}) failed to produce a plan (stopReason=${stopLabel}, exit code ${lastExitCode || 1}).`;
       }
@@ -1035,7 +987,7 @@ async function executePlanAndReviewStages({
     }
     return {
       ok: false,
-      planRes: effectivePlanRes,
+      planRes,
       stage1Plan,
       finalPlanText,
       plannerExternalSessionId,
@@ -1061,43 +1013,30 @@ async function executePlanAndReviewStages({
       proposedPlan: stage1Plan,
       planScope: effectivePlanScope,
     });
-    const {
-      res: reviewRes,
-      text: reviewerText,
-      retried: reviewRetried,
-      deniedSummary: reviewDeniedSummary,
-    } = await runStageWithEmptyRetry({
-      runStage,
-      stageOptions: {
-        stageKey: 'stage-plan-review',
-        role: 'Independent Plan Reviewer',
-        target: reviewTarget,
-        prompt: reviewPrompt,
-        stageMode: 'plan',
-        stageSandbox: true,
-        stageResumeId: '',
-        stageAddDir: addDir,
-        stageAddDirs: addDirs,
-        suppressQuotaPropagation: true,
-        ignoreDeniedActions: true,
-      },
-      buildRetryPrompt: ({ originalPrompt, resuming, deniedActions }) =>
-        buildEmptyReviewRetryPrompt({
-          item,
-          role: 'Independent Plan Reviewer',
-          originalPrompt,
-          resuming,
-          deniedActions,
-        }),
-      isCancelled,
-      logger,
-      logPrefix,
+    const reviewRes = await runStage({
+      stageKey: 'stage-plan-review',
+      role: 'Independent Plan Reviewer',
+      retryStageKey: 'stage-plan-review-retry',
+      retryRole: 'Independent Plan Reviewer (Retry)',
+      planScope: effectivePlanScope,
+      target: reviewTarget,
+      prompt: reviewPrompt,
+      stageMode: 'plan',
+      stageSandbox: true,
+      stageResumeId: '',
+      stageAddDir: addDir,
+      stageAddDirs: addDirs,
+      suppressQuotaPropagation: true,
+      ignoreDeniedActions: true,
+      requireNonEmptyResponse: true,
     });
+    const reviewerText = (reviewRes.response || '').trim();
+    const reviewDeniedSummary = formatDeniedSummary(collectDeniedEntries(reviewRes));
 
     if (isCancelled()) {
       return {
         ok: false,
-        planRes: effectivePlanRes,
+        planRes,
         stage1Plan,
         finalPlanText,
         plannerExternalSessionId,
@@ -1118,7 +1057,7 @@ async function executePlanAndReviewStages({
       reviewSkippedReason = formatSkippedDiagnosticReason({
         res: reviewRes,
         text: reviewerText,
-        retried: reviewRetried,
+        retried: Boolean(reviewRes.retried),
         deniedSummary: reviewDeniedSummary,
         emptyLabel: 'empty reviewer output',
       });
@@ -1127,7 +1066,7 @@ async function executePlanAndReviewStages({
       );
       return {
         ok: true,
-        planRes: effectivePlanRes,
+        planRes,
         stage1Plan,
         finalPlanText,
         plannerExternalSessionId,
@@ -1157,43 +1096,30 @@ async function executePlanAndReviewStages({
         resumeChatId: plannerExternalSessionId,
         planScope: effectivePlanScope,
       });
-      const {
-        res: revRes,
-        text: revisedText,
-        retried: revRetried,
-        deniedSummary: revDeniedSummary,
-      } = await runStageWithEmptyRetry({
-        runStage,
-        stageOptions: {
-          stageKey: 'stage-plan-revise',
-          role: 'Plan Reviser',
-          target: plannerTarget,
-          prompt: revisionPrompt,
-          stageMode: effectiveStageMode,
-          stageSandbox: effectiveStageSandbox,
-          stageResumeId: plannerExternalSessionId,
-          stageAddDir: addDir,
-          stageAddDirs: addDirs,
-          suppressQuotaPropagation: true,
-          ignoreDeniedActions: true,
-        },
-        buildRetryPrompt: ({ originalPrompt, resuming, deniedActions }) =>
-          buildEmptyRevisionRetryPrompt({
-            item,
-            originalPrompt,
-            resuming,
-            deniedActions,
-            planScope: effectivePlanScope,
-          }),
-        isCancelled,
-        logger,
-        logPrefix,
+      const revRes = await runStage({
+        stageKey: 'stage-plan-revise',
+        role: 'Plan Reviser',
+        retryStageKey: 'stage-plan-revise-retry',
+        retryRole: 'Plan Reviser (Retry)',
+        planScope: effectivePlanScope,
+        target: plannerTarget,
+        prompt: revisionPrompt,
+        stageMode: effectiveStageMode,
+        stageSandbox: effectiveStageSandbox,
+        stageResumeId: plannerExternalSessionId,
+        stageAddDir: addDir,
+        stageAddDirs: addDirs,
+        suppressQuotaPropagation: true,
+        ignoreDeniedActions: true,
+        requireNonEmptyResponse: true,
       });
+      const revisedText = (revRes.response || '').trim();
+      const revDeniedSummary = formatDeniedSummary(collectDeniedEntries(revRes));
 
       if (isCancelled()) {
         return {
           ok: false,
-          planRes: effectivePlanRes,
+          planRes,
           stage1Plan,
           finalPlanText,
           plannerExternalSessionId,
@@ -1219,7 +1145,7 @@ async function executePlanAndReviewStages({
         revisionSkippedReason = formatSkippedDiagnosticReason({
           res: revRes,
           text: revisedText,
-          retried: revRetried,
+          retried: Boolean(revRes.retried),
           deniedSummary: revDeniedSummary,
           emptyLabel: 'empty revision output',
         });
@@ -1232,7 +1158,7 @@ async function executePlanAndReviewStages({
 
   return {
     ok: true,
-    planRes: effectivePlanRes,
+    planRes,
     stage1Plan,
     finalPlanText,
     plannerExternalSessionId,
@@ -1296,6 +1222,9 @@ export async function runPlanWithReview({
   timeoutSeconds = 0,
   idleTimeoutSeconds = DEFAULT_ACP_IDLE_TIMEOUT_SECONDS,
   maxStallRetries = DEFAULT_ACP_MAX_STALL_RETRIES,
+  maxRecoveryRetries = DEFAULT_MAX_RECOVERY_RETRIES,
+  sleepFn = defaultSleep,
+  randomFn = Math.random,
   resumeChatId = '',
   addDir = '',
   addDirs = [],
@@ -1333,6 +1262,9 @@ export async function runPlanWithReview({
     timeoutSeconds,
     idleTimeoutSeconds,
     maxStallRetries,
+    maxRecoveryRetries,
+    sleepFn,
+    randomFn,
     sessionHarness,
     primaryStageKeys: new Set([
       'stage-plan',
@@ -1448,6 +1380,10 @@ export async function runPlanWithReview({
       },
       sessionHarness
     ),
+    deniedPermissions: state.allDeniedPermissions,
+    ...(state.recoveryStages.length > 0
+      ? { recoveryMeta: state.recoveryStages[state.recoveryStages.length - 1] }
+      : {}),
     quotaAlert: state.quotaAlert,
     quotaHarness: state.quotaHarness || sessionHarness,
     orchestrationMeta: {
@@ -1459,6 +1395,14 @@ export async function runPlanWithReview({
       ...(planRun.reviewSkippedReason ? { reviewSkippedReason: planRun.reviewSkippedReason } : {}),
       ...(planRun.revisionSkippedReason
         ? { revisionSkippedReason: planRun.revisionSkippedReason }
+        : {}),
+      ...(state.recoveryStages.length > 0
+        ? {
+            recovery: {
+              retries: state.recoveryStages.reduce((sum, s) => sum + Number(s.retries || 0), 0),
+              stages: state.recoveryStages,
+            },
+          }
         : {}),
       stages: state.stageRecords,
     },
@@ -1490,6 +1434,9 @@ export async function runQuickWorkWithReview({
   timeoutSeconds = 0,
   idleTimeoutSeconds = DEFAULT_ACP_IDLE_TIMEOUT_SECONDS,
   maxStallRetries = DEFAULT_ACP_MAX_STALL_RETRIES,
+  maxRecoveryRetries = DEFAULT_MAX_RECOVERY_RETRIES,
+  sleepFn = defaultSleep,
+  randomFn = Math.random,
   resumeChatId = '',
   addDir = '',
   addDirs = [],
@@ -1526,6 +1473,9 @@ export async function runQuickWorkWithReview({
     timeoutSeconds,
     idleTimeoutSeconds,
     maxStallRetries,
+    maxRecoveryRetries,
+    sleepFn,
+    randomFn,
     sessionHarness,
     primaryStageKeys: new Set(['stage-implement', 'stage-implement-fix-1']),
     logPrefix: '[runner][quick-work]',
@@ -1598,36 +1548,22 @@ export async function runQuickWorkWithReview({
       implementSummary,
       targetBranch,
     });
-    const {
-      res: reviewRes,
-      text: reviewerText,
-      retried: reviewRetried,
-      deniedSummary: reviewDeniedSummary,
-    } = await runStageWithEmptyRetry({
-      runStage,
-      stageOptions: {
-        stageKey: 'stage-review',
-        role: 'Independent Code Reviewer',
-        target: resolvedReview,
-        prompt: reviewPrompt,
-        stageMode: 'plan',
-        stageSandbox: true,
-        stageResumeId: '',
-        suppressQuotaPropagation: true,
-        ignoreDeniedActions: true,
-      },
-      buildRetryPrompt: ({ originalPrompt, resuming, deniedActions }) =>
-        buildEmptyReviewRetryPrompt({
-          item,
-          role: 'Independent Code Reviewer',
-          originalPrompt,
-          resuming,
-          deniedActions,
-        }),
-      isCancelled,
-      logger,
-      logPrefix: '[runner][quick-work]',
+    const reviewRes = await runStage({
+      stageKey: 'stage-review',
+      role: 'Independent Code Reviewer',
+      retryStageKey: 'stage-review-retry',
+      retryRole: 'Independent Code Reviewer (Retry)',
+      target: resolvedReview,
+      prompt: reviewPrompt,
+      stageMode: 'plan',
+      stageSandbox: true,
+      stageResumeId: '',
+      suppressQuotaPropagation: true,
+      ignoreDeniedActions: true,
+      requireNonEmptyResponse: true,
     });
+    const reviewerText = (reviewRes.response || '').trim();
+    const reviewDeniedSummary = formatDeniedSummary(collectDeniedEntries(reviewRes));
 
     if (isCancelled()) return buildQuickWorkResult();
 
@@ -1636,7 +1572,7 @@ export async function runQuickWorkWithReview({
       reviewSkippedReason = formatSkippedDiagnosticReason({
         res: reviewRes,
         text: reviewerText,
-        retried: reviewRetried,
+        retried: Boolean(reviewRes.retried),
         deniedSummary: reviewDeniedSummary,
         emptyLabel: 'empty reviewer output',
       });
@@ -1779,6 +1715,10 @@ export async function runQuickWorkWithReview({
         },
         sessionHarness
       ),
+      deniedPermissions: state.allDeniedPermissions,
+      ...(state.recoveryStages.length > 0
+        ? { recoveryMeta: state.recoveryStages[state.recoveryStages.length - 1] }
+        : {}),
       quotaAlert: state.quotaAlert,
       quotaHarness: state.quotaHarness || sessionHarness,
       orchestrationMeta: {
@@ -1787,6 +1727,14 @@ export async function runQuickWorkWithReview({
         reviewerVerdict: reviewVerdict,
         reviewCycles: fixCyclesCompleted,
         ...(reviewSkippedReason ? { reviewSkippedReason } : {}),
+        ...(state.recoveryStages.length > 0
+          ? {
+              recovery: {
+                retries: state.recoveryStages.reduce((sum, s) => sum + Number(s.retries || 0), 0),
+                stages: state.recoveryStages,
+              },
+            }
+          : {}),
         mergeProposalSubmitted: false,
         stages: state.stageRecords,
       },
@@ -1819,6 +1767,9 @@ export async function runCrossHarnessOrchestration({
   timeoutSeconds = 0,
   idleTimeoutSeconds = DEFAULT_ACP_IDLE_TIMEOUT_SECONDS,
   maxStallRetries = DEFAULT_ACP_MAX_STALL_RETRIES,
+  maxRecoveryRetries = DEFAULT_MAX_RECOVERY_RETRIES,
+  sleepFn = defaultSleep,
+  randomFn = Math.random,
   resumeChatId = '',
   addDir = '',
   addDirs = [],
@@ -1856,6 +1807,9 @@ export async function runCrossHarnessOrchestration({
     timeoutSeconds,
     idleTimeoutSeconds,
     maxStallRetries,
+    maxRecoveryRetries,
+    sleepFn,
+    randomFn,
     sessionHarness,
     primaryStageKeys: new Set([
       'stage-implement',
@@ -2035,34 +1989,20 @@ export async function runCrossHarnessOrchestration({
         implementSummary: fixSummary || implementSummary,
         targetBranch,
       });
-      const {
-        res: reviewRes,
-        text: reviewerText,
-        retried: reviewRetried,
-        deniedSummary: reviewDeniedSummary,
-      } = await runStageWithEmptyRetry({
-        runStage,
-        stageOptions: {
-          stageKey: reviewStageKey,
-          role: reviewRole,
-          target: review,
-          prompt: reviewPrompt,
-          stageMode: 'plan',
-          stageSandbox: true,
-          ignoreDeniedActions: true,
-        },
-        buildRetryPrompt: ({ originalPrompt, resuming, deniedActions }) =>
-          buildEmptyReviewRetryPrompt({
-            item,
-            role: reviewRole,
-            originalPrompt,
-            resuming,
-            deniedActions,
-          }),
-        isCancelled,
-        logger,
-        logPrefix: '[runner][orchestrate]',
+      const reviewRes = await runStage({
+        stageKey: reviewStageKey,
+        role: reviewRole,
+        retryStageKey: `${reviewStageKey}-retry`,
+        retryRole: `${reviewRole} (Retry)`,
+        target: review,
+        prompt: reviewPrompt,
+        stageMode: 'plan',
+        stageSandbox: true,
+        ignoreDeniedActions: true,
+        requireNonEmptyResponse: true,
       });
+      const reviewerText = (reviewRes.response || '').trim();
+      const reviewDeniedSummary = formatDeniedSummary(collectDeniedEntries(reviewRes));
 
       if (reviewRes.stageQuota || isCancelled()) {
         lastExitCode = reviewRes.code;
@@ -2079,7 +2019,7 @@ export async function runCrossHarnessOrchestration({
           ? `Review stage ${reviewStageKey} (${review.harness}) ${formatSkippedDiagnosticReason({
               res: reviewRes,
               text: reviewerText,
-              retried: reviewRetried,
+              retried: Boolean(reviewRes.retried),
               deniedSummary: reviewDeniedSummary,
               emptyLabel: 'returned empty output',
             })}`
@@ -2472,6 +2412,10 @@ export async function runCrossHarnessOrchestration({
         },
         sessionHarness
       ),
+      deniedPermissions: state.allDeniedPermissions,
+      ...(state.recoveryStages.length > 0
+        ? { recoveryMeta: state.recoveryStages[state.recoveryStages.length - 1] }
+        : {}),
       quotaAlert: state.quotaAlert,
       quotaHarness: state.quotaHarness || sessionHarness,
       orchestrationMeta: {
@@ -2483,6 +2427,14 @@ export async function runCrossHarnessOrchestration({
         reviewerVerdict: reviewVerdict,
         reviewCycles: fixCyclesCompleted,
         ...(readinessCheck ? { readinessCheck } : {}),
+        ...(state.recoveryStages.length > 0
+          ? {
+              recovery: {
+                retries: state.recoveryStages.reduce((sum, s) => sum + Number(s.retries || 0), 0),
+                stages: state.recoveryStages,
+              },
+            }
+          : {}),
         mergeProposalSubmitted,
         ...(mergeProposalId ? { mergeProposalId } : {}),
         stages: state.stageRecords,

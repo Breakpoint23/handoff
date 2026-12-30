@@ -36,10 +36,10 @@ export function mergeUsage(acc, next) {
 }
 
 /**
- * Aggregate a stalled attempt result with a subsequent recovery attempt result,
- * preserving prior externalSessionId if the recovery attempt omitted one.
+ * Aggregate a prior turn attempt result with a subsequent recovery attempt result,
+ * preserving externalSessionId, usage, deniedActions, and ACP deniedPermissions.
  */
-export function mergeStallAttemptResults(prevRes, nextRes) {
+export function mergeRecoveryAttemptResults(prevRes, nextRes, { reason = '' } = {}) {
   if (!prevRes) return nextRes;
   if (!nextRes) return prevRes;
 
@@ -49,10 +49,19 @@ export function mergeStallAttemptResults(prevRes, nextRes) {
 
   const totalDurationMs = Number(prevRes.durationMs || 0) + Number(nextRes.durationMs || 0);
   const totalTurns = Number(prevRes.numTurns || 0) + Number(nextRes.numTurns || 0);
-  const prevDenied = Array.isArray(prevRes.deniedActions) ? prevRes.deniedActions : [];
-  const nextDenied = Array.isArray(nextRes.deniedActions) ? nextRes.deniedActions : [];
+  const prevDeniedActions = Array.isArray(prevRes.deniedActions) ? prevRes.deniedActions : [];
+  const nextDeniedActions = Array.isArray(nextRes.deniedActions) ? nextRes.deniedActions : [];
+  const prevDeniedPermissions = Array.isArray(prevRes.deniedPermissions)
+    ? prevRes.deniedPermissions
+    : [];
+  const nextDeniedPermissions = Array.isArray(nextRes.deniedPermissions)
+    ? nextRes.deniedPermissions
+    : [];
   const nextResp = String(nextRes.response || '');
   const prevResp = String(prevRes.response || '');
+  const prevRecoveryRetries = Number(prevRes.recoveryRetries || prevRes.stallRetries || 0);
+  const prevStallRetries = Number(prevRes.stallRetries || 0);
+  const isStallRetry = String(reason || '').trim().toLowerCase() === 'idle_stall';
 
   return {
     ...nextRes,
@@ -64,11 +73,21 @@ export function mergeStallAttemptResults(prevRes, nextRes) {
     numTurns: totalTurns,
     durationMs: totalDurationMs,
     durationSeconds: totalDurationMs / 1000,
-    deniedActions: prevDenied.concat(nextDenied),
+    deniedActions: prevDeniedActions.concat(nextDeniedActions),
+    deniedPermissions: prevDeniedPermissions.concat(nextDeniedPermissions),
     response: nextResp.trim() ? nextResp : prevResp,
     logFile: nextRes.logFile || prevRes.logFile || '',
-    stallRetries: Number(prevRes.stallRetries || 0) + 1,
+    recoveryRetries: prevRecoveryRetries + 1,
+    stallRetries: isStallRetry ? prevStallRetries + 1 : prevStallRetries,
   };
+}
+
+/**
+ * Aggregate a stalled attempt result with a subsequent recovery attempt result,
+ * preserving prior externalSessionId if the recovery attempt omitted one.
+ */
+export function mergeStallAttemptResults(prevRes, nextRes) {
+  return mergeRecoveryAttemptResults(prevRes, nextRes, { reason: 'idle_stall' });
 }
 
 /**
