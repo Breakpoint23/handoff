@@ -47,6 +47,10 @@ import { createBoardHandlers } from './routes/board.js';
 import { createProposalHandlers } from './routes/proposals.js';
 import { createRunnerApiHandlers } from './routes/runner-api.js';
 import { computeDiscoveredReposCatalog } from './core/repo-discovery.js';
+import {
+  reconcileStaleRunnerSessions,
+  resolveStaleRunnerThresholdMs,
+} from './core/session-watchdog.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '../public');
@@ -195,6 +199,7 @@ export function createAppServer({
   onTerminalUpgrade = null,
   terminalRelayOptions = {},
   runnerLivenessIntervalMs = 30_000,
+  staleRunnerSeconds = undefined,
   auditLogger = console.log,
 } = {}) {
   const loginLimiter = customLoginLimiter || createLoginRateLimiter({ nowFn });
@@ -1090,31 +1095,52 @@ export function createAppServer({
     }
   });
 
-  // Watch for runners crossing the 90s offline threshold or restart timeout so browsers update promptly
+  // Watch for runners crossing the 90s offline threshold, restart timeout, or silent death
+  // so browsers update promptly and stuck parent sessions recover without a duplicate timer
+  const staleRunnerThresholdMs = resolveStaleRunnerThresholdMs({ staleRunnerSeconds });
   let runnerLivenessTimer = null;
+  let livenessInFlight = false;
   let lastRunnerStateSig = new Map(); // runnerId -> `${is_online}:${status}:${restartState?.status || ''}`
-  if (store && runnerLivenessIntervalMs > 0 && typeof store.listRunners === 'function') {
+  if (
+    store &&
+    runnerLivenessIntervalMs > 0 &&
+    (typeof store.listRunners === 'function' || typeof store.listStaleRunnerSessions === 'function')
+  ) {
     const checkRunnerLiveness = async () => {
+      if (livenessInFlight) return;
+      livenessInFlight = true;
       try {
-        const runners = await store.listRunners();
-        let changed = false;
-        const nextSig = new Map();
-        for (const r of runners || []) {
-          const sig = `${Boolean(r.is_online)}:${r.status || ''}:${r.restartState?.status || ''}`;
-          nextSig.set(r.id, sig);
-          if (lastRunnerStateSig.has(r.id) && lastRunnerStateSig.get(r.id) !== sig) {
-            changed = true;
+        if (typeof store.listRunners === 'function') {
+          const runners = await store.listRunners();
+          let changed = false;
+          const nextSig = new Map();
+          for (const r of runners || []) {
+            const sig = `${Boolean(r.is_online)}:${r.status || ''}:${r.restartState?.status || ''}`;
+            nextSig.set(r.id, sig);
+            if (lastRunnerStateSig.has(r.id) && lastRunnerStateSig.get(r.id) !== sig) {
+              changed = true;
+            }
+          }
+          lastRunnerStateSig = nextSig;
+          if (changed) {
+            hub.emitGlobal('runner_updated', { reason: 'liveness_check' });
           }
         }
-        lastRunnerStateSig = nextSig;
-        if (changed) {
-          hub.emitGlobal('runner_updated', { reason: 'liveness_check' });
-        }
+        await reconcileStaleRunnerSessions({
+          store,
+          hub,
+          notifyPermissionWaiters,
+          notifySessionWaiters,
+          staleThresholdMs: staleRunnerThresholdMs,
+          nowFn,
+        });
       } catch {
-        // Non-fatal background liveness check
+        // Non-fatal background liveness & stale-runner watchdog check
+      } finally {
+        livenessInFlight = false;
       }
     };
-    runnerLivenessTimer = setInterval(checkRunnerLiveness, Math.max(1000, Number(runnerLivenessIntervalMs)));
+    runnerLivenessTimer = setInterval(checkRunnerLiveness, Math.max(50, Number(runnerLivenessIntervalMs)));
     if (runnerLivenessTimer.unref) runnerLivenessTimer.unref();
   }
 

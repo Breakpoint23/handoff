@@ -1791,6 +1791,38 @@ export class DbStore {
     return res.rows.map(mapSessionRow);
   }
 
+  async listStaleRunnerSessions({ staleBefore, limit = 100 } = {}) {
+    const cutoffMs =
+      staleBefore instanceof Date
+        ? staleBefore.getTime()
+        : typeof staleBefore === 'number'
+          ? staleBefore
+          : Date.parse(String(staleBefore || ''));
+    if (!Number.isFinite(cutoffMs)) return [];
+    const staleBeforeIso = new Date(cutoffMs).toISOString();
+    const safeLimit = Math.min(200, Math.max(1, Math.floor(Number(limit || 100))));
+    const res = await this.pool.query(
+      `SELECT s.*, r.last_heartbeat_at AS runner_last_heartbeat_at, r.name AS runner_name
+       FROM agent_sessions s
+       INNER JOIN runners r ON r.id = s.runner_id
+       WHERE s.parent_session_id IS NULL
+         AND s.status IN ('running', 'waiting_approval')
+         AND s.runner_id IS NOT NULL
+         AND r.last_heartbeat_at < $1::timestamptz
+       ORDER BY s.started_at ASC NULLS LAST, s.created_at ASC
+       LIMIT $2`,
+      [staleBeforeIso, safeLimit]
+    );
+    return res.rows.map((row) => ({
+      ...mapSessionRow(row),
+      runner_last_heartbeat_at:
+        row.runner_last_heartbeat_at instanceof Date
+          ? row.runner_last_heartbeat_at.toISOString()
+          : row.runner_last_heartbeat_at || null,
+      runner_name: row.runner_name || '',
+    }));
+  }
+
   async getSession(sessionId) {
     const res = await this.pool.query('SELECT * FROM agent_sessions WHERE id = $1', [sessionId]);
     return mapSessionRow(res.rows[0]);

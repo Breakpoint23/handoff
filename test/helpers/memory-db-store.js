@@ -954,6 +954,47 @@ export class MemoryDbStore {
       .slice(0, Math.min(200, Math.max(1, Number(limit || 50))));
   }
 
+  async listStaleRunnerSessions({ staleBefore, limit = 100 } = {}) {
+    const cutoffMs =
+      staleBefore instanceof Date
+        ? staleBefore.getTime()
+        : typeof staleBefore === 'number'
+          ? staleBefore
+          : Date.parse(String(staleBefore || ''));
+    if (!Number.isFinite(cutoffMs)) return [];
+    const safeLimit = Math.min(200, Math.max(1, Math.floor(Number(limit || 100))));
+    const matches = [];
+    for (const s of this.sessions.values()) {
+      if (s.parent_session_id) continue;
+      if (s.status !== 'running' && s.status !== 'waiting_approval') continue;
+      if (!s.runner_id) continue;
+      const r = this.runners.get(String(s.runner_id));
+      if (!r) continue;
+      const hbMs =
+        r.last_heartbeat_at instanceof Date
+          ? r.last_heartbeat_at.getTime()
+          : Date.parse(String(r.last_heartbeat_at || ''));
+      if (!Number.isFinite(hbMs) || !(hbMs < cutoffMs)) continue;
+      matches.push({
+        ...s,
+        runner_last_heartbeat_at:
+          r.last_heartbeat_at instanceof Date
+            ? r.last_heartbeat_at.toISOString()
+            : r.last_heartbeat_at || null,
+        runner_name: r.name || '',
+      });
+    }
+    matches.sort((a, b) => {
+      const aStart = a.started_at ? Date.parse(a.started_at) : Number.POSITIVE_INFINITY;
+      const bStart = b.started_at ? Date.parse(b.started_at) : Number.POSITIVE_INFINITY;
+      if (aStart !== bStart) return aStart - bStart;
+      const aCreated = Date.parse(a.created_at || '') || 0;
+      const bCreated = Date.parse(b.created_at || '') || 0;
+      return aCreated - bCreated;
+    });
+    return matches.slice(0, safeLimit);
+  }
+
   async getSession(id) {
     return this.sessions.get(id) || null;
   }
