@@ -121,16 +121,23 @@ export function buildSanitizedQaEnv({
   const basePath = String(hostEnv?.PATH || '/usr/local/bin:/usr/bin:/bin');
   const effectivePath = venvBinDir ? `${venvBinDir}${path.delimiter}${basePath}` : basePath;
 
-  const env = {
-    PATH: effectivePath,
-    LANG: String(hostEnv?.LANG || 'C.UTF-8'),
-    TZ: String(hostEnv?.TZ || 'UTC'),
-    TERM: 'dumb',
-    NO_COLOR: '1',
-    HANDOFF_QA_SANDBOX: '1',
-    HOST: String(host || '127.0.0.1'),
-    PORT: String(port || 0),
-  };
+  // Apply manifest env first so sandbox-enforced binding and /tmp isolation vars can never be clobbered.
+  const env = {};
+  for (const [k, v] of Object.entries(manifestEnv || {})) {
+    if (isDeniedQaEnvVar(k)) {
+      throw new Error(`Manifest env var "${k}" is denied by QA sandbox policy.`);
+    }
+    env[k] = String(v);
+  }
+
+  env.PATH = effectivePath;
+  env.LANG = String(hostEnv?.LANG || 'C.UTF-8');
+  env.TZ = String(hostEnv?.TZ || 'UTC');
+  env.TERM = 'dumb';
+  env.NO_COLOR = '1';
+  env.HANDOFF_QA_SANDBOX = '1';
+  env.HOST = String(host || '127.0.0.1');
+  env.PORT = String(port || 0);
 
   if (hostEnv?.LC_ALL) {
     env.LC_ALL = String(hostEnv.LC_ALL);
@@ -159,13 +166,6 @@ export function buildSanitizedQaEnv({
     env[tempDataEnvVar] = tempDir;
   }
 
-  for (const [k, v] of Object.entries(manifestEnv || {})) {
-    if (isDeniedQaEnvVar(k)) {
-      throw new Error(`Manifest env var "${k}" is denied by QA sandbox policy.`);
-    }
-    env[k] = String(v);
-  }
-
   return env;
 }
 
@@ -187,7 +187,7 @@ export function buildAdapterLaunchSpec({
   }
 
   const realRoot = fsImpl.realpathSync(path.resolve(repoRoot));
-  const validated = validateQaManifest(manifest, { repoRoot: realRoot, checkFilesExist });
+  const validated = validateQaManifest(manifest, { repoRoot: realRoot, checkFilesExist, fsImpl });
   if (!validated.ok) {
     throw new Error(`Invalid QA manifest: ${validated.errors.join('; ')}`);
   }

@@ -82,7 +82,7 @@ Host Runner & Setup:
   handoff setup [--mode all-in-one|connect-runner] [--tls caddy|tailscale|local] [--domain <host>] [--url <url>] [--pair <token>] [--name <runner-name>] [--install-service] [--start] [--non-interactive] [--json]
   handoff pair <pairing-token> --url <server-url> [--name <runner-name>] [--projects-dir <dir>] [--install-service] [--no-sync-skills] [--json]
   handoff doctor [--security|--qa [--path <dir>]] [--skip-ssh] [--json]
-  handoff init-qa [--path <dir>] [--adapter node-http|python-uvicorn|python-module|mcp-stdio|static-dir] [--entry <path|module>] [--dir <dir>] [--factory] [--force] [--json]
+  handoff init-qa [--path <dir>] [--adapter node-http|python-uvicorn|python-module|mcp-stdio|static-dir] [--entry <path|module>] [--module <mod>] [--dir <dir>] [--factory] [--force] [--json]
   handoff setup-qa-browser [--with-deps] [--dir <path>] [--json]
   handoff prune-branches [--path <dir>|--project <slug>] [--target <branch>] [--apply] [--remote] [--include-squashed] [--json]
   handoff configure [--url https://handoff.example.com] [--token <runner-token>] [--name <runner-name>] [--projects-dir <dir>] [--workspace-roots <dir1,dir2>]

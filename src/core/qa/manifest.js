@@ -71,7 +71,20 @@ const ISOLATION_ALLOWED_KEYS = new Set(['tempDataEnvVar']);
 
 const SURFACES_ALLOWED_KEYS = new Set(['uiRoutes', 'apiSpecPath', 'criticalJourneys']);
 
+const CRITICAL_JOURNEY_ALLOWED_KEYS = new Set(['name', 'route', 'description']);
+
 const MCP_SERVER_ALLOWED_KEYS = new Set(['name', 'runtime', 'entry', 'module', 'env']);
+
+const RESERVED_SANDBOX_ENV_KEYS = new Set([
+  'HOST',
+  'PORT',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'XDG_CONFIG_HOME',
+  'XDG_CACHE_HOME',
+  'XDG_DATA_HOME',
+]);
 
 const DENIED_ENV_EXACT = new Set([
   'LD_PRELOAD',
@@ -286,7 +299,7 @@ function checkObjectKeys(obj, allowedKeys, contextLabel, errors) {
   }
 }
 
-function validateEnvMap(rawEnv, contextLabel, errors) {
+function validateEnvMap(rawEnv, contextLabel, errors, extraReservedKeys = null) {
   const out = {};
   if (rawEnv === undefined) return out;
   if (!isPlainObject(rawEnv)) {
@@ -298,8 +311,15 @@ function validateEnvMap(rawEnv, contextLabel, errors) {
       errors.push(`${contextLabel}.${k}: invalid environment variable name.`);
       continue;
     }
+    const upper = k.toUpperCase();
     if (isDeniedQaEnvVar(k)) {
       errors.push(`${contextLabel}.${k}: environment variable "${k}" is denied by QA sandbox policy.`);
+      continue;
+    }
+    if (RESERVED_SANDBOX_ENV_KEYS.has(upper) || (extraReservedKeys && extraReservedKeys.has(upper))) {
+      errors.push(
+        `${contextLabel}.${k}: environment variable "${k}" is reserved for QA sandbox binding/isolation and cannot be overridden.`
+      );
       continue;
     }
     if (typeof v !== 'string') {
@@ -483,8 +503,11 @@ function validateSurfaces(rawSurfaces, { repoRoot, checkFilesExist, fsImpl = fs,
         if (typeof j === 'string' && j.trim()) {
           criticalJourneys.push(j.trim());
         } else if (isPlainObject(j) && typeof j.name === 'string' && j.name.trim()) {
+          checkObjectKeys(j, CRITICAL_JOURNEY_ALLOWED_KEYS, `surfaces.criticalJourneys[${i}]`, errors);
           if (j.route !== undefined && (typeof j.route !== 'string' || !j.route.startsWith('/') || ROUTE_UNSAFE_RE.test(j.route))) {
             errors.push(`surfaces.criticalJourneys[${i}].route must start with "/".`);
+          } else if (j.description !== undefined && typeof j.description !== 'string') {
+            errors.push(`surfaces.criticalJourneys[${i}].description must be a string.`);
           } else {
             criticalJourneys.push({
               name: j.name.trim(),
@@ -736,9 +759,14 @@ export function validateQaManifest(raw, { repoRoot = null, checkFilesExist = fal
   }
   const tempDataEnvVar = uniqueTempVars[0] || '';
 
-  // Environment variables (merge top-level env + runtime.env)
-  const topEnv = validateEnvMap(raw.env, 'env', errors);
-  const runtimeEnv = validateEnvMap(raw.runtime.env, 'runtime.env', errors);
+  // Environment variables (merge top-level env + runtime.env; block overriding sandbox-enforced vars)
+  const extraReserved = new Set(
+    [normalizedRuntime.portEnvVar, normalizedRuntime.hostEnvVar, tempDataEnvVar]
+      .filter(Boolean)
+      .map((k) => k.toUpperCase())
+  );
+  const topEnv = validateEnvMap(raw.env, 'env', errors, extraReserved);
+  const runtimeEnv = validateEnvMap(raw.runtime.env, 'runtime.env', errors, extraReserved);
   const mergedEnv = { ...topEnv, ...runtimeEnv };
 
   const readiness = validateReadiness(raw.readiness, adapter, errors);

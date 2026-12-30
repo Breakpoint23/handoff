@@ -337,6 +337,9 @@ test('FEAT-082: static-dir sandbox serves loopback assets and blocks symlink esc
   fs.writeFileSync(
     path.join(repoDir, 'bin', 'mcp-fixture.js'),
     `
+// Emit startup protocol frame on stdout and diagnostic log on stderr immediately on boot
+process.stderr.write('MCP_STDERR_BOOT_LOG\\n');
+process.stdout.write('{"jsonrpc":"2.0","method":"notifications/ready"}\\n');
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (d) => {
   if (d.includes('ping')) process.stdout.write('pong\\n');
@@ -372,7 +375,7 @@ process.stdin.on('data', (d) => {
     await staticSbx.teardown();
     assert.equal(fs.existsSync(staticTemp), false);
 
-    // 2. mcp-stdio sandbox
+    // 2. mcp-stdio sandbox (stdout must remain non-flowing for JSON-RPC consumer; stderr captured in logs)
     mcpSbx = await bootQaSandbox({
       repoRoot: repoDir,
       manifest: {
@@ -382,15 +385,28 @@ process.stdin.on('data', (d) => {
     });
     assert.equal(mcpSbx.adapter, 'mcp-stdio');
     assert.ok(mcpSbx.pid > 0);
-    const pong = await new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('mcp timeout')), 2000);
-      mcpSbx.child.stdout.once('data', (chunk) => {
-        clearTimeout(t);
-        resolve(String(chunk));
+    assert.equal(
+      mcpSbx.child.stdout.readableFlowing,
+      null,
+      'mcp-stdio stdout must not be switched to flowing mode before caller attaches'
+    );
+    assert.match(mcpSbx.getLogs(), /MCP_STDERR_BOOT_LOG/);
+    assert.doesNotMatch(mcpSbx.getLogs(), /notifications\/ready/);
+
+    const received = await new Promise((resolve, reject) => {
+      let buf = '';
+      const t = setTimeout(() => reject(new Error(`mcp timeout (got=${JSON.stringify(buf)})`)), 2000);
+      mcpSbx.child.stdout.on('data', (chunk) => {
+        buf += String(chunk);
+        if (buf.includes('notifications/ready') && buf.includes('pong')) {
+          clearTimeout(t);
+          resolve(buf);
+        }
       });
       mcpSbx.child.stdin.write('ping\n');
     });
-    assert.equal(pong.trim(), 'pong');
+    assert.match(received, /notifications\/ready/);
+    assert.match(received, /pong/);
 
     const mcpTemp = mcpSbx.tempDir;
     const mcpPid = mcpSbx.pid;

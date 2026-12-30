@@ -101,18 +101,23 @@ test('FEAT-082: validateQaManifest rejects invalid schema, unknown adapters, she
   assert.equal(badFactory.ok, false);
   assert.ok(badFactory.errors.some((e) => /factory.*python-uvicorn/i.test(e)));
 
-  // Invalid readiness & surfaces & plugins
+  // Invalid readiness & surfaces & plugins & strict criticalJourneys keys
   const badReadiness = validateQaManifest({
     schemaVersion: 1,
     runtime: { adapter: 'static-dir', dir: 'public' },
     readiness: { method: 'POST', path: 'healthz', expectedStatus: [999] },
-    surfaces: { uiRoutes: ['http://evil.com', '/ok/../escape'] },
+    surfaces: {
+      uiRoutes: ['http://evil.com', '/ok/../escape'],
+      criticalJourneys: [{ name: 'login', route: '/login', command: 'evil', extraKey: 'nope' }],
+    },
     plugins: ['Bad Plugin!'],
   });
   assert.equal(badReadiness.ok, false);
   assert.ok(badReadiness.errors.some((e) => /readiness\.method/i.test(e)));
   assert.ok(badReadiness.errors.some((e) => /readiness\.path/i.test(e)));
   assert.ok(badReadiness.errors.some((e) => /surfaces\.uiRoutes/i.test(e)));
+  assert.ok(badReadiness.errors.some((e) => /criticalJourneys\[0\]\.command.*forbidden/i.test(e)));
+  assert.ok(badReadiness.errors.some((e) => /criticalJourneys\[0\]\.extraKey/i.test(e)));
   assert.ok(badReadiness.errors.some((e) => /plugins\[0\]/i.test(e)));
 });
 
@@ -222,7 +227,50 @@ test('FEAT-082: env denylist rejects dangerous loader vars and host secrets, and
   assert.equal(badTempVar.ok, false);
   assert.ok(badTempVar.errors.some((e) => /denied/i.test(e)));
 
-  // buildSanitizedQaEnv strips host secrets and injects loopback + tempDir isolation
+  // Reserved sandbox binding & /tmp isolation vars cannot be overridden via manifest env
+  const reservedOverride = validateQaManifest({
+    schemaVersion: 1,
+    runtime: {
+      adapter: 'static-dir',
+      dir: '.',
+      portEnvVar: 'CUSTOM_PORT',
+      hostEnvVar: 'CUSTOM_HOST',
+      env: { CUSTOM_PORT: '9999', CUSTOM_HOST: '0.0.0.0' },
+    },
+    tempDataEnvVar: 'APP_DATA_DIR',
+    env: {
+      HOST: '0.0.0.0',
+      PORT: '3456',
+      TMPDIR: '/var/tmp',
+      TMP: '/var/tmp',
+      TEMP: '/var/tmp',
+      XDG_CONFIG_HOME: '/home/dev/.config',
+      XDG_CACHE_HOME: '/home/dev/.cache',
+      XDG_DATA_HOME: '/home/dev/.local/share',
+      APP_DATA_DIR: '/real/data',
+    },
+  });
+  assert.equal(reservedOverride.ok, false);
+  for (const key of [
+    'HOST',
+    'PORT',
+    'TMPDIR',
+    'TMP',
+    'TEMP',
+    'XDG_CONFIG_HOME',
+    'XDG_CACHE_HOME',
+    'XDG_DATA_HOME',
+    'APP_DATA_DIR',
+    'CUSTOM_PORT',
+    'CUSTOM_HOST',
+  ]) {
+    assert.ok(
+      reservedOverride.errors.some((e) => e.includes(key) && /reserved/i.test(e)),
+      `Expected manifest env override for ${key} to be rejected`
+    );
+  }
+
+  // buildSanitizedQaEnv strips host secrets and enforces loopback + tempDir isolation even if manifestEnv attempts overrides
   const sanitized = buildSanitizedQaEnv({
     hostEnv: {
       PATH: '/usr/bin:/bin',
@@ -236,11 +284,26 @@ test('FEAT-082: env denylist rejects dangerous loader vars and host secrets, and
       NODE_OPTIONS: '--require /evil.js',
       PYTHONPATH: '/evil/py',
     },
-    manifestEnv: { APP_MODE: 'qa-test' },
+    manifestEnv: {
+      APP_MODE: 'qa-test',
+      HOST: '0.0.0.0',
+      PORT: '3456',
+      TMPDIR: '/var/tmp',
+      TMP: '/var/tmp',
+      TEMP: '/var/tmp',
+      XDG_CONFIG_HOME: '/home/dev/.config',
+      XDG_CACHE_HOME: '/home/dev/.cache',
+      XDG_DATA_HOME: '/home/dev/.local/share',
+      APP_DATA_DIR: '/real/data',
+      CUSTOM_PORT: '9999',
+      CUSTOM_HOST: '0.0.0.0',
+    },
     port: 43210,
     host: '127.0.0.1',
     tempDir: '/tmp/handoff-qa-123',
     tempDataEnvVar: 'APP_DATA_DIR',
+    portEnvVar: 'CUSTOM_PORT',
+    hostEnvVar: 'CUSTOM_HOST',
   });
 
   assert.equal(sanitized.OPENAI_API_KEY, undefined);
@@ -254,8 +317,15 @@ test('FEAT-082: env denylist rejects dangerous loader vars and host secrets, and
   assert.equal(sanitized.PYTHONPATH, undefined);
   assert.equal(sanitized.HOST, '127.0.0.1');
   assert.equal(sanitized.PORT, '43210');
+  assert.equal(sanitized.CUSTOM_HOST, '127.0.0.1');
+  assert.equal(sanitized.CUSTOM_PORT, '43210');
   assert.equal(sanitized.HOME, '/tmp/handoff-qa-123');
   assert.equal(sanitized.TMPDIR, '/tmp/handoff-qa-123');
+  assert.equal(sanitized.TMP, '/tmp/handoff-qa-123');
+  assert.equal(sanitized.TEMP, '/tmp/handoff-qa-123');
+  assert.equal(sanitized.XDG_CONFIG_HOME, path.join('/tmp/handoff-qa-123', '.xdg', 'config'));
+  assert.equal(sanitized.XDG_CACHE_HOME, path.join('/tmp/handoff-qa-123', '.xdg', 'cache'));
+  assert.equal(sanitized.XDG_DATA_HOME, path.join('/tmp/handoff-qa-123', '.xdg', 'data'));
   assert.equal(sanitized.APP_DATA_DIR, '/tmp/handoff-qa-123');
   assert.equal(sanitized.APP_MODE, 'qa-test');
 });

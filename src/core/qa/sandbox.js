@@ -205,6 +205,7 @@ async function pollReadiness({
     try {
       const res = await fetchFn(url, { method, signal: controller.signal });
       clearTimeout(reqTimer);
+      await res.body?.cancel?.().catch(() => {});
       if (expectedStatus.includes(res.status)) {
         return { ok: true, status: res.status };
       }
@@ -449,7 +450,8 @@ export async function bootQaSandbox({
       stdio,
     });
 
-    if (child.stdout && typeof child.stdout.on === 'function') {
+    // For mcp-stdio, stdout is exclusively the JSON-RPC protocol stream; never switch it to flowing mode here.
+    if (spec.kind !== 'mcp-stdio' && child.stdout && typeof child.stdout.on === 'function') {
       child.stdout.on('data', (chunk) => logCapture.append(chunk));
     }
     if (child.stderr && typeof child.stderr.on === 'function') {
