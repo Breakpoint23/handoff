@@ -22,8 +22,16 @@ import {
   DEFAULT_LOG_MAX_FILES,
   DEFAULT_HYGIENE_INTERVAL_MS,
   cleanupMergedSourceBranch,
+  listPrunableBranches,
   pruneOldRunnerLogs,
 } from './git-hygiene.js';
+import { runDoctor } from './doctor.js';
+import {
+  DEFAULT_DOCTOR_INTERVAL_MS,
+  createUtilityScheduler,
+  createGitHygieneJob,
+  createRunnerDoctorJob,
+} from './utility-scheduler.js';
 import {
   collectLocalGitSnapshot,
   collectWorkspaceGitSnapshots,
@@ -150,6 +158,10 @@ export async function startRunnerLoop({
   verifyMergeFn = null,
   cleanupMergedBranchFn = cleanupMergedSourceBranch,
   pruneLogsFn = pruneOldRunnerLogs,
+  listPrunableBranchesFn = listPrunableBranches,
+  runDoctorFn = runDoctor,
+  doctorIntervalMs,
+  utilityJobs = [],
   fetchImpl = fetch,
   logger = console,
 }) {
@@ -234,6 +246,15 @@ export async function startRunnerLoop({
         DEFAULT_HYGIENE_INTERVAL_MS
     )
   );
+  const effectiveDoctorIntervalMs = Math.max(
+    1000,
+    Number(
+      doctorIntervalMs ||
+        config.runner?.doctorIntervalMs ||
+        process.env.HANDOFF_DOCTOR_INTERVAL_MS ||
+        DEFAULT_DOCTOR_INTERVAL_MS
+    )
+  );
 
   const explicitTransportArg = transport ? String(transport).trim().toLowerCase() : '';
   const harnessOverrides = {
@@ -298,6 +319,57 @@ export async function startRunnerLoop({
   let discoveredReposCache = { roots: [], repos: [], scannedAt: null };
   let provisioningBusy = false;
   let pendingDiscoveryHeartbeat = null;
+
+  const utilityScheduler = createUtilityScheduler({ randomFn, logger });
+  const guardUtilityRun = (fn) => async (ctx) => {
+    if (restartInProgress || runnerStatus === 'restarting') {
+      return { ok: true, status: 'skipped', summary: { reason: 'restarting' } };
+    }
+    return fn(ctx);
+  };
+  utilityScheduler.registerJob({
+    id: 'git-hygiene',
+    intervalMs: effectiveHygieneIntervalMs,
+    minDelayMs: Math.min(5000, Math.floor(effectiveHygieneIntervalMs * 0.1)),
+    run: guardUtilityRun(
+      createGitHygieneJob({
+        logsDir,
+        maxAgeDays: effectiveLogRetentionDays,
+        maxFiles: effectiveLogMaxFiles,
+        getActiveSessionIds: () => Array.from(new Set([...claimedSessionIds, ...completingSessionIds])),
+        getRepoEntries: () =>
+          Object.entries(latestCwdByProject)
+            .filter(([slug, cwd]) => slug && slug !== 'general' && cwd)
+            .map(([slug, cwd]) => ({ slug, cwd })),
+        dryRun,
+        pruneLogsFn,
+        listPrunableBranchesFn,
+        logger,
+      })
+    ),
+  });
+  utilityScheduler.registerJob({
+    id: 'runner-doctor',
+    intervalMs: effectiveDoctorIntervalMs,
+    minDelayMs: Math.min(5000, Math.floor(effectiveDoctorIntervalMs * 0.1)),
+    run: guardUtilityRun(
+      createRunnerDoctorJob({
+        getConfig: () => ({ ...getLiveConfig(), projectPaths: { ...latestCwdByProject } }),
+        runDoctorFn,
+        fetchFn: fetchImpl,
+        logsDir,
+        registry,
+        timeoutMs: 5000,
+      })
+    ),
+  });
+  if (Array.isArray(utilityJobs)) {
+    for (const jobDef of utilityJobs) {
+      if (jobDef && typeof jobDef === 'object' && jobDef.id && typeof jobDef.run === 'function') {
+        utilityScheduler.registerJob({ ...jobDef, run: guardUtilityRun(jobDef.run) });
+      }
+    }
+  }
 
   async function refreshHarnessDetection() {
     try {
@@ -547,6 +619,7 @@ export async function startRunnerLoop({
           managedBy: supervisor,
           canRestart: true,
           activeSessionIds,
+          utilities: utilityScheduler.getSnapshot(),
           ...terminalClient.getCapabilities(),
         },
       };
@@ -752,6 +825,7 @@ export async function startRunnerLoop({
         retry: true,
       });
       terminalClient.stop('runner_restarting');
+      utilityScheduler.stop();
 
       try {
         if (typeof onRestartFn === 'function') {
@@ -2215,36 +2289,13 @@ export async function startRunnerLoop({
     }
   }
 
-  async function runLogRetentionHygiene() {
-    if (dryRun || typeof pruneLogsFn !== 'function') return null;
-    try {
-      const activeIds = Array.from(new Set([...claimedSessionIds, ...completingSessionIds]));
-      const res = await pruneLogsFn({
-        logsDir,
-        maxAgeDays: effectiveLogRetentionDays,
-        maxFiles: effectiveLogMaxFiles,
-        activeSessionIds: activeIds,
-        apply: true,
-      });
-      if (res?.deleted?.length > 0) {
-        logger.log(
-          `[runner] Pruned ${res.deleted.length} old runner log(s) from ${logsDir} (freed ${res.freedBytes || 0} bytes)`
-        );
-      }
-      return res;
-    } catch (err) {
-      logger.error(
-        `[runner] Runner log retention failed (non-fatal): ${err?.message || String(err)}`
-      );
-      return null;
-    }
-  }
-
   logger.log(
     `[runner] Starting Handoff v2 runner "${runnerName}" -> ${config.serverUrl} (transport=${effectiveTransport}, concurrency=${concurrency}, poll=${pollMs}ms)`
   );
 
-  await runLogRetentionHygiene();
+  if (!dryRun) {
+    await utilityScheduler.runJob('git-hygiene', { reason: 'startup' });
+  }
 
   try {
     ghStatusCache = await detectGhFn();
@@ -2350,10 +2401,7 @@ export async function startRunnerLoop({
       // Handled in harness probe/heartbeat
     }
   }, harnessRefreshMs);
-  const hygieneTimer = setInterval(() => {
-    if (restartInProgress || runnerStatus === 'restarting') return;
-    runLogRetentionHygiene().catch(() => {});
-  }, effectiveHygieneIntervalMs);
+  utilityScheduler.start();
 
   return await new Promise((resolve) => {
     let settled = false;
@@ -2365,7 +2413,7 @@ export async function startRunnerLoop({
       clearInterval(quotaTimer);
       clearInterval(repoScanTimer);
       clearInterval(harnessProbeTimer);
-      clearInterval(hygieneTimer);
+      utilityScheduler.stop();
       process.removeListener('SIGINT', shutdown);
       process.removeListener('SIGTERM', shutdown);
       resolve(result);
@@ -2379,7 +2427,7 @@ export async function startRunnerLoop({
       clearInterval(quotaTimer);
       clearInterval(repoScanTimer);
       clearInterval(harnessProbeTimer);
-      clearInterval(hygieneTimer);
+      utilityScheduler.stop();
       terminalClient.stop('runner_shutdown');
       logger.log('\n[runner] Stopping…');
       while (inFlightPromises.size > 0 || askInFlightPromises.size > 0) {

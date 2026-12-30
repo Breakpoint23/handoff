@@ -67,8 +67,10 @@ export function createRunnerApiHandlers({
           const liveTerm = terminalRelay
             ? terminalRelay.getRunnerTerminalStatus(r.id)
             : { connected: false, activeSessions: 0, terminalEnabled: false };
+          const utilities = r.capabilities?.utilities || null;
           return {
             ...r,
+            utilities,
             capabilities: {
               ...(r.capabilities || {}),
               terminalConnected: liveTerm.connected,
