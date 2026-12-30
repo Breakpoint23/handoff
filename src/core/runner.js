@@ -90,6 +90,11 @@ import {
   formatRecoveryFailureMessage,
   buildRecoveryMeta,
 } from './turn-recovery.js';
+import {
+  DEFAULT_TRIAGE_COOLDOWN_MS,
+  createTriageCooldownTracker,
+  runFailureTriage,
+} from './failure-triage.js';
 
 export {
   buildRunnerPrompt,
@@ -162,6 +167,10 @@ export async function startRunnerLoop({
   runDoctorFn = runDoctor,
   doctorIntervalMs,
   utilityJobs = [],
+  autoTriageCooldownMs,
+  nowFn = () => Date.now(),
+  collectGitSnapshotFn = collectLocalGitSnapshot,
+  runFailureTriageFn = runFailureTriage,
   fetchImpl = fetch,
   logger = console,
 }) {
@@ -255,6 +264,16 @@ export async function startRunnerLoop({
         DEFAULT_DOCTOR_INTERVAL_MS
     )
   );
+  const effectiveAutoTriageCooldownMs = parseNonNegativeNumber(
+    autoTriageCooldownMs !== undefined
+      ? autoTriageCooldownMs
+      : config.runner?.autoTriageCooldownMs,
+    DEFAULT_TRIAGE_COOLDOWN_MS
+  );
+  const triageCooldownTracker = createTriageCooldownTracker({
+    cooldownMs: effectiveAutoTriageCooldownMs,
+    nowFn,
+  });
 
   const explicitTransportArg = transport ? String(transport).trim().toLowerCase() : '';
   const harnessOverrides = {
@@ -529,12 +548,23 @@ export async function startRunnerLoop({
   };
 
   const activeChildren = new Map(); // sessionId -> { child, cancelled, cancel }
+  const activeTriageCancels = new Set();
   const inFlightPromises = new Set();
   const askInFlightPromises = new Set();
   const getAllInFlightPromises = () => [
     ...Array.from(inFlightPromises),
     ...Array.from(askInFlightPromises),
   ];
+
+  const cancelActiveTriageRuns = (signal = 'SIGTERM') => {
+    for (const cancelFn of Array.from(activeTriageCancels)) {
+      try {
+        cancelFn(signal);
+      } catch {
+        // Ignore
+      }
+    }
+  };
 
   const cancelActiveEntry = (sessionId, { signal = 'SIGTERM' } = {}) => {
     const entry = activeChildren.get(sessionId);
@@ -687,6 +717,7 @@ export async function startRunnerLoop({
           for (const [sid, entry] of activeChildren.entries()) {
             if (entry && !entry.cancelled) cancelActiveEntry(sid);
           }
+          cancelActiveTriageRuns('SIGTERM');
           // ACK the new force-restart command immediately so the server stops re-delivering it as pending
           sendHeartbeat(cwdByProject, effectiveCfg, {
             commandAck: { id: restartInProgress.id, status: 'draining', bootId },
@@ -734,13 +765,16 @@ export async function startRunnerLoop({
         `[runner] Remote restart requested (id=${command.id.slice(0, 8)}, mode=${initialMode}, update=${Boolean(command.update)}, by=${command.requestedBy || 'user'}).`
       );
 
-      if (initialMode === 'force' && activeChildren.size > 0) {
-        for (const [sid, entry] of activeChildren.entries()) {
-          if (entry && !entry.cancelled) {
-            logger.log(`[runner] Force-cancelling active session ${sid} for restart.`);
-            cancelActiveEntry(sid);
+      if (initialMode === 'force') {
+        if (activeChildren.size > 0) {
+          for (const [sid, entry] of activeChildren.entries()) {
+            if (entry && !entry.cancelled) {
+              logger.log(`[runner] Force-cancelling active session ${sid} for restart.`);
+              cancelActiveEntry(sid);
+            }
           }
         }
+        cancelActiveTriageRuns('SIGTERM');
       }
 
       const activeCount = inFlightPromises.size + askInFlightPromises.size;
@@ -778,6 +812,7 @@ export async function startRunnerLoop({
                   cancelActiveEntry(sid, { signal: 'SIGKILL' });
                 }
               }
+              cancelActiveTriageRuns('SIGKILL');
               graceTimer = setTimeout(finish, 400);
               if (graceTimer.unref) graceTimer.unref();
             }, deadlineMs);
@@ -977,6 +1012,7 @@ export async function startRunnerLoop({
     const isAgent = item?.type === ITEM_AGENT_TYPE;
     const isWorkspaceAgent = isAgent && item.project === 'general';
     const isEphemeralAsk = isEphemeralAskSession(session);
+    const isFailureTriage = Boolean(session?.metadata?.is_failure_triage);
     const isPlan = !isEphemeralAsk && session.action === 'plan';
     const isAgentReadOnly = isAgent && (Boolean(session.sandbox) || isPlan || isEphemeralAsk);
     // Ticket Plan mode is prompt-driven (same execution permissions as Work/Orchestrate, differing in prompt & Plan card output);
@@ -1671,7 +1707,6 @@ export async function startRunnerLoop({
           let retriesUsed = 0;
           let lastRecoveryCategory = '';
           let lastBackoffMs = 0;
-          const isFailureTriage = Boolean(session?.metadata?.is_failure_triage);
           const isReadOnlyTurn = Boolean(
             sessionSandbox || isReadOnlySession || String(sessionMode || '').toLowerCase() === 'plan'
           );
@@ -2198,6 +2233,85 @@ export async function startRunnerLoop({
     logger.log(
       `[runner] Finished ${item.id} (${session.id.slice(0, 8)}): ${finalStatus} (${formatDuration(runRes.durationMs)}${tokStr})`
     );
+    completingSessionIds.delete(session.id);
+    claimedSessionIds.delete(session.id);
+
+    if (
+      finalStatus === 'failed' &&
+      !wasCancelled &&
+      !isEphemeralAsk &&
+      !isFailureTriage &&
+      !restartInProgress &&
+      typeof runFailureTriageFn === 'function'
+    ) {
+      let triageCancelFn = null;
+      const triageOnSpawn = (child, controller = null) => {
+        const cancelTriage = (signal = 'SIGTERM') => {
+          try {
+            if (signal !== 'SIGKILL' && typeof controller?.cancel === 'function') {
+              controller.cancel();
+            } else {
+              child?.kill?.(signal);
+            }
+          } catch {
+            // Ignore
+          }
+        };
+        if (triageCancelFn) activeTriageCancels.delete(triageCancelFn);
+        triageCancelFn = cancelTriage;
+        activeTriageCancels.add(cancelTriage);
+        if (restartInProgress) {
+          cancelTriage('SIGTERM');
+        }
+      };
+      try {
+        await runFailureTriageFn({
+          config: liveCfg,
+          serverFeatures,
+          restarting: Boolean(restartInProgress),
+          session,
+          item,
+          finalStatus,
+          wasCancelled,
+          isEphemeralAsk,
+          runRes,
+          quotaAlert,
+          recoveryMeta: recoveryMeta || runRes.recoveryMeta || null,
+          cooldownTracker: triageCooldownTracker,
+          cwd,
+          logsDir,
+          primaryLogFile: logFile,
+          cliPath,
+          harness: sessionHarness,
+          defaultHarness: workspaceDefaultHarness,
+          transport: sessionTransport,
+          command: sessionCommand,
+          adapter,
+          modelSettings,
+          detectedHarnessInfo,
+          harnessOverride,
+          acpSpawnFn,
+          streamSpawnFn: effectiveSpawnFn,
+          collectGitSnapshotFn,
+          onSpawn: triageOnSpawn,
+          postTriageMessageFn: async (event) => {
+            await client.request(`/api/runner/sessions/${session.id}/events`, {
+              method: 'POST',
+              body: { events: [event] },
+            });
+          },
+          logger,
+        });
+      } catch (err) {
+        logger.error(
+          `[runner] Failure triage hook error for ${item.id} (${session.id.slice(0, 8)}) (non-fatal): ${err?.message || String(err)}`
+        );
+      } finally {
+        if (triageCancelFn) {
+          activeTriageCancels.delete(triageCancelFn);
+        }
+      }
+    }
     } finally {
       completingSessionIds.delete(session.id);
       claimedSessionIds.delete(session.id);
@@ -2429,6 +2543,7 @@ export async function startRunnerLoop({
       clearInterval(harnessProbeTimer);
       utilityScheduler.stop();
       terminalClient.stop('runner_shutdown');
+      cancelActiveTriageRuns('SIGTERM');
       logger.log('\n[runner] Stopping…');
       while (inFlightPromises.size > 0 || askInFlightPromises.size > 0) {
         const remainingCount = inFlightPromises.size + askInFlightPromises.size;

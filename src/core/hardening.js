@@ -14,6 +14,7 @@ const FEATURE_ENV_MAP = Object.freeze({
   provisioning: 'HANDOFF_FEATURE_PROVISIONING',
   directDispatch: 'HANDOFF_FEATURE_DIRECT_DISPATCH',
   handsOnAgents: 'HANDOFF_FEATURE_HANDS_ON_AGENTS',
+  autoTriage: 'HANDOFF_FEATURE_AUTO_TRIAGE',
 });
 
 const SENSITIVE_AUDIT_KEY_RE =

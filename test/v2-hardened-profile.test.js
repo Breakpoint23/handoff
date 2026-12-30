@@ -95,6 +95,7 @@ test('FEAT-063: resolveSecurityProfile, getDefaultConfig, and sanitizeConfigForC
     provisioning: true,
     directDispatch: true,
     handsOnAgents: true,
+    autoTriage: true,
   });
 
   const stdCfg = getDefaultConfig({ env: {} });
@@ -121,6 +122,7 @@ test('FEAT-063: resolveSecurityProfile, getDefaultConfig, and sanitizeConfigForC
     provisioning: false,
     directDispatch: false,
     handsOnAgents: false,
+    autoTriage: false,
   });
 
   // Granular HANDOFF_FEATURE_* overrides in hardened profile
@@ -137,7 +139,25 @@ test('FEAT-063: resolveSecurityProfile, getDefaultConfig, and sanitizeConfigForC
   assert.equal(overridden.features.provisioning, true);
   assert.equal(overridden.features.pairing, false);
   assert.equal(overridden.features.handsOnAgents, false);
+  assert.equal(overridden.features.autoTriage, false);
   assert.equal(overridden.securityAuditLog, false);
+
+  const autoTriageEnabledInHardened = resolveSecurityProfile(
+    { profile: 'hardened' },
+    {
+      HANDOFF_PROFILE: 'hardened',
+      HANDOFF_FEATURE_AUTO_TRIAGE: 'true',
+    }
+  );
+  assert.equal(autoTriageEnabledInHardened.features.autoTriage, true);
+  assert.equal(isFeatureEnabled(hardCfg, 'autoTriage', {}), false);
+  assert.equal(
+    isFeatureEnabled({ profile: 'hardened' }, 'autoTriage', {
+      HANDOFF_PROFILE: 'hardened',
+      HANDOFF_FEATURE_AUTO_TRIAGE: 'true',
+    }),
+    true
+  );
   assert.equal(isFeatureEnabled(overridden, 'terminal'), true);
   assert.equal(isFeatureEnabled(overridden, 'pairing'), false);
   assert.equal(isFeatureEnabled(overridden, 'unknownFeature'), false);
@@ -418,6 +438,7 @@ test('FEAT-063: Hardened server enforces all 7 fail-closed kill-switches across 
       provisioning: false,
       directDispatch: false,
       handsOnAgents: false,
+      autoTriage: false,
     });
     assert.equal(boot.agentPolicy.defaultDispatchPolicy, 'approval');
     assert.equal(boot.agentPolicy.byProject.alpha, 'approval');
