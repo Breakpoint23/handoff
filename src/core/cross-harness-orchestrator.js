@@ -444,8 +444,8 @@ function createStageExecutor({
       typeof onPermissionRequest === 'function'
         ? async (reqInfo, opts) => {
             const decision = await onPermissionRequest(reqInfo, {
-              ...(opts || {}),
               ...(stageMeta && typeof stageMeta === 'object' ? stageMeta : {}),
+              ...(opts || {}),
               stageSandbox,
               stageKey: activeStageKey,
             });
@@ -456,7 +456,7 @@ function createStageExecutor({
 
     const stageMcpServers =
       typeof buildStageMcpServers === 'function'
-        ? buildStageMcpServers({ target, stageKey, role, stageMode, stageSandbox })
+        ? buildStageMcpServers({ target, stageKey, role, stageMode, stageSandbox, stageMeta })
         : [];
 
     let attemptPrompt = prompt;

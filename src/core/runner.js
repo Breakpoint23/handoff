@@ -42,6 +42,7 @@ import { detectGhCli, provisionLocalProject } from './project-provisioner.js';
 import { formatCompactNumber, formatDuration } from './stream-parser.js';
 import { spawnAcpAgent, buildAgyAcpArgs } from './acp-client.js';
 import { buildHandoffMcpServerConfig } from './acp-session.js';
+import { buildQaMcpServerForStage } from './qa/mcp-server.js';
 import {
   DEFAULT_HARNESS_ID,
   normalizeHarnessId,
@@ -1249,12 +1250,15 @@ export async function startRunnerLoop({
     };
 
     const mcpScriptPath = path.join(TOOL_ROOT, 'bin/handoff-mcp.js');
+    const qaMcpScriptPath = path.join(TOOL_ROOT, 'bin/handoff-qa-mcp.js');
     const buildMcpServersForTurn = ({
       transport = sessionTransport,
       adapter: turnAdapter = adapter,
+      stageKey = '',
       stageMode = sessionMode,
       stageSandbox: effectiveSandbox = sessionSandbox,
       stageReadOnly: effectiveReadOnly = isReadOnlySession,
+      stageMeta = null,
     } = {}) => {
       if (!isAcpTarget(transport, turnAdapter)) return [];
       const mcpEnv = {
@@ -1270,21 +1274,39 @@ export async function startRunnerLoop({
             ? 'direct'
             : 'approval',
       };
-      return [
+      const servers = [
         buildHandoffMcpServerConfig({
           execPath: process.execPath,
           mcpScriptPath,
           env: mcpEnv,
         }),
       ];
+
+      const qaServer = buildQaMcpServerForStage({
+        stageKey,
+        stageMeta,
+        liveCfg,
+        serverFeatures,
+        cwd,
+        env: process.env,
+        execPath: process.execPath,
+        qaMcpScriptPath,
+      });
+      if (qaServer) {
+        servers.push(qaServer);
+      }
+
+      return servers;
     };
-    const buildStageMcpServers = ({ target, stageMode, stageSandbox }) =>
+    const buildStageMcpServers = ({ target, stageKey, stageMode, stageSandbox, stageMeta }) =>
       buildMcpServersForTurn({
         transport: target?.transport,
         adapter: target?.adapter,
+        stageKey,
         stageMode,
         stageSandbox: Boolean(stageSandbox || sessionSandbox),
         stageReadOnly: Boolean(stageSandbox || isReadOnlySession),
+        stageMeta,
       });
 
     const handleSpawn = (child, controller = null) => {
@@ -1356,6 +1378,8 @@ export async function startRunnerLoop({
         deliveryBranch = '',
         deliveryPr = '',
         handoffMcpEnabled = false,
+        qaMcpEnabled = false,
+        qaMode = '',
       } = {}
     ) => {
       const effectiveStageSandbox = Boolean(stageSandbox || sessionSandbox);
@@ -1389,6 +1413,8 @@ export async function startRunnerLoop({
         deliveryContext: sessionDeliveryContext,
         dispatchPolicy,
         handoffMcpEnabled: Boolean(handoffMcpEnabled),
+        qaMcpEnabled: Boolean(qaMcpEnabled),
+        qaMode: String(qaMode || '').trim().toLowerCase(),
         cliPath,
         cwd,
       });

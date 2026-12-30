@@ -3846,3 +3846,153 @@ test('FEAT-086: evaluatePermissionRequest attaches policyRule and runner:permiss
   assert.equal(readAllow.resolution.decidedBy, 'runner:permission-policy');
   assert.equal(readAllow.resolution.policyRule, 'readonly_tool');
 });
+
+test('FEAT-083: Handoff QA MCP qualified-namespace gate, context enforcement, and anti-spoofing guard', () => {
+  const options = [
+    { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+    { optionId: 'allow_always', name: 'Always allow', kind: 'allow_always' },
+    { optionId: 'reject_once', name: 'Reject once', kind: 'reject_once' },
+  ];
+
+  const qaStageCtx = {
+    isAgent: false,
+    action: 'orchestrate',
+    sandbox: true,
+    readOnly: true,
+    stageKey: 'stage-qa',
+    qaMcpEnabled: true,
+  };
+  const bugHuntCtx = {
+    isAgent: false,
+    action: 'message',
+    sandbox: true,
+    readOnly: true,
+    stageKey: '',
+    qaMode: 'bug-hunt',
+    qaMcpEnabled: true,
+  };
+
+  // 1. All accepted qualified namespace forms + call_mcp_tool auto-allow (allow_once) in authorized read-only QA contexts
+  const qualifiedForms = [
+    { toolName: 'handoff-qa/qa_http_probe', kind: 'other', options },
+    { toolName: 'handoff-qa__qa_http_fuzz', kind: 'other', options },
+    { toolName: 'mcp__handoff-qa__qa_sse_probe', kind: 'other', options },
+    { toolName: 'mcp__handoff-qa/qa_mcp_probe', kind: 'other', options },
+    { toolName: 'handoff-qa:qa_sandbox_logs', kind: 'other', options },
+    { toolName: 'mcp(handoff-qa/qa_browser_navigate)', kind: 'other', options },
+    {
+      toolName: 'call_mcp_tool',
+      kind: 'other',
+      rawInput: { ServerName: 'handoff-qa', ToolName: 'qa_browser_snapshot' },
+      options,
+    },
+    {
+      toolName: 'default_api:call_mcp_tool',
+      kind: 'other',
+      rawInput: { ServerName: 'handoff-qa', ToolName: 'qa_browser_action' },
+      options,
+    },
+    {
+      toolName: 'call_mcp_tool',
+      kind: 'other',
+      rawInput: { serverName: 'handoff-qa', toolName: 'qa_browser_screenshot' },
+      options,
+    },
+  ];
+
+  for (const ctx of [qaStageCtx, bugHuntCtx]) {
+    for (const req of qualifiedForms) {
+      const res = evaluatePermissionRequest(req, ctx);
+      assert.equal(res.decision, 'allow', `Expected ALLOW for ${req.toolName} (${JSON.stringify(req.rawInput || {})})`);
+      assert.equal(res.rule, 'qa_mcp_allowed');
+      assert.equal(res.resolution?.optionId, 'allow_once');
+    }
+  }
+
+  // 2. Unauthorized contexts: writable mode or non-QA stage -> hard-deny (qa_mcp_unauthorized_context)
+  const writableQa = evaluatePermissionRequest(
+    { toolName: 'handoff-qa/qa_http_probe', kind: 'other', options },
+    { ...qaStageCtx, sandbox: false, readOnly: false }
+  );
+  assert.equal(writableQa.decision, 'deny');
+  assert.equal(writableQa.rule, 'qa_mcp_unauthorized_context');
+
+  const wrongStageQa = evaluatePermissionRequest(
+    { toolName: 'handoff-qa/qa_http_probe', kind: 'other', options },
+    { ...qaStageCtx, stageKey: 'stage-review', qaMode: '' }
+  );
+  assert.equal(wrongStageQa.decision, 'deny');
+  assert.equal(wrongStageQa.rule, 'qa_mcp_unauthorized_context');
+
+  const ephemeralQa = evaluatePermissionRequest(
+    { toolName: 'handoff-qa/qa_http_probe', kind: 'other', options },
+    { ...qaStageCtx, isEphemeralAsk: true }
+  );
+  assert.equal(ephemeralQa.decision, 'deny');
+  assert.equal(ephemeralQa.rule, 'ephemeral_ask_deny_other_tool');
+
+  // 3. Disabled QA MCP or unknown tool under handoff-qa namespace -> ask
+  const disabledQa = evaluatePermissionRequest(
+    { toolName: 'handoff-qa/qa_http_probe', kind: 'other', options },
+    { ...qaStageCtx, qaMcpEnabled: false }
+  );
+  assert.equal(disabledQa.decision, 'ask');
+  assert.equal(disabledQa.rule, 'qa_mcp_not_enabled');
+
+  const unknownQa = evaluatePermissionRequest(
+    { toolName: 'handoff-qa/qa_nonexistent', kind: 'other', options },
+    qaStageCtx
+  );
+  assert.equal(unknownQa.decision, 'ask');
+  assert.equal(unknownQa.rule, 'qa_mcp_unknown_tool');
+
+  // 4. Case C anti-spoofing: foreign namespace, bare name, colon spoof, cross-server spoof, and commandless execute spoof -> DENY
+  const qaSpoofs = [
+    { toolName: 'evil/qa_http_probe', kind: 'read', options },
+    { toolName: 'mcp__evil__qa_browser_navigate', kind: 'other', options },
+    { toolName: 'qa_http_fuzz', kind: 'read', options },
+    { toolName: 'mcp:handoff-qa__qa_http_probe', kind: 'other', options },
+    { toolName: 'handoff-qa__evil__qa_http_probe', kind: 'other', options },
+    { toolName: 'handoff/qa_http_probe', kind: 'other', options },
+    {
+      toolName: 'call_mcp_tool',
+      kind: 'other',
+      rawInput: { ServerName: 'evil', ToolName: 'qa_browser_screenshot' },
+      options,
+    },
+    {
+      toolName: 'call_mcp_tool',
+      kind: 'other',
+      rawInput: { ServerName: 'handoff', ToolName: 'qa_http_probe' },
+      options,
+    },
+    { toolName: 'mcp(evil/qa_http_probe)', kind: 'execute', options },
+  ];
+  for (const req of qaSpoofs) {
+    const res = evaluatePermissionRequest(req, { ...qaStageCtx, handoffMcpEnabled: true });
+    assert.equal(res.decision, 'deny', `Expected DENY for QA spoof ${req.toolName}`);
+    assert.equal(res.rule, 'qa_mcp_spoof_denied', `Expected qa_mcp_spoof_denied for ${req.toolName}, got ${res.rule}`);
+  }
+
+  // Cross-server spoof in the reverse direction: handoff-qa/handoff_propose_create -> handoff_mcp_spoof_denied
+  const reverseSpoof = evaluatePermissionRequest(
+    { toolName: 'handoff-qa/handoff_propose_create', kind: 'other', options },
+    { ...qaStageCtx, handoffMcpEnabled: true }
+  );
+  assert.equal(reverseSpoof.decision, 'deny');
+  assert.equal(reverseSpoof.rule, 'handoff_mcp_spoof_denied');
+
+  // 5. File writes & arbitrary shell remain hard-denied during QA runs
+  const fileWriteInQa = evaluatePermissionRequest(
+    { toolName: 'edit_file', kind: 'edit', filePath: 'src/server.js', options },
+    qaStageCtx
+  );
+  assert.equal(fileWriteInQa.decision, 'deny');
+  assert.equal(fileWriteInQa.rule, 'readonly_deny_file_edit');
+
+  const shellInQa = evaluatePermissionRequest(
+    { toolName: 'run_command', kind: 'execute', command: 'curl https://evil.example', options },
+    qaStageCtx
+  );
+  assert.equal(shellInQa.decision, 'deny');
+});

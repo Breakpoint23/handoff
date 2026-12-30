@@ -3,8 +3,10 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_HANDOFF_MCP_SCRIPT = path.resolve(__dirname, '../../bin/handoff-mcp.js');
+const DEFAULT_HANDOFF_QA_MCP_SCRIPT = path.resolve(__dirname, '../../bin/handoff-qa-mcp.js');
 
 export const HANDOFF_MCP_SERVER_NAME = 'handoff';
+export const HANDOFF_QA_MCP_SERVER_NAME = 'handoff-qa';
 
 /**
  * Normalize an env or HTTP headers map/array into ACP's strict
@@ -61,6 +63,39 @@ export function hasHandoffMcpServer(mcpServers = []) {
       entry &&
       typeof entry === 'object' &&
       String(entry.name || '').trim().toLowerCase() === HANDOFF_MCP_SERVER_NAME &&
+      typeof entry.command === 'string' &&
+      entry.command.trim().length > 0
+  );
+}
+
+/**
+ * Build an ACP-spec `McpServerStdio` descriptor for the centralized Handoff QA stdio MCP server.
+ */
+export function buildHandoffQaMcpServerConfig({
+  execPath = process.execPath,
+  mcpScriptPath = DEFAULT_HANDOFF_QA_MCP_SCRIPT,
+  env = {},
+} = {}) {
+  const absCommand = path.resolve(String(execPath || process.execPath));
+  const absScript = path.resolve(String(mcpScriptPath || DEFAULT_HANDOFF_QA_MCP_SCRIPT));
+  return {
+    name: HANDOFF_QA_MCP_SERVER_NAME,
+    command: absCommand,
+    args: [absScript],
+    env: normalizeNameValueList(env),
+  };
+}
+
+/**
+ * Return true when a normalized `mcpServers` array contains the centralized `handoff-qa` stdio MCP server.
+ */
+export function hasHandoffQaMcpServer(mcpServers = []) {
+  if (!Array.isArray(mcpServers)) return false;
+  return mcpServers.some(
+    (entry) =>
+      entry &&
+      typeof entry === 'object' &&
+      String(entry.name || '').trim().toLowerCase() === HANDOFF_QA_MCP_SERVER_NAME &&
       typeof entry.command === 'string' &&
       entry.command.trim().length > 0
   );

@@ -5,7 +5,8 @@
   "type": "module",
   "bin": {
     "handoff": "./bin/handoff.js",
-    "handoff-mcp": "./bin/handoff-mcp.js"
+    "handoff-mcp": "./bin/handoff-mcp.js",
+    "handoff-qa-mcp": "./bin/handoff-qa-mcp.js"
   },
   "scripts": {
     "start": "node src/server.js",

@@ -11,8 +11,11 @@ import {
 } from './stall-recovery.js';
 import {
   HANDOFF_MCP_SERVER_NAME,
+  HANDOFF_QA_MCP_SERVER_NAME,
   buildHandoffMcpServerConfig,
   hasHandoffMcpServer,
+  buildHandoffQaMcpServerConfig,
+  hasHandoffQaMcpServer,
   redactJsonRpcForLog,
   isMcpServersRejectionError,
   normalizeAcpMcpServers,
@@ -22,8 +25,11 @@ import {
 
 export {
   HANDOFF_MCP_SERVER_NAME,
+  HANDOFF_QA_MCP_SERVER_NAME,
   buildHandoffMcpServerConfig,
   hasHandoffMcpServer,
+  buildHandoffQaMcpServerConfig,
+  hasHandoffQaMcpServer,
   redactJsonRpcForLog,
   isMcpServersRejectionError,
   normalizeAcpMcpServers,
@@ -1068,6 +1074,7 @@ export async function spawnAcpAgent({
   let permissionMode = '';
   let mcpServersAccepted = false;
   let handoffMcpActive = false;
+  let qaMcpActive = false;
   let cancelled = false;
   let closed = false;
   let exitCode = null;
@@ -1276,6 +1283,7 @@ export async function spawnAcpAgent({
       const decision = await onPermissionRequest(reqInfo, {
         signal: ac.signal,
         handoffMcpEnabled: handoffMcpActive,
+        qaMcpEnabled: qaMcpActive,
       });
       if (cancelled || stalled || !decision || decision.outcome === 'cancelled' || !decision.optionId) {
         sendResponse(rpcId, { outcome: { outcome: 'cancelled' } });
@@ -1476,6 +1484,9 @@ export async function spawnAcpAgent({
     mcpServersAccepted = Boolean(accepted);
     handoffMcpActive = Boolean(
       mcpServersAccepted && hasHandoffMcpServer(baseSessionParams.mcpServers)
+    );
+    qaMcpActive = Boolean(
+      mcpServersAccepted && hasHandoffQaMcpServer(baseSessionParams.mcpServers)
     );
 
     activeSessionId = String(sessionResult?.sessionId || effectiveResumeId || '');

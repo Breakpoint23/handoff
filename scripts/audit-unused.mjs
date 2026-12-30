@@ -7,6 +7,7 @@ export const DEFAULT_ESM_ROOTS = [
   'src/server.js',
   'bin/handoff.js',
   'bin/handoff-mcp.js',
+  'bin/handoff-qa-mcp.js',
   'public/js/app.js',
   'src/db/migrate.js',
 ];

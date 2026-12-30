@@ -1007,7 +1007,7 @@ export function runSecurityDoctor({
     status: enabledFeatures.length === 0 ? 'pass' : 'warn',
     detail:
       enabledFeatures.length === 0
-        ? 'All 7 high-risk features disabled'
+        ? `All ${Object.keys(security.features || {}).length} high-risk features disabled`
         : `${enabledFeatures.length} enabled: ${enabledFeatures.join(', ')}`,
     hint:
       enabledFeatures.length === 0

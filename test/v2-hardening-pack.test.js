@@ -240,6 +240,12 @@ test('FEAT-064: runSecurityDoctor accurately grades hardened-pass, standard-warn
     assert.equal(hardenedReport.summary.fail, 0);
     assert.equal(hardenedReport.summary.warn, 0);
     assert.equal(hardenedReport.summary.pass, 8);
+    const hardenedMap = makeCheckMap(hardenedReport);
+    assert.match(hardenedMap.get('features').detail, /All \d+ high-risk features disabled/);
+    assert.equal(
+      hardenedMap.get('features').detail,
+      `All ${Object.keys(hardenedCfg.features).length} high-risk features disabled`
+    );
     const formattedHardened = formatSecurityDoctorReport(hardenedReport);
     assert.match(formattedHardened, /HARDENED/);
     assert.match(formattedHardened, /profile=hardened/);
