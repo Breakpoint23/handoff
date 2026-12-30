@@ -81,12 +81,14 @@ Inter-Agent Bus (requires active agent session via HANDOFF_SESSION_ID):
 Host Runner & Setup:
   handoff setup [--mode all-in-one|connect-runner] [--tls caddy|tailscale|local] [--domain <host>] [--url <url>] [--pair <token>] [--name <runner-name>] [--install-service] [--start] [--non-interactive] [--json]
   handoff pair <pairing-token> --url <server-url> [--name <runner-name>] [--projects-dir <dir>] [--install-service] [--no-sync-skills] [--json]
-  handoff doctor [--security] [--skip-ssh] [--json]
+  handoff doctor [--security|--qa [--path <dir>]] [--skip-ssh] [--json]
+  handoff init-qa [--path <dir>] [--adapter node-http|python-uvicorn|python-module|mcp-stdio|static-dir] [--entry <path|module>] [--module <mod>] [--dir <dir>] [--factory] [--force] [--json]
+  handoff setup-qa-browser [--with-deps] [--dir <path>] [--json]
   handoff prune-branches [--path <dir>|--project <slug>] [--target <branch>] [--apply] [--remote] [--include-squashed] [--json]
   handoff configure [--url https://handoff.example.com] [--token <runner-token>] [--name <runner-name>] [--projects-dir <dir>] [--workspace-roots <dir1,dir2>]
   handoff discover [--roots <dir1,dir2>] [--json]
   handoff sync-skills [--all] [--home <dir>] [--agents-md <path1,path2>] [--no-agents-md] [--json]
-  handoff init-project [<name>] [--name "<Name>"] [--slug <slug>] [--repo <owner/repo|url>] [--private|--public|--local-only] [--owner <org>] [--path <dir>] [--branch main] [--description "<desc>"] [--color "#6366f1"] [--remote] [--runner <id>] [--existing] [--json]
+  handoff init-project [<name>] [--name "<Name>"] [--slug <slug>] [--repo <owner/repo|url>] [--private|--public|--local-only] [--owner <org>] [--path <dir>] [--branch main] [--description "<desc>"] [--color "#6366f1"] [--no-qa] [--remote] [--runner <id>] [--existing] [--json]
   handoff provision-project <slug> [--repo <owner/repo|url>] [--private|--public|--local-only] [--path <dir>] [--branch main] [--runner <id>] [--json]
   handoff map-project [<slug> <local-path> [--create] | --unmap <slug>]
   handoff runner [--once] [--dry-run] [--harness agy|opencode|gemini] [--transport acp|stream-json] [--concurrency 2] [--poll-ms 2500] [--mode auto] [--model <m>] [--timeout 0]
@@ -210,7 +212,28 @@ async function main() {
         formatDoctorReport,
         runSecurityDoctor,
         formatSecurityDoctorReport,
+        runQaDoctor,
+        formatQaDoctorReport,
       } = await import('../src/core/doctor.js');
+      if (flags.qa) {
+        const targetCwd =
+          typeof flags.path === 'string' && flags.path.trim()
+            ? path.resolve(expandHome(flags.path.trim()))
+            : process.cwd();
+        const report = await runQaDoctor({
+          cwd: targetCwd,
+          env: process.env,
+        });
+        if (flags.json) {
+          console.log(JSON.stringify(report, null, 2));
+        } else {
+          console.log(formatQaDoctorReport(report));
+        }
+        if (!report.ok) {
+          process.exitCode = 1;
+        }
+        return;
+      }
       if (flags.security) {
         const report = runSecurityDoctor({
           config: cfg,
@@ -238,6 +261,52 @@ async function main() {
       if (!report.ok) {
         process.exitCode = 1;
       }
+      return;
+    }
+
+    case 'init-qa': {
+      const { scaffoldQaManifest } = await import('../src/core/qa/manifest.js');
+      const targetCwd =
+        typeof flags.path === 'string' && flags.path.trim()
+          ? path.resolve(expandHome(flags.path.trim()))
+          : process.cwd();
+      const result = scaffoldQaManifest(targetCwd, {
+        adapter: typeof flags.adapter === 'string' ? flags.adapter.trim() : '',
+        entry: typeof flags.entry === 'string' ? flags.entry.trim() : '',
+        dir: typeof flags.dir === 'string' ? flags.dir.trim() : '',
+        module: typeof flags.module === 'string' ? flags.module.trim() : '',
+        factory: Boolean(flags.factory),
+        force: Boolean(flags.force),
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      if (result.created) {
+        console.log(
+          `${result.overwritten ? 'Overwrote' : 'Created'} ${result.path} (adapter=${result.manifest.runtime.adapter}).`
+        );
+      } else {
+        console.log(
+          `Skipped ${result.path} (already exists). Pass --force to overwrite.`
+        );
+      }
+      return;
+    }
+
+    case 'setup-qa-browser': {
+      const { setupQaBrowser } = await import('../src/core/qa/browser-setup.js');
+      const result = await setupQaBrowser({
+        dir: typeof flags.dir === 'string' ? flags.dir.trim() : '',
+        withDeps: Boolean(flags['with-deps']),
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(result, null, 2));
+        return;
+      }
+      console.log(`Host QA browser runtime installed in ${result.dir}`);
+      console.log(`  Browsers Path: ${result.browsersPath}`);
+      console.log(`  System Deps:   ${result.withDeps ? 'installed (--with-deps)' : 'skipped'}`);
       return;
     }
 
@@ -950,6 +1019,7 @@ async function main() {
         projectsDir: cfg.projectsDir,
         githubVisibility,
         githubOwner,
+        initQa: !flags['no-qa'],
         skipGit,
         saveMapping: true,
         logger: flags.json ? null : console,

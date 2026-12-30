@@ -14,6 +14,9 @@ import {
   inspectLogsHygiene,
   inspectLegacyDataDir,
 } from './git-hygiene.js';
+import { QA_MANIFEST_REL_PATH, loadQaManifest } from './qa/manifest.js';
+import { resolvePythonExecutable } from './qa/adapters.js';
+import { discoverQaBrowser } from './qa/browser-setup.js';
 
 /**
  * `handoff doctor` Diagnostics Engine (FEAT-020).
@@ -1153,6 +1156,190 @@ export function formatSecurityDoctorReport(report) {
     : s.warn > 0
       ? 'WARNINGS PRESENT'
       : 'HARDENED';
+  lines.push(
+    '',
+    `Summary: ${s.pass} passed, ${s.warn} warning(s), ${s.fail} failed (${verdict})`
+  );
+
+  return lines.join('\n');
+}
+
+/**
+ * QA capability & contract diagnostics for `handoff doctor --qa [--path <dir>] [--json]` (FEAT-082).
+ * Checks Node.js >= 22, Python 3 + repo-local .venv, host-level Chromium discovery, and `.handoff/qa.json`.
+ */
+export async function runQaDoctor({
+  cwd = process.cwd(),
+  nodeVersion = process.versions.node,
+  execFn = defaultExecCommand,
+  fsImpl = fs,
+  env = process.env,
+  homeDir = os.homedir(),
+  timeoutMs = 5000,
+} = {}) {
+  const targetCwd = path.resolve(cwd || process.cwd());
+  const checks = [];
+
+  // 1. Node.js Runtime
+  const nodeMajor = parseMajorVersion(nodeVersion);
+  checks.push({
+    id: 'node',
+    label: 'Node.js Runtime',
+    status: nodeMajor >= 22 ? 'pass' : 'fail',
+    detail: `v${String(nodeVersion || 'unknown').replace(/^v/i, '')}`,
+    hint: nodeMajor >= 22 ? '' : 'Handoff QA sandboxes require Node.js 22 or newer.',
+  });
+
+  // 2. Project QA Contract (.handoff/qa.json)
+  const manifestRes = loadQaManifest(targetCwd, { checkFilesExist: true, fsImpl });
+  const adapter = manifestRes.ok ? manifestRes.manifest.runtime.adapter : '';
+  const requiresPython =
+    adapter === 'python-uvicorn' ||
+    adapter === 'python-module' ||
+    (adapter === 'mcp-stdio' &&
+      (Boolean(manifestRes.manifest?.runtime?.module) ||
+        /\.py$/i.test(manifestRes.manifest?.runtime?.entry || '')));
+
+  if (!manifestRes.exists) {
+    checks.push({
+      id: 'manifest',
+      label: 'QA Contract (.handoff/qa.json)',
+      status: 'warn',
+      detail: `Not found in ${targetCwd}`,
+      hint: 'Run `handoff init-qa` to scaffold a declarative .handoff/qa.json manifest.',
+    });
+  } else if (!manifestRes.ok) {
+    checks.push({
+      id: 'manifest',
+      label: 'QA Contract (.handoff/qa.json)',
+      status: 'fail',
+      detail: `Invalid ${QA_MANIFEST_REL_PATH}: ${(manifestRes.errors || []).join('; ')}`,
+      hint: 'Fix the errors in .handoff/qa.json or re-scaffold with `handoff init-qa --force`.',
+    });
+  } else {
+    const m = manifestRes.manifest;
+    const parts = [`adapter=${m.runtime.adapter}`];
+    if (m.runtime.adapter === 'python-uvicorn' && m.runtime.factory) parts.push('factory=true');
+    if (m.readiness) parts.push(`readiness=${m.readiness.method} ${m.readiness.path}`);
+    if (m.plugins.length > 0) parts.push(`plugins=${m.plugins.join(',')}`);
+    checks.push({
+      id: 'manifest',
+      label: 'QA Contract (.handoff/qa.json)',
+      status: 'pass',
+      detail: `Valid (${parts.join(', ')})`,
+      hint: '',
+    });
+  }
+
+  // 3. Python 3 & Repo-Local .venv
+  const pyInfo = resolvePythonExecutable(targetCwd, { fsImpl });
+  const pyVerRes = await execFn(pyInfo.executable, ['--version'], { timeoutMs, env });
+  const pyAvailable = pyVerRes.code === 0;
+  const pyVersionText =
+    `${pyVerRes.stdout || ''} ${pyVerRes.stderr || ''}`.trim().split('\n')[0] || '';
+  const pythonInfo = {
+    available: pyAvailable,
+    executable: pyInfo.executable,
+    source: pyInfo.source,
+    version: pyVersionText,
+    uvicornAvailable: null,
+  };
+
+  if (!pyAvailable) {
+    checks.push({
+      id: 'python',
+      label: 'Python Runtime',
+      status: requiresPython ? 'fail' : 'warn',
+      detail: `Python interpreter not found (checked ${pyInfo.executable})`,
+      hint: requiresPython
+        ? 'Install Python 3 or create a repo-local .venv (`python3 -m venv .venv`) for this project.'
+        : 'Optional unless testing Python projects (python-uvicorn / python-module).',
+    });
+  } else if (adapter === 'python-uvicorn') {
+    const uvRes = await execFn(pyInfo.executable, ['-m', 'uvicorn', '--version'], { timeoutMs, env });
+    pythonInfo.uvicornAvailable = uvRes.code === 0;
+    const uvVer = (uvRes.stdout || uvRes.stderr || '').trim().split('\n')[0] || '';
+    checks.push({
+      id: 'python',
+      label: 'Python Runtime',
+      status: uvRes.code === 0 ? 'pass' : 'fail',
+      detail:
+        uvRes.code === 0
+          ? `${pyVersionText} (${pyInfo.source}: ${pyInfo.executable}) · ${uvVer || 'uvicorn ready'}`
+          : `${pyVersionText} (${pyInfo.source}: ${pyInfo.executable}) · uvicorn module missing`,
+      hint:
+        uvRes.code === 0
+          ? ''
+          : `Install uvicorn into ${pyInfo.source === 'repo-venv' ? '.venv' : 'your Python environment'} (\`${pyInfo.executable} -m pip install uvicorn\`).`,
+    });
+  } else {
+    checks.push({
+      id: 'python',
+      label: 'Python Runtime',
+      status: 'pass',
+      detail: `${pyVersionText} (${pyInfo.source}: ${pyInfo.executable})`,
+      hint: '',
+    });
+  }
+
+  // 4. Host-Level Chromium / Playwright Discovery
+  const browser = discoverQaBrowser({ env, homeDir, fsImpl });
+  checks.push({
+    id: 'browser',
+    label: 'QA Browser (Chromium)',
+    status: browser.available ? 'pass' : 'warn',
+    detail: browser.detail,
+    hint: browser.hint,
+  });
+
+  const summary = {
+    pass: checks.filter((c) => c.status === 'pass').length,
+    warn: checks.filter((c) => c.status === 'warn').length,
+    fail: checks.filter((c) => c.status === 'fail').length,
+    total: checks.length,
+  };
+  const status = summary.fail > 0 ? 'fail' : summary.warn > 0 ? 'warn' : 'pass';
+
+  return {
+    ok: summary.fail === 0,
+    mode: 'qa',
+    cwd: targetCwd,
+    status,
+    timestamp: new Date().toISOString(),
+    summary,
+    checks,
+    python: pythonInfo,
+    browser,
+    manifest: {
+      exists: manifestRes.exists,
+      ok: manifestRes.ok,
+      path: manifestRes.path,
+      adapter,
+      errors: manifestRes.errors || [],
+    },
+  };
+}
+
+export function formatQaDoctorReport(report) {
+  const lines = [
+    `Handoff v2 QA Doctor — Runtime & Browser Diagnostics (${report.cwd || '.'})`,
+    '========================================================================',
+    '',
+  ];
+
+  for (const check of report.checks || []) {
+    lines.push(`  [${statusIcon(check.status)}] ${check.label.padEnd(30)} ${check.detail}`);
+    if (check.hint) {
+      lines.push(`      ↳ ${check.hint}`);
+    }
+  }
+
+  const s = report.summary || { pass: 0, warn: 0, fail: 0, total: 0 };
+  const verdict = !report.ok
+    ? 'ACTION REQUIRED'
+    : s.warn > 0
+      ? 'PARTIAL (WARNINGS)'
+      : 'QA READY';
   lines.push(
     '',
     `Summary: ${s.pass} passed, ${s.warn} warning(s), ${s.fail} failed (${verdict})`

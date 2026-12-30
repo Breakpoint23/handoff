@@ -4,6 +4,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { expandHome, getDefaultProjectsDir, loadConfig, saveConfig } from './config.js';
 import { slugify } from './markdown.js';
+import { QA_MANIFEST_REL_PATH, scaffoldQaManifest } from './qa/manifest.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -151,8 +152,15 @@ async function getGitCurrentBranch(targetDir, fallback, execFileFn) {
   return fallback;
 }
 
-async function ensureInitialCommit(targetDir, { name, description, initReadme = true }, logs, execFileFn) {
-  if (await hasGitCommit(targetDir, execFileFn)) return false;
+async function ensureInitialCommit(
+  targetDir,
+  { name, description, initReadme = true, initQa = true },
+  logs,
+  execFileFn
+) {
+  if (await hasGitCommit(targetDir, execFileFn)) {
+    return { committed: false, qaManifest: null };
+  }
 
   if (initReadme && isDirEmpty(targetDir)) {
     const heading = String(name || path.basename(targetDir)).trim();
@@ -161,6 +169,16 @@ async function ensureInitialCommit(targetDir, { name, description, initReadme = 
     fs.writeFileSync(path.join(targetDir, 'README.md'), readme, 'utf8');
     fs.writeFileSync(path.join(targetDir, '.gitignore'), '.DS_Store\n.env\nnode_modules/\n', 'utf8');
     logs.push('Created starter README.md and .gitignore.');
+  }
+
+  let qaManifest = null;
+  if (initQa) {
+    qaManifest = scaffoldQaManifest(targetDir, { force: false });
+    if (qaManifest.created) {
+      logs.push(
+        `Created starter ${QA_MANIFEST_REL_PATH} (adapter=${qaManifest.manifest?.runtime?.adapter || 'static-dir'}).`
+      );
+    }
   }
 
   const addRes = await runCmd('git', ['add', '-A'], {
@@ -178,7 +196,7 @@ async function ensureInitialCommit(targetDir, { name, description, initReadme = 
     execFileFn,
   });
   if (!statusRes.stdout) {
-    return false;
+    return { committed: false, qaManifest };
   }
 
   // Use existing git identity when configured; fall back safely for headless VPS environments
@@ -206,7 +224,7 @@ async function ensureInitialCommit(targetDir, { name, description, initReadme = 
     throw new Error(`git commit failed: ${commitRes.stderr || 'unknown error'}`);
   }
   logs.push('Created initial git commit.');
-  return true;
+  return { committed: true, qaManifest };
 }
 
 /**
@@ -225,6 +243,7 @@ export async function provisionLocalProject({
   githubVisibility = 'none',
   githubOwner = '',
   initReadme = true,
+  initQa = true,
   skipGit = false,
   saveMapping = true,
   execFileFn = execFileAsync,
@@ -255,6 +274,7 @@ export async function provisionLocalProject({
   let existed = fs.existsSync(targetDir);
   let cloned = false;
   let createdGithubRepo = false;
+  let qaManifest = null;
   let resolvedRepoUrl =
     repoInfo.kind === 'github_url' || repoInfo.kind === 'git_url' ? repoInfo.raw : '';
   let resolvedBranch = branch;
@@ -341,12 +361,15 @@ export async function provisionLocalProject({
     if (!skipGit) {
       await ensureGitInitialized(targetDir, branch, logs, execFileFn);
       if (visibility !== 'none' || !existed || isDirEmpty(targetDir)) {
-        await ensureInitialCommit(
+        const initRes = await ensureInitialCommit(
           targetDir,
-          { name: name || cleanSlug, description, initReadme },
+          { name: name || cleanSlug, description, initReadme, initQa },
           logs,
           execFileFn
         );
+        if (initRes.qaManifest) {
+          qaManifest = initRes.qaManifest;
+        }
       }
 
       const existingOrigin = await getGitOriginUrl(targetDir, execFileFn);
@@ -413,6 +436,24 @@ export async function provisionLocalProject({
     }
   }
 
+  if (initQa && !qaManifest && fs.existsSync(targetDir)) {
+    qaManifest = scaffoldQaManifest(targetDir, { force: false });
+    if (qaManifest.created) {
+      logStep(
+        `Created starter ${QA_MANIFEST_REL_PATH} (adapter=${qaManifest.manifest?.runtime?.adapter || 'static-dir'}).`
+      );
+    } else if (qaManifest.skipped) {
+      logStep(`Preserved existing ${QA_MANIFEST_REL_PATH}.`);
+    }
+  } else if (!initQa) {
+    qaManifest = {
+      created: false,
+      skipped: true,
+      reason: 'disabled',
+      path: path.join(targetDir, QA_MANIFEST_REL_PATH),
+    };
+  }
+
   let mapped = false;
   if (saveMapping) {
     const currentCfg = loadConfig();
@@ -431,6 +472,7 @@ export async function provisionLocalProject({
     cloned,
     existed,
     mapped,
+    qaManifest,
     log: logs.join('\n'),
   };
 }
