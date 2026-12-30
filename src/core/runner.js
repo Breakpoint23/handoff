@@ -67,12 +67,21 @@ import {
   DEFAULT_ACP_IDLE_TIMEOUT_SECONDS,
   DEFAULT_ACP_MAX_STALL_RETRIES,
   parseNonNegativeNumber,
-  mergeStallAttemptResults,
-  canAutoResumeStall,
-  buildStallRecoveryPrompt,
-  buildStallStatusEvent,
-  formatStallFailureMessage,
+  mergeRecoveryAttemptResults,
 } from './stall-recovery.js';
+import {
+  DEFAULT_MAX_RECOVERY_RETRIES,
+  POLICY_DECIDED_BY,
+  recordDeniedPermission,
+  defaultSleep,
+  classifyTurnFailure,
+  evaluateTurnRecovery,
+  buildGuidedRecoveryPrompt,
+  buildRecoveryStatusEvent,
+  buildRecoveryExhaustedEvent,
+  formatRecoveryFailureMessage,
+  buildRecoveryMeta,
+} from './turn-recovery.js';
 
 export {
   buildRunnerPrompt,
@@ -106,6 +115,9 @@ export async function startRunnerLoop({
   timeoutSeconds,
   idleTimeoutSeconds,
   maxStallRetries,
+  maxRecoveryRetries,
+  sleepFn = defaultSleep,
+  randomFn = Math.random,
   logRetentionDays,
   logMaxFiles,
   hygieneIntervalMs,
@@ -197,6 +209,11 @@ export async function startRunnerLoop({
   const effectiveMaxStallRetries = parseNonNegativeNumber(
     maxStallRetries !== undefined ? maxStallRetries : config.runner?.maxStallRetries,
     DEFAULT_ACP_MAX_STALL_RETRIES,
+    { integer: true }
+  );
+  const effectiveMaxRecoveryRetries = parseNonNegativeNumber(
+    maxRecoveryRetries !== undefined ? maxRecoveryRetries : config.runner?.maxRecoveryRetries,
+    DEFAULT_MAX_RECOVERY_RETRIES,
     { integer: true }
   );
   const effectiveLogRetentionDays = parseNonNegativeNumber(
@@ -1280,10 +1297,19 @@ export async function startRunnerLoop({
             : `Blocked in ephemeral read-only ask session (non-interactive fail-closed): ${policyDecision.reason}`;
         const denyRule =
           policyDecision.decision === 'deny' ? policyDecision.rule : 'ephemeral_ask_fail_closed';
-        const denyResolution =
+        const baseDenyResolution =
           policyDecision.decision === 'deny'
             ? policyDecision.resolution
-            : selectPermissionOption(reqInfo?.options, 'deny', { reason: denyReason });
+            : selectPermissionOption(reqInfo?.options, 'deny', {
+                reason: denyReason,
+                policyRule: denyRule,
+              });
+        const denyResolution = {
+          ...(baseDenyResolution || { outcome: 'cancelled', optionKind: 'cancelled' }),
+          decidedBy: baseDenyResolution?.decidedBy || POLICY_DECIDED_BY,
+          policyRule: baseDenyResolution?.policyRule || denyRule,
+          reason: baseDenyResolution?.reason || denyReason,
+        };
         const denyDiag = `rule=${denyRule}${stageKey ? `, stage=${stageKey}` : ''}, ro=${effectiveStageReadOnly ? 1 : 0}${isAgent ? ', agent=1' : ''}`;
         logger.log(
           `[runner] Auto-denied permission on ${item.id} (${reqInfo.title || reqInfo.toolName}) [${denyDiag}]: ${denyReason}`
@@ -1346,6 +1372,12 @@ export async function startRunnerLoop({
             logger.log(
               `[runner] Permission ${poll.status} on ${item.id}: ${poll.resolution?.optionName || poll.resolution?.outcome || poll.status}`
             );
+            if (poll.status === 'rejected') {
+              return {
+                ...(poll.resolution || { outcome: 'cancelled', optionKind: 'cancelled' }),
+                decidedBy: poll.resolution?.decidedBy || 'user',
+              };
+            }
             return poll.resolution || { outcome: 'cancelled' };
           }
         } catch (err) {
@@ -1415,10 +1447,18 @@ export async function startRunnerLoop({
       DEFAULT_ACP_MAX_STALL_RETRIES,
       { integer: true }
     );
+    const sessionMaxRecoveryRetries = parseNonNegativeNumber(
+      maxRecoveryRetries !== undefined
+        ? maxRecoveryRetries
+        : liveCfg?.runner?.maxRecoveryRetries ?? effectiveMaxRecoveryRetries,
+      DEFAULT_MAX_RECOVERY_RETRIES,
+      { integer: true }
+    );
 
     let runRes;
     let wasCancelled = false;
     let stallRecoveryMeta = null;
+    let recoveryMeta = null;
     try {
       try {
         if (
@@ -1441,6 +1481,9 @@ export async function startRunnerLoop({
             timeoutSeconds: effectiveTimeout,
             idleTimeoutSeconds: sessionIdleTimeout,
             maxStallRetries: sessionMaxStallRetries,
+            maxRecoveryRetries: sessionMaxRecoveryRetries,
+            sleepFn,
+            randomFn,
             resumeChatId,
             addDir: sessionAddDir,
             addDirs: sessionAddDirs,
@@ -1486,6 +1529,9 @@ export async function startRunnerLoop({
             timeoutSeconds: effectiveTimeout,
             idleTimeoutSeconds: sessionIdleTimeout,
             maxStallRetries: sessionMaxStallRetries,
+            maxRecoveryRetries: sessionMaxRecoveryRetries,
+            sleepFn,
+            randomFn,
             resumeChatId,
             addDir: sessionAddDir,
             addDirs: sessionAddDirs,
@@ -1528,6 +1574,9 @@ export async function startRunnerLoop({
             timeoutSeconds: effectiveTimeout,
             idleTimeoutSeconds: sessionIdleTimeout,
             maxStallRetries: sessionMaxStallRetries,
+            maxRecoveryRetries: sessionMaxRecoveryRetries,
+            sleepFn,
+            randomFn,
             resumeChatId,
             addDir: sessionAddDir,
             addDirs: sessionAddDirs,
@@ -1545,9 +1594,23 @@ export async function startRunnerLoop({
         } else {
           let attemptPrompt = prompt;
           let attemptResumeId = resumeChatId;
-          let stallRetriesUsed = 0;
+          let retriesUsed = 0;
+          let lastRecoveryCategory = '';
+          let lastBackoffMs = 0;
+          const isFailureTriage = Boolean(session?.metadata?.is_failure_triage);
+          const isReadOnlyTurn = Boolean(
+            sessionSandbox || isReadOnlySession || String(sessionMode || '').toLowerCase() === 'plan'
+          );
+          const isSessionCancelled = () => Boolean(activeChildren.get(session.id)?.cancelled);
 
           while (true) {
+            const attemptDeniedPermissions = [];
+            const attemptPermissionHandler = async (reqInfo, opts) => {
+              const decision = await handlePermissionRequest(reqInfo, opts);
+              recordDeniedPermission(attemptDeniedPermissions, reqInfo, decision);
+              return decision;
+            };
+
             const attemptRes = await adapter.runTurn({
               command: sessionCommand,
               transport: sessionTransport,
@@ -1569,7 +1632,7 @@ export async function startRunnerLoop({
               idleTimeoutSeconds: sessionIdleTimeout,
               onSpawn: handleSpawn,
               onEvents: handleEvents,
-              onPermissionRequest: handlePermissionRequest,
+              onPermissionRequest: attemptPermissionHandler,
               onDiscoveredConfig: handleDiscoveredConfig,
               acpSpawnFn,
               streamSpawnFn: effectiveSpawnFn,
@@ -1577,68 +1640,157 @@ export async function startRunnerLoop({
             if (attemptRes?.discoveredConfig) {
               handleDiscoveredConfig({ harness: sessionHarness, ...attemptRes.discoveredConfig });
             }
-            runRes = runRes ? mergeStallAttemptResults(runRes, attemptRes) : attemptRes;
+            const attemptWithDenials = {
+              ...attemptRes,
+              deniedPermissions: attemptDeniedPermissions,
+            };
+            runRes = runRes
+              ? mergeRecoveryAttemptResults(runRes, attemptWithDenials, {
+                  reason: lastRecoveryCategory,
+                })
+              : attemptWithDenials;
 
-            const cancelledNow = Boolean(activeChildren.get(session.id)?.cancelled);
-            const stallDecision = canAutoResumeStall({
-              result: attemptRes,
+            const cancelledNow = isSessionCancelled();
+            const classification = classifyTurnFailure({
+              result: attemptWithDenials,
+              deniedPermissions: attemptDeniedPermissions,
               cancelled: cancelledNow,
-              action: session.action,
               isEphemeralAsk,
-              retriesUsed: stallRetriesUsed,
+              action: session.action,
+              isFailureTriage,
+              harness: sessionHarness,
+              model: sessionModel,
+              randomFn,
+            });
+            const recoveryDecision = evaluateTurnRecovery({
+              classification,
+              retriesUsed,
+              maxRecoveryRetries: sessionMaxRecoveryRetries,
               maxStallRetries: sessionMaxStallRetries,
             });
 
-            if (!stallDecision.allowed) {
-              if (attemptRes?.stalled && !cancelledNow) {
-                const stallErr = formatStallFailureMessage({
-                  idleDurationMs: attemptRes.idleDurationMs,
-                  lastToolCallTitle: attemptRes.lastToolCallTitle,
-                  retriesUsed: stallRetriesUsed,
-                  maxRetries: sessionMaxStallRetries,
-                  skipReason: stallDecision.reason,
+            if (!recoveryDecision.allowed) {
+              const shouldFailOnExhaustion =
+                !cancelledNow &&
+                (classification.recoverable || Boolean(attemptWithDenials.stalled));
+              if (shouldFailOnExhaustion) {
+                const failCategory = attemptWithDenials.stalled
+                  ? 'idle_stall'
+                  : classification.category;
+                const failErr = formatRecoveryFailureMessage({
+                  category: failCategory,
+                  result: attemptWithDenials,
+                  deniedPermissions: runRes.deniedPermissions,
+                  retriesUsed,
+                  maxRetries:
+                    failCategory === 'idle_stall'
+                      ? Math.min(sessionMaxRecoveryRetries, sessionMaxStallRetries)
+                      : sessionMaxRecoveryRetries,
+                  skipReason: recoveryDecision.reason,
+                  harness: sessionHarness,
                 });
                 runRes = {
                   ...runRes,
                   ok: false,
                   code: runRes.code || 1,
-                  stalled: true,
-                  error: stallErr,
+                  ...(attemptWithDenials.stalled ? { stalled: true } : {}),
+                  error: failErr,
                 };
-                stallRecoveryMeta = {
-                  stalled: true,
-                  retries: stallRetriesUsed,
+                recoveryMeta = buildRecoveryMeta({
+                  category: failCategory,
+                  retriesUsed,
                   recovered: false,
-                  reason: stallDecision.reason,
-                  idle_duration_ms: Number(attemptRes.idleDurationMs || 0),
-                  ...(attemptRes.lastToolCallTitle
-                    ? { last_tool_call: attemptRes.lastToolCallTitle }
-                    : {}),
+                  skipReason: recoveryDecision.reason,
+                  backoffMs: lastBackoffMs,
+                  deniedPermissions: runRes.deniedPermissions,
+                });
+                if (failCategory === 'idle_stall') {
+                  stallRecoveryMeta = {
+                    stalled: true,
+                    retries: Number(runRes.stallRetries || retriesUsed || 0),
+                    recovered: false,
+                    reason: recoveryDecision.reason,
+                    idle_duration_ms: Number(attemptWithDenials.idleDurationMs || 0),
+                    ...(attemptWithDenials.lastToolCallTitle
+                      ? { last_tool_call: attemptWithDenials.lastToolCallTitle }
+                      : {}),
+                  };
+                }
+                if (
+                  failCategory === 'transient_crash' ||
+                  failCategory === 'policy_denied_abort'
+                ) {
+                  const exhaustedEv = buildRecoveryExhaustedEvent({
+                    category: failCategory,
+                    retriesUsed,
+                    maxRetries: sessionMaxRecoveryRetries,
+                    skipReason: recoveryDecision.reason,
+                    errorMessage: failErr,
+                    harness: sessionHarness,
+                    deniedPermissions: runRes.deniedPermissions,
+                  });
+                  logger.log(`[runner] ${exhaustedEv.content}`);
+                  handleEvents([exhaustedEv]);
+                  await flushEvents();
+                }
+              } else if (retriesUsed > 0) {
+                const didRecover = Boolean(runRes.ok && String(runRes.response || '').trim());
+                recoveryMeta = buildRecoveryMeta({
+                  category: lastRecoveryCategory,
+                  retriesUsed,
+                  recovered: didRecover,
+                  skipReason: didRecover ? '' : classification.reason,
+                  backoffMs: lastBackoffMs,
+                  deniedPermissions: runRes.deniedPermissions,
+                });
+                if (lastRecoveryCategory === 'idle_stall') {
+                  stallRecoveryMeta = {
+                    stalled: false,
+                    retries: Number(runRes.stallRetries || retriesUsed || 0),
+                    recovered: didRecover,
+                  };
+                }
+              } else if (
+                !cancelledNow &&
+                classification.category === 'human_rejected' &&
+                !String(runRes.response || '').trim()
+              ) {
+                runRes = {
+                  ...runRes,
+                  ok: false,
+                  code: runRes.code || 1,
+                  error:
+                    runRes.error || 'Turn aborted after interactive permission rejection by user.',
                 };
-              } else if (stallRetriesUsed > 0) {
-                stallRecoveryMeta = {
-                  stalled: false,
-                  retries: stallRetriesUsed,
-                  recovered: Boolean(runRes.ok),
-                };
+                recoveryMeta = buildRecoveryMeta({
+                  category: 'human_rejected',
+                  retriesUsed: 0,
+                  recovered: false,
+                  skipReason: 'human_rejected',
+                  deniedPermissions: runRes.deniedPermissions,
+                });
               }
               break;
             }
 
-            stallRetriesUsed += 1;
+            retriesUsed += 1;
+            lastRecoveryCategory = recoveryDecision.category;
+            lastBackoffMs = recoveryDecision.backoffMs;
             const resumeExtId = String(
               runRes.externalSessionId ||
                 runRes.conversationId ||
-                attemptRes.externalSessionId ||
-                attemptRes.conversationId ||
+                attemptWithDenials.externalSessionId ||
+                attemptWithDenials.conversationId ||
                 attemptResumeId ||
                 ''
             ).trim();
-            const statusEv = buildStallStatusEvent({
-              attempt: stallRetriesUsed,
-              maxRetries: sessionMaxStallRetries,
-              idleDurationMs: attemptRes.idleDurationMs,
-              lastToolCallTitle: attemptRes.lastToolCallTitle,
+            const statusEv = buildRecoveryStatusEvent({
+              category: recoveryDecision.category,
+              attempt: retriesUsed,
+              maxRetries: recoveryDecision.maxRetries,
+              backoffMs: recoveryDecision.backoffMs,
+              result: attemptWithDenials,
+              deniedPermissions: runRes.deniedPermissions,
               externalSessionId: resumeExtId,
               harness: sessionHarness,
             });
@@ -1646,16 +1798,22 @@ export async function startRunnerLoop({
             handleEvents([statusEv]);
             await flushEvents();
 
+            if (recoveryDecision.backoffMs > 0) {
+              if (isSessionCancelled()) break;
+              await sleepFn(recoveryDecision.backoffMs, isSessionCancelled);
+              if (isSessionCancelled()) break;
+            }
+
             attemptResumeId = resumeExtId;
-            attemptPrompt = buildStallRecoveryPrompt({
+            attemptPrompt = buildGuidedRecoveryPrompt({
+              category: recoveryDecision.category,
               itemId: item.id,
-              idleDurationMs: attemptRes.idleDurationMs,
-              lastToolCallTitle: attemptRes.lastToolCallTitle,
-              readOnly: Boolean(
-                sessionSandbox || isReadOnlySession || String(sessionMode || '').toLowerCase() === 'plan'
-              ),
+              readOnly: isReadOnlyTurn,
               hasResumeSession: Boolean(resumeExtId),
               originalPrompt: prompt,
+              result: attemptWithDenials,
+              deniedPermissions: runRes.deniedPermissions,
+              deniedActions: runRes.deniedActions,
             });
           }
         }
@@ -1926,6 +2084,9 @@ export async function startRunnerLoop({
               ...(runRes.orchestrationMeta ? { orchestration: runRes.orchestrationMeta } : {}),
               ...(mergeVerification ? { merge_verification: mergeVerification } : {}),
               ...(stallRecoveryMeta ? { stall_recovery: stallRecoveryMeta } : {}),
+              ...(recoveryMeta || runRes.recoveryMeta
+                ? { recovery: recoveryMeta || runRes.recoveryMeta }
+                : {}),
             },
             finalMessage: responseText,
             messageKind,

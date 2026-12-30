@@ -239,10 +239,16 @@ export function classifyToolRequest(reqInfo = {}) {
 export function selectPermissionOption(
   options = [],
   decision = 'allow',
-  { allowPersistent = false, author = 'runner:permission-policy', reason = '' } = {}
+  {
+    allowPersistent = false,
+    author = 'runner:permission-policy',
+    reason = '',
+    policyRule = '',
+  } = {}
 ) {
   const list = Array.isArray(options) ? options.filter((o) => o && typeof o === 'object') : [];
   const decidedAt = new Date().toISOString();
+  const normalizedRule = policyRule ? String(policyRule) : '';
 
   if (decision === 'allow') {
     const isPersistent = (o) => {
@@ -278,6 +284,7 @@ export function selectPermissionOption(
       decidedBy: author,
       decidedAt,
       ...(reason ? { reason } : {}),
+      ...(normalizedRule ? { policyRule: normalizedRule } : {}),
     };
   }
 
@@ -310,6 +317,7 @@ export function selectPermissionOption(
       decidedBy: author,
       decidedAt,
       ...(reason ? { reason } : {}),
+      ...(normalizedRule ? { policyRule: normalizedRule } : {}),
     };
   }
 
@@ -321,6 +329,7 @@ export function selectPermissionOption(
     decidedBy: author,
     decidedAt,
     ...(reason ? { reason } : {}),
+    ...(normalizedRule ? { policyRule: normalizedRule } : {}),
   };
 }
 
@@ -328,16 +337,21 @@ function allowOnceOrAsk(options, rule, reason, { isEphemeralAsk = false } = {}) 
   const resolution = selectPermissionOption(options, 'allow', {
     allowPersistent: false,
     reason,
+    policyRule: rule,
   });
   if (!resolution) {
     if (isEphemeralAsk) {
+      const denyRule = 'ephemeral_ask_no_single_use_allow_option';
       const denyReason =
         'Blocked in ephemeral read-only ask session (non-interactive): harness offered no single-use allow_once option.';
       return {
         decision: 'deny',
-        rule: 'ephemeral_ask_no_single_use_allow_option',
+        rule: denyRule,
         reason: denyReason,
-        resolution: selectPermissionOption(options, 'deny', { reason: denyReason }),
+        resolution: selectPermissionOption(options, 'deny', {
+          reason: denyReason,
+          policyRule: denyRule,
+        }),
       };
     }
     return {
@@ -430,7 +444,10 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
             decision: 'deny',
             rule: mcpVerdict.rule,
             reason: mcpVerdict.reason,
-            resolution: selectPermissionOption(options, 'deny', { reason: mcpVerdict.reason }),
+            resolution: selectPermissionOption(options, 'deny', {
+              reason: mcpVerdict.reason,
+              policyRule: mcpVerdict.rule,
+            }),
           };
         }
         return mcpVerdict;
@@ -440,12 +457,13 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
     // Case B: Handoff MCP namespace used for an unknown tool OR when Handoff MCP is not enabled
     if (isHandoffNs) {
       if (isEphemeralAsk) {
+        const denyRule = 'ephemeral_ask_deny_other_tool';
         const reason = `Blocked in ephemeral read-only ask session (non-interactive): Handoff MCP tool "${displayTool}" is denied.`;
         return {
           decision: 'deny',
-          rule: 'ephemeral_ask_deny_other_tool',
+          rule: denyRule,
           reason,
-          resolution: selectPermissionOption(options, 'deny', { reason }),
+          resolution: selectPermissionOption(options, 'deny', { reason, policyRule: denyRule }),
         };
       }
       if (!matched) {
@@ -464,12 +482,13 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
 
     // Case C: Foreign namespace or bare spoof attempting to impersonate a canonical Handoff MCP tool
     if (Object.hasOwn(HANDOFF_MCP_TOOL_OPERATIONS, candidateTool)) {
+      const denyRule = 'handoff_mcp_spoof_denied';
       const reason = `Blocked spoofed Handoff MCP tool "${displayTool}": Handoff MCP tools must originate from the verified \`handoff\` MCP server namespace.`;
       return {
         decision: 'deny',
-        rule: 'handoff_mcp_spoof_denied',
+        rule: denyRule,
         reason,
-        resolution: selectPermissionOption(options, 'deny', { reason }),
+        resolution: selectPermissionOption(options, 'deny', { reason, policyRule: denyRule }),
       };
     }
   } else if (
@@ -480,13 +499,14 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
   ) {
     // Defense-in-depth Case C for commandless kind='execute' spoofs (e.g. mcp(evil/handoff_propose_create))
     // so writable sessions still hard-deny instead of falling back to writable_ask_empty_shell.
+    const denyRule = 'handoff_mcp_spoof_denied';
     const displayTool = classified.rawToolName || classified.toolName;
     const reason = `Blocked spoofed Handoff MCP tool "${displayTool}": Handoff MCP tools must originate from the verified \`handoff\` MCP server namespace.`;
     return {
       decision: 'deny',
-      rule: 'handoff_mcp_spoof_denied',
+      rule: denyRule,
       reason,
-      resolution: selectPermissionOption(options, 'deny', { reason }),
+      resolution: selectPermissionOption(options, 'deny', { reason, policyRule: denyRule }),
     };
   }
 
@@ -499,6 +519,7 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
   // 2. File edit/write/delete tools
   if (classified.category === 'mutating_file') {
     if (isReadOnly) {
+      const denyRule = 'readonly_deny_file_edit';
       const label = reqInfo.toolName || reqInfo.title || classified.toolName || 'file edit';
       const targetSuffix = reqInfo.filePath ? ` on ${reqInfo.filePath}` : '';
       const reason = buildReadOnlyDenyReason({
@@ -507,8 +528,8 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
         isEphemeralAsk,
         detail: `file edit (${label}${targetSuffix}) is disabled`,
       });
-      const resolution = selectPermissionOption(options, 'deny', { reason });
-      return { decision: 'deny', rule: 'readonly_deny_file_edit', reason, resolution };
+      const resolution = selectPermissionOption(options, 'deny', { reason, policyRule: denyRule });
+      return { decision: 'deny', rule: denyRule, reason, resolution };
     }
     return {
       decision: 'ask',
@@ -521,6 +542,7 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
   if (classified.category === 'shell') {
     if (!classified.command) {
       if (isReadOnly) {
+        const denyRule = 'readonly_deny_empty_shell';
         const reason = buildReadOnlyDenyReason({
           isAgent,
           isAgentPlan,
@@ -529,9 +551,9 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
         });
         return {
           decision: 'deny',
-          rule: 'readonly_deny_empty_shell',
+          rule: denyRule,
           reason,
-          resolution: selectPermissionOption(options, 'deny', { reason }),
+          resolution: selectPermissionOption(options, 'deny', { reason, policyRule: denyRule }),
         };
       }
       return {
@@ -560,6 +582,7 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
         return allowOnceOrAsk(options, shell.rule, shell.reason, { isEphemeralAsk });
       }
       if (isReadOnly) {
+        const denyRule = 'readonly_deny_verify';
         const reason = buildReadOnlyDenyReason({
           isAgent,
           isAgentPlan,
@@ -568,9 +591,9 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
         });
         return {
           decision: 'deny',
-          rule: 'readonly_deny_verify',
+          rule: denyRule,
           reason,
-          resolution: selectPermissionOption(options, 'deny', { reason }),
+          resolution: selectPermissionOption(options, 'deny', { reason, policyRule: denyRule }),
         };
       }
       return {
@@ -585,15 +608,16 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
         return allowOnceOrAsk(options, shell.rule, shell.reason);
       }
       if (isReadOnly) {
+        const denyRule = shell.rule || 'readonly_deny_shell';
         const reason = buildReadOnlyDenyReason({
           isAgent,
           detail: shell.reason,
         });
         return {
           decision: 'deny',
-          rule: shell.rule || 'readonly_deny_shell',
+          rule: denyRule,
           reason,
-          resolution: selectPermissionOption(options, 'deny', { reason }),
+          resolution: selectPermissionOption(options, 'deny', { reason, policyRule: denyRule }),
         };
       }
       return {
@@ -607,6 +631,11 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       shell.category === 'merge_denied_force_push' ||
       shell.category === 'merge_denied_branch_delete'
     ) {
+      const denyRule =
+        shell.rule ||
+        (shell.category === 'merge_denied_branch_delete'
+          ? 'merge_deny_branch_delete'
+          : 'merge_deny_force_push');
       const reason = isReadOnly
         ? buildReadOnlyDenyReason({ isAgent, detail: shell.reason })
         : shell.category === 'merge_denied_branch_delete'
@@ -614,13 +643,9 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
           : `Blocked in merge session: ${shell.reason}. Never force-push or delete protected target branches.`;
       return {
         decision: 'deny',
-        rule:
-          shell.rule ||
-          (shell.category === 'merge_denied_branch_delete'
-            ? 'merge_deny_branch_delete'
-            : 'merge_deny_force_push'),
+        rule: denyRule,
         reason,
-        resolution: selectPermissionOption(options, 'deny', { reason }),
+        resolution: selectPermissionOption(options, 'deny', { reason, policyRule: denyRule }),
       };
     }
 
@@ -629,12 +654,13 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
         return allowOnceOrAsk(options, shell.rule, shell.reason);
       }
       if (isReadOnly) {
+        const denyRule = shell.rule || 'readonly_deny_shell';
         const reason = buildReadOnlyDenyReason({ isAgent, detail: shell.reason });
         return {
           decision: 'deny',
-          rule: shell.rule || 'readonly_deny_shell',
+          rule: denyRule,
           reason,
-          resolution: selectPermissionOption(options, 'deny', { reason }),
+          resolution: selectPermissionOption(options, 'deny', { reason, policyRule: denyRule }),
         };
       }
       return {
@@ -648,18 +674,19 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       shell.category === 'delivery_denied_force_push' ||
       shell.category === 'delivery_denied_protected_branch'
     ) {
+      const denyRule =
+        shell.rule ||
+        (shell.category === 'delivery_denied_force_push'
+          ? 'delivery_deny_force_push'
+          : 'delivery_deny_protected_branch');
       const reason = isReadOnly
         ? buildReadOnlyDenyReason({ isAgent, detail: shell.reason })
         : `Blocked in orchestrate delivery stage: ${shell.reason}.`;
       return {
         decision: 'deny',
-        rule:
-          shell.rule ||
-          (shell.category === 'delivery_denied_force_push'
-            ? 'delivery_deny_force_push'
-            : 'delivery_deny_protected_branch'),
+        rule: denyRule,
         reason,
-        resolution: selectPermissionOption(options, 'deny', { reason }),
+        resolution: selectPermissionOption(options, 'deny', { reason, policyRule: denyRule }),
       };
     }
 
@@ -691,6 +718,7 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
           reason: handoffVerdict.reason,
           resolution: selectPermissionOption(options, 'deny', {
             reason: handoffVerdict.reason,
+            policyRule: handoffVerdict.rule,
           }),
         };
       }
@@ -699,6 +727,7 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
 
     // Mutating or unsafe shell command (denied binary, unknown binary, dangerous flag, unsafe syntax)
     if (isReadOnly) {
+      const denyRule = shell.rule || 'readonly_deny_shell';
       const reason = buildReadOnlyDenyReason({
         isAgent,
         isAgentPlan,
@@ -707,9 +736,9 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       });
       return {
         decision: 'deny',
-        rule: shell.rule || 'readonly_deny_shell',
+        rule: denyRule,
         reason,
-        resolution: selectPermissionOption(options, 'deny', { reason }),
+        resolution: selectPermissionOption(options, 'deny', { reason, policyRule: denyRule }),
       };
     }
 
@@ -722,12 +751,13 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
 
   // 4. Other tools (e.g. fetch, browser, unknown MCP tools)
   if (isEphemeralAsk) {
+    const denyRule = 'ephemeral_ask_deny_other_tool';
     const reason = `Blocked in ephemeral read-only ask session (non-interactive): tool "${reqInfo.toolName || reqInfo.title || 'tool'}" is denied.`;
     return {
       decision: 'deny',
-      rule: 'ephemeral_ask_deny_other_tool',
+      rule: denyRule,
       reason,
-      resolution: selectPermissionOption(options, 'deny', { reason }),
+      resolution: selectPermissionOption(options, 'deny', { reason, policyRule: denyRule }),
     };
   }
   return {
