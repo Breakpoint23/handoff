@@ -11,6 +11,7 @@ import {
   UNTRUSTED_PEER_FENCE_END,
 } from './agent-bus.js';
 import { formatHandoffToolGuidance } from './agent-tools-prompt.js';
+import { summarizeProjectQa } from './qa/manifest.js';
 
 function runGitReadOnly(cwd, args, timeoutMs = 3000) {
   try {
@@ -83,6 +84,7 @@ export function collectLocalGitSnapshot(cwd) {
     dirtySample: statusLines.slice(0, 10),
     branches,
     recentCommits,
+    qa: summarizeProjectQa(cwd),
   };
 }
 
@@ -104,6 +106,7 @@ export function collectWorkspaceGitSnapshots(cwdByProject = {}) {
       dirtyTotal: snap?.dirtyTotal || 0,
       branchesCount: snap?.branches?.length || 0,
       lastCommit: snap?.recentCommits?.[0] || '',
+      qa: snap?.qa || summarizeProjectQa(dir),
     });
   }
   return results;
@@ -202,8 +205,9 @@ function formatGitContext({ isWorkspace, gitSnapshot, workspaceSnapshots }) {
     }
     const lines = ['### Mapped Local Repositories'];
     for (const s of workspaceSnapshots) {
+      const qaSuffix = s.qa?.summary ? ` · ${s.qa.summary}` : '';
       if (!s.isGit) {
-        lines.push(`- **${s.slug}** (\`${s.path}\`): not a git repo`);
+        lines.push(`- **${s.slug}** (\`${s.path}\`): not a git repo${qaSuffix}`);
         continue;
       }
       const dirtyStr = s.dirtyTotal > 0 ? `${s.dirtyTotal} uncommitted change(s)` : 'clean';
@@ -212,7 +216,7 @@ function formatGitContext({ isWorkspace, gitSnapshot, workspaceSnapshots }) {
       if (s.behind > 0) syncParts.push(`↓${s.behind}`);
       const syncStr = syncParts.length ? ` (${syncParts.join(' ')})` : '';
       lines.push(
-        `- **${s.slug}** (\`${s.path}\`): branch \`${s.branch}\`${syncStr}, ${dirtyStr}, ${s.branchesCount} branch(es)${s.lastCommit ? ` · last: \`${s.lastCommit}\`` : ''}`
+        `- **${s.slug}** (\`${s.path}\`): branch \`${s.branch}\`${syncStr}, ${dirtyStr}, ${s.branchesCount} branch(es)${s.lastCommit ? ` · last: \`${s.lastCommit}\`` : ''}${qaSuffix}`
       );
     }
     return lines.join('\n');
@@ -235,6 +239,9 @@ function formatGitContext({ isWorkspace, gitSnapshot, workspaceSnapshots }) {
     `- Current branch: \`${gitSnapshot.branch}\`${syncStr} — ${dirtyStr}`,
     `- Local branches (${gitSnapshot.branches.length}): ${gitSnapshot.branches.map((b) => `\`${b}\``).join(', ') || '(none)'}`,
   ];
+  if (gitSnapshot.qa?.summary) {
+    lines.push(`- ${gitSnapshot.qa.summary}`);
+  }
   if (gitSnapshot.dirtySample.length > 0) {
     lines.push(`- Working tree sample:\n${gitSnapshot.dirtySample.map((l) => `  - \`${l}\``).join('\n')}`);
   }
