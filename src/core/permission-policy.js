@@ -25,6 +25,12 @@ import {
   evaluateHandoffOperationPolicy,
   isMcpToolPermittedInContext,
 } from './permissions/handoff-policy.js';
+import {
+  stripToolNamespace,
+  isHandoffMcpNamespace,
+  matchQualifiedHandoffMcpTool,
+  extractMcpToolInvocation,
+} from './permissions/mcp-policy.js';
 
 export {
   MAX_COMMAND_LENGTH,
@@ -47,6 +53,9 @@ export {
   HANDOFF_MCP_TOOL_OPERATIONS,
   evaluateHandoffOperationPolicy,
   isMcpToolPermittedInContext,
+  stripToolNamespace,
+  matchQualifiedHandoffMcpTool,
+  extractMcpToolInvocation,
 };
 
 const SHELL_TOOL_NAMES = new Set([
@@ -125,40 +134,6 @@ const FETCH_TOOL_NAMES = new Set([
   'webfetch',
 ]);
 
-const HANDOFF_MCP_NAMESPACE_RE = /^(?:mcp__)?handoff__/i;
-const QUALIFIED_HANDOFF_MCP_TOOL_RE = /^(?:mcp__)?handoff__([a-z0-9_]+)$/i;
-
-function isHandoffMcpNamespace(rawToolName = '') {
-  return HANDOFF_MCP_NAMESPACE_RE.test(String(rawToolName || '').trim());
-}
-
-/**
- * Match a raw ACP tool name against the exact qualified native Handoff MCP namespace
- * (`handoff__<tool>` or `mcp__handoff__<tool>`) BEFORE `stripToolNamespace()`.
- * Returns `{ rawToolName, toolName, operation }` or `null`.
- */
-export function matchQualifiedHandoffMcpTool(rawToolName = '') {
-  const raw = String(rawToolName || '').trim();
-  const match = QUALIFIED_HANDOFF_MCP_TOOL_RE.exec(raw);
-  if (!match) return null;
-  const toolName = match[1].toLowerCase();
-  if (!Object.hasOwn(HANDOFF_MCP_TOOL_OPERATIONS, toolName)) return null;
-  return {
-    rawToolName: raw,
-    toolName,
-    operation: HANDOFF_MCP_TOOL_OPERATIONS[toolName],
-  };
-}
-
-function stripToolNamespace(toolName = '') {
-  const raw = String(toolName || '').trim().toLowerCase();
-  if (!raw) return '';
-  if (raw.includes('__')) return raw.slice(raw.lastIndexOf('__') + 2);
-  if (raw.includes(':')) return raw.slice(raw.lastIndexOf(':') + 1);
-  if (raw.includes('/')) return raw.slice(raw.lastIndexOf('/') + 1);
-  return raw;
-}
-
 function isMutatingFileToolName(shortName = '') {
   if (!shortName) return false;
   if (MUTATING_FILE_TOOL_NAMES.has(shortName)) return true;
@@ -215,16 +190,27 @@ export function classifyToolRequest(reqInfo = {}) {
     reqInfo.command || rawInput.CommandLine || rawInput.command || rawInput.cmd || ''
   ).trim();
 
-  // Fail closed: any command payload or execute kind/shell tool is evaluated as a shell command
-  if (command || kind === 'execute' || SHELL_TOOL_NAMES.has(toolName)) {
+  // Shell-first precedence: any command payload or shell tool name ALWAYS routes to Step 3.
+  if (command || SHELL_TOOL_NAMES.has(toolName)) {
     return { category: 'shell', toolName, rawToolName, kind, command };
+  }
+
+  // Native lazy MCP wrapper (`call_mcp_tool`) or canonical qualified Handoff MCP invocation
+  const mcp = extractMcpToolInvocation(reqInfo);
+  if (mcp && (mcp.source === 'call_mcp_tool' || mcp.matched)) {
+    return { category: 'mcp', toolName, rawToolName, kind, command: '', mcp };
+  }
+
+  // Fail closed: unknown kind='execute' tools remain shell commands
+  if (kind === 'execute') {
+    return { category: 'shell', toolName, rawToolName, kind, command: '' };
   }
 
   if (MUTATING_FILE_KINDS.has(kind) || isMutatingFileToolName(toolName)) {
     return { category: 'mutating_file', toolName, rawToolName, kind, command: '' };
   }
 
-  if (FETCH_TOOL_NAMES.has(toolName)) {
+  if (FETCH_TOOL_NAMES.has(toolName) || toolName === 'call_mcp_tool') {
     return { category: 'other', toolName, rawToolName, kind, command: '' };
   }
 
@@ -406,9 +392,11 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
   //    Evaluated BEFORE Step 1 read_only so spoofed or unverified tools cannot bypass via kind='read'.
   //    Skipped when classified as a shell/command payload so shell commands ALWAYS go through Step 3.
   if (classified.category !== 'shell' && !classified.command) {
-    const rawTool = classified.rawToolName;
-    const isHandoffNs = isHandoffMcpNamespace(rawTool);
-    const matched = matchQualifiedHandoffMcpTool(rawTool);
+    const mcp = classified.mcp || extractMcpToolInvocation(reqInfo);
+    const isHandoffNs = Boolean(mcp?.isHandoffNamespace);
+    const matched = mcp?.matched || null;
+    const candidateTool = mcp?.candidateToolName || classified.toolName;
+    const displayTool = mcp?.displayName || classified.rawToolName || candidateTool;
 
     // Case A: Verified qualified Handoff MCP tool with native Handoff MCP enabled for this session
     if (matched && context.handoffMcpEnabled === true) {
@@ -450,7 +438,7 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
     // Case B: Handoff MCP namespace used for an unknown tool OR when Handoff MCP is not enabled
     if (isHandoffNs) {
       if (isEphemeralAsk) {
-        const reason = `Blocked in ephemeral read-only ask session (non-interactive): Handoff MCP tool "${rawTool}" is denied.`;
+        const reason = `Blocked in ephemeral read-only ask session (non-interactive): Handoff MCP tool "${displayTool}" is denied.`;
         return {
           decision: 'deny',
           rule: 'ephemeral_ask_deny_other_tool',
@@ -462,19 +450,19 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
         return {
           decision: 'ask',
           rule: 'handoff_mcp_unknown_tool',
-          reason: `Unknown Handoff MCP tool "${rawTool}" requires user approval`,
+          reason: `Unknown Handoff MCP tool "${displayTool}" requires user approval`,
         };
       }
       return {
         decision: 'ask',
         rule: 'handoff_mcp_not_enabled',
-        reason: `Handoff MCP tool "${rawTool}" requested while native Handoff MCP is not enabled for this session`,
+        reason: `Handoff MCP tool "${displayTool}" requested while native Handoff MCP is not enabled for this session`,
       };
     }
 
     // Case C: Foreign namespace or bare spoof attempting to impersonate a canonical Handoff MCP tool
-    if (Object.hasOwn(HANDOFF_MCP_TOOL_OPERATIONS, classified.toolName)) {
-      const reason = `Blocked spoofed Handoff MCP tool "${rawTool || classified.toolName}": Handoff MCP tools must originate from the verified \`handoff\` MCP server namespace.`;
+    if (Object.hasOwn(HANDOFF_MCP_TOOL_OPERATIONS, candidateTool)) {
+      const reason = `Blocked spoofed Handoff MCP tool "${displayTool}": Handoff MCP tools must originate from the verified \`handoff\` MCP server namespace.`;
       return {
         decision: 'deny',
         rule: 'handoff_mcp_spoof_denied',
@@ -482,6 +470,22 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
         resolution: selectPermissionOption(options, 'deny', { reason }),
       };
     }
+  } else if (
+    !classified.command &&
+    !SHELL_TOOL_NAMES.has(classified.toolName) &&
+    !isHandoffMcpNamespace(classified.rawToolName) &&
+    Object.hasOwn(HANDOFF_MCP_TOOL_OPERATIONS, classified.toolName)
+  ) {
+    // Defense-in-depth Case C for commandless kind='execute' spoofs (e.g. mcp(evil/handoff_propose_create))
+    // so writable sessions still hard-deny instead of falling back to writable_ask_empty_shell.
+    const displayTool = classified.rawToolName || classified.toolName;
+    const reason = `Blocked spoofed Handoff MCP tool "${displayTool}": Handoff MCP tools must originate from the verified \`handoff\` MCP server namespace.`;
+    return {
+      decision: 'deny',
+      rule: 'handoff_mcp_spoof_denied',
+      reason,
+      resolution: selectPermissionOption(options, 'deny', { reason }),
+    };
   }
 
   // 1. Read-only non-shell tools (read_file, grep_search, list_dir, kind='read'|'search')

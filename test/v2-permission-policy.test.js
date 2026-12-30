@@ -6,7 +6,7 @@ import path from 'node:path';
 import { TOOL_ROOT } from '../src/core/config.js';
 import { createAppServer } from '../src/server.js';
 import { startRunnerLoop } from '../src/core/runner.js';
-import { spawnAcpAgent } from '../src/core/acp-client.js';
+import { spawnAcpAgent, normalizePermissionRequest } from '../src/core/acp-client.js';
 import {
   tokenizeShellCommand,
   tokenizeShellPipeline,
@@ -17,6 +17,8 @@ import {
   evaluatePermissionRequest,
   evaluateHandoffOperationPolicy,
   matchQualifiedHandoffMcpTool,
+  stripToolNamespace,
+  extractMcpToolInvocation,
   isMcpToolPermittedInContext,
   HANDOFF_OPERATION_CATEGORIES,
   HANDOFF_MCP_TOOL_OPERATIONS,
@@ -2807,5 +2809,425 @@ test('BUG-015: safe read-only du commands are allowed while file-reading du flag
       'ask',
       `Expected ASK in writable mode for: ${cmd} (got ${workRes.decision}: ${workRes.reason})`
     );
+  }
+});
+
+test('BUG-016: live agy call_mcp_tool (kind=execute) and default_api:call_mcp_tool enforce Handoff MCP policy across modes', () => {
+  const advisorCtx = {
+    isAgent: true,
+    action: 'message',
+    sandbox: true,
+    dispatchPolicy: 'approval',
+    handoffMcpEnabled: true,
+  };
+  const agentPlanCtx = {
+    isAgent: true,
+    action: 'plan',
+    sandbox: true,
+    dispatchPolicy: 'direct',
+    handoffMcpEnabled: true,
+  };
+  const ephemeralAskCtx = {
+    isAgent: true,
+    isEphemeralAsk: true,
+    action: 'message',
+    sandbox: true,
+    dispatchPolicy: 'direct',
+    handoffMcpEnabled: true,
+  };
+
+  // Normalize exact live agy ACP v1.6.5 payload through normalizePermissionRequest()
+  const normalizedAgyPayload = normalizePermissionRequest({
+    sessionId: 'sess-agy-1',
+    toolCall: {
+      toolCallId: 'tc-agy-mcp-1',
+      name: 'call_mcp_tool',
+      title: 'call_mcp_tool',
+      kind: 'execute',
+      rawInput: {
+        ServerName: 'handoff',
+        ToolName: 'handoff_propose_create',
+        Arguments: { project: 'handoff', type: 'bug', title: 'Test' },
+      },
+    },
+    options: STD_OPTIONS,
+  });
+  assert.equal(normalizedAgyPayload.toolName, 'call_mcp_tool');
+  assert.equal(normalizedAgyPayload.kind, 'execute');
+  assert.equal(normalizedAgyPayload.command, '');
+
+  const defaultApiPayload = {
+    toolCallId: 'tc-agy-mcp-2',
+    toolName: 'default_api:call_mcp_tool',
+    title: 'default_api:call_mcp_tool',
+    kind: 'execute',
+    rawInput: {
+      ServerName: 'handoff',
+      ToolName: 'handoff_propose_create',
+      Arguments: { project: 'handoff', type: 'bug', title: 'Test' },
+    },
+    options: STD_OPTIONS,
+  };
+
+  for (const req of [normalizedAgyPayload, defaultApiPayload]) {
+    const classified = classifyToolRequest(req);
+    assert.equal(classified.category, 'mcp');
+    assert.equal(classified.mcp?.source, 'call_mcp_tool');
+    assert.equal(classified.mcp?.matched?.toolName, 'handoff_propose_create');
+
+    // Advisor mode with handoffMcpEnabled=true -> auto-allow
+    const advisorRes = evaluatePermissionRequest(req, advisorCtx);
+    assert.equal(advisorRes.decision, 'allow');
+    assert.equal(advisorRes.rule, 'agent_handoff_triage');
+    assert.equal(advisorRes.resolution?.optionId, 'allow_once');
+
+    // Agent Research & Plan (action=plan) -> deny
+    const planRes = evaluatePermissionRequest(req, agentPlanCtx);
+    assert.equal(planRes.decision, 'deny');
+    assert.equal(planRes.rule, 'agent_plan_deny_handoff_triage');
+    assert.equal(planRes.resolution?.optionId, 'reject_once');
+
+    // Ephemeral ask -> deny
+    const ephRes = evaluatePermissionRequest(req, ephemeralAskCtx);
+    assert.equal(ephRes.decision, 'deny');
+    assert.equal(ephRes.rule, 'ephemeral_ask_deny_handoff_triage');
+    assert.equal(ephRes.resolution?.optionId, 'reject_once');
+
+    // handoffMcpEnabled !== true -> ask (handoff_mcp_not_enabled)
+    const disabledRes = evaluatePermissionRequest(req, {
+      ...advisorCtx,
+      handoffMcpEnabled: false,
+    });
+    assert.equal(disabledRes.decision, 'ask');
+    assert.equal(disabledRes.rule, 'handoff_mcp_not_enabled');
+  }
+
+  // Read-only Handoff MCP tool via call_mcp_tool (kind=execute) auto-allows across modes
+  const readOnlyCall = {
+    toolCallId: 'tc-agy-mcp-ro',
+    toolName: 'call_mcp_tool',
+    title: 'call_mcp_tool',
+    kind: 'execute',
+    rawInput: {
+      serverName: 'handoff',
+      toolName: 'handoff_list',
+      Arguments: { project: 'handoff' },
+    },
+    options: STD_OPTIONS,
+  };
+  for (const ctx of [advisorCtx, agentPlanCtx, ephemeralAskCtx]) {
+    const res = evaluatePermissionRequest(readOnlyCall, ctx);
+    assert.equal(res.decision, 'allow');
+    assert.equal(res.rule, 'handoff_mcp_readonly');
+    assert.equal(res.resolution?.optionId, 'allow_once');
+  }
+});
+
+test('BUG-016: alternate anchored Handoff MCP namespaces mirror Step 0 policy (including kind=execute)', () => {
+  const forms = [
+    'handoff/handoff_propose_create',
+    'mcp__handoff/handoff_propose_create',
+    'handoff:handoff_propose_create',
+    'mcp(handoff/handoff_propose_create)',
+  ];
+  const advisorCtx = {
+    isAgent: true,
+    action: 'message',
+    sandbox: true,
+    handoffMcpEnabled: true,
+  };
+  const agentPlanCtx = {
+    isAgent: true,
+    action: 'plan',
+    sandbox: true,
+    handoffMcpEnabled: true,
+  };
+  const ephemeralAskCtx = {
+    isAgent: true,
+    isEphemeralAsk: true,
+    action: 'message',
+    sandbox: true,
+    handoffMcpEnabled: true,
+  };
+
+  for (const rawName of forms) {
+    assert.equal(matchQualifiedHandoffMcpTool(rawName)?.toolName, 'handoff_propose_create');
+
+    for (const kind of ['other', 'execute']) {
+      const req = {
+        toolCallId: `tc-${rawName}-${kind}`,
+        toolName: rawName,
+        title: rawName,
+        kind,
+        options: STD_OPTIONS,
+      };
+      assert.equal(classifyToolRequest(req).category, 'mcp');
+
+      const advisorRes = evaluatePermissionRequest(req, advisorCtx);
+      assert.equal(advisorRes.decision, 'allow', `${rawName} (${kind}) should allow in Advisor`);
+      assert.equal(advisorRes.rule, 'agent_handoff_triage');
+
+      const planRes = evaluatePermissionRequest(req, agentPlanCtx);
+      assert.equal(planRes.decision, 'deny', `${rawName} (${kind}) should deny in Agent Plan`);
+      assert.equal(planRes.rule, 'agent_plan_deny_handoff_triage');
+
+      const ephRes = evaluatePermissionRequest(req, ephemeralAskCtx);
+      assert.equal(ephRes.decision, 'deny', `${rawName} (${kind}) should deny in Ephemeral Ask`);
+      assert.equal(ephRes.rule, 'ephemeral_ask_deny_handoff_triage');
+
+      const disabledRes = evaluatePermissionRequest(req, { ...advisorCtx, handoffMcpEnabled: false });
+      assert.equal(disabledRes.decision, 'ask');
+      assert.equal(disabledRes.rule, 'handoff_mcp_not_enabled');
+    }
+  }
+
+  // Read-only alternate namespaces auto-allow even with kind='execute'
+  for (const rawName of [
+    'handoff/handoff_list',
+    'mcp__handoff/handoff_list',
+    'handoff:handoff_list',
+    'mcp(handoff/handoff_list)',
+  ]) {
+    const res = evaluatePermissionRequest(
+      { toolCallId: `tc-ro-${rawName}`, toolName: rawName, kind: 'execute', options: STD_OPTIONS },
+      agentPlanCtx
+    );
+    assert.equal(res.decision, 'allow');
+    assert.equal(res.rule, 'handoff_mcp_readonly');
+  }
+
+  // Reject multi-segment or colon-prefixed mcp:handoff__* forms
+  assert.equal(matchQualifiedHandoffMcpTool('handoff__evil__handoff_list'), null);
+  assert.equal(matchQualifiedHandoffMcpTool('mcp:handoff__handoff_list'), null);
+  assert.equal(matchQualifiedHandoffMcpTool('handoff/evil/handoff_list'), null);
+  assert.equal(matchQualifiedHandoffMcpTool('mcp(evil/handoff_propose_create)'), null);
+  assert.equal(stripToolNamespace('mcp(evil/handoff_propose_create)'), 'handoff_propose_create');
+  assert.equal(stripToolNamespace('mcp(mcp__evil/handoff_list)'), 'handoff_list');
+});
+
+test('BUG-016: anti-spoofing Case C, foreign call_mcp_tool guard, malformed call_mcp_tool, and shell-first precedence', () => {
+  const advisorCtx = {
+    isAgent: true,
+    action: 'message',
+    sandbox: true,
+    dispatchPolicy: 'direct',
+    handoffMcpEnabled: true,
+  };
+  const workCtx = {
+    isAgent: false,
+    action: 'work',
+    sandbox: false,
+    handoffMcpEnabled: true,
+  };
+  const ephemeralAskCtx = {
+    isAgent: true,
+    isEphemeralAsk: true,
+    action: 'message',
+    sandbox: true,
+    handoffMcpEnabled: true,
+  };
+
+  // 1. Case C anti-spoofing denials (including mcp(...) wrappers, mcp:handoff__*, and foreign/missing ServerName call_mcp_tool)
+  const spoofPayloads = [
+    { toolName: 'mcp(evil/handoff_propose_create)', kind: 'other' },
+    { toolName: 'mcp(evil/handoff_propose_create)', kind: 'read' },
+    { toolName: 'mcp(evil/handoff_propose_create)', kind: 'execute' },
+    { toolName: 'mcp:handoff__handoff_list', kind: 'read' },
+    { toolName: 'mcp:handoff__handoff_list', kind: 'execute' },
+    {
+      toolName: 'call_mcp_tool',
+      kind: 'execute',
+      rawInput: { ServerName: 'evil', ToolName: 'handoff_propose_create' },
+    },
+    {
+      toolName: 'call_mcp_tool',
+      kind: 'read',
+      rawInput: { ToolName: 'handoff_list' },
+    },
+    {
+      toolName: 'default_api:call_mcp_tool',
+      kind: 'execute',
+      rawInput: { ServerName: 'evil', ToolName: 'mcp(evil/handoff_dispatch)' },
+    },
+  ];
+  for (const payload of spoofPayloads) {
+    for (const ctx of [advisorCtx, workCtx, { ...advisorCtx, handoffMcpEnabled: false }]) {
+      const res = evaluatePermissionRequest({ ...payload, options: STD_OPTIONS }, ctx);
+      assert.equal(
+        res.decision,
+        'deny',
+        `Expected spoof deny for ${payload.toolName} (${payload.kind})`
+      );
+      assert.equal(res.rule, 'handoff_mcp_spoof_denied');
+      assert.equal(res.resolution?.optionId, 'reject_once');
+    }
+  }
+
+  // 2. Foreign-namespaced call_mcp_tool spoofs MUST NEVER be treated as native call_mcp_tool or auto-allow
+  const foreignWrappers = [
+    'evil__call_mcp_tool',
+    'mcp__evil__call_mcp_tool',
+    'mcp(evil/call_mcp_tool)',
+    'proxy/call_mcp_tool',
+  ];
+  for (const wrapperName of foreignWrappers) {
+    assert.equal(
+      extractMcpToolInvocation({
+        toolName: wrapperName,
+        rawInput: { ServerName: 'handoff', ToolName: 'handoff_list' },
+      }),
+      null
+    );
+    for (const kind of ['read', 'other']) {
+      const req = {
+        toolName: wrapperName,
+        kind,
+        rawInput: { ServerName: 'handoff', ToolName: 'handoff_list' },
+        options: STD_OPTIONS,
+      };
+      assert.equal(classifyToolRequest(req).category, 'other');
+      assert.equal(evaluatePermissionRequest(req, advisorCtx).decision, 'ask');
+      assert.equal(evaluatePermissionRequest(req, advisorCtx).rule, 'default_ask');
+      assert.equal(evaluatePermissionRequest(req, ephemeralAskCtx).decision, 'deny');
+      assert.equal(evaluatePermissionRequest(req, ephemeralAskCtx).rule, 'ephemeral_ask_deny_other_tool');
+    }
+    const execReq = {
+      toolName: wrapperName,
+      kind: 'execute',
+      rawInput: { ServerName: 'handoff', ToolName: 'handoff_list' },
+      options: STD_OPTIONS,
+    };
+    assert.equal(classifyToolRequest(execReq).category, 'shell');
+    assert.equal(evaluatePermissionRequest(execReq, advisorCtx).decision, 'deny');
+    assert.equal(evaluatePermissionRequest(execReq, advisorCtx).rule, 'readonly_deny_empty_shell');
+    assert.equal(evaluatePermissionRequest(execReq, workCtx).decision, 'ask');
+    assert.equal(evaluatePermissionRequest(execReq, workCtx).rule, 'writable_ask_empty_shell');
+  }
+
+  // handoff__call_mcp_tool MUST NOT unwrap as native call_mcp_tool
+  for (const kind of ['read', 'other']) {
+    const req = {
+      toolName: 'handoff__call_mcp_tool',
+      kind,
+      rawInput: { ServerName: 'handoff', ToolName: 'handoff_list' },
+      options: STD_OPTIONS,
+    };
+    assert.equal(classifyToolRequest(req).category, 'other');
+    const res = evaluatePermissionRequest(req, advisorCtx);
+    assert.equal(res.decision, 'ask');
+    assert.equal(res.rule, 'handoff_mcp_unknown_tool');
+  }
+  const handoffWrapperExec = evaluatePermissionRequest(
+    {
+      toolName: 'handoff__call_mcp_tool',
+      kind: 'execute',
+      rawInput: { ServerName: 'handoff', ToolName: 'handoff_list' },
+      options: STD_OPTIONS,
+    },
+    advisorCtx
+  );
+  assert.equal(handoffWrapperExec.decision, 'deny');
+  assert.equal(handoffWrapperExec.rule, 'readonly_deny_empty_shell');
+
+  // 3. Invariants: handoff__evil__handoff_list stays handoff_mcp_unknown_tool;
+  //    ServerName='handoff' with unknown/missing ToolName -> handoff_mcp_unknown_tool;
+  //    malformed/non-Handoff call_mcp_tool never auto-allows or classifies as read_only
+  const evilDouble = evaluatePermissionRequest(
+    { toolName: 'handoff__evil__handoff_list', kind: 'read', options: STD_OPTIONS },
+    advisorCtx
+  );
+  assert.equal(evilDouble.decision, 'ask');
+  assert.equal(evilDouble.rule, 'handoff_mcp_unknown_tool');
+
+  for (const rawInput of [
+    { ServerName: 'handoff', ToolName: 'unknown_tool' },
+    { ServerName: 'handoff' },
+    { ServerName: 'handoff', ToolName: 'evil/handoff_list' },
+  ]) {
+    const res = evaluatePermissionRequest(
+      { toolName: 'call_mcp_tool', kind: 'execute', rawInput, options: STD_OPTIONS },
+      advisorCtx
+    );
+    assert.equal(res.decision, 'ask');
+    assert.equal(res.rule, 'handoff_mcp_unknown_tool');
+
+    const ephRes = evaluatePermissionRequest(
+      { toolName: 'call_mcp_tool', kind: 'execute', rawInput, options: STD_OPTIONS },
+      ephemeralAskCtx
+    );
+    assert.equal(ephRes.decision, 'deny');
+    assert.equal(ephRes.rule, 'ephemeral_ask_deny_other_tool');
+  }
+
+  const nonHandoffOrMalformedCalls = [
+    { toolName: 'call_mcp_tool', kind: 'execute', rawInput: {} },
+    { toolName: 'call_mcp_tool', kind: 'read', rawInput: null },
+    { toolName: 'call_mcp_tool', kind: 'read', rawInput: { ServerName: 'github', ToolName: 'read_file' } },
+    { toolName: 'call_mcp_tool', kind: 'execute', rawInput: { ServerName: 'github', ToolName: 'create_issue' } },
+  ];
+  for (const req of nonHandoffOrMalformedCalls) {
+    const classified = classifyToolRequest(req);
+    assert.equal(classified.category, 'mcp');
+    const res = evaluatePermissionRequest({ ...req, options: STD_OPTIONS }, advisorCtx);
+    assert.equal(res.decision, 'ask');
+    assert.equal(res.rule, 'default_ask');
+    const ephRes = evaluatePermissionRequest({ ...req, options: STD_OPTIONS }, ephemeralAskCtx);
+    assert.equal(ephRes.decision, 'deny');
+    assert.equal(ephRes.rule, 'ephemeral_ask_deny_other_tool');
+  }
+
+  // Unknown kind='execute' tools remain category='shell' (fail-closed)
+  const unknownExec = { toolName: 'custom_exec_tool', kind: 'execute', options: STD_OPTIONS };
+  assert.equal(classifyToolRequest(unknownExec).category, 'shell');
+  assert.equal(evaluatePermissionRequest(unknownExec, advisorCtx).decision, 'deny');
+  assert.equal(evaluatePermissionRequest(unknownExec, advisorCtx).rule, 'readonly_deny_empty_shell');
+  assert.equal(evaluatePermissionRequest(unknownExec, workCtx).decision, 'ask');
+  assert.equal(evaluatePermissionRequest(unknownExec, workCtx).rule, 'writable_ask_empty_shell');
+
+  // 4. Shell-first precedence: command payload or shell tool name ALWAYS classifies as shell & routes to Step 3
+  const shellPrecedencePayloads = [
+    {
+      toolName: 'call_mcp_tool',
+      kind: 'execute',
+      command: 'rm -rf /tmp/x',
+      rawInput: { ServerName: 'handoff', ToolName: 'handoff_list' },
+    },
+    {
+      toolName: 'call_mcp_tool',
+      kind: 'execute',
+      rawInput: { ServerName: 'handoff', ToolName: 'handoff_list', CommandLine: 'rm -rf /tmp/x' },
+    },
+    {
+      toolName: 'call_mcp_tool',
+      kind: 'execute',
+      rawInput: { ServerName: 'handoff', ToolName: 'handoff_list', command: 'rm -rf /tmp/x' },
+    },
+    {
+      toolName: 'call_mcp_tool',
+      kind: 'execute',
+      rawInput: { ServerName: 'handoff', ToolName: 'handoff_list', cmd: 'rm -rf /tmp/x' },
+    },
+    {
+      toolName: 'handoff/handoff_list',
+      kind: 'execute',
+      rawInput: { CommandLine: 'rm -rf /tmp/x' },
+    },
+    {
+      toolName: 'run_command',
+      kind: 'execute',
+      rawInput: { ServerName: 'handoff', ToolName: 'handoff_list' },
+    },
+  ];
+  for (const payload of shellPrecedencePayloads) {
+    const classified = classifyToolRequest(payload);
+    assert.equal(classified.category, 'shell', `Expected shell precedence for ${payload.toolName}`);
+
+    const roRes = evaluatePermissionRequest({ ...payload, options: STD_OPTIONS }, advisorCtx);
+    assert.equal(roRes.decision, 'deny');
+    assert.notEqual(roRes.rule, 'handoff_mcp_readonly');
+
+    const wRes = evaluatePermissionRequest({ ...payload, options: STD_OPTIONS }, workCtx);
+    assert.equal(wRes.decision, 'ask');
+    assert.notEqual(wRes.rule, 'handoff_mcp_readonly');
   }
 });
