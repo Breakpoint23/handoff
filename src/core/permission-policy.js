@@ -31,6 +31,7 @@ import {
   matchQualifiedHandoffMcpTool,
   extractMcpToolInvocation,
 } from './permissions/mcp-policy.js';
+import { validatePythonVerifySegment } from './permissions/python-validators.js';
 
 export {
   MAX_COMMAND_LENGTH,
@@ -48,6 +49,7 @@ export {
   parsePrIdentity,
   isProtectedBranchName,
   validateSingleSegment,
+  validatePythonVerifySegment,
   classifyShellCommand,
   HANDOFF_OPERATION_CATEGORIES,
   HANDOFF_MCP_TOOL_OPERATIONS,

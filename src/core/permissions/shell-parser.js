@@ -15,11 +15,12 @@
  * an explicit single-segment allowlist.
  */
 
+import { ENV_PREFIX_RE, validateScopedPythonEnvPrefix } from './python-validators.js';
+
 export const MAX_COMMAND_LENGTH = 8192;
 export const MAX_COMMAND_SEGMENTS = 12;
 
 const NON_LF_CONTROL_CHAR_RE = /[\x00-\x08\x0b-\x1f\x7f]/;
-const ENV_PREFIX_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const PARAM_EXPANSION_START_RE = /^[A-Za-z_0-9@*#?$!-]/;
 
 function isShellBoundary(ch) {
@@ -292,10 +293,10 @@ export function tokenizeShellCommand(rawCommand) {
       return fail('Empty command segment is rejected', 'empty_command');
     }
     if (ENV_PREFIX_RE.test(seg[0])) {
-      return fail(
-        `Inline environment variable assignment ("${seg[0]}") is rejected`,
-        'shell_env_prefix'
-      );
+      const envCheck = validateScopedPythonEnvPrefix(seg);
+      if (!envCheck.ok) {
+        return fail(envCheck.reason, 'shell_env_prefix');
+      }
     }
     for (const tok of seg) {
       if (tok === '{' || tok === '}') {
