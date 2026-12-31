@@ -363,6 +363,78 @@ test('FEAT-097: bootQaSandbox boots Handoff v2 .handoff/qa.json end-to-end with 
       body: JSON.stringify({}),
     });
     assert.equal(runnerOnDismissRes.status, 403);
+
+    // 7. Repo discovery & import contract parity (FEAT-098)
+    const discoveredRes = await fetch(`${sandbox.url}/api/repos/discovered`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(discoveredRes.status, 200);
+    const discoveredData = await discoveredRes.json();
+    assert.ok(Array.isArray(discoveredData.repos));
+
+    const runnerOnImportRes = await fetch(`${sandbox.url}/api/repos/import`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${SANDBOX_DEMO_AUTH.runnerToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ repos: [] }),
+    });
+    assert.equal(runnerOnImportRes.status, 403);
+
+    const emptyImportRes = await fetch(`${sandbox.url}/api/repos/import`, {
+      method: 'POST',
+      headers: {
+        Cookie: cookieHeader,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ repos: [] }),
+    });
+    assert.equal(emptyImportRes.status, 400);
+
+    // 8. Runner pairing contract parity (FEAT-098)
+    const pairingListRes = await fetch(`${sandbox.url}/api/pairing-tokens`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(pairingListRes.status, 200);
+    const pairingListData = await pairingListRes.json();
+    assert.ok(Array.isArray(pairingListData.tokens));
+
+    const pairingMintRes = await fetch(`${sandbox.url}/api/pairing-tokens`, {
+      method: 'POST',
+      headers: {
+        Cookie: cookieHeader,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ label: 'qa-sandbox-check' }),
+    });
+    assert.equal(pairingMintRes.status, 201);
+    const pairingMintData = await pairingMintRes.json();
+    assert.ok(typeof pairingMintData.token === 'string' && pairingMintData.token.length > 0);
+    assert.ok(pairingMintData.pairing?.id);
+
+    const runnerOnPairingRes = await fetch(`${sandbox.url}/api/pairing-tokens`, {
+      headers: { Authorization: `Bearer ${SANDBOX_DEMO_AUTH.runnerToken}` },
+    });
+    assert.equal(runnerOnPairingRes.status, 403);
+
+    const missingExchangeRes = await fetch(`${sandbox.url}/api/pairing-tokens/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(missingExchangeRes.status, 400);
+    const missingExchangeData = await missingExchangeRes.json();
+    assert.equal(missingExchangeData.code, 'PAIRING_TOKEN_REQUIRED');
+
+    const invalidExchangeRes = await fetch(`${sandbox.url}/api/pairing-tokens/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: 'hpt_invalid_qa_sandbox_token' }),
+    });
+    assert.equal(invalidExchangeRes.status, 401);
+    const invalidExchangeData = await invalidExchangeRes.json();
+    assert.equal(invalidExchangeData.code, 'PAIRING_TOKEN_INVALID');
   } finally {
     await sandbox.teardown();
   }
@@ -397,4 +469,17 @@ test('FEAT-097: Handoff v2 .handoff/qa.json validates as schema v2 with zero dan
   ]) {
     assert.ok(moduleIds.includes(expectedId), `Expected module "${expectedId}" in .handoff/qa.json`);
   }
+
+  const boardModule = compiled.modules.find((m) => m.id === 'board-proposals');
+  assert.ok(boardModule.features.some((f) => f.id === 'repo-discovery-import'));
+  assert.ok(boardModule.codePaths.includes('public/index.html'));
+  assert.ok(boardModule.codePaths.includes('src/routes/repos.js'));
+
+  const runnersModule = compiled.modules.find((m) => m.id === 'runners-activity');
+  assert.ok(runnersModule.features.some((f) => f.id === 'runner-pairing'));
+  assert.ok(runnersModule.codePaths.includes('src/routes/pairing.js'));
+
+  const qaModule = compiled.modules.find((m) => m.id === 'qa-workbench');
+  assert.ok(qaModule.codePaths.includes('src/core/qa/tree-discovery.js'));
+  assert.ok(qaModule.codePaths.includes('src/core/qa/qa-db-store.js'));
 });

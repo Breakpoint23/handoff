@@ -147,7 +147,13 @@
           "src/routes/proposals.js",
           "src/core/db-store.js",
           "src/core/memory-db-store.js",
-          "public/js/modules/approvals.js"
+          "public/js/modules/approvals.js",
+          "public/index.html",
+          "public/js/app.js",
+          "public/js/api.js",
+          "public/styles.css",
+          "src/routes/repos.js",
+          "src/core/repo-discovery.js"
         ],
         "routes": [
           "/",
@@ -157,7 +163,9 @@
           "/api/proposals",
           "/api/proposals/:id/approve",
           "/api/proposals/:id/reject",
-          "/api/proposals/dismiss-stale"
+          "/api/proposals/dismiss-stale",
+          "/api/repos/discovered",
+          "/api/repos/import"
         ],
         "lenses": ["ui-theme-console-csp", "api-auth-sse-fuzzer", "fresh-first-run-explorer"],
         "features": [
@@ -237,6 +245,44 @@
                 "severity": "inconvenience",
                 "risk": "medium",
                 "route": "/api/proposals/dismiss-stale"
+              }
+            ]
+          },
+          {
+            "id": "repo-discovery-import",
+            "name": "Repo Discovery & Import",
+            "description": "Discovered runner repository catalog hydration and operator-only repository import validation.",
+            "route": "/api/repos/discovered",
+            "routes": ["/api/repos/discovered", "/api/repos/import"],
+            "codePaths": ["src/routes/repos.js", "src/core/repo-discovery.js"],
+            "risk": "medium",
+            "behaviors": [
+              {
+                "id": "discovered-repos-returns-catalog",
+                "title": "GET /api/repos/discovered returns 200 with the discovered repository catalog for an authenticated operator",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/api/repos/discovered"
+              },
+              {
+                "id": "repo-import-rejects-runner-bearer",
+                "title": "POST /api/repos/import rejects runner Bearer tokens with 403",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/repos/import"
+              },
+              {
+                "id": "repo-import-validates-empty-repos",
+                "title": "POST /api/repos/import rejects an empty or missing repos array with 400",
+                "kind": "assertion",
+                "partition": "boundary",
+                "severity": "inconvenience",
+                "risk": "medium",
+                "route": "/api/repos/import"
               }
             ]
           }
@@ -320,7 +366,10 @@
           "src/routes/runner-api.js",
           "src/core/runner.js",
           "src/core/runner-control.js",
-          "src/core/session-watchdog.js"
+          "src/core/session-watchdog.js",
+          "src/routes/pairing.js",
+          "src/core/pairing.js",
+          "public/js/modules/runner-pairing.js"
         ],
         "routes": [
           "/api/runners/dashboard",
@@ -329,7 +378,11 @@
           "/api/runner/heartbeat",
           "/api/runner/claim",
           "/api/runner/qa-baselines",
-          "/api/runner/qa-snapshots"
+          "/api/runner/qa-snapshots",
+          "/api/pairing/install.sh",
+          "/api/pairing-tokens",
+          "/api/pairing-tokens/exchange",
+          "/api/pairing-tokens/:id/revoke"
         ],
         "lenses": ["api-auth-sse-fuzzer"],
         "features": [
@@ -391,6 +444,53 @@
                 "severity": "blocker",
                 "risk": "high",
                 "route": "/api/runners/:id/restart"
+              }
+            ]
+          },
+          {
+            "id": "runner-pairing",
+            "name": "One-Time Runner Pairing",
+            "description": "Operator-minted pairing tokens, one-time token exchange validation, and runner-token exclusion.",
+            "route": "/api/pairing-tokens",
+            "routes": [
+              "/api/pairing/install.sh",
+              "/api/pairing-tokens",
+              "/api/pairing-tokens/exchange",
+              "/api/pairing-tokens/:id/revoke"
+            ],
+            "codePaths": [
+              "src/routes/pairing.js",
+              "src/core/pairing.js",
+              "public/js/modules/runner-pairing.js"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "operator-lists-and-mints-pairing-tokens",
+                "title": "Authenticated operator can list and mint one-time runner pairing tokens via GET and POST /api/pairing-tokens",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/pairing-tokens"
+              },
+              {
+                "id": "pairing-exchange-rejects-missing-or-invalid-token",
+                "title": "POST /api/pairing-tokens/exchange returns 400 PAIRING_TOKEN_REQUIRED when token is missing and 401 PAIRING_TOKEN_INVALID for unknown tokens",
+                "kind": "assertion",
+                "partition": "error",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/pairing-tokens/exchange"
+              },
+              {
+                "id": "runner-token-blocked-from-pairing-management",
+                "title": "Runner Bearer tokens are rejected with 403 on GET and POST /api/pairing-tokens and revoke endpoints",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/pairing-tokens"
               }
             ]
           }
@@ -563,7 +663,13 @@
           "src/core/qa/manifest.js",
           "src/core/qa/workbench.js",
           "public/js/modules/qa-workbench.js",
-          "public/js/modules/qa-workbench-controller.js"
+          "public/js/modules/qa-workbench-controller.js",
+          "src/core/qa/tree-discovery.js",
+          "src/core/qa/coverage.js",
+          "src/core/qa/sandbox.js",
+          "src/core/qa/snapshot-sync.js",
+          "src/core/qa/bug-hunt-runner.js",
+          "src/core/qa/qa-db-store.js"
         ],
         "routes": [
           "/api/qa/overview",
