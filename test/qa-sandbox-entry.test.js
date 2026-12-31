@@ -272,9 +272,20 @@ test('FEAT-097: bootQaSandbox boots Handoff v2 .handoff/qa.json end-to-end with 
     assert.equal(health.authEnabled, true);
     assert.equal(health.authenticated, false);
 
-    // 2. Unauthenticated protected route returns 401
+    // 2. Public /api/auth/me reports unauthenticated state; protected routes return 401 AUTH_REQUIRED
+    const authMeUnauthRes = await fetch(`${sandbox.url}/api/auth/me`);
+    assert.equal(authMeUnauthRes.status, 200);
+    const authMeUnauth = await authMeUnauthRes.json();
+    assert.equal(authMeUnauth.authEnabled, true);
+    assert.equal(authMeUnauth.authenticated, false);
+    assert.equal(authMeUnauth.username, null);
+
     const unauthRes = await fetch(`${sandbox.url}/api/bootstrap`);
     assert.equal(unauthRes.status, 401);
+    const unauth2faRes = await fetch(`${sandbox.url}/api/auth/2fa/status`);
+    assert.equal(unauth2faRes.status, 401);
+    const unauth2faBody = await unauth2faRes.json();
+    assert.equal(unauth2faBody.code, 'AUTH_REQUIRED');
 
     // 3. Synthetic demo login issues HttpOnly session cookie
     const loginRes = await fetch(`${sandbox.url}/api/auth/login`, {
@@ -315,6 +326,12 @@ test('FEAT-097: bootQaSandbox boots Handoff v2 .handoff/qa.json end-to-end with 
     const qaData = await qaRes.json();
     assert.equal(qaData.ok, true);
     assert.ok(qaData.projects.some((p) => p.project?.slug === 'demo-app'));
+
+    // Unknown item chat returns 404 (matching .handoff/qa.json contract)
+    const missingChatRes = await fetch(`${sandbox.url}/api/items/DOES-NOT-EXIST/chat`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(missingChatRes.status, 404);
 
     // 5. Config endpoint redacts secrets
     const cfgRes = await fetch(`${sandbox.url}/api/config`, {

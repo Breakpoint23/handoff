@@ -332,8 +332,14 @@ if (isMain) {
 
     const shutdown = async () => {
       await Promise.race([
-        new Promise((resolve) => server.close(resolve)),
-        new Promise((resolve) => setTimeout(resolve, 2000)),
+        new Promise((resolve) => {
+          server.close(resolve);
+          server.closeAllConnections?.();
+        }),
+        new Promise((resolve) => {
+          const timer = setTimeout(resolve, 2000);
+          timer.unref?.();
+        }),
       ]);
       process.exit(0);
     };

@@ -57,13 +57,22 @@
                 "route": "/api/auth/login"
               },
               {
+                "id": "auth-me-reports-session-state",
+                "title": "GET /api/auth/me returns 200 with authenticated=false before login and authenticated=true with username after login",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/api/auth/me"
+              },
+              {
                 "id": "protected-routes-reject-unauthenticated",
                 "title": "Protected /api/* routes reject unauthenticated requests with 401 AUTH_REQUIRED",
                 "kind": "assertion",
                 "partition": "auth",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/auth/me"
+                "route": "/api/auth/2fa/status"
               },
               {
                 "id": "invalid-password-rejected",
@@ -244,7 +253,13 @@
           "public/js/modules/chat-workbench.js",
           "public/js/modules/chat-workspace.js"
         ],
-        "routes": ["/api/events", "/api/items/:id/messages", "/api/items/:id/stream", "/api/items/stream"],
+        "routes": [
+          "/api/events",
+          "/api/items/:id/chat",
+          "/api/items/:id/messages",
+          "/api/items/:id/stream",
+          "/api/items/stream"
+        ],
         "lenses": ["api-auth-sse-fuzzer", "ui-theme-console-csp"],
         "features": [
           {
@@ -269,8 +284,9 @@
           {
             "id": "item-chat-messages",
             "name": "Item Chat History",
-            "description": "Paginated conversation message retrieval for board items and agent channels.",
-            "route": "/api/items/:id/messages",
+            "description": "Paginated conversation message retrieval and item chat hydration for board items and agent channels.",
+            "route": "/api/items/:id/chat",
+            "routes": ["/api/items/:id/chat", "/api/items/:id/messages"],
             "risk": "medium",
             "behaviors": [
               {
@@ -283,13 +299,13 @@
                 "route": "/api/items/:id/messages"
               },
               {
-                "id": "messages-unknown-item-404",
-                "title": "GET /api/items/:id/messages returns 404 when the item ID does not exist",
+                "id": "chat-unknown-item-404",
+                "title": "GET /api/items/:id/chat and GET /api/items/:id/stream return 404 when the item ID does not exist",
                 "kind": "assertion",
                 "partition": "error",
                 "severity": "inconvenience",
                 "risk": "low",
-                "route": "/api/items/:id/messages"
+                "route": "/api/items/:id/chat"
               }
             ]
           }
