@@ -911,6 +911,16 @@ test('FEAT-095 snapshot-sync collects unconfigured repos, ancestor-checked TIA d
     assert.equal(snapValid.staleUnknownBase, false);
     assert.deepEqual(snapValid.changedPathsByModule.auth, ['src/auth/login.js']);
     assert.deepEqual(snapValid.changedPathsByModule.billing, []);
+    // FEAT-101: collectProjectQaSnapshot attaches bounded completeness inside treeSnapshot
+    assert.ok(snapValid.treeSnapshot.completeness, 'treeSnapshot.completeness must be populated');
+    assert.equal(typeof snapValid.treeSnapshot.completeness.completenessPct, 'number');
+    assert.ok(snapValid.treeSnapshot.completeness.totals);
+    assert.ok(Array.isArray(snapValid.treeSnapshot.completeness.unmappedFiles));
+    assert.ok(Array.isArray(snapValid.treeSnapshot.completeness.uncoveredRoutes));
+    assert.ok(Array.isArray(snapValid.treeSnapshot.completeness.uncoveredUiSurfaces));
+    assert.ok(Array.isArray(snapValid.treeSnapshot.completeness.uncoveredCliAndMcp));
+    assert.ok(Array.isArray(snapValid.treeSnapshot.completeness.shallowCatchAllModules));
+    assert.ok(snapValid.treeSnapshot.completeness.unmappedFiles.includes('src/server.js'));
 
     // Rebased / pruned non-existent SHA degrades cleanly to staleUnknownBase = true without calling git diff
     const snapUnknown = collectProjectQaSnapshot({
