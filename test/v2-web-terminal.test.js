@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { WebSocketServer } from 'ws';
 import { hashPassword } from '../src/core/auth.js';
 import {
   buildSafeTerminalEnv,
@@ -1403,4 +1406,363 @@ test('BUG-004: Controller revokes grace on last disconnect/close, guards + tab, 
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('BUG-020: real-ws runner terminal client survives HTTP 502/503/500 upgrade rejections and reconnects on 101', async () => {
+  const wss = new WebSocketServer({ noServer: true });
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+
+  const scriptedStatuses = [
+    { code: 502, reason: 'Bad Gateway' },
+    { code: 503, reason: 'Service Unavailable' },
+    { code: 500, reason: 'Internal Server Error' },
+  ];
+  let upgradeAttempts = 0;
+  let helloMsg = null;
+  const acceptedSockets = new Set();
+
+  server.on('upgrade', (req, socket, head) => {
+    if (!req.url?.startsWith('/api/runner/terminal/ws')) {
+      socket.destroy();
+      return;
+    }
+    const idx = upgradeAttempts;
+    upgradeAttempts += 1;
+    if (idx < scriptedStatuses.length) {
+      const { code, reason } = scriptedStatuses[idx];
+      socket.write(`HTTP/1.1 ${code} ${reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`);
+      socket.end();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      acceptedSockets.add(ws);
+      ws.on('close', () => acceptedSockets.delete(ws));
+      ws.on('message', (raw) => {
+        try {
+          const parsed = JSON.parse(String(raw));
+          if (parsed?.type === 'hello') helloMsg = parsed;
+        } catch {
+          // Ignore
+        }
+      });
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  const logs = [];
+  const errors = [];
+  const client = createRunnerTerminalClient({
+    serverUrl: baseUrl,
+    runnerId: 'vps-502-recovery',
+    token: 'runner-token-502',
+    enabled: true,
+    reconnectBaseMs: 20,
+    reconnectMaxMs: 40,
+    randomFn: () => 0.5,
+    logger: {
+      log: (m) => logs.push(String(m)),
+      error: (m) => errors.push(String(m)),
+    },
+  });
+
+  try {
+    assert.equal(client.start(), true);
+    await waitFor(() => client.isConnected() && helloMsg !== null, { timeoutMs: 5000 });
+    assert.equal(upgradeAttempts, 4);
+    assert.equal(errors.length, 1, `Expected single error log on first rejection, got: ${JSON.stringify(errors)}`);
+    assert.match(errors[0], /HTTP 502/);
+    assert.equal(client.isConnected(), true);
+    assert.equal(helloMsg.type, 'hello');
+    assert.equal(helloMsg.runnerId, 'vps-502-recovery');
+  } finally {
+    client.stop('test_cleanup');
+    for (const ws of acceptedSockets) {
+      ws.terminate();
+    }
+    await new Promise((resolve) => wss.close(resolve));
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('BUG-020: HTTP 403 permanent halt, stop() during CONNECTING, and res stream error sink emit zero unhandled errors', async () => {
+  // 1. Real-ws HTTP 403 permanent halt
+  const server403 = http.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+  let attempts403 = 0;
+  server403.on('upgrade', (_req, socket) => {
+    attempts403 += 1;
+    socket.write('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+    socket.end();
+  });
+  await new Promise((resolve) => server403.listen(0, '127.0.0.1', resolve));
+  const baseUrl403 = `http://127.0.0.1:${server403.address().port}`;
+
+  const logs403 = [];
+  const errors403 = [];
+  const client403 = createRunnerTerminalClient({
+    serverUrl: baseUrl403,
+    runnerId: 'vps-403-bug020',
+    token: 'runner-token-403',
+    enabled: true,
+    reconnectBaseMs: 15,
+    reconnectMaxMs: 30,
+    randomFn: () => 0.5,
+    logger: {
+      log: (m) => logs403.push(String(m)),
+      error: (m) => errors403.push(String(m)),
+    },
+  });
+
+  try {
+    assert.equal(client403.start(), true);
+    await waitFor(() => client403.getCapabilities().terminalBlockedReason === 'disabled_by_server');
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(attempts403, 1);
+    assert.equal(client403.isConnected(), false);
+    assert.equal(client403.getCapabilities().terminalEnabled, false);
+    assert.equal(client403.getCapabilities().terminalBlockedReason, 'disabled_by_server');
+    assert.equal(errors403.length, 0);
+    assert.equal(logs403.length, 1);
+    assert.equal(client403.start(), false);
+  } finally {
+    client403.stop('test_cleanup');
+    await new Promise((resolve) => server403.close(resolve));
+  }
+
+  // 2. Real-ws stop() while handshake is held open (readyState === CONNECTING)
+  const serverHang = http.createServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+  const pendingSockets = new Set();
+  let upgradeSeen = false;
+  serverHang.on('upgrade', (_req, socket) => {
+    upgradeSeen = true;
+    pendingSockets.add(socket);
+    socket.on('close', () => pendingSockets.delete(socket));
+    // Intentionally hold handshake open without writing HTTP response
+  });
+  await new Promise((resolve) => serverHang.listen(0, '127.0.0.1', resolve));
+  const baseUrlHang = `http://127.0.0.1:${serverHang.address().port}`;
+
+  const clientHang = createRunnerTerminalClient({
+    serverUrl: baseUrlHang,
+    runnerId: 'vps-connecting-stop',
+    token: 'runner-token-hang',
+    enabled: true,
+    reconnectBaseMs: 20,
+    reconnectMaxMs: 40,
+    logger: { log() {}, error() {} },
+  });
+
+  try {
+    assert.equal(clientHang.start(), true);
+    await waitFor(() => upgradeSeen);
+    clientHang.stop('runner_shutdown');
+    // Allow nextTick abortHandshake error + close to settle cleanly
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(clientHang.isConnected(), false);
+  } finally {
+    for (const sock of pendingSockets) {
+      sock.destroy();
+    }
+    await new Promise((resolve) => serverHang.close(resolve));
+  }
+
+  // 3. Response stream error sink absorbs synchronous/async 'error' emitted during res.destroy()
+  const createdSockets = [];
+  class MockEmitterWs extends EventEmitter {
+    constructor() {
+      super();
+      this.readyState = 0;
+      this.terminated = false;
+      createdSockets.push(this);
+    }
+    terminate() {
+      this.terminated = true;
+      this.readyState = 3;
+      this.emit('error', new Error('WebSocket was closed before the connection was established'));
+    }
+    close() {
+      this.readyState = 3;
+    }
+    send() {}
+  }
+
+  const scheduled = [];
+  const clientResErr = createRunnerTerminalClient({
+    serverUrl: 'http://127.0.0.1:3456',
+    runnerId: 'vps-res-error',
+    enabled: true,
+    WebSocketClass: MockEmitterWs,
+    randomFn: () => 0.5,
+    setTimeoutFn: (fn, delay) => {
+      const handle = { fn, delay, cleared: false, unref() {} };
+      scheduled.push(handle);
+      return handle;
+    },
+    clearTimeoutFn: (handle) => {
+      if (handle) handle.cleared = true;
+    },
+    logger: { log() {}, error() {} },
+  });
+
+  clientResErr.start();
+  assert.equal(createdSockets.length, 1);
+  const mockRes = new EventEmitter();
+  mockRes.statusCode = 502;
+  mockRes.resume = () => {};
+  mockRes.destroy = () => {
+    mockRes.emit('error', new Error('ECONNRESET during proxy teardown'));
+  };
+
+  // Must not throw unhandled 'error' from either mockRes or mockSocket.terminate()
+  createdSockets[0].emit('unexpected-response', {}, mockRes);
+  assert.equal(createdSockets[0].terminated, true);
+  assert.equal(createdSockets[0].listenerCount('error'), 1);
+  assert.equal(mockRes.listenerCount('error'), 1);
+  assert.equal(scheduled.length, 1);
+
+  clientResErr.stop();
+  assert.equal(scheduled[0].cleared, true);
+});
+
+test('BUG-020: scheduleReconnect applies deterministic bounded equal jitter under injected randomFn and resets after open', () => {
+  const runSequence = (randomFn, count = 7) => {
+    const sockets = [];
+    const delays = [];
+    let pendingTimer = null;
+
+    class MockWs extends EventEmitter {
+      constructor() {
+        super();
+        this.readyState = 0;
+        sockets.push(this);
+      }
+      terminate() {
+        this.readyState = 3;
+        this.emit('error', new Error('closed before established'));
+      }
+      close() {
+        this.readyState = 3;
+        this.emit('close', 1001, '');
+      }
+      send() {}
+    }
+
+    const client = createRunnerTerminalClient({
+      serverUrl: 'http://127.0.0.1:3456',
+      runnerId: 'vps-jitter',
+      enabled: true,
+      reconnectBaseMs: 1000,
+      reconnectMaxMs: 30_000,
+      WebSocketClass: MockWs,
+      randomFn,
+      setTimeoutFn: (fn, delay) => {
+        const handle = { fn, delay, cleared: false, unref() {} };
+        pendingTimer = handle;
+        delays.push(delay);
+        return handle;
+      },
+      clearTimeoutFn: (handle) => {
+        if (handle) handle.cleared = true;
+      },
+      logger: { log() {}, error() {} },
+    });
+
+    client.start();
+    for (let i = 0; i < count; i++) {
+      const sock = sockets.at(-1);
+      sock.emit('unexpected-response', {}, { statusCode: 502, on() {}, resume() {}, destroy() {} });
+      assert.ok(pendingTimer && !pendingTimer.cleared);
+      const next = pendingTimer.fn;
+      pendingTimer = null;
+      next();
+    }
+
+    return { client, sockets, delays, getPending: () => pendingTimer };
+  };
+
+  // Lower bound (randomFn = 0): 50% of capped exponential delay
+  const low = runSequence(() => 0, 7);
+  assert.deepEqual(low.delays, [500, 1000, 2000, 4000, 8000, 15000, 15000]);
+
+  // Verify reconnectAttempts resets to 0 after 'open' followed by 'close'
+  const openedSock = low.sockets.at(-1);
+  openedSock.readyState = 1;
+  openedSock.emit('open');
+  openedSock.readyState = 3;
+  openedSock.emit('close', 1006, '');
+  assert.equal(low.delays.at(-1), 500);
+  low.client.stop();
+
+  // Midpoint (randomFn = 0.5): 75% of capped exponential delay
+  const mid = runSequence(() => 0.5, 7);
+  assert.deepEqual(mid.delays, [750, 1500, 3000, 6000, 12000, 22500, 22500]);
+  mid.client.stop();
+
+  // Upper bound (randomFn = 1): 100% of capped exponential delay
+  const high = runSequence(() => 1, 7);
+  assert.deepEqual(high.delays, [1000, 2000, 4000, 8000, 16000, 30000, 30000]);
+  high.client.stop();
+
+  // Out-of-range random values are clamped to [0, 1]
+  const invalidValues = [Number.NaN, -5, 99];
+  let idx = 0;
+  const clamped = runSequence(() => invalidValues[idx++], 3);
+  assert.deepEqual(clamped.delays, [500, 1000, 4000]);
+  clamped.client.stop();
+
+  // Verify stop() clears fallback killTimer when socket emits 'close'
+  const timers = [];
+  class CloseableMockWs extends EventEmitter {
+    constructor() {
+      super();
+      this.readyState = 1;
+    }
+    close() {
+      this.readyState = 2;
+    }
+    terminate() {
+      this.readyState = 3;
+    }
+    send() {}
+  }
+  let createdWs = null;
+  const stopClient = createRunnerTerminalClient({
+    serverUrl: 'http://127.0.0.1:3456',
+    runnerId: 'vps-stop-killtimer',
+    enabled: true,
+    WebSocketClass: class extends CloseableMockWs {
+      constructor() {
+        super();
+        createdWs = this;
+      }
+    },
+    setTimeoutFn: (fn, delay) => {
+      const handle = { fn, delay, cleared: false, unrefCalled: false, unref() { this.unrefCalled = true; } };
+      timers.push(handle);
+      return handle;
+    },
+    clearTimeoutFn: (handle) => {
+      if (handle) handle.cleared = true;
+    },
+    logger: { log() {}, error() {} },
+  });
+  stopClient.start();
+  stopClient.stop('runner_shutdown');
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].delay, 250);
+  assert.equal(timers[0].unrefCalled, true);
+  assert.equal(timers[0].cleared, false);
+  createdWs.emit('close', 1001, '');
+  assert.equal(timers[0].cleared, true);
 });
