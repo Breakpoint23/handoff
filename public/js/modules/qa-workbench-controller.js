@@ -32,6 +32,9 @@ export function createQaWorkbenchState() {
     expandedInitForProject: '',
     search: '',
     filter: 'all',
+    surfaceFilter: 'all',
+    viewMode: 'outline',
+    blindSpotsOpen: false,
     rightTab: 'inspector',
     composerModules: [],
     composerLenses: [],
@@ -182,6 +185,8 @@ export function createQaWorkbenchController({
     qa.expandedInitForProject = '';
     qa.search = '';
     qa.filter = 'all';
+    qa.surfaceFilter = 'all';
+    qa.blindSpotsOpen = false;
     qa.composerModules = [];
     qa.composerText = '';
   }
@@ -561,6 +566,151 @@ export function createQaWorkbenchController({
           showToast(err?.message || 'Failed to dispatch module Bug Hunt', 'error');
         }
       },
+      onHuntFeature: async (scopeNodeId) => {
+        const targetSlug = getState().project;
+        if (!targetSlug || targetSlug === 'all' || targetSlug === 'general' || !scopeNodeId) return;
+        try {
+          const res = await api.triggerQaBugHunt(targetSlug, {
+            scopeNodeIds: [scopeNodeId],
+            lenses: getQaState().composerLenses,
+          });
+          if (res.session?.id) trackQaSessionId(targetSlug, res.session.id, true);
+          pushLiveFeedEntry(targetSlug, {
+            sender: 'You',
+            kind: 'status',
+            text: `Dispatched feature-scoped Bug Hunt for "${scopeNodeId}"`,
+          });
+          getQaState().rightTab = 'chat';
+          showToast(`Hunting feature "${scopeNodeId}"`, 'success');
+          render();
+          onRunnersChanged().catch(() => {});
+        } catch (err) {
+          showToast(err?.message || 'Failed to dispatch feature Bug Hunt', 'error');
+        }
+      },
+      onDeepenModule: async ({ moduleId = '', unmappedPaths = null, note = '' } = {}) => {
+        const targetSlug = getState().project;
+        if (!targetSlug || targetSlug === 'all' || targetSlug === 'general') return;
+        const cleanMod = String(moduleId || '').trim();
+        const cleanPaths = Array.isArray(unmappedPaths)
+          ? [...new Set(unmappedPaths.map((p) => String(p || '').trim()).filter(Boolean))].slice(0, 40)
+          : [];
+        if (!cleanMod && cleanPaths.length === 0) return;
+        try {
+          const payload = {
+            mode: 'deepen_module',
+            ...(cleanMod ? { moduleId: cleanMod } : {}),
+            ...(cleanPaths.length > 0 ? { unmappedPaths: cleanPaths } : {}),
+            ...(note ? { note: String(note).slice(0, 500) } : {}),
+          };
+          const res = await api.applyQaTree(targetSlug, payload);
+          const refLabel = res.item?.id || res.proposal?.id || cleanMod || cleanPaths[0];
+          showToast(`Queued deepen_module PR (${refLabel})`, 'success');
+          await Promise.all([
+            onDataChanged().catch(() => {}),
+            refreshView({ slug: getState().project, silent: true }),
+          ]);
+        } catch (err) {
+          showToast(err?.message || 'Failed to queue deepen_module update', 'error');
+        }
+      },
+      onToggleBlindSpots: () => {
+        qa.blindSpotsOpen = !qa.blindSpotsOpen;
+        render();
+      },
+      onCoverBlindSpots: async (slug) => {
+        const targetSlug = slug || getState().project;
+        if (!targetSlug || targetSlug === 'all' || targetSlug === 'general') return;
+        const completeness = qa.byProject[targetSlug]?.state?.tree_snapshot?.completeness || null;
+        const pathSet = new Set();
+        const addPath = (raw) => {
+          if (typeof raw !== 'string') return;
+          const clean = raw.trim();
+          if (
+            !clean ||
+            clean.includes('\0') ||
+            /[\r\n]/.test(clean) ||
+            clean.startsWith('/') ||
+            clean.startsWith('\\') ||
+            clean.startsWith('~') ||
+            /^[A-Za-z]:/.test(clean)
+          ) {
+            return;
+          }
+          const parts = clean.replace(/\\/g, '/').split('/');
+          if (parts.some((seg) => seg === '..')) return;
+          const normalized = parts.filter((seg) => seg !== '' && seg !== '.').join('/');
+          if (!normalized || normalized.length > 300) return;
+          if (pathSet.size < 40) pathSet.add(normalized);
+        };
+        for (const p of Array.isArray(completeness?.unmappedFiles) ? completeness.unmappedFiles : []) addPath(p);
+        for (const u of Array.isArray(completeness?.uncoveredUiSurfaces) ? completeness.uncoveredUiSurfaces : []) addPath(u?.file);
+        for (const r of Array.isArray(completeness?.uncoveredRoutes) ? completeness.uncoveredRoutes : []) addPath(r?.file);
+        for (const c of Array.isArray(completeness?.uncoveredCliAndMcp) ? completeness.uncoveredCliAndMcp : []) addPath(c?.file);
+        const firstShallowMod = String(completeness?.shallowCatchAllModules?.[0]?.moduleId || '').trim();
+        const unmappedPaths = [...pathSet];
+        try {
+          const payload =
+            firstShallowMod || unmappedPaths.length > 0
+              ? {
+                  mode: 'deepen_module',
+                  ...(firstShallowMod ? { moduleId: firstShallowMod } : {}),
+                  ...(unmappedPaths.length > 0 ? { unmappedPaths } : {}),
+                  note: `Cover ${Number(completeness?.blindSpotCount || unmappedPaths.length || 1)} behavioral blind spot(s) across UI, routes, CLI/MCP, and shallow modules.`,
+                }
+              : {
+                  mode: 'refresh',
+                  note: 'Cover remaining behavioral blind spots in .handoff/qa.json.',
+                };
+          const res = await api.applyQaTree(targetSlug, payload);
+          const refLabel = res.item?.id || res.proposal?.id || payload.mode;
+          showToast(`Queued blind-spot coverage PR (${refLabel})`, 'success');
+          await Promise.all([
+            onDataChanged().catch(() => {}),
+            refreshView({ slug: getState().project, silent: true }),
+          ]);
+        } catch (err) {
+          showToast(err?.message || 'Failed to queue blind-spot coverage PR', 'error');
+        }
+      },
+      onPrefillComment: (text) => {
+        qa.rightTab = 'inspector';
+        render();
+        const inputEl = getContainer()?.querySelector?.('.qa-comment-input');
+        if (inputEl) {
+          inputEl.value = String(text || '');
+          inputEl.focus?.();
+        }
+      },
+      onViewModeChange: (mode) => {
+        qa.viewMode = mode === 'visual-map' ? 'visual-map' : 'outline';
+        render();
+      },
+      onSurfaceFilterChange: (surfaceId) => {
+        qa.surfaceFilter = surfaceId || 'all';
+        render();
+      },
+      onExpandAll: () => {
+        const curSlug = getState().project;
+        const mods = Array.isArray(qa.byProject[curSlug]?.state?.tree_snapshot?.modules)
+          ? qa.byProject[curSlug].state.tree_snapshot.modules
+          : [];
+        const next = new Set();
+        for (const mod of mods) {
+          const modNodeId = mod.nodeId || mod.id;
+          if (modNodeId) next.add(modNodeId);
+          for (const feat of Array.isArray(mod.features) ? mod.features : []) {
+            const featNodeId = feat.nodeId || (mod.id && feat.id ? `${mod.id}/${feat.id}` : '');
+            if (featNodeId) next.add(featNodeId);
+          }
+        }
+        qa.expandedIds = next;
+        render();
+      },
+      onCollapseAll: () => {
+        qa.expandedIds = new Set();
+        render();
+      },
       onSelectNode: (nodeId, { preserveFocus = false } = {}) => {
         qa.selectedNodeId = nodeId;
         qa.focusedNodeId = nodeId;
@@ -598,9 +748,11 @@ export function createQaWorkbenchController({
           comments: projectQa.comments || [],
           danglingCodePaths: projectQa.state?.dangling_code_paths || [],
           latestRun: projectQa.latestRun || null,
+          runs: projectQa.runs || [],
           state: projectQa.state || null,
           query: qa.search,
           filter: qa.filter,
+          surface: qa.surfaceFilter,
         });
         const visible = flattenVisibleTreeNodes(vm.modules, qa.expandedIds);
         const act = resolveTreeKeyAction(visible, nodeId, key);
