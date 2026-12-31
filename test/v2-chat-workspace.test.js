@@ -427,14 +427,15 @@ test('FEAT-065 static regression checks: Style 3 nav, unified Tasks, docked draw
   assert.equal(/<[^>]*\son[a-z]+\s*=\s*['"]/i.test(modJs), false, 'chat-workspace.js must have zero inline HTML on* handlers');
   assert.equal(/<[^>]*\sstyle\s*=\s*['"]/i.test(modJs), false, 'chat-workspace.js must have zero inline HTML style= attributes');
 
-  // Style 3 top nav: 5 primary links in exact order inside #viewTabs
+  // Style 3 top nav: 6 primary links in exact order inside #viewTabs
   const viewTabsMatch = /<div[^>]*id="viewTabs"[^>]*>([\s\S]*?)<\/div>/.exec(indexHtml);
   assert.ok(viewTabsMatch, 'Expected #viewTabs container');
   const tabsHtml = viewTabsMatch[1];
   const tabOrder = [...tabsHtml.matchAll(/id="(nav[A-Za-z]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(tabOrder, ['navInbox', 'navBoard', 'navProposals', 'navRunners', 'navUsage']);
+  assert.deepEqual(tabOrder, ['navInbox', 'navBoard', 'navProposals', 'navRunners', 'navQa', 'navUsage']);
   assert.ok(tabsHtml.includes('id="runnerStatusDot"'), '#navRunners must carry #runnerStatusDot');
   assert.ok(tabsHtml.includes('id="runnerActiveBadge"'), '#navRunners must carry #runnerActiveBadge');
+  assert.ok(tabsHtml.includes('id="qaAlertBadge"'), '#navQa must carry #qaAlertBadge');
   assert.ok(tabsHtml.includes('id="quotaAlertBadge"'), '#navUsage must carry #quotaAlertBadge');
 
   // Single static #navList inside #tasksViewModeBar (zero duplicate IDs across entire index.html)

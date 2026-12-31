@@ -203,6 +203,15 @@ import {
   resolveAdjacentThreadId,
   renderProjectGroupedSidebarHtml,
 } from './modules/chat-workspace.js';
+import {
+  computeQaNavBadgeCount,
+  buildFunctionalityTreeViewModel,
+  flattenVisibleTreeNodes,
+  resolveTreeKeyAction,
+  renderQaOverviewHtml,
+  renderProjectQaWorkbenchHtml,
+  bindQaWorkbenchEvents,
+} from './modules/qa-workbench.js';
 
 const ONBOARDING_DISMISSED_KEY = 'handoff.onboarding.dismissed';
 
@@ -374,10 +383,30 @@ const state = {
   runnersPanel: createRunnersPanelState(),
   chatActivityExpandState: createActivityExpandState(),
   approvalModal: createApprovalModalState(),
+  qa: {
+    overview: null,
+    byProject: {},
+    loading: false,
+    error: '',
+    selectedNodeId: '',
+    focusedNodeId: '',
+    expandedIds: new Set(),
+    expandedInitForProject: '',
+    search: '',
+    filter: 'all',
+    rightTab: 'inspector',
+    composerModules: [],
+    composerLenses: [],
+    composerText: '',
+    liveFeedByProject: {},
+    seq: 0,
+  },
 };
 
 let globalStream = null;
 let itemStream = null;
+let qaItemStream = null;
+let qaItemStreamSlug = '';
 let currentStreamKey = '';
 let pane2Controller = null;
 let terminalController = null;
@@ -680,6 +709,7 @@ function toggleTheme() {
 async function performLogout() {
   sidebarMenuController?.close();
   closeModal('projectSheetModal');
+  disconnectQaStream();
   try {
     await api.logout();
     window.location.reload();
@@ -1615,6 +1645,26 @@ function renderSidebar() {
     quotaBadge.textContent = String(quotaAlerts);
     quotaBadge.classList.toggle('hidden', quotaAlerts <= 0);
   }
+  const qaCounts = computeQaNavBadgeCount({
+    overview: state.qa.overview,
+    activeProject: state.project,
+    activeSessions: state.runners?.active || [],
+  });
+  const qaAlertBadge = $('qaAlertBadge');
+  if (qaAlertBadge) {
+    qaAlertBadge.textContent = String(qaCounts.total);
+    qaAlertBadge.classList.toggle('hidden', qaCounts.total <= 0);
+    qaAlertBadge.classList.toggle('badge-warn', qaCounts.blockers > 0);
+    qaAlertBadge.classList.toggle('badge-accent', qaCounts.blockers === 0);
+  }
+  if ($('navQa')) {
+    $('navQa').title =
+      qaCounts.blockers > 0
+        ? `QA Workbench — ${qaCounts.blockers} open blocker${qaCounts.blockers === 1 ? '' : 's'}${qaCounts.liveRuns > 0 ? `, ${qaCounts.liveRuns} live run` : ''}`
+        : qaCounts.liveRuns > 0
+          ? `QA Workbench — ${qaCounts.liveRuns} live QA run${qaCounts.liveRuns === 1 ? '' : 's'}`
+          : 'QA Workbench & Living Functionality Tree';
+  }
   const quotaOverall = formatQuotaStatusMeta(state.quota?.overallStatus || 'unknown');
   const quotaStatusText = $('quotaStatusText');
   if (quotaStatusText) {
@@ -1654,6 +1704,12 @@ function renderSidebar() {
   if (mobileRunBadge) {
     mobileRunBadge.textContent = String(activeCount);
     mobileRunBadge.classList.toggle('hidden', activeCount <= 0);
+  }
+  const mobileQaBadge = $('mobileQaBadge');
+  if (mobileQaBadge) {
+    mobileQaBadge.textContent = String(qaCounts.total);
+    mobileQaBadge.classList.toggle('hidden', qaCounts.total <= 0);
+    mobileQaBadge.classList.toggle('is-blocker', qaCounts.blockers > 0);
   }
 
   document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
@@ -1861,6 +1917,21 @@ function renderTopbar() {
     titleEl.textContent = 'Quota Monitoring & Usage Dashboard';
     const overall = formatQuotaStatusMeta(state.quota?.overallStatus || 'unknown');
     countEl.textContent = `${overall.icon} ${overall.label}`;
+  } else if (state.view === 'qa') {
+    titleEl.textContent = activeProj ? `${activeProj.name} · QA` : 'All Projects · QA';
+    const qaCounts = computeQaNavBadgeCount({
+      overview: state.qa.overview,
+      activeProject: state.project,
+      activeSessions: state.runners?.active || [],
+    });
+    if (state.project === 'all' || state.project === 'general') {
+      const projCount = state.qa.overview?.projects?.length || 0;
+      countEl.textContent = `${projCount} project${projCount === 1 ? '' : 's'} · ${qaCounts.blockers} blocker${qaCounts.blockers === 1 ? '' : 's'}`;
+    } else {
+      const projQa = state.qa.byProject[state.project];
+      const modCount = projQa?.state?.tree_snapshot?.modules?.length || 0;
+      countEl.textContent = `${modCount} module${modCount === 1 ? '' : 's'} · ${qaCounts.blockers} blocker${qaCounts.blockers === 1 ? '' : 's'}`;
+    }
   } else if (state.view === 'inbox') {
     titleEl.textContent = activeProj ? activeProj.name : 'All Projects';
     const items = getFilteredItems();
@@ -3165,12 +3236,499 @@ function renderMain({ skipAutoOpenThread = false } = {}) {
   if (!isDesktopChatSplit({ view: state.view, isCompactViewport: isCompactWorkbenchViewport() })) {
     undockItemDrawer({ closeIfDocked: true });
   }
+  if (state.view !== 'qa') {
+    disconnectQaStream();
+  }
   if (state.view === 'inbox') renderInboxView({ skipAutoOpenThread });
   else if (state.view === 'board') renderBoardView();
   else if (state.view === 'list') renderListView();
   else if (state.view === 'proposals') renderProposalsView();
   else if (state.view === 'runners') renderRunnersView();
+  else if (state.view === 'qa') renderQaView();
   else if (state.view === 'usage') renderUsageView();
+}
+
+function disconnectQaStream() {
+  if (qaItemStream) {
+    qaItemStream.close();
+    qaItemStream = null;
+  }
+  qaItemStreamSlug = '';
+}
+
+function resetQaProjectSelection() {
+  state.qa.selectedNodeId = '';
+  state.qa.focusedNodeId = '';
+  state.qa.expandedInitForProject = '';
+  state.qa.search = '';
+  state.qa.filter = 'all';
+  state.qa.composerModules = [];
+  state.qa.composerText = '';
+}
+
+function pushQaLiveFeedEntry(slug, entry) {
+  if (!slug) return;
+  const list = state.qa.liveFeedByProject[slug] || [];
+  list.push({
+    sender: entry.sender || 'QA Agent',
+    kind: entry.kind || 'status',
+    text: String(entry.text || '').slice(0, 600),
+    at: entry.at || new Date().toISOString(),
+  });
+  if (list.length > 30) list.splice(0, list.length - 30);
+  state.qa.liveFeedByProject[slug] = list;
+}
+
+function syncQaItemStream() {
+  const slug = state.project;
+  if (state.view !== 'qa' || !slug || slug === 'all' || slug === 'general') {
+    disconnectQaStream();
+    return;
+  }
+  if (qaItemStreamSlug === slug && qaItemStream && !qaItemStream.isClosed?.()) {
+    return;
+  }
+  disconnectQaStream();
+  qaItemStreamSlug = slug;
+  const agentItemId = canonicalAgentIdForProject(slug);
+  qaItemStream = connectItemStream(agentItemId, {
+    onReconnect: () => {
+      if (state.view === 'qa' && state.project === slug) {
+        refreshQaView({ slug }).catch(() => {});
+      }
+    },
+    session_update: ({ session }) => {
+      if (!session) return;
+      const meta = session.metadata && typeof session.metadata === 'object' ? session.metadata : {};
+      const isQa =
+        meta.qa_mode === 'bug-hunt' ||
+        meta.qa_mode === 'stage-qa' ||
+        Boolean(meta.orchestration?.qaMode || meta.orchestration?.qaVerdict);
+      if (!isQa) return;
+      const verdict = meta.orchestration?.qaVerdict ? ` (${meta.orchestration.qaVerdict})` : '';
+      pushQaLiveFeedEntry(slug, {
+        sender: 'QA Session',
+        kind: session.status === 'failed' ? 'error' : 'status',
+        text: `Session ${session.status}${verdict}${session.error ? `: ${session.error}` : ''}`,
+        at: session.updated_at || new Date().toISOString(),
+      });
+      if (state.view === 'qa' && state.project === slug) {
+        if (state.qa.rightTab === 'chat') renderQaView();
+        if (['completed', 'failed', 'cancelled'].includes(session.status)) {
+          refreshQaView({ slug }).catch(() => {});
+        }
+      }
+    },
+    message: ({ message }) => {
+      if (!message) return;
+      const rawContent = String(message.content || '').trim();
+      if (!rawContent) return;
+      pushQaLiveFeedEntry(slug, {
+        sender: message.sender_name || message.sender_type || 'QA Agent',
+        kind: message.kind || 'text',
+        text: rawContent,
+        at: message.created_at || new Date().toISOString(),
+      });
+      if (state.view === 'qa' && state.project === slug && state.qa.rightTab === 'chat') {
+        renderQaView();
+      }
+    },
+  });
+}
+
+async function refreshQaOverview() {
+  try {
+    const res = await api.getQaOverview();
+    state.qa.overview = res;
+    renderSidebar();
+    renderTopbar();
+    if (state.view === 'qa' && (state.project === 'all' || state.project === 'general')) {
+      renderQaView();
+    }
+    return res;
+  } catch {
+    return null;
+  }
+}
+
+async function refreshQaView({ slug = state.project } = {}) {
+  const targetSlug = String(slug || 'all').trim() || 'all';
+  const seq = ++state.qa.seq;
+  state.qa.loading = true;
+  state.qa.error = '';
+  if (state.view === 'qa') {
+    renderQaView();
+  }
+
+  try {
+    if (targetSlug === 'all' || targetSlug === 'general') {
+      const overview = await api.getQaOverview();
+      if (seq !== state.qa.seq) return;
+      state.qa.overview = overview;
+      state.qa.loading = false;
+      renderSidebar();
+      renderTopbar();
+      if (state.view === 'qa') renderQaView();
+      return;
+    }
+
+    const [projectQa, overview] = await Promise.all([
+      api.getProjectQa(targetSlug),
+      api.getQaOverview().catch(() => null),
+    ]);
+    if (seq !== state.qa.seq) return;
+    state.qa.byProject[targetSlug] = projectQa;
+    if (overview) state.qa.overview = overview;
+    state.qa.loading = false;
+
+    const mods = Array.isArray(projectQa?.state?.tree_snapshot?.modules)
+      ? projectQa.state.tree_snapshot.modules
+      : [];
+    if (state.qa.expandedInitForProject !== targetSlug) {
+      state.qa.expandedIds = new Set(mods.map((m) => m.nodeId || m.id).filter(Boolean));
+      state.qa.expandedInitForProject = targetSlug;
+      if (!state.qa.selectedNodeId && mods[0]) {
+        const firstId = mods[0].nodeId || mods[0].id;
+        state.qa.selectedNodeId = firstId;
+        state.qa.focusedNodeId = firstId;
+      }
+    }
+
+    renderSidebar();
+    renderTopbar();
+    if (state.view === 'qa' && state.project === targetSlug) {
+      renderQaView();
+    }
+  } catch (err) {
+    if (seq !== state.qa.seq) return;
+    state.qa.loading = false;
+    state.qa.error = err.message || 'Failed to load QA Workbench';
+    if (state.view === 'qa') renderQaView();
+  }
+}
+
+function focusQaTreeNodeElement(nodeId) {
+  if (!nodeId) return;
+  const items = $('mainContent')?.querySelectorAll('[role="treeitem"][data-qa-node-id]') || [];
+  for (const el of items) {
+    if (el.dataset.qaNodeId === nodeId) {
+      el.focus();
+      break;
+    }
+  }
+}
+
+function renderQaView() {
+  const container = $('mainContent');
+  if (!container) return;
+  syncQaItemStream();
+
+  // Preserve active input focus/selection and comment draft across async SSE/refresh re-renders
+  const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+  let restoreSelector = '';
+  let restoreStart = null;
+  let restoreEnd = null;
+  const commentInputEl = container.querySelector('.qa-comment-input');
+  const preservedCommentDraft = commentInputEl ? commentInputEl.value : '';
+  const preservedCommentNodeId =
+    container.querySelector('.qa-comment-form input[name="nodeId"]')?.value ?? '';
+  if (activeEl && container.contains(activeEl)) {
+    if (activeEl.matches('[data-qa-tree-search]')) restoreSelector = '[data-qa-tree-search]';
+    else if (activeEl.matches('[data-qa-composer-input]')) restoreSelector = '[data-qa-composer-input]';
+    else if (activeEl.matches('.qa-comment-input')) restoreSelector = '.qa-comment-input';
+    if (restoreSelector) {
+      restoreStart = activeEl.selectionStart;
+      restoreEnd = activeEl.selectionEnd;
+    }
+  }
+
+  const isAll = state.project === 'all' || state.project === 'general';
+  const qaPluginsEnabled =
+    state.qa.overview?.qaPluginsEnabled !== false && state.config?.features?.qaPlugins !== false;
+
+  if (isAll) {
+    container.innerHTML = renderQaOverviewHtml({
+      overview: state.qa.overview,
+      runners: state.runners,
+      qaPluginsEnabled,
+      loading: state.qa.loading,
+      error: state.qa.error,
+    });
+  } else {
+    const projectQa = state.qa.byProject[state.project] || {
+      project: state.projects.find((p) => p.slug === state.project) || {
+        slug: state.project,
+        name: state.project,
+      },
+      qaPluginsEnabled,
+      onboardingStatus: 'unconfigured',
+      state: null,
+      staleness: null,
+      latestRun: null,
+      runs: [],
+      findings: [],
+      comments: [],
+    };
+    container.innerHTML = renderProjectQaWorkbenchHtml({
+      projectQa,
+      uiState: {
+        ...state.qa,
+        projectSlug: state.project,
+      },
+      runners: state.runners,
+      liveFeed: state.qa.liveFeedByProject[state.project] || [],
+      qaPluginsEnabled: projectQa.qaPluginsEnabled !== false && qaPluginsEnabled,
+      loading: state.qa.loading,
+      error: state.qa.error,
+    });
+  }
+
+  if (preservedCommentDraft) {
+    const nextCommentInput = container.querySelector('.qa-comment-input');
+    const nextCommentNodeId =
+      container.querySelector('.qa-comment-form input[name="nodeId"]')?.value ?? '';
+    if (nextCommentInput && !nextCommentInput.value && nextCommentNodeId === preservedCommentNodeId) {
+      nextCommentInput.value = preservedCommentDraft;
+    }
+  }
+  if (restoreSelector) {
+    const nextActive = container.querySelector(restoreSelector);
+    if (nextActive) {
+      nextActive.focus();
+      if (restoreStart !== null && restoreEnd !== null) {
+        try {
+          nextActive.setSelectionRange(restoreStart, restoreEnd);
+        } catch {
+          // Ignore selection error
+        }
+      }
+    }
+  }
+
+  bindQaWorkbenchEvents(container, {
+    onRefresh: () => {
+      refreshQaView()
+        .then(() => showToast('QA Workbench refreshed'))
+        .catch((err) => showToast(err.message || 'QA refresh failed', 'error'));
+    },
+    onOpenProject: (slug) => {
+      if (!slug) return;
+      state.project = slug;
+      resetQaProjectSelection();
+      renderMain();
+      refreshQaView({ slug }).catch(() => {});
+    },
+    onApplyTree: async (slug, mode) => {
+      const targetSlug = slug || state.project;
+      if (!targetSlug || targetSlug === 'all' || targetSlug === 'general') return;
+      try {
+        const res = await api.applyQaTree(targetSlug, { mode });
+        const refLabel = res.item?.id || res.proposal?.id || mode;
+        showToast(`Queued QA tree ${mode} (${refLabel})`, 'success');
+        await Promise.all([refreshData().catch(() => {}), refreshQaView({ slug: state.project })]);
+      } catch (err) {
+        showToast(err.message || 'Failed to apply QA tree update', 'error');
+      }
+    },
+    onHuntProject: async (slug) => {
+      const targetSlug = slug || state.project;
+      if (!targetSlug || targetSlug === 'all' || targetSlug === 'general') return;
+      try {
+        const res = await api.triggerQaBugHunt(targetSlug, {});
+        pushQaLiveFeedEntry(targetSlug, {
+          sender: 'You',
+          kind: 'status',
+          text: `Dispatched Bug Hunt sweep (${res.targetItemId || 'AGENT'})`,
+        });
+        if (state.project === targetSlug) state.qa.rightTab = 'chat';
+        showToast(`Bug Hunt dispatched for ${targetSlug}`, 'success');
+        renderQaView();
+        refreshRunners().catch(() => {});
+      } catch (err) {
+        showToast(err.message || 'Failed to dispatch Bug Hunt', 'error');
+      }
+    },
+    onHuntModule: async (moduleId) => {
+      const targetSlug = state.project;
+      if (!targetSlug || targetSlug === 'all' || targetSlug === 'general' || !moduleId) return;
+      try {
+        await api.triggerQaBugHunt(targetSlug, {
+          modules: [moduleId],
+          lenses: state.qa.composerLenses,
+        });
+        pushQaLiveFeedEntry(targetSlug, {
+          sender: 'You',
+          kind: 'status',
+          text: `Dispatched module-scoped Bug Hunt for module "${moduleId}"`,
+        });
+        state.qa.rightTab = 'chat';
+        showToast(`Hunting module "${moduleId}"`, 'success');
+        renderQaView();
+        refreshRunners().catch(() => {});
+      } catch (err) {
+        showToast(err.message || 'Failed to dispatch module Bug Hunt', 'error');
+      }
+    },
+    onSelectNode: (nodeId) => {
+      state.qa.selectedNodeId = nodeId;
+      state.qa.focusedNodeId = nodeId;
+      renderQaView();
+    },
+    onToggleNode: (nodeId) => {
+      if (state.qa.expandedIds.has(nodeId)) state.qa.expandedIds.delete(nodeId);
+      else state.qa.expandedIds.add(nodeId);
+      state.qa.focusedNodeId = nodeId;
+      renderQaView();
+    },
+    onCommentNode: (nodeId) => {
+      state.qa.selectedNodeId = nodeId;
+      state.qa.focusedNodeId = nodeId;
+      state.qa.rightTab = 'inspector';
+      renderQaView();
+      container.querySelector('.qa-comment-input')?.focus();
+    },
+    onSearchChange: (q) => {
+      state.qa.search = q;
+      renderQaView();
+    },
+    onFilterChange: (filterId) => {
+      state.qa.filter = filterId || 'all';
+      renderQaView();
+    },
+    onTreeKeydown: (nodeId, key) => {
+      const projectQa = state.qa.byProject[state.project];
+      if (!projectQa) return;
+      const vm = buildFunctionalityTreeViewModel({
+        treeSnapshot: projectQa.state?.tree_snapshot || null,
+        staleness: projectQa.staleness,
+        findings: projectQa.findings || [],
+        comments: projectQa.comments || [],
+        danglingCodePaths: projectQa.state?.dangling_code_paths || [],
+        latestRun: projectQa.latestRun || null,
+        state: projectQa.state || null,
+        query: state.qa.search,
+        filter: state.qa.filter,
+      });
+      const visible = flattenVisibleTreeNodes(vm.modules, state.qa.expandedIds);
+      const act = resolveTreeKeyAction(visible, nodeId, key);
+      if (!act.handled) return;
+      if (act.expandNodeId) state.qa.expandedIds.add(act.expandNodeId);
+      if (act.collapseNodeId) state.qa.expandedIds.delete(act.collapseNodeId);
+      if (Array.isArray(act.expandNodeIds)) {
+        for (const id of act.expandNodeIds) state.qa.expandedIds.add(id);
+      }
+      if (act.focusNodeId) {
+        state.qa.focusedNodeId = act.focusNodeId;
+        state.qa.selectedNodeId = act.focusNodeId;
+      }
+      renderQaView();
+      focusQaTreeNodeElement(state.qa.focusedNodeId);
+    },
+    onRightTabChange: (tab) => {
+      state.qa.rightTab = tab || 'inspector';
+      renderQaView();
+    },
+    onJumpToNode: (nodeId) => {
+      if (!nodeId) return;
+      const parts = String(nodeId).split('/');
+      if (parts.length >= 2) state.qa.expandedIds.add(parts[0]);
+      if (parts.length >= 3) state.qa.expandedIds.add(`${parts[0]}/${parts[1]}`);
+      state.qa.selectedNodeId = nodeId;
+      state.qa.focusedNodeId = nodeId;
+      state.qa.rightTab = 'inspector';
+      renderQaView();
+      focusQaTreeNodeElement(nodeId);
+    },
+    onOpenItem: (itemId) => {
+      if (!itemId) return;
+      openItemFromView(itemId, { fromView: 'qa', initialPane: 'chat' });
+    },
+    onCreateComment: async ({ nodeId, nodePath, comment }) => {
+      const targetSlug = state.project;
+      if (!targetSlug || targetSlug === 'all' || targetSlug === 'general') return;
+      try {
+        await api.createQaComment(targetSlug, { nodeId, nodePath, comment });
+        const inputEl = $('mainContent')?.querySelector('.qa-comment-input');
+        if (inputEl) inputEl.value = '';
+        showToast('Tree comment pinned', 'success');
+        await refreshQaView({ slug: targetSlug });
+      } catch (err) {
+        showToast(err.message || 'Failed to add comment', 'error');
+      }
+    },
+    onDeleteComment: async (commentId) => {
+      const targetSlug = state.project;
+      if (!targetSlug || !commentId) return;
+      try {
+        await api.deleteQaComment(targetSlug, commentId);
+        showToast('Comment removed');
+        await refreshQaView({ slug: targetSlug });
+      } catch (err) {
+        showToast(err.message || 'Failed to remove comment', 'error');
+      }
+    },
+    onTriageFinding: async (findingId, action) => {
+      const targetSlug = state.project;
+      if (!targetSlug || !findingId || !action) return;
+      try {
+        const res = await api.triageQaFinding(targetSlug, findingId, { action });
+        if (action === 'create_ticket' && res.item?.id) {
+          showToast(`Created bug ticket ${res.item.id}`, 'success');
+        } else if (action === 'mark_intended_behavior') {
+          showToast('Marked as intended behavior & pinned tree comment', 'success');
+        } else if (action === 'reverify') {
+          state.qa.rightTab = 'chat';
+          showToast('Queued module re-verification sweep', 'success');
+        } else {
+          showToast(`Finding updated (${action})`);
+        }
+        await Promise.all([refreshData().catch(() => {}), refreshQaView({ slug: targetSlug })]);
+      } catch (err) {
+        showToast(err.message || 'Finding triage failed', 'error');
+      }
+    },
+    onToggleComposerModule: (moduleId) => {
+      if (!moduleId) return;
+      const set = new Set(state.qa.composerModules);
+      if (set.has(moduleId)) set.delete(moduleId);
+      else set.add(moduleId);
+      state.qa.composerModules = [...set];
+      renderQaView();
+    },
+    onToggleComposerLens: (lensId) => {
+      if (!lensId) return;
+      const set = new Set(state.qa.composerLenses);
+      if (set.has(lensId)) set.delete(lensId);
+      else set.add(lensId);
+      state.qa.composerLenses = [...set];
+      renderQaView();
+    },
+    onComposerInput: (text) => {
+      state.qa.composerText = text;
+    },
+    onSubmitComposer: async ({ prompt }) => {
+      const targetSlug = state.project;
+      if (!targetSlug || targetSlug === 'all' || targetSlug === 'general') return;
+      try {
+        await api.triggerQaBugHunt(targetSlug, {
+          modules: state.qa.composerModules,
+          lenses: state.qa.composerLenses,
+          prompt,
+        });
+        pushQaLiveFeedEntry(targetSlug, {
+          sender: 'You',
+          kind: 'text',
+          text: prompt || `Run QA sweep (${state.qa.composerModules.join(', ') || 'all modules'})`,
+        });
+        state.qa.composerText = '';
+        showToast('QA check dispatched', 'success');
+        renderQaView();
+        refreshRunners().catch(() => {});
+      } catch (err) {
+        showToast(err.message || 'Failed to dispatch QA check', 'error');
+      }
+    },
+  });
 }
 
 function bindQuickStatusSelects(container) {
@@ -5907,6 +6465,10 @@ async function refreshData() {
   }
   if (state.view === 'usage') {
     refreshQuotaAndUsage().catch(() => {});
+  } else if (state.view === 'qa') {
+    refreshQaView().catch(() => {});
+  } else {
+    refreshQaOverview().catch(() => {});
   }
   if (state.activeItemId) {
     syncChatHarnessPicker({ resetSelection: false });
@@ -5966,6 +6528,15 @@ function startGlobalEvents() {
     runner_updated: () => refreshRunners().catch(() => {}),
     terminal_updated: () => refreshRunners().catch(() => {}),
     quota_updated: () => refreshQuotaAndUsage().catch(() => {}),
+    qa_updated: (ev) => {
+      refreshQaOverview().catch(() => {});
+      if (state.view === 'qa') {
+        const evSlug = String(ev?.projectSlug || '').trim();
+        if (state.project === 'all' || state.project === 'general' || !evSlug || evSlug === state.project) {
+          refreshQaView().catch(() => {});
+        }
+      }
+    },
   });
 }
 
@@ -6218,6 +6789,8 @@ function bindEvents() {
       refreshRunners({ includeQuota: true }).catch(() => {});
     } else if (view === 'usage') {
       refreshQuotaAndUsage().catch(() => {});
+    } else if (view === 'qa') {
+      refreshQaView().catch(() => {});
     }
     $('mainContent').scrollTop = 0;
   };
@@ -6454,10 +7027,16 @@ function bindEvents() {
       if (!isScopedView(state.view)) {
         state.view = 'inbox';
       }
+      if (state.view === 'qa') {
+        resetQaProjectSelection();
+      }
       $('sidebar').classList.remove('open');
       $('sidebarBackdrop').classList.add('hidden');
       closeModal('projectSheetModal');
       renderMain();
+      if (state.view === 'qa') {
+        refreshQaView().catch(() => {});
+      }
       scrollActiveMobileProjectChipIntoView();
     }
   };
@@ -6485,7 +7064,13 @@ function bindEvents() {
       state.view = 'inbox';
     }
     closeModal('projectSheetModal');
+    if (state.view === 'qa') {
+      resetQaProjectSelection();
+    }
     renderMain();
+    if (state.view === 'qa') {
+      refreshQaView().catch(() => {});
+    }
     scrollActiveMobileProjectChipIntoView();
   });
 
@@ -6560,6 +7145,7 @@ function bindEvents() {
   $('projectSheetModal').addEventListener('click', (e) => {
     if (e.target === $('projectSheetModal')) closeModal('projectSheetModal');
   });
+  $('btnSheetQaView')?.addEventListener('click', () => switchView('qa'));
   $('btnSheetUsageView')?.addEventListener('click', () => switchView('usage'));
   $('btnSheetListView').addEventListener('click', () => switchView('list'));
   $('mobileRunnerStatusPill')?.addEventListener('click', () => switchView('runners'));
@@ -7384,6 +7970,9 @@ function bindEvents() {
     if (itemStream?.isClosed?.()) {
       itemStream.reconnect();
     }
+    if (qaItemStream?.isClosed?.()) {
+      qaItemStream.reconnect();
+    }
     refreshData().catch(() => {});
     if (state.activeItemId) {
       loadItemChat(state.activeItemId).catch(() => {});
@@ -7619,6 +8208,7 @@ async function main() {
   setUnauthorizedHandler(() => {
     if (globalStream) globalStream.close();
     disconnectItemStream();
+    disconnectQaStream();
     if (liveSyncTimer) {
       clearInterval(liveSyncTimer);
       liveSyncTimer = null;

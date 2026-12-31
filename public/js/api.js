@@ -168,6 +168,38 @@ export const api = {
     return request(`./api/usage/summary${qs ? `?${qs}` : ''}`);
   },
   getAgentPrompt: () => request('./api/agent-prompt'),
+
+  // QA Workbench & Living Functionality Tree (FEAT-096)
+  getQaOverview: () => request('./api/qa/overview'),
+  getProjectQa: (slug, { runsLimit, findingsLimit, status, tier, moduleId } = {}) => {
+    const params = new URLSearchParams();
+    if (runsLimit) params.set('runsLimit', String(runsLimit));
+    if (findingsLimit) params.set('findingsLimit', String(findingsLimit));
+    if (status) params.set('status', String(status));
+    if (tier) params.set('tier', String(tier));
+    if (moduleId) params.set('moduleId', String(moduleId));
+    const qs = params.toString();
+    return request(`./api/projects/${encodeURIComponent(slug)}/qa${qs ? `?${qs}` : ''}`);
+  },
+  triggerQaBugHunt: (slug, data = {}) =>
+    request(`./api/projects/${encodeURIComponent(slug)}/qa/bug-hunt`, { method: 'POST', body: data }),
+  triageQaFinding: (slug, findingId, data = {}) =>
+    request(
+      `./api/projects/${encodeURIComponent(slug)}/qa/findings/${encodeURIComponent(findingId)}/triage`,
+      { method: 'POST', body: data }
+    ),
+  createQaComment: (slug, data = {}) =>
+    request(`./api/projects/${encodeURIComponent(slug)}/qa/comments`, { method: 'POST', body: data }),
+  deleteQaComment: (slug, commentId) =>
+    request(
+      `./api/projects/${encodeURIComponent(slug)}/qa/comments/${encodeURIComponent(commentId)}`,
+      { method: 'DELETE' }
+    ),
+  applyQaTree: (slug, data = {}) =>
+    request(`./api/projects/${encodeURIComponent(slug)}/qa/tree/apply`, {
+      method: 'POST',
+      body: data,
+    }),
 };
 
 function createResilientEventSource(url, handlers = {}) {
