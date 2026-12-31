@@ -3,6 +3,11 @@ import path from 'node:path';
 import { TOOL_ROOT } from '../config.js';
 import { normalizeHarnessId } from '../harnesses/base.js';
 import { QA_VERDICTS, QA_FINDING_TIERS, evaluateQaFindingsVerdict } from './coverage.js';
+import {
+  matchDiffPathsToTreeModules,
+  projectTreeToLegacySurfaces,
+  filterTreeByModuleIds,
+} from './functionality-tree.js';
 import { QA_MCP_TOOL_NAMES, extractMcpToolInvocation } from '../permissions/mcp-policy.js';
 
 export const QA_LENSES = Object.freeze([
@@ -154,6 +159,106 @@ export function scopeQaDiffToSurfaces({ diffPaths = [], manifest = null } = {}) 
       .map((s) => normalizeRelPath(s?.entry || ''))
       .filter(Boolean)
   );
+  const isMcpOnlyProject = adapter === 'mcp-stdio';
+
+  // Prefer deterministic v2 Functionality Tree module codePaths when declared
+  const treeModules = Array.isArray(manifest?.tree?.modules) ? manifest.tree.modules : [];
+  if (treeModules.length > 0) {
+    const { changedPathsByModule, matchedModuleIds, unmatchedPaths } =
+      matchDiffPathsToTreeModules(manifest.tree, cleanPaths);
+    const qaConfigChanged = cleanPaths.some((p) => /(?:^|\/)\.handoff\/qa\.json$/i.test(p));
+    const allDocsOrTests =
+      cleanPaths.length > 0 && cleanPaths.every((p) => TEST_OR_DOC_PATH_RE.test(p));
+    const unmatchedNonDoc = unmatchedPaths.filter((p) => !TEST_OR_DOC_PATH_RE.test(p));
+
+    const broadScope =
+      cleanPaths.length === 0 ||
+      qaConfigChanged ||
+      allDocsOrTests ||
+      unmatchedNonDoc.length > 0 ||
+      matchedModuleIds.length === 0;
+
+    const matchedSet = new Set(matchedModuleIds);
+    const scopedModules = broadScope
+      ? treeModules
+      : treeModules.filter((m) => matchedSet.has(m.id));
+    const untouchedModules = broadScope
+      ? []
+      : treeModules.filter((m) => !matchedSet.has(m.id));
+
+    const scopedProjected = broadScope
+      ? null
+      : projectTreeToLegacySurfaces({ modules: scopedModules }, null);
+
+    const declaredLensIds = new Set();
+    for (const mod of scopedModules) {
+      for (const lid of Array.isArray(mod.lenses) ? mod.lenses : []) declaredLensIds.add(lid);
+      for (const feat of Array.isArray(mod.features) ? mod.features : []) {
+        for (const beh of Array.isArray(feat.behaviors) ? feat.behaviors : []) {
+          for (const lid of Array.isArray(beh.lenses) ? beh.lenses : []) declaredLensIds.add(lid);
+        }
+      }
+    }
+
+    const lenses =
+      declaredLensIds.size > 0
+        ? QA_LENSES.filter((l) => declaredLensIds.has(l.id))
+        : isMcpOnlyProject
+          ? [QA_LENSES[1], QA_LENSES[2]]
+          : [...QA_LENSES];
+
+    const lensIdSet = new Set(lenses.map((l) => l.id));
+    const scopedUiRoutes = isMcpOnlyProject
+      ? []
+      : broadScope
+        ? allUiRoutes
+        : scopedProjected.uiRoutes;
+    const includeUi = !isMcpOnlyProject && (broadScope || lensIdSet.has('ui-theme-console-csp'));
+    const includeApi = !isMcpOnlyProject && (broadScope || lensIdSet.has('api-auth-sse-fuzzer'));
+    const includeSse = includeApi;
+    const includeMcp =
+      isMcpOnlyProject ||
+      broadScope ||
+      scopedModules.some(
+        (m) =>
+          /mcp/i.test(m.id) ||
+          (Array.isArray(m.codePaths) &&
+            m.codePaths.some((cp) => MCP_PATH_RE.test(cp) || mcpEntryPaths.has(cp)))
+      );
+
+    const activePlugins = manifestPlugins.filter((plugin) => {
+      const p = String(plugin || '').trim().toLowerCase();
+      if (!p) return false;
+      if (broadScope) return true;
+      if (p.includes('browser') || p.includes('ui')) return includeUi;
+      if (p.includes('sse')) return includeSse;
+      if (p.includes('mcp')) return includeMcp;
+      if (p.includes('http') || p.includes('api') || p.includes('fuzz')) return includeApi;
+      return true;
+    });
+
+    const diffScopedOut = untouchedModules.map((m) => ({
+      id: `diff-scope-module-${m.id}`,
+      area: `Unchanged module: ${m.name} (${m.id})`,
+      reason: 'Diff touched no codePaths declared for this module; scoped out of diff-scoped stage-qa.',
+    }));
+
+    return {
+      diffPaths: cleanPaths,
+      broadScope,
+      scopeSource: 'tree',
+      moduleIds: scopedModules.map((m) => m.id),
+      changedPathsByModule,
+      touchedCategories: broadScope ? ['tree_broad'] : scopedModules.map((m) => `module:${m.id}`),
+      lenses,
+      activePlugins: activePlugins.length > 0 ? activePlugins : manifestPlugins,
+      uiRoutes: scopedUiRoutes,
+      apiSpecPath: includeApi ? allApiSpecPath : '',
+      mcpServers: includeMcp ? allMcpServers : [],
+      criticalJourneys: broadScope ? allJourneys : scopedProjected.criticalJourneys,
+      diffScopedOut,
+    };
+  }
 
   const touched = new Set();
   for (const filePath of cleanPaths) {
@@ -194,7 +299,6 @@ export function scopeQaDiffToSurfaces({ diffPaths = [], manifest = null } = {}) 
     touched.has('qa') ||
     (touched.size === 1 && touched.has('docs_or_tests'));
 
-  const isMcpOnlyProject = adapter === 'mcp-stdio';
   const includeUi = !isMcpOnlyProject && (broadScope || touched.has('ui'));
   const includeApi = !isMcpOnlyProject && (broadScope || touched.has('api') || touched.has('sse'));
   const includeSse = !isMcpOnlyProject && (broadScope || touched.has('sse') || touched.has('api'));
@@ -242,6 +346,8 @@ export function scopeQaDiffToSurfaces({ diffPaths = [], manifest = null } = {}) 
   return {
     diffPaths: cleanPaths,
     broadScope,
+    scopeSource: 'heuristics',
+    moduleIds: [],
     touchedCategories: [...touched],
     lenses,
     activePlugins: activePlugins.length > 0 ? activePlugins : manifestPlugins,
@@ -253,24 +359,37 @@ export function scopeQaDiffToSurfaces({ diffPaths = [], manifest = null } = {}) 
   };
 }
 
-function formatOracleSections(manifest, { scopedRoutes = null, scopedMcpServers = null } = {}) {
+function formatOracleSections(
+  manifest,
+  {
+    scopedRoutes = null,
+    scopedMcpServers = null,
+    scopedJourneys = null,
+    scopedApiSpecPath = null,
+  } = {}
+) {
   const lines = [];
   const surfaces = manifest?.surfaces || {};
   const uiRoutes = Array.isArray(scopedRoutes) ? scopedRoutes : surfaces.uiRoutes || [];
+  const apiSpecPath = scopedApiSpecPath !== null ? scopedApiSpecPath : surfaces.apiSpecPath;
   const mcpServers = Array.isArray(scopedMcpServers) ? scopedMcpServers : manifest?.mcpServers || [];
 
   if (uiRoutes.length > 0) {
     lines.push(`- **UI Routes:** ${uiRoutes.join(', ')}`);
   }
-  if (surfaces.apiSpecPath) {
-    lines.push(`- **API Spec Path:** \`${surfaces.apiSpecPath}\``);
+  if (apiSpecPath) {
+    lines.push(`- **API Spec Path:** \`${apiSpecPath}\``);
   }
   if (mcpServers.length > 0) {
     const names = mcpServers.map((s) => `${s.name} (${s.runtime || 'node'})`).join(', ');
     lines.push(`- **MCP Servers:** ${names}`);
   }
 
-  const journeys = Array.isArray(surfaces.criticalJourneys) ? surfaces.criticalJourneys : [];
+  const journeys = Array.isArray(scopedJourneys)
+    ? scopedJourneys
+    : Array.isArray(surfaces.criticalJourneys)
+      ? surfaces.criticalJourneys
+      : [];
   if (journeys.length > 0) {
     lines.push('', '#### Critical Journeys & Behavioral Oracle Assertions');
     for (const j of journeys) {
@@ -342,6 +461,9 @@ End your response with a fenced \`\`\`qa-verdict JSON block:
       "tier": "blocker | inconvenience | silence",
       "tool": "qa_http_probe",
       "route": "/api/example",
+      "moduleId": "optional-l1-module-id",
+      "featureId": "optional-l2-feature-id",
+      "nodeId": "optional-module/feature/behavior-id",
       "evidence": "Concrete tool-observed status code, console/log error, or DOM assertion failure",
       "repro": "Exact request or browser action sequence that reproduced it"
     }
@@ -374,6 +496,8 @@ export function buildStageQaPrompt({
   const oracleSection = formatOracleSections(manifest, {
     scopedRoutes: effectiveScope.uiRoutes,
     scopedMcpServers: effectiveScope.mcpServers,
+    scopedJourneys: effectiveScope.criticalJourneys,
+    scopedApiSpecPath: effectiveScope.apiSpecPath ?? null,
   });
   const sandboxTarget = sandbox?.url
     ? `Loopback URL: \`${sandbox.url}\` (adapter: \`${sandbox.adapter || manifest?.runtime?.adapter || 'custom'}\`)`
@@ -459,6 +583,8 @@ ${findingsBlock}
 
 /**
  * Build the dedicated read-only `bug-hunt` sweep prompt targeting `AGENT-<SLUG>`.
+ * Supports optional module scoping (`moduleIds`) and lens scoping (`lenses`) while
+ * always preserving global `intendedBehaviors`, `stubbedCapabilities`, and `notTestable` rules.
  */
 export function buildBugHuntPrompt({
   project,
@@ -467,9 +593,67 @@ export function buildBugHuntPrompt({
   sandbox,
   browser = null,
   userMessage = '',
+  moduleIds = [],
+  lenses = [],
 } = {}) {
-  const oracleSection = formatOracleSections(manifest);
-  const lensSection = QA_LENSES.map(
+  const requestedModuleIds = Array.isArray(moduleIds)
+    ? [...new Set(moduleIds.map((m) => String(m || '').trim()).filter(Boolean))]
+    : [];
+  const requestedLensIds = Array.isArray(lenses)
+    ? [...new Set(lenses.map((l) => String(l || '').trim()).filter(Boolean))]
+    : [];
+
+  let scopedRoutes = null;
+  let scopedJourneys = null;
+  let scopedModuleSection = '';
+  let effectiveLenses = [...QA_LENSES];
+
+  if (requestedModuleIds.length > 0 && Array.isArray(manifest?.tree?.modules) && manifest.tree.modules.length > 0) {
+    const filtered = filterTreeByModuleIds(manifest.tree, requestedModuleIds);
+    if (filtered.modules.length > 0) {
+      const projected = projectTreeToLegacySurfaces(filtered, null);
+      scopedRoutes = projected.uiRoutes;
+      scopedJourneys = projected.criticalJourneys;
+      const modLines = filtered.modules.map((m) => {
+        const pathsStr = Array.isArray(m.codePaths) && m.codePaths.length > 0 ? m.codePaths.join(', ') : '(none)';
+        const routesStr = Array.isArray(m.routes) && m.routes.length > 0 ? m.routes.join(', ') : '(none)';
+        return `- **${m.name}** (\`${m.id}\`, risk: \`${m.risk || 'medium'}\`) — paths: \`${pathsStr}\`; routes: \`${routesStr}\``;
+      });
+      scopedModuleSection = `\n### Scoped Functionality Tree Modules\nFocus this bug-hunt sweep strictly on the following L1 module(s) and tag every finding with its \`moduleId\`, \`featureId\`, and \`nodeId\` when applicable:\n${modLines.join('\n')}\n`;
+
+      if (requestedLensIds.length === 0) {
+        const modLensSet = new Set();
+        for (const m of filtered.modules) {
+          for (const lid of Array.isArray(m.lenses) ? m.lenses : []) modLensSet.add(lid);
+          for (const feat of Array.isArray(m.features) ? m.features : []) {
+            for (const beh of Array.isArray(feat.behaviors) ? feat.behaviors : []) {
+              for (const lid of Array.isArray(beh.lenses) ? beh.lenses : []) modLensSet.add(lid);
+            }
+          }
+        }
+        const matchedModLenses = QA_LENSES.filter((l) => modLensSet.has(l.id));
+        if (matchedModLenses.length > 0) {
+          effectiveLenses = matchedModLenses;
+        }
+      }
+    }
+  } else if (requestedModuleIds.length > 0) {
+    scopedModuleSection = `\n### Scoped Modules\nFocus this bug-hunt sweep on module(s): ${requestedModuleIds.map((m) => `\`${m}\``).join(', ')}.\n`;
+  }
+
+  if (requestedLensIds.length > 0) {
+    const lensSet = new Set(requestedLensIds);
+    const filteredLenses = QA_LENSES.filter((l) => lensSet.has(l.id));
+    if (filteredLenses.length > 0) {
+      effectiveLenses = filteredLenses;
+    }
+  }
+
+  const oracleSection = formatOracleSections(manifest, {
+    scopedRoutes,
+    scopedJourneys,
+  });
+  const lensSection = effectiveLenses.map(
     (l) => `- **${l.name}** (\`${l.tools.join(', ')}\`): ${l.focus}`
   ).join('\n');
   const sandboxTarget = sandbox?.url
@@ -491,7 +675,7 @@ This sweep is strictly **READ-ONLY** against the repository — do NOT edit sour
 - **Target:** ${sandboxTarget}
 - **Browser Runtime:** ${browserLine}
 - **Configured QA Plugins:** ${(manifest?.plugins || []).join(', ') || '(default)'}
-${focusNote}
+${scopedModuleSection}${focusNote}
 ### Adversarial Lenses to Run (Bounded Sweep)
 ${lensSection}
 
@@ -642,7 +826,11 @@ export function parseQaVerdict(
       citedTools.length > 0 &&
       matchesObservedTool;
 
-    return {
+    const moduleId = typeof f.moduleId === 'string' ? f.moduleId.trim() : '';
+    const featureId = typeof f.featureId === 'string' ? f.featureId.trim() : '';
+    const nodeId = typeof f.nodeId === 'string' ? f.nodeId.trim() : '';
+
+    const normalized = {
       ...f,
       tool: citedTools[0] || String(f.tool || '').trim(),
       tools: citedTools,
@@ -650,6 +838,13 @@ export function parseQaVerdict(
       repro: reproText,
       verified: hasConcreteEvidence,
     };
+    if (moduleId) normalized.moduleId = moduleId;
+    else delete normalized.moduleId;
+    if (featureId) normalized.featureId = featureId;
+    else delete normalized.featureId;
+    if (nodeId) normalized.nodeId = nodeId;
+    else delete normalized.nodeId;
+    return normalized;
   });
 
   const evaluated = evaluateQaFindingsVerdict(normalizedFindings, { intendedBehaviors });

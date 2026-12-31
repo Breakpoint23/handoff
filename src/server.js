@@ -46,6 +46,7 @@ import { createAgentBusHandlers } from './routes/agent-bus.js';
 import { createBoardHandlers } from './routes/board.js';
 import { createProposalHandlers } from './routes/proposals.js';
 import { createRunnerApiHandlers } from './routes/runner-api.js';
+import { createQaHandlers } from './routes/qa.js';
 import { computeDiscoveredReposCatalog } from './core/repo-discovery.js';
 import {
   reconcileStaleRunnerSessions,
@@ -81,18 +82,32 @@ function sendJson(res, status, payload, extraHeaders = {}) {
 
 function readJsonBody(req, maxBytes = 4 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
+    const contentLength = Number(req.headers?.['content-length'] || 0);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      const err = new Error('Request body too large');
+      err.status = 413;
+      req.resume();
+      reject(err);
+      return;
+    }
     const chunks = [];
     let total = 0;
+    let exceeded = false;
     req.on('data', (chunk) => {
+      if (exceeded) return;
       total += chunk.length;
       if (total > maxBytes) {
-        reject(new Error('Request body too large'));
-        req.destroy();
+        exceeded = true;
+        chunks.length = 0;
+        const err = new Error('Request body too large');
+        err.status = 413;
+        reject(err);
         return;
       }
       chunks.push(chunk);
     });
     req.on('end', () => {
+      if (exceeded) return;
       const raw = Buffer.concat(chunks).toString('utf8').trim();
       if (!raw) return resolve({});
       try {
@@ -101,7 +116,9 @@ function readJsonBody(req, maxBytes = 4 * 1024 * 1024) {
         reject(new Error('Invalid JSON request body'));
       }
     });
-    req.on('error', reject);
+    req.on('error', (err) => {
+      if (!exceeded) reject(err);
+    });
   });
 }
 
@@ -618,6 +635,16 @@ export function createAppServer({
     auditLogger,
     nowFn,
   });
+  const qaHandlers = createQaHandlers({
+    store,
+    hub,
+    sendJson,
+    readJsonBody,
+    resolveConfig,
+    getAuthState,
+    auditLogger,
+    nowFn,
+  });
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -784,6 +811,17 @@ export function createAppServer({
         }
         if (
           await proposalHandlers.handleProposalRoutes(req, res, {
+            method,
+            pathname,
+            urlObj,
+            cfg,
+            authState,
+          })
+        ) {
+          return;
+        }
+        if (
+          await qaHandlers.handleQaRoutes(req, res, {
             method,
             pathname,
             urlObj,

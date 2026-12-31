@@ -231,11 +231,12 @@ test('FEAT-054 computeProjectApprovalCounts computes unique All Projects totals 
 });
 
 test('FEAT-054 navigation helpers: scoped views, general reachability, sidebar collapse persistence, filters, and tab keynav', () => {
-  assert.deepEqual(SCOPED_VIEWS, ['board', 'list', 'inbox', 'proposals']);
+  assert.deepEqual(SCOPED_VIEWS, ['board', 'list', 'inbox', 'proposals', 'qa']);
   assert.equal(isScopedView('board'), true);
   assert.equal(isScopedView('list'), true);
   assert.equal(isScopedView('inbox'), true);
   assert.equal(isScopedView('proposals'), true);
+  assert.equal(isScopedView('qa'), true);
   assert.equal(isScopedView('runners'), false);
   assert.equal(isScopedView('usage'), false);
   assert.equal(isScopedView(''), false);
@@ -523,10 +524,12 @@ test('FEAT-054 static checks: strict CSP compliance, preserved DOM IDs, ARIA tab
     'navInbox',
     'navProposals',
     'navRunners',
+    'navQa',
     'navUsage',
     'inboxBadge',
     'proposalsBadge',
     'runnerActiveBadge',
+    'qaAlertBadge',
     'quotaAlertBadge',
     'btnMobileFilters',
     'mobileFilterActiveDot',

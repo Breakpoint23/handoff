@@ -13,7 +13,7 @@ import {
 } from './approvals.js';
 import { isItemLiveSession, sanitizeHexColor } from './minimal-views.js';
 
-export const SCOPED_VIEWS = Object.freeze(['board', 'list', 'inbox', 'proposals']);
+export const SCOPED_VIEWS = Object.freeze(['board', 'list', 'inbox', 'proposals', 'qa']);
 export const SIDEBAR_COLLAPSED_STORAGE_KEY = 'handoff:sidebarCollapsed';
 
 export function isScopedView(view) {

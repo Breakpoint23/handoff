@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 
 export const DEFAULT_ESM_ROOTS = [
   'src/server.js',
+  'src/core/qa/sandbox-entry.js',
   'bin/handoff.js',
   'bin/handoff-mcp.js',
   'bin/handoff-qa-mcp.js',

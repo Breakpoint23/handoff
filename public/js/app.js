@@ -203,6 +203,10 @@ import {
   resolveAdjacentThreadId,
   renderProjectGroupedSidebarHtml,
 } from './modules/chat-workspace.js';
+import {
+  createQaWorkbenchState,
+  createQaWorkbenchController,
+} from './modules/qa-workbench-controller.js';
 
 const ONBOARDING_DISMISSED_KEY = 'handoff.onboarding.dismissed';
 
@@ -374,6 +378,7 @@ const state = {
   runnersPanel: createRunnersPanelState(),
   chatActivityExpandState: createActivityExpandState(),
   approvalModal: createApprovalModalState(),
+  qa: createQaWorkbenchState(),
 };
 
 let globalStream = null;
@@ -399,6 +404,27 @@ const chatScrollController = createScrollController({
   onAutoScrollChange: (next) => {
     state.chatAutoScroll = next;
   },
+});
+
+const qaWorkbenchController = createQaWorkbenchController({
+  api,
+  connectMultiItemStream,
+  canonicalAgentIdForProject,
+  getState: () => state,
+  getContainer: () => $('mainContent'),
+  onChromeChanged: () => {
+    renderSidebar();
+    renderTopbar();
+  },
+  onProjectSelected: (slug) => {
+    state.project = slug;
+    renderMain();
+    qaWorkbenchController.refreshView({ slug }).catch(() => {});
+  },
+  onOpenItem: (itemId) => openItemFromView(itemId, { fromView: 'qa', initialPane: 'chat' }),
+  onDataChanged: () => refreshData(),
+  onRunnersChanged: () => refreshRunners(),
+  showToast,
 });
 
 const $ = (id) => document.getElementById(id);
@@ -680,6 +706,7 @@ function toggleTheme() {
 async function performLogout() {
   sidebarMenuController?.close();
   closeModal('projectSheetModal');
+  qaWorkbenchController.disconnectStream();
   try {
     await api.logout();
     window.location.reload();
@@ -1615,6 +1642,22 @@ function renderSidebar() {
     quotaBadge.textContent = String(quotaAlerts);
     quotaBadge.classList.toggle('hidden', quotaAlerts <= 0);
   }
+  const qaCounts = qaWorkbenchController.getNavBadgeCounts();
+  const qaAlertBadge = $('qaAlertBadge');
+  if (qaAlertBadge) {
+    qaAlertBadge.textContent = String(qaCounts.total);
+    qaAlertBadge.classList.toggle('hidden', qaCounts.total <= 0);
+    qaAlertBadge.classList.toggle('badge-warn', qaCounts.blockers > 0);
+    qaAlertBadge.classList.toggle('badge-accent', qaCounts.blockers === 0);
+  }
+  if ($('navQa')) {
+    $('navQa').title =
+      qaCounts.blockers > 0
+        ? `QA Workbench — ${qaCounts.blockers} open blocker${qaCounts.blockers === 1 ? '' : 's'}${qaCounts.liveRuns > 0 ? `, ${qaCounts.liveRuns} live run` : ''}`
+        : qaCounts.liveRuns > 0
+          ? `QA Workbench — ${qaCounts.liveRuns} live QA run${qaCounts.liveRuns === 1 ? '' : 's'}`
+          : 'QA Workbench & Living Functionality Tree';
+  }
   const quotaOverall = formatQuotaStatusMeta(state.quota?.overallStatus || 'unknown');
   const quotaStatusText = $('quotaStatusText');
   if (quotaStatusText) {
@@ -1654,6 +1697,12 @@ function renderSidebar() {
   if (mobileRunBadge) {
     mobileRunBadge.textContent = String(activeCount);
     mobileRunBadge.classList.toggle('hidden', activeCount <= 0);
+  }
+  const mobileQaBadge = $('mobileQaBadge');
+  if (mobileQaBadge) {
+    mobileQaBadge.textContent = String(qaCounts.total);
+    mobileQaBadge.classList.toggle('hidden', qaCounts.total <= 0);
+    mobileQaBadge.classList.toggle('is-blocker', qaCounts.blockers > 0);
   }
 
   document.querySelectorAll('.nav-item[data-view]').forEach((btn) => {
@@ -1861,6 +1910,17 @@ function renderTopbar() {
     titleEl.textContent = 'Quota Monitoring & Usage Dashboard';
     const overall = formatQuotaStatusMeta(state.quota?.overallStatus || 'unknown');
     countEl.textContent = `${overall.icon} ${overall.label}`;
+  } else if (state.view === 'qa') {
+    titleEl.textContent = activeProj ? `${activeProj.name} · QA` : 'All Projects · QA';
+    const qaCounts = qaWorkbenchController.getNavBadgeCounts();
+    if (state.project === 'all' || state.project === 'general') {
+      const projCount = state.qa.overview?.projects?.length || 0;
+      countEl.textContent = `${projCount} project${projCount === 1 ? '' : 's'} · ${qaCounts.blockers} blocker${qaCounts.blockers === 1 ? '' : 's'}`;
+    } else {
+      const projQa = state.qa.byProject[state.project];
+      const modCount = projQa?.state?.tree_snapshot?.modules?.length || 0;
+      countEl.textContent = `${modCount} module${modCount === 1 ? '' : 's'} · ${qaCounts.blockers} blocker${qaCounts.blockers === 1 ? '' : 's'}`;
+    }
   } else if (state.view === 'inbox') {
     titleEl.textContent = activeProj ? activeProj.name : 'All Projects';
     const items = getFilteredItems();
@@ -3165,11 +3225,15 @@ function renderMain({ skipAutoOpenThread = false } = {}) {
   if (!isDesktopChatSplit({ view: state.view, isCompactViewport: isCompactWorkbenchViewport() })) {
     undockItemDrawer({ closeIfDocked: true });
   }
+  if (state.view !== 'qa') {
+    qaWorkbenchController.disconnectStream();
+  }
   if (state.view === 'inbox') renderInboxView({ skipAutoOpenThread });
   else if (state.view === 'board') renderBoardView();
   else if (state.view === 'list') renderListView();
   else if (state.view === 'proposals') renderProposalsView();
   else if (state.view === 'runners') renderRunnersView();
+  else if (state.view === 'qa') qaWorkbenchController.render();
   else if (state.view === 'usage') renderUsageView();
 }
 
@@ -5857,6 +5921,8 @@ async function refreshRunners({ includeQuota = true } = {}) {
     }
     if (state.view === 'runners') {
       renderRunnersView();
+    } else if (state.view === 'qa') {
+      qaWorkbenchController.syncStream();
     } else if (state.view === 'usage' && includeQuota) {
       refreshQuotaAndUsage().catch(() => {});
     } else if ($('firstRunOnboarding')) {
@@ -5907,6 +5973,10 @@ async function refreshData() {
   }
   if (state.view === 'usage') {
     refreshQuotaAndUsage().catch(() => {});
+  } else if (state.view === 'qa') {
+    qaWorkbenchController.refreshView({ silent: true }).catch(() => {});
+  } else {
+    qaWorkbenchController.refreshOverview().catch(() => {});
   }
   if (state.activeItemId) {
     syncChatHarnessPicker({ resetSelection: false });
@@ -5966,6 +6036,7 @@ function startGlobalEvents() {
     runner_updated: () => refreshRunners().catch(() => {}),
     terminal_updated: () => refreshRunners().catch(() => {}),
     quota_updated: () => refreshQuotaAndUsage().catch(() => {}),
+    qa_updated: (ev) => qaWorkbenchController.handleQaUpdated(ev),
   });
 }
 
@@ -6218,6 +6289,8 @@ function bindEvents() {
       refreshRunners({ includeQuota: true }).catch(() => {});
     } else if (view === 'usage') {
       refreshQuotaAndUsage().catch(() => {});
+    } else if (view === 'qa') {
+      qaWorkbenchController.refreshView().catch(() => {});
     }
     $('mainContent').scrollTop = 0;
   };
@@ -6454,10 +6527,16 @@ function bindEvents() {
       if (!isScopedView(state.view)) {
         state.view = 'inbox';
       }
+      if (state.view === 'qa') {
+        qaWorkbenchController.resetProjectSelection();
+      }
       $('sidebar').classList.remove('open');
       $('sidebarBackdrop').classList.add('hidden');
       closeModal('projectSheetModal');
       renderMain();
+      if (state.view === 'qa') {
+        qaWorkbenchController.refreshView().catch(() => {});
+      }
       scrollActiveMobileProjectChipIntoView();
     }
   };
@@ -6485,7 +6564,13 @@ function bindEvents() {
       state.view = 'inbox';
     }
     closeModal('projectSheetModal');
+    if (state.view === 'qa') {
+      qaWorkbenchController.resetProjectSelection();
+    }
     renderMain();
+    if (state.view === 'qa') {
+      qaWorkbenchController.refreshView().catch(() => {});
+    }
     scrollActiveMobileProjectChipIntoView();
   });
 
@@ -6560,6 +6645,7 @@ function bindEvents() {
   $('projectSheetModal').addEventListener('click', (e) => {
     if (e.target === $('projectSheetModal')) closeModal('projectSheetModal');
   });
+  $('btnSheetQaView')?.addEventListener('click', () => switchView('qa'));
   $('btnSheetUsageView')?.addEventListener('click', () => switchView('usage'));
   $('btnSheetListView').addEventListener('click', () => switchView('list'));
   $('mobileRunnerStatusPill')?.addEventListener('click', () => switchView('runners'));
@@ -7384,6 +7470,7 @@ function bindEvents() {
     if (itemStream?.isClosed?.()) {
       itemStream.reconnect();
     }
+    qaWorkbenchController.reconnectStreamIfClosed();
     refreshData().catch(() => {});
     if (state.activeItemId) {
       loadItemChat(state.activeItemId).catch(() => {});
@@ -7619,6 +7706,7 @@ async function main() {
   setUnauthorizedHandler(() => {
     if (globalStream) globalStream.close();
     disconnectItemStream();
+    qaWorkbenchController.disconnectStream();
     if (liveSyncTimer) {
       clearInterval(liveSyncTimer);
       liveSyncTimer = null;

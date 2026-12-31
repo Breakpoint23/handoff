@@ -15,6 +15,7 @@ import {
   inspectLegacyDataDir,
 } from './git-hygiene.js';
 import { QA_MANIFEST_REL_PATH, loadQaManifest } from './qa/manifest.js';
+import { compileFunctionalityTree } from './qa/functionality-tree.js';
 import { resolvePythonExecutable } from './qa/adapters.js';
 import { discoverQaBrowser } from './qa/browser-setup.js';
 import { buildQaCoverageMatrix, buildQaCoverageSummary } from './qa/coverage.js';
@@ -1201,6 +1202,7 @@ export async function runQaDoctor({
       (Boolean(manifestRes.manifest?.runtime?.module) ||
         /\.py$/i.test(manifestRes.manifest?.runtime?.entry || '')));
 
+  let compiledTree = null;
   if (!manifestRes.exists) {
     checks.push({
       id: 'manifest',
@@ -1219,10 +1221,19 @@ export async function runQaDoctor({
     });
   } else {
     const m = manifestRes.manifest;
+    compiledTree = compileFunctionalityTree(m, {
+      repoRoot: targetCwd,
+      verifyCodePaths: true,
+      fsImpl,
+    });
     const parts = [`adapter=${m.runtime.adapter}`];
     if (m.runtime.adapter === 'python-uvicorn' && m.runtime.factory) parts.push('factory=true');
     if (m.readiness) parts.push(`readiness=${m.readiness.method} ${m.readiness.path}`);
     if (m.plugins.length > 0) parts.push(`plugins=${m.plugins.join(',')}`);
+    if (!compiledTree.synthesized) {
+      const c = compiledTree.counts;
+      parts.push(`tree=${c.modules}m/${c.features}f/${c.behaviors}b`);
+    }
     checks.push({
       id: 'manifest',
       label: 'QA Contract (.handoff/qa.json)',
@@ -1230,6 +1241,24 @@ export async function runQaDoctor({
       detail: `Valid (${parts.join(', ')})`,
       hint: '',
     });
+
+    if (compiledTree.danglingCodePaths.length > 0) {
+      const preview = compiledTree.danglingCodePaths
+        .slice(0, 3)
+        .map((d) => `${d.nodeId || 'tree'}:${d.codePath} (${d.reason})`)
+        .join(', ');
+      const extra =
+        compiledTree.danglingCodePaths.length > 3
+          ? `, +${compiledTree.danglingCodePaths.length - 3} more`
+          : '';
+      checks.push({
+        id: 'functionality_tree',
+        label: 'Functionality Tree Paths',
+        status: 'warn',
+        detail: `${compiledTree.danglingCodePaths.length} dangling codePath(s): ${preview}${extra}`,
+        hint: 'Update or remove missing/escaped codePaths in .handoff/qa.json tree.modules so TIA staleness and diff-scoping stay accurate.',
+      });
+    }
   }
 
   // 3. Python 3 & Repo-Local .venv
@@ -1323,9 +1352,18 @@ export async function runQaDoctor({
       exists: manifestRes.exists,
       ok: manifestRes.ok,
       path: manifestRes.path,
+      schemaVersion: manifestRes.ok ? manifestRes.manifest.schemaVersion : null,
       adapter,
       errors: manifestRes.errors || [],
     },
+    tree: compiledTree
+      ? {
+          schemaVersion: compiledTree.schemaVersion,
+          synthesized: compiledTree.synthesized,
+          counts: compiledTree.counts,
+          danglingCodePaths: compiledTree.danglingCodePaths,
+        }
+      : null,
     coverage,
     coverageSummary,
   };
@@ -1342,6 +1380,23 @@ export function formatQaDoctorReport(report) {
     lines.push(`  [${statusIcon(check.status)}] ${check.label.padEnd(30)} ${check.detail}`);
     if (check.hint) {
       lines.push(`      ↳ ${check.hint}`);
+    }
+  }
+
+  if (report.tree && !report.tree.synthesized) {
+    const c = report.tree.counts || { modules: 0, features: 0, behaviors: 0 };
+    const dangling = Array.isArray(report.tree.danglingCodePaths)
+      ? report.tree.danglingCodePaths
+      : [];
+    lines.push(
+      '',
+      `Functionality Tree (schema v${report.tree.schemaVersion || 2}): ${c.modules} module(s), ${c.features} feature(s), ${c.behaviors} behavior(s)`
+    );
+    if (dangling.length > 0) {
+      lines.push(`  Dangling codePaths (${dangling.length}):`);
+      for (const item of dangling) {
+        lines.push(`    • ${item.nodeId || 'tree'} -> ${item.codePath} (${item.reason})`);
+      }
     }
   }
 

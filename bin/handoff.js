@@ -30,23 +30,33 @@ import {
   DEFAULT_ASK_TIMEOUT_SECONDS,
 } from '../src/core/agent-bus.js';
 
+const MULTI_VALUE_FLAGS = new Set(['module', 'lens']);
+
 function parseArgs(argv) {
   const positionals = [];
   const flags = {};
+  const setFlag = (key, val) => {
+    if (MULTI_VALUE_FLAGS.has(key)) {
+      if (!Array.isArray(flags[key])) flags[key] = [];
+      if (typeof val === 'string' && val.trim()) flags[key].push(val);
+    } else {
+      flags[key] = val;
+    }
+  };
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (token.startsWith('--')) {
       const eq = token.indexOf('=');
       if (eq !== -1) {
-        flags[token.slice(2, eq)] = token.slice(eq + 1);
+        setFlag(token.slice(2, eq), token.slice(eq + 1));
       } else {
         const key = token.slice(2);
         const next = argv[i + 1];
         if (next !== undefined && !next.startsWith('--')) {
-          flags[key] = next;
+          setFlag(key, next);
           i++;
         } else {
-          flags[key] = true;
+          setFlag(key, true);
         }
       }
     } else {
@@ -54,6 +64,22 @@ function parseArgs(argv) {
     }
   }
   return { command: positionals[0] || 'help', args: positionals.slice(1), flags };
+}
+
+function parseListFlagValues(raw) {
+  const items = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : [];
+  const out = [];
+  const seen = new Set();
+  for (const entry of items) {
+    for (const part of String(entry || '').split(',')) {
+      const clean = part.trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+  }
+  return out;
 }
 
 function printHelp() {
@@ -66,7 +92,7 @@ Usage:
   handoff proposals [--status pending|all] [--json]
   handoff message <ID> "<text>" [--action message|plan|work|orchestrate|merge] [--delivery-policy pr_approval|branch_only] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model <m>] [--runner <runner-id>]
   handoff dispatch <ID> [--action plan|work|orchestrate|merge|message] [--delivery-policy pr_approval|branch_only] [--message "<msg>"] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model <m>] [--runner <runner-id>] [--branch "<branch>"] [--code-pr "<url>"]
-  handoff bug-hunt <project-slug> [--propose] [--message "<msg>"] [--harness agy|opencode|gemini|<custom>] [--model <m>] [--effort <e>] [--runner <runner-id>] [--json]
+  handoff bug-hunt <project-slug> [--module <id>...] [--lens <id>...] [--propose] [--message "<msg>"] [--harness agy|opencode|gemini|<custom>] [--model <m>] [--effort <e>] [--runner <runner-id>] [--json]
   handoff status [--json]
 
 Propose changes for user review (saved in PostgreSQL & posted inline in chat):
@@ -84,6 +110,7 @@ Host Runner & Setup:
   handoff setup [--mode all-in-one|connect-runner] [--tls caddy|tailscale|local] [--domain <host>] [--url <url>] [--pair <token>] [--name <runner-name>] [--install-service] [--start] [--non-interactive] [--json]
   handoff pair <pairing-token> --url <server-url> [--name <runner-name>] [--projects-dir <dir>] [--install-service] [--no-sync-skills] [--json]
   handoff doctor [--security|--qa [--path <dir>]] [--skip-ssh] [--json]
+  handoff qa-seed [--path <dir>] [--json]
   handoff init-qa [--path <dir>] [--adapter node-http|python-uvicorn|python-module|mcp-stdio|static-dir] [--entry <path|module>] [--module <mod>] [--dir <dir>] [--factory] [--force] [--json]
   handoff setup-qa-browser [--with-deps] [--dir <path>] [--json]
   handoff prune-branches [--path <dir>|--project <slug>] [--target <branch>] [--apply] [--remote] [--include-squashed] [--json]
@@ -262,6 +289,47 @@ async function main() {
       }
       if (!report.ok) {
         process.exitCode = 1;
+      }
+      return;
+    }
+
+    case 'qa-seed': {
+      const { discoverRepoFunctionalitySeed } = await import('../src/core/qa/tree-discovery.js');
+      const targetCwd =
+        typeof flags.path === 'string' && flags.path.trim()
+          ? path.resolve(expandHome(flags.path.trim()))
+          : process.cwd();
+      const seed = discoverRepoFunctionalitySeed(targetCwd);
+      if (flags.json) {
+        console.log(JSON.stringify(seed, null, 2));
+        return;
+      }
+      console.log(`Handoff v2 QA Seed Discovery (${seed.repoRoot})`);
+      console.log(`  Adapter:           ${seed.stack.adapter}`);
+      console.log(`  Languages:         ${seed.stack.languages.join(', ') || '(none)'}`);
+      console.log(`  Frameworks:        ${seed.stack.frameworks.join(', ') || '(none)'}`);
+      console.log(`  HTTP Routes:       ${seed.httpRoutes.length} across ${seed.routeFiles.length} file(s)`);
+      console.log(`  OpenAPI Specs:     ${seed.openApiSpecs.join(', ') || '(none)'}`);
+      console.log(`  UI Views:          ${seed.uiViews.length}`);
+      console.log(`  CLI Binaries:      ${seed.cliBinaries.map((b) => b.file).join(', ') || '(none)'}`);
+      console.log(`  MCP Entries:       ${seed.mcpEntries.map((m) => m.file).join(', ') || '(none)'}`);
+      console.log(`  Test Suites:       ${seed.testSuites.length}`);
+      console.log(
+        `  Existing qa.json:  ${
+          seed.existingQaManifest.exists
+            ? seed.existingQaManifest.valid
+              ? `valid (schema v${seed.existingQaManifest.schemaVersion}, adapter=${seed.existingQaManifest.adapter})`
+              : `invalid (${seed.existingQaManifest.errors.join('; ')})`
+            : 'none'
+        }`
+      );
+      if (seed.suggestedModules.length > 0) {
+        console.log(`  Suggested Modules (${seed.suggestedModules.length}):`);
+        for (const mod of seed.suggestedModules) {
+          console.log(
+            `    • ${mod.id} (${mod.name}) — paths=[${mod.codePaths.join(', ')}] routes=[${mod.routes.join(', ')}]`
+          );
+        }
       }
       return;
     }
@@ -801,13 +869,17 @@ async function main() {
       const projectSlug = args[0];
       if (!projectSlug) {
         throw new Error(
-          'Usage: handoff bug-hunt <project-slug> [--propose] [--message "..."] [--harness <h>] [--model <m>] [--runner <id>] [--json]'
+          'Usage: handoff bug-hunt <project-slug> [--module <id>...] [--lens <id>...] [--propose] [--message "..."] [--harness <h>] [--model <m>] [--runner <id>] [--json]'
         );
       }
       const message = typeof flags.message === 'string' ? flags.message : args.slice(1).join(' ');
+      const modules = parseListFlagValues(flags.module);
+      const lenses = parseListFlagValues(flags.lens);
       const res = await dispatchBugHunt(api, {
         projectSlug,
         message,
+        modules,
+        lenses,
         propose: Boolean(flags.propose),
         harness: typeof flags.harness === 'string' ? flags.harness : '',
         model: typeof flags.model === 'string' ? flags.model : '',

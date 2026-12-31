@@ -103,6 +103,7 @@ export const READ_ONLY_HANDOFF_SUBCOMMANDS = Object.freeze([
   'status',
   'projects',
   'proposals',
+  'qa-seed',
 ]);
 
 export const AGENT_TRIAGE_HANDOFF_SUBCOMMANDS = Object.freeze([

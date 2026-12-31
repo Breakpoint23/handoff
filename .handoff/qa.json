@@ -1,0 +1,664 @@
+{
+  "schemaVersion": 2,
+  "runtime": {
+    "adapter": "node-http",
+    "entry": "src/core/qa/sandbox-entry.js"
+  },
+  "readiness": {
+    "method": "GET",
+    "path": "/api/health",
+    "expectedStatus": [200]
+  },
+  "tempDataEnvVar": "APP_DATA_DIR",
+  "surfaces": {
+    "uiRoutes": ["/"]
+  },
+  "plugins": ["smoke"],
+  "tree": {
+    "modules": [
+      {
+        "id": "auth-2fa",
+        "name": "Auth & 2FA",
+        "description": "Operator cookie session authentication, login/logout lifecycle, and TOTP 2FA enrollment and recovery.",
+        "risk": "high",
+        "codePaths": [
+          "src/routes/auth-security.js",
+          "src/core/auth.js",
+          "src/core/totp.js",
+          "public/js/modules/security-settings.js"
+        ],
+        "routes": [
+          "/api/auth/me",
+          "/api/auth/login",
+          "/api/auth/logout",
+          "/api/auth/2fa/status",
+          "/api/auth/2fa/enroll",
+          "/api/auth/2fa/verify-enrollment",
+          "/api/auth/2fa/recovery-codes/regenerate",
+          "/api/auth/2fa/disable"
+        ],
+        "lenses": ["api-auth-sse-fuzzer", "ui-theme-console-csp"],
+        "features": [
+          {
+            "id": "session-auth",
+            "name": "Session Login & Logout",
+            "description": "Signed HttpOnly cookie authentication and fail-closed enforcement on protected /api/* routes.",
+            "route": "/api/auth/login",
+            "routes": ["/api/auth/me", "/api/auth/login", "/api/auth/logout"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "login-issues-httponly-cookie",
+                "title": "POST /api/auth/login with valid credentials returns 200 and sets an HttpOnly session cookie",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/auth/login"
+              },
+              {
+                "id": "auth-me-reports-session-state",
+                "title": "GET /api/auth/me returns 200 with authenticated=false before login and authenticated=true with username after login",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/api/auth/me"
+              },
+              {
+                "id": "protected-routes-reject-unauthenticated",
+                "title": "Protected /api/* routes reject unauthenticated requests with 401 AUTH_REQUIRED",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/auth/2fa/status"
+              },
+              {
+                "id": "invalid-password-rejected",
+                "title": "POST /api/auth/login rejects invalid credentials with 401",
+                "kind": "assertion",
+                "partition": "error",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/auth/login"
+              },
+              {
+                "id": "logout-clears-session",
+                "title": "POST /api/auth/logout revokes the session nonce and clears the session cookie",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/api/auth/logout"
+              }
+            ]
+          },
+          {
+            "id": "totp-2fa",
+            "name": "TOTP 2FA Enrollment & Verification",
+            "description": "Authenticator app enrollment, QR generation, verification, and recovery code lifecycle.",
+            "route": "/api/auth/2fa/status",
+            "routes": [
+              "/api/auth/2fa/status",
+              "/api/auth/2fa/enroll",
+              "/api/auth/2fa/verify-enrollment"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "totp-enroll-returns-secret-qr",
+                "title": "POST /api/auth/2fa/enroll returns an otpauth URI and inline SVG QR code for an operator session",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/auth/2fa/enroll"
+              },
+              {
+                "id": "totp-invalid-code-rejected",
+                "title": "POST /api/auth/2fa/verify-enrollment rejects invalid 6-digit TOTP codes with 400 or 401",
+                "kind": "assertion",
+                "partition": "error",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/auth/2fa/verify-enrollment"
+              },
+              {
+                "id": "totp-recovery-codes-single-use",
+                "title": "Recovery codes are stored hashed and each code can only be consumed once",
+                "kind": "intended_behavior",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/auth/2fa/status"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "board-proposals",
+        "name": "Board & Proposals",
+        "description": "Project board bootstrap, issue/feature CRUD, canonical agent channel filtering, and approval proposals.",
+        "risk": "high",
+        "codePaths": [
+          "src/routes/board.js",
+          "src/routes/proposals.js",
+          "src/core/db-store.js",
+          "src/core/memory-db-store.js",
+          "public/js/modules/approvals.js"
+        ],
+        "routes": [
+          "/",
+          "/api/bootstrap",
+          "/api/projects",
+          "/api/items",
+          "/api/proposals",
+          "/api/proposals/:id/approve",
+          "/api/proposals/:id/reject",
+          "/api/proposals/dismiss-stale"
+        ],
+        "lenses": ["ui-theme-console-csp", "api-auth-sse-fuzzer", "fresh-first-run-explorer"],
+        "features": [
+          {
+            "id": "board-bootstrap",
+            "name": "Web Shell & Board Bootstrap",
+            "description": "Initial Web UI shell rendering and authenticated /api/bootstrap hydration.",
+            "route": "/api/bootstrap",
+            "routes": ["/", "/api/bootstrap", "/api/projects", "/api/items"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "ui-shell-loads-cleanly",
+                "title": "GET / serves the Handoff v2 HTML shell with zero console or CSP violations",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/"
+              },
+              {
+                "id": "bootstrap-excludes-agent-items",
+                "title": "GET /api/bootstrap returns seeded projects, items, and proposalsCount while keeping type=agent channels out of the normal board list",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/bootstrap"
+              },
+              {
+                "id": "unknown-project-filter-empty",
+                "title": "GET /api/items?project=nonexistent returns 200 with an empty items array",
+                "kind": "assertion",
+                "partition": "empty",
+                "severity": "inconvenience",
+                "risk": "low",
+                "route": "/api/items"
+              }
+            ]
+          },
+          {
+            "id": "proposal-approvals",
+            "name": "Proposal Approval & Dismissal",
+            "description": "Operator-only approval, rejection, and stale dismissal of agent proposals.",
+            "route": "/api/proposals",
+            "routes": [
+              "/api/proposals",
+              "/api/proposals/:id/approve",
+              "/api/proposals/:id/reject",
+              "/api/proposals/dismiss-stale"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "operator-can-list-and-approve-proposals",
+                "title": "Authenticated operator can list pending proposals and approve or reject them via /api/proposals/:id/approve and /reject",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/proposals"
+              },
+              {
+                "id": "runner-token-blocked-from-proposal-decisions",
+                "title": "Runner Bearer tokens are rejected with 403 on proposal approve, reject, and dismiss-stale endpoints",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/proposals/dismiss-stale"
+              },
+              {
+                "id": "dismiss-stale-validates-proposal-ids",
+                "title": "POST /api/proposals/dismiss-stale rejects malformed non-array proposalIds with 400",
+                "kind": "assertion",
+                "partition": "boundary",
+                "severity": "inconvenience",
+                "risk": "medium",
+                "route": "/api/proposals/dismiss-stale"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "chat-sse",
+        "name": "Live Chat & SSE",
+        "description": "Server-Sent Events hub and per-item chat message persistence and streaming.",
+        "risk": "medium",
+        "codePaths": [
+          "src/core/sse-hub.js",
+          "src/routes/board.js",
+          "public/js/modules/chat-workbench.js",
+          "public/js/modules/chat-workspace.js"
+        ],
+        "routes": [
+          "/api/events",
+          "/api/items/:id/chat",
+          "/api/items/:id/messages",
+          "/api/items/:id/stream",
+          "/api/items/stream"
+        ],
+        "lenses": ["api-auth-sse-fuzzer", "ui-theme-console-csp"],
+        "features": [
+          {
+            "id": "sse-event-stream",
+            "name": "Global & Item SSE Streams",
+            "description": "Authenticated SSE channels broadcasting board, proposal, runner, and QA updates.",
+            "route": "/api/events",
+            "routes": ["/api/events", "/api/items/:id/stream"],
+            "risk": "medium",
+            "behaviors": [
+              {
+                "id": "sse-requires-auth",
+                "title": "GET /api/events rejects unauthenticated requests with 401 and opens text/event-stream for authenticated sessions",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/events"
+              }
+            ]
+          },
+          {
+            "id": "item-chat-messages",
+            "name": "Item Chat History",
+            "description": "Paginated conversation message retrieval and item chat hydration for board items and agent channels.",
+            "route": "/api/items/:id/chat",
+            "routes": ["/api/items/:id/chat", "/api/items/:id/messages"],
+            "risk": "medium",
+            "behaviors": [
+              {
+                "id": "messages-returns-history",
+                "title": "GET /api/items/:id/messages returns paginated chat messages for an existing item",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/api/items/:id/messages"
+              },
+              {
+                "id": "chat-unknown-item-404",
+                "title": "GET /api/items/:id/chat and GET /api/items/:id/stream return 404 when the item ID does not exist",
+                "kind": "assertion",
+                "partition": "error",
+                "severity": "inconvenience",
+                "risk": "low",
+                "route": "/api/items/:id/chat"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "runners-activity",
+        "name": "Host Runners & Activity",
+        "description": "Host runner bearer authentication, heartbeat liveness, QA snapshot sync, and operator runner dashboard.",
+        "risk": "high",
+        "codePaths": [
+          "src/routes/runner-api.js",
+          "src/core/runner.js",
+          "src/core/runner-control.js",
+          "src/core/session-watchdog.js"
+        ],
+        "routes": [
+          "/api/runners/dashboard",
+          "/api/runners/:id/restart",
+          "/api/runner/ping",
+          "/api/runner/heartbeat",
+          "/api/runner/claim",
+          "/api/runner/qa-baselines",
+          "/api/runner/qa-snapshots"
+        ],
+        "lenses": ["api-auth-sse-fuzzer"],
+        "features": [
+          {
+            "id": "runner-bearer-protocol",
+            "name": "Runner Token Auth & Heartbeat",
+            "description": "Bearer token verification on /api/runner/* endpoints and heartbeat registration.",
+            "route": "/api/runner/ping",
+            "routes": [
+              "/api/runner/ping",
+              "/api/runner/heartbeat",
+              "/api/runner/qa-baselines",
+              "/api/runner/qa-snapshots"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "runner-ping-accepts-valid-bearer",
+                "title": "GET /api/runner/ping returns 200 with a valid runner Bearer token and 401 when missing or invalid",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/runner/ping"
+              },
+              {
+                "id": "qa-snapshots-validates-batch",
+                "title": "POST /api/runner/qa-snapshots rejects non-array payloads or batches over 100 projects with 400",
+                "kind": "assertion",
+                "partition": "boundary",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/api/runner/qa-snapshots"
+              }
+            ]
+          },
+          {
+            "id": "runners-dashboard",
+            "name": "Runners Dashboard & Restart Control",
+            "description": "Operator view of online runners, active sessions, and remote restart guardrails.",
+            "route": "/api/runners/dashboard",
+            "routes": ["/api/runners/dashboard", "/api/runners/:id/restart"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "dashboard-returns-runner-state",
+                "title": "GET /api/runners/dashboard returns structured runner list and active session summary",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/api/runners/dashboard"
+              },
+              {
+                "id": "runner-token-cannot-restart-runners",
+                "title": "POST /api/runners/:id/restart rejects runner Bearer tokens with 403",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/runners/:id/restart"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "web-terminal",
+        "name": "Web Terminal",
+        "description": "Terminal readiness checks, single-use step-up ticket issuance, and operator-only terminal audit endpoints.",
+        "risk": "high",
+        "codePaths": [
+          "src/core/terminal-relay.js",
+          "src/core/terminal-tickets.js",
+          "public/js/terminal.js",
+          "public/js/modules/terminal-ui.js"
+        ],
+        "routes": [
+          "/api/auth/terminal-readiness",
+          "/api/auth/terminal-ticket",
+          "/api/auth/terminal-security",
+          "/api/terminal/status",
+          "/api/terminal/sessions"
+        ],
+        "lenses": ["api-auth-sse-fuzzer"],
+        "features": [
+          {
+            "id": "terminal-readiness-and-audit",
+            "name": "Terminal Readiness & Session Audit",
+            "description": "Operator readiness status, ticket policy inspection, and runner-token exclusion.",
+            "route": "/api/terminal/status",
+            "routes": [
+              "/api/auth/terminal-readiness",
+              "/api/terminal/status",
+              "/api/terminal/sessions"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "operator-reads-terminal-status",
+                "title": "Authenticated operator receives 200 readiness and relay status from GET /api/terminal/status",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/api/terminal/status"
+              },
+              {
+                "id": "runner-token-blocked-from-terminal-status",
+                "title": "Runner Bearer tokens are rejected with 403 on /api/terminal/status and /api/terminal/sessions",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/terminal/status"
+              },
+              {
+                "id": "live-pty-websocket-not-testable",
+                "title": "Interactive PTY WebSocket shell sessions require an attached host runner PTY daemon outside the loopback sandbox",
+                "kind": "not_testable",
+                "partition": "happy",
+                "severity": "inconvenience",
+                "risk": "low",
+                "route": "/api/terminal/status"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "security-hardening",
+        "name": "Security & Hardening",
+        "description": "Healthcheck posture, CSP and HTTP security headers, secret redaction, and operator-vs-runner privilege separation.",
+        "risk": "high",
+        "codePaths": [
+          "src/core/hardening.js",
+          "src/core/security.js",
+          "src/core/config.js",
+          "src/server.js"
+        ],
+        "routes": ["/api/health", "/api/config"],
+        "lenses": ["api-auth-sse-fuzzer", "ui-theme-console-csp"],
+        "features": [
+          {
+            "id": "health-and-redaction",
+            "name": "Healthcheck, Headers & Config Redaction",
+            "description": "Unauthenticated health probe, baseline security headers, and secret scrubbing in /api/config.",
+            "route": "/api/health",
+            "routes": ["/api/health", "/api/config"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "health-returns-200-with-headers",
+                "title": "GET /api/health returns 200 with ok=true, authEnabled=true, and security headers including CSP and nosniff",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/health"
+              },
+              {
+                "id": "config-redacts-secrets",
+                "title": "GET /api/config never exposes plaintext passwords, passwordHash, sessionSecret, runnerToken, or databaseUrl",
+                "kind": "intended_behavior",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/config"
+              },
+              {
+                "id": "runner-token-blocked-on-operator-routes",
+                "title": "Runner Bearer tokens are restricted to runner protocol routes and blocked with 403 on operator-only routes",
+                "kind": "intended_behavior",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/qa/overview"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "agent-bus",
+        "name": "Inter-Agent Bus",
+        "description": "Cross-agent notify, ephemeral read-only ask, and policy-narrowed delegation endpoints.",
+        "risk": "medium",
+        "codePaths": ["src/routes/agent-bus.js", "src/core/agent-bus.js"],
+        "routes": ["/api/agent-bus/notify", "/api/agent-bus/ask", "/api/agent-bus/delegate"],
+        "lenses": ["api-auth-sse-fuzzer"],
+        "features": [
+          {
+            "id": "bus-validation-and-guards",
+            "name": "Notify, Ask & Delegation Guards",
+            "description": "Input validation and read-only session provenance restrictions on inter-agent bus routes.",
+            "route": "/api/agent-bus/notify",
+            "routes": ["/api/agent-bus/notify", "/api/agent-bus/ask", "/api/agent-bus/delegate"],
+            "risk": "medium",
+            "behaviors": [
+              {
+                "id": "notify-validates-target-and-note",
+                "title": "POST /api/agent-bus/notify returns 400 when targetItemId is missing and 404 when the target item does not exist",
+                "kind": "assertion",
+                "partition": "error",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/api/agent-bus/notify"
+              },
+              {
+                "id": "readonly-sessions-cannot-notify",
+                "title": "Plan-mode, ephemeral ask, and read-only ticket sessions are blocked with 403 from posting bus notify mutations",
+                "kind": "intended_behavior",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/agent-bus/notify"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "qa-workbench",
+        "name": "QA Workbench",
+        "description": "Top-nav QA Workbench API, Functionality Tree inspection, module-scoped bug-hunt dispatch, finding triage, and tree comments.",
+        "risk": "high",
+        "codePaths": [
+          "src/routes/qa.js",
+          "src/core/qa/sandbox-entry.js",
+          "src/core/qa/functionality-tree.js",
+          "src/core/qa/manifest.js",
+          "src/core/qa/workbench.js",
+          "public/js/modules/qa-workbench.js",
+          "public/js/modules/qa-workbench-controller.js"
+        ],
+        "routes": [
+          "/api/qa/overview",
+          "/api/projects/:slug/qa",
+          "/api/projects/:slug/qa/bug-hunt",
+          "/api/projects/:slug/qa/findings/:id/triage",
+          "/api/projects/:slug/qa/comments",
+          "/api/projects/:slug/qa/tree/apply"
+        ],
+        "lenses": ["ui-theme-console-csp", "api-auth-sse-fuzzer", "fresh-first-run-explorer"],
+        "features": [
+          {
+            "id": "qa-overview-and-comments",
+            "name": "QA Overview, Tree View & Comments",
+            "description": "Operator-only QA overview, project tree inspection, and tree node annotation lifecycle.",
+            "route": "/api/qa/overview",
+            "routes": [
+              "/api/qa/overview",
+              "/api/projects/:slug/qa",
+              "/api/projects/:slug/qa/comments",
+              "/api/projects/:slug/qa/tree/apply"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "qa-overview-returns-seeded-projects",
+                "title": "GET /api/qa/overview returns 200 with seeded project onboarding status and staleness summaries for an operator session",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/qa/overview"
+              },
+              {
+                "id": "qa-routes-reject-runner-bearer",
+                "title": "GET /api/qa/overview rejects runner Bearer tokens with 403",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/qa/overview"
+              },
+              {
+                "id": "qa-project-comments-crud",
+                "title": "Operator can inspect /api/projects/demo-app/qa and create/delete Functionality Tree comments",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/api/projects/:slug/qa/comments"
+              }
+            ]
+          },
+          {
+            "id": "qa-bug-hunt-and-sandbox-boundaries",
+            "name": "Bug-Hunt Dispatch & Sandbox Boundaries",
+            "description": "Module-scoped bug-hunt validation plus explicit sandbox stubbed and non-testable boundaries.",
+            "route": "/api/projects/:slug/qa/bug-hunt",
+            "routes": [
+              "/api/projects/:slug/qa/bug-hunt",
+              "/api/projects/:slug/qa/findings/:id/triage"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "bug-hunt-rejects-invalid-lens-or-general",
+                "title": "POST /api/projects/:slug/qa/bug-hunt rejects unknown lens IDs or the general slug with 400",
+                "kind": "assertion",
+                "partition": "boundary",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/api/projects/:slug/qa/bug-hunt"
+              },
+              {
+                "id": "sandbox-uses-memory-db-store",
+                "title": "Loopback QA sandbox uses in-memory MemoryDbStore with synthetic fixtures instead of live PostgreSQL 16",
+                "kind": "stubbed",
+                "partition": "happy",
+                "severity": "inconvenience",
+                "risk": "low",
+                "route": "/api/health"
+              },
+              {
+                "id": "live-llm-and-github-mutations-excluded",
+                "title": "Live external LLM CLI harness runs and GitHub gh repository mutations are excluded from ephemeral loopback QA sandboxes",
+                "kind": "not_testable",
+                "partition": "happy",
+                "severity": "inconvenience",
+                "risk": "low",
+                "route": "/api/projects/:slug/qa/bug-hunt"
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  }
+}

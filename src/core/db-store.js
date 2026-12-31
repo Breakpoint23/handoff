@@ -36,6 +36,24 @@ import {
   resolveEffectiveEffort,
   resolveOrchestratorSubagentModels,
 } from './model-policy.js';
+import {
+  dbGetQaProjectBaselines,
+  dbUpsertQaProjectSnapshots,
+  dbGetQaProjectState,
+  dbListQaOverview,
+  dbRecordQaRunFromSession,
+  dbListQaRuns,
+  dbListQaFindings,
+  dbTriageQaFinding,
+  dbListQaTreeComments,
+  dbCreateQaTreeComment,
+  dbDeleteQaTreeComment,
+  dbApplyQaTreeChange,
+  dbPromoteCommentsOnProposalApproved,
+  dbRevertCommentsOnProposalRejected,
+  dbTransitionCommentsOnItemStatus,
+  dbRevertCommentsBeforeItemDelete,
+} from './qa/qa-db-store.js';
 
 const VALID_PROPOSAL_MODES = ['create', 'update', 'plan', 'approval', 'merge', 'dispatch'];
 export const CLOSED_ITEM_STATUSES = ['done', 'wont_fix'];
@@ -1103,7 +1121,7 @@ export class DbStore {
     id,
     updates = {},
     client = null,
-    { supersededOut = null, excludeProposalIds = [] } = {}
+    { supersededOut = null, excludeProposalIds = [], appliedSessionId = null } = {}
   ) {
     const run = async (db) => {
       const existingRes = await db.query('SELECT * FROM items WHERE LOWER(id) = LOWER($1)', [id]);
@@ -1217,6 +1235,7 @@ export class DbStore {
         if (Array.isArray(supersededOut) && superseded.length > 0) {
           supersededOut.push(...superseded);
         }
+        await dbTransitionCommentsOnItemStatus(db, existing.id, merged.status, appliedSessionId);
       }
       return mapItemRow(res.rows[0]);
     };
@@ -1225,17 +1244,20 @@ export class DbStore {
   }
 
   async deleteItem(id) {
-    const existing = await this.getItem(id);
-    if (!existing) throw new Error(`Item "${id}" not found.`);
-    if (existing.type === ITEM_AGENT_TYPE) {
-      throw new Error('Cannot delete a built-in Project/Workspace Agent channel.');
-    }
-    const res = await this.pool.query(
-      'DELETE FROM items WHERE LOWER(id) = LOWER($1) RETURNING id',
-      [id]
-    );
-    if (res.rowCount === 0) throw new Error(`Item "${id}" not found.`);
-    return { deleted: res.rows[0].id };
+    return withTransaction(this.pool, async (client) => {
+      const existing = await this.getItem(id, client);
+      if (!existing) throw new Error(`Item "${id}" not found.`);
+      if (existing.type === ITEM_AGENT_TYPE) {
+        throw new Error('Cannot delete a built-in Project/Workspace Agent channel.');
+      }
+      await dbRevertCommentsBeforeItemDelete(client, existing.id);
+      const res = await client.query(
+        'DELETE FROM items WHERE LOWER(id) = LOWER($1) RETURNING id',
+        [existing.id]
+      );
+      if (res.rowCount === 0) throw new Error(`Item "${id}" not found.`);
+      return { deleted: res.rows[0].id };
+    });
   }
 
   async updateItemChatPreferences(
@@ -2804,7 +2826,7 @@ export class DbStore {
             author: String(author || 'system'),
           },
           client,
-          { supersededOut: supersededProposals }
+          { supersededOut: supersededProposals, appliedSessionId: sessRow.id }
         );
         closedItems.push(updated);
 
@@ -2874,19 +2896,22 @@ export class DbStore {
     return mapProposalRow(row, item);
   }
 
-  async createProposal({
-    mode = 'update',
-    itemId = null,
-    sessionId = null,
-    title = '',
-    summary = '',
-    author = 'agent',
-    payload = {},
-    postChatMessage = true,
-  }) {
+  async createProposal(
+    {
+      mode = 'update',
+      itemId = null,
+      sessionId = null,
+      title = '',
+      summary = '',
+      author = 'agent',
+      payload = {},
+      postChatMessage = true,
+    },
+    existingClient = null
+  ) {
     const safeMode = VALID_PROPOSAL_MODES.includes(mode) ? mode : 'update';
 
-    return withTransaction(this.pool, async (client) => {
+    const run = async (client) => {
       let resolvedItem = null;
       let normalizedPayload = { ...(payload || {}) };
 
@@ -3157,7 +3182,9 @@ export class DbStore {
         message: chatMsg,
         session: updatedSession,
       };
-    });
+    };
+
+    return existingClient ? run(existingClient) : withTransaction(this.pool, run);
   }
 
   async _supersedeStaleProposalsWithClient(
@@ -3333,6 +3360,9 @@ export class DbStore {
              WHERE id = $1`,
             [row.message_id, JSON.stringify({ status: 'rejected', resolution })]
           );
+        }
+        if (row.mode === 'create') {
+          await dbRevertCommentsOnProposalRejected(client, row.id);
         }
         if (upd.rows[0]) dismissed.push(mapProposalRow(upd.rows[0]));
       }
@@ -3611,6 +3641,7 @@ export class DbStore {
           },
           client
         );
+        await dbPromoteCommentsOnProposalApproved(client, proposalId, resultItem.id);
         resolution = {
           created_item_id: resultItem.id,
           decidedBy: String(author || 'user'),
@@ -4072,6 +4103,10 @@ export class DbStore {
           dismiss ? trimmedNote || 'Dismissed' : trimmedNote,
         ]
       );
+
+      if (prop.mode === 'create') {
+        await dbRevertCommentsOnProposalRejected(client, proposalId);
+      }
 
       if (prop.message_id) {
         await client.query(
@@ -4896,5 +4931,55 @@ export class DbStore {
       [cleanId, now || null]
     );
     return this._mapRunnerPairingTokenRow(res.rows[0]);
+  }
+
+  // ---- QA Workbench & Living Functionality Tree (FEAT-095) ----
+
+  async getQaProjectBaselines() {
+    return dbGetQaProjectBaselines(this.pool);
+  }
+
+  async upsertQaProjectSnapshots(runnerId, snapshots) {
+    return dbUpsertQaProjectSnapshots(this.pool, runnerId, snapshots);
+  }
+
+  async getQaProjectState(slug) {
+    return dbGetQaProjectState(this.pool, slug);
+  }
+
+  async listQaOverview() {
+    return dbListQaOverview(this.pool);
+  }
+
+  async recordQaRunFromSession(opts) {
+    return dbRecordQaRunFromSession(this.pool, opts);
+  }
+
+  async listQaRuns(slug, opts) {
+    return dbListQaRuns(this.pool, slug, opts);
+  }
+
+  async listQaFindings(slug, opts) {
+    return dbListQaFindings(this.pool, slug, opts);
+  }
+
+  async triageQaFinding(slug, findingId, opts) {
+    return dbTriageQaFinding(this, slug, findingId, opts);
+  }
+
+  async listQaTreeComments(slug, opts) {
+    return dbListQaTreeComments(this.pool, slug, opts);
+  }
+
+  async createQaTreeComment(slug, opts) {
+    return dbCreateQaTreeComment(this.pool, slug, opts);
+  }
+
+  async deleteQaTreeComment(slug, commentId) {
+    return dbDeleteQaTreeComment(this.pool, slug, commentId);
+  }
+
+  async applyQaTreeChange(slug, opts) {
+    return dbApplyQaTreeChange(this, slug, opts);
   }
 }
