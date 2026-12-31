@@ -7,12 +7,14 @@
  * `|&`, `&>`), backgrounding (`&`), command/parameter/process substitutions,
  * ANSI-C/locale quoting (`$'...'`, `$"..."`), subshells (`(...)`), standalone
  * brace blocks (`{`, `}`), non-LF control characters (including CR `\r` and NUL),
- * unquoted/double-quoted/escaped newlines, inline env-var prefixes (`FOO=bar`),
- * malformed quotes/chains, and excessive length/segments.
+ * unquoted/escaped newlines, inline env-var prefixes (`FOO=bar`), malformed
+ * quotes/chains, and excessive length/segments.
  *
  * Literal LF (`\n`) inside single quotes (`'...'`) is allowed and flagged via
- * `hasQuotedNewline: true` so downstream command validators can restrict it to
- * an explicit single-segment allowlist.
+ * `hasQuotedNewline: true`, and literal LF (`\n`) inside double quotes (`"..."`)
+ * is allowed (with all `$`, backtick, `\<newline>`, and CR/control rejections
+ * intact) and flagged via `hasDoubleQuotedNewline: true` so downstream command
+ * validators can restrict each to an explicit single-segment allowlist.
  */
 
 import { ENV_PREFIX_RE, validateScopedPythonEnvPrefix } from './python-validators.js';
@@ -28,15 +30,24 @@ function isShellBoundary(ch) {
 }
 
 function fail(reason, rule) {
-  return { ok: false, segments: [], operators: [], hasQuotedNewline: false, reason, rule };
+  return {
+    ok: false,
+    segments: [],
+    operators: [],
+    hasQuotedNewline: false,
+    hasDoubleQuotedNewline: false,
+    reason,
+    rule,
+  };
 }
 
 /**
  * Strictly tokenize a POSIX shell command into segments separated by `&&`, `||`,
  * `;`, or `|`, stripping only verified stderr-only redirections (`2>/dev/null`,
- * `2> /dev/null`, `2>&1`). Rejects unquoted/double-quoted/escaped newlines and
- * all non-LF control chars; allows literal LF inside single quotes and flags
- * `hasQuotedNewline: true` on the parse result.
+ * `2> /dev/null`, `2>&1`). Rejects unquoted/escaped newlines and all non-LF
+ * control chars; allows literal LF inside single quotes (`hasQuotedNewline: true`)
+ * and inside double quotes (`hasDoubleQuotedNewline: true`, keeping `$`, backtick,
+ * `\<newline>`, and CR/control rejections intact) on the parse result.
  */
 export function tokenizeShellCommand(rawCommand) {
   if (typeof rawCommand !== 'string') {
@@ -64,6 +75,7 @@ export function tokenizeShellCommand(rawCommand) {
   let inSingle = false;
   let inDouble = false;
   let hasQuotedNewline = false;
+  let hasDoubleQuotedNewline = false;
 
   const flushToken = () => {
     if (!hasToken) return;
@@ -113,8 +125,13 @@ export function tokenizeShellCommand(rawCommand) {
         inDouble = false;
         continue;
       }
-      if (ch === '\n' || ch === '\r') {
-        return fail('Multiline commands inside double quotes are rejected', 'shell_multiline');
+      if (ch === '\r') {
+        return fail('Multiline CR and control characters are rejected', 'shell_multiline');
+      }
+      if (ch === '\n') {
+        hasDoubleQuotedNewline = true;
+        current += ch;
+        continue;
       }
       if (ch === '\\') {
         if (i + 1 >= trimmed.length) {
@@ -305,7 +322,15 @@ export function tokenizeShellCommand(rawCommand) {
     }
   }
 
-  return { ok: true, segments, operators, hasQuotedNewline, reason: '', rule: '' };
+  return {
+    ok: true,
+    segments,
+    operators,
+    hasQuotedNewline,
+    hasDoubleQuotedNewline,
+    reason: '',
+    rule: '',
+  };
 }
 
 /**

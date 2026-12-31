@@ -2122,6 +2122,23 @@ export function validateSingleSegment(
   };
 }
 
+const HARD_DENY_SHELL_CATEGORIES = new Set([
+  'merge_denied_force_push',
+  'merge_denied_branch_delete',
+  'delivery_denied_force_push',
+  'delivery_denied_protected_branch',
+]);
+
+function isDoubleQuotedNewlineAllowed(res) {
+  return Boolean(
+    res &&
+      res.ok &&
+      res.category === 'delivery_allowed' &&
+      res.commandName === 'gh' &&
+      (res.subcommand === 'pr create' || res.subcommand === 'pr edit')
+  );
+}
+
 function isQuotedNewlineAllowed(res) {
   if (!res || !res.ok) return false;
   if (res.category === 'handoff_triage' || res.category === 'handoff_dispatch') {
@@ -2130,14 +2147,7 @@ function isQuotedNewlineAllowed(res) {
   if (typeof res.category === 'string' && res.category.startsWith('handoff_bus_')) {
     return true;
   }
-  if (
-    res.category === 'delivery_allowed' &&
-    res.commandName === 'gh' &&
-    (res.subcommand === 'pr create' || res.subcommand === 'pr edit')
-  ) {
-    return true;
-  }
-  return false;
+  return isDoubleQuotedNewlineAllowed(res);
 }
 
 /**
@@ -2165,7 +2175,7 @@ export function classifyShellCommand(
     };
   }
 
-  const { segments, operators, hasQuotedNewline } = parsed;
+  const { segments, operators, hasQuotedNewline, hasDoubleQuotedNewline } = parsed;
   if (segments.length === 1) {
     const res = validateSingleSegment(segments[0], {
       cliPath,
@@ -2175,6 +2185,24 @@ export function classifyShellCommand(
       deliveryContext,
       npmScriptDepth,
     });
+    if (HARD_DENY_SHELL_CATEGORIES.has(res.category)) {
+      return {
+        category: res.category,
+        reason: res.reason,
+        rule: res.rule,
+        commandName: res.commandName || '',
+        subcommand: res.subcommand || '',
+      };
+    }
+    if (hasDoubleQuotedNewline && (!res.ok || !isDoubleQuotedNewlineAllowed(res))) {
+      return {
+        category: 'unsafe',
+        reason: 'Multiline commands inside double quotes are rejected',
+        rule: 'shell_multiline',
+        commandName: res.commandName || segments[0][0] || '',
+        subcommand: res.subcommand || '',
+      };
+    }
     if (hasQuotedNewline && res.ok && !isQuotedNewlineAllowed(res)) {
       return {
         category: 'unsafe',
@@ -2193,10 +2221,10 @@ export function classifyShellCommand(
     };
   }
 
-  if (hasQuotedNewline) {
+  if (hasQuotedNewline || hasDoubleQuotedNewline) {
     return {
       category: 'unsafe',
-      reason: 'Single-quoted multiline arguments cannot be used in piped or chained commands',
+      reason: 'Quoted multiline arguments cannot be used in piped or chained commands',
       rule: 'shell_multiline_chain',
       commandName: segments[0][0] || '',
       subcommand: '',
@@ -2230,12 +2258,7 @@ export function classifyShellCommand(
         res.category === 'delivery_allowed');
 
     if (!segmentAllowed) {
-      if (
-        res.category === 'merge_denied_force_push' ||
-        res.category === 'merge_denied_branch_delete' ||
-        res.category === 'delivery_denied_force_push' ||
-        res.category === 'delivery_denied_protected_branch'
-      ) {
+      if (HARD_DENY_SHELL_CATEGORIES.has(res.category)) {
         return {
           category: res.category,
           reason: res.reason,
