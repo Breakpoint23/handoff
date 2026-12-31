@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { TOOL_ROOT } from '../src/core/config.js';
 import {
   QA_MANIFEST_REL_PATH,
+  QA_ORACLE_LIMITS,
   SUPPORTED_QA_ADAPTERS,
   isDeniedQaEnvVar,
   resolveConfinedPath,
@@ -737,8 +738,16 @@ test('FEAT-082: runQaDoctor, doctor --qa CLI, and Project/Workspace Agent 1-line
     assert.equal(report.checks.find((c) => c.id === 'manifest').status, 'pass');
     assert.equal(report.checks.find((c) => c.id === 'python').status, 'pass');
     assert.equal(report.checks.find((c) => c.id === 'browser').status, 'pass');
+    assert.ok(report.coverage);
+    assert.ok(report.coverage.tested.some((x) => x.id === 'browser-ui-chromium'));
+    assert.ok(report.coverage.notTestable.some((x) => x.id === 'sandbox-external-apis'));
+    assert.equal(report.coverageSummary.browserTested, true);
     const formatted = formatQaDoctorReport(report);
     assert.match(formatted, /Handoff v2 QA Doctor/);
+    assert.match(formatted, /QA Coverage Preview \(Testable \/ Stubbed \/ Cannot Be Tested\)/);
+    assert.match(formatted, /Testable \(\d+\):/);
+    assert.match(formatted, /Stubbed \(0\):/);
+    assert.match(formatted, /Cannot Be Tested \(\d+\):/);
     assert.match(formatted, /QA READY/);
 
     // 4. python-uvicorn manifest when uvicorn is missing fails the python check
@@ -758,6 +767,10 @@ test('FEAT-082: runQaDoctor, doctor --qa CLI, and Project/Workspace Agent 1-line
     assert.equal(uvFailReport.ok, false);
     assert.equal(uvFailReport.checks.find((c) => c.id === 'python').status, 'fail');
     assert.equal(uvFailReport.checks.find((c) => c.id === 'browser').status, 'warn');
+    assert.ok(uvFailReport.coverage.notTestable.some((x) => x.id === 'runtime-uvicorn-missing'));
+    assert.ok(uvFailReport.coverage.notTestable.some((x) => x.id === 'browser-ui-chromium'));
+    const uvFormatted = formatQaDoctorReport(uvFailReport);
+    assert.match(uvFormatted, /setup-qa-browser/);
 
     // 5. CLI `handoff doctor --qa --path <dir> --json`
     scaffoldQaManifest(repoDir, { adapter: 'static-dir', dir: '.', force: true });
@@ -774,7 +787,129 @@ test('FEAT-082: runQaDoctor, doctor --qa CLI, and Project/Workspace Agent 1-line
     assert.equal(parsedCli.mode, 'qa');
     assert.equal(parsedCli.ok, true);
     assert.equal(parsedCli.manifest.adapter, 'static-dir');
+    assert.ok(Array.isArray(parsedCli.coverage.tested));
+    assert.ok(Array.isArray(parsedCli.coverage.stubbed));
+    assert.ok(Array.isArray(parsedCli.coverage.notTestable));
+    assert.equal(typeof parsedCli.coverageSummary.summary, 'string');
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
   }
+});
+
+test('FEAT-090: validateQaManifest preserves backward compatibility and enforces bounded fail-closed behavioral oracle schema fields', () => {
+  // 1. Legacy schemaVersion: 1 manifest without new oracle fields validates identically
+  const legacy = validateQaManifest({
+    schemaVersion: 1,
+    runtime: { adapter: 'static-dir', dir: 'public' },
+    surfaces: {
+      uiRoutes: ['/'],
+      criticalJourneys: [
+        'Simple string journey',
+        { name: 'Legacy object journey', route: '/', description: 'Opens home page' },
+      ],
+    },
+  });
+  assert.equal(legacy.ok, true);
+  assert.deepEqual(legacy.manifest.surfaces.intendedBehaviors, []);
+  assert.deepEqual(legacy.manifest.surfaces.stubbedCapabilities, []);
+  assert.deepEqual(legacy.manifest.surfaces.notTestable, []);
+  assert.equal(legacy.manifest.surfaces.criticalJourneys[0], 'Simple string journey');
+  assert.deepEqual(legacy.manifest.surfaces.criticalJourneys[1], {
+    name: 'Legacy object journey',
+    route: '/',
+    description: 'Opens home page',
+    severity: 'blocker',
+  });
+
+  // 2. Full valid oracle & coverage fields
+  const validOracle = validateQaManifest({
+    schemaVersion: 1,
+    runtime: { adapter: 'static-dir', dir: 'public' },
+    surfaces: {
+      uiRoutes: ['/', '/chat'],
+      criticalJourneys: [
+        {
+          name: 'Streaming chat reload',
+          route: '/chat',
+          description: 'Tool calls remain visible after stream ends and reload',
+          severity: 'blocker',
+          assertions: [
+            'Assistant reply persists after full page reload',
+            'Tool call cards remain visible after stream completes',
+            'Assistant reply persists after full page reload', // duplicate deduped
+          ],
+        },
+        {
+          name: 'Sidebar visual polish',
+          route: '/',
+          severity: 'inconvenience',
+          assertions: ['Sidebar labels do not overlap toggle button'],
+        },
+      ],
+      intendedBehaviors: ['Protected API routes return 401 when unauthenticated'],
+      stubbedCapabilities: ['Deterministic mock LLM provider under HANDOFF_QA_SANDBOX=1'],
+      notTestable: ['Live GitHub OAuth callback redirect'],
+    },
+  });
+  assert.equal(validOracle.ok, true);
+  assert.equal(validOracle.manifest.surfaces.criticalJourneys[0].severity, 'blocker');
+  assert.deepEqual(validOracle.manifest.surfaces.criticalJourneys[0].assertions, [
+    'Assistant reply persists after full page reload',
+    'Tool call cards remain visible after stream completes',
+  ]);
+  assert.equal(validOracle.manifest.surfaces.criticalJourneys[1].severity, 'inconvenience');
+  assert.deepEqual(validOracle.manifest.surfaces.intendedBehaviors, [
+    'Protected API routes return 401 when unauthenticated',
+  ]);
+  assert.deepEqual(validOracle.manifest.surfaces.stubbedCapabilities, [
+    'Deterministic mock LLM provider under HANDOFF_QA_SANDBOX=1',
+  ]);
+  assert.deepEqual(validOracle.manifest.surfaces.notTestable, [
+    'Live GitHub OAuth callback redirect',
+  ]);
+
+  // 3. Fail-closed rejections: invalid severity, non-string entries, control chars, oversized counts/lengths, forbidden hook keys
+  const oversizedText = 'x'.repeat(QA_ORACLE_LIMITS.maxDeclarationLength + 1);
+  const tooManyAssertions = Array.from(
+    { length: QA_ORACLE_LIMITS.maxAssertionsPerJourney + 1 },
+    (_, i) => `Assertion ${i + 1}`
+  );
+  const tooManyIntended = Array.from(
+    { length: QA_ORACLE_LIMITS.maxIntendedBehaviors + 1 },
+    (_, i) => `Intended ${i + 1}`
+  );
+
+  const badOracle = validateQaManifest({
+    schemaVersion: 1,
+    runtime: { adapter: 'static-dir', dir: 'public' },
+    surfaces: {
+      criticalJourneys: [
+        {
+          name: 'Bad journey',
+          route: '/chat',
+          severity: 'critical',
+          assertions: tooManyAssertions,
+        },
+        {
+          name: 'Bad assertion types',
+          assertions: [42, '   ', 'line1\nline2', { command: 'rm -rf /' }],
+        },
+      ],
+      intendedBehaviors: tooManyIntended,
+      stubbedCapabilities: { exec: 'evil' },
+      notTestable: [oversizedText, { script: 'nope' }],
+    },
+  });
+  assert.equal(badOracle.ok, false);
+  assert.ok(badOracle.errors.some((e) => /criticalJourneys\[0\]\.severity/i.test(e)));
+  assert.ok(badOracle.errors.some((e) => /criticalJourneys\[0\]\.assertions.*exceeds maximum/i.test(e)));
+  assert.ok(badOracle.errors.some((e) => /criticalJourneys\[1\]\.assertions\[0\].*non-empty string/i.test(e)));
+  assert.ok(badOracle.errors.some((e) => /criticalJourneys\[1\]\.assertions\[1\].*non-empty string/i.test(e)));
+  assert.ok(badOracle.errors.some((e) => /criticalJourneys\[1\]\.assertions\[2\].*control characters/i.test(e)));
+  assert.ok(badOracle.errors.some((e) => /criticalJourneys\[1\]\.assertions\[3\]\.command.*forbidden/i.test(e)));
+  assert.ok(badOracle.errors.some((e) => /surfaces\.intendedBehaviors.*exceeds maximum/i.test(e)));
+  assert.ok(badOracle.errors.some((e) => /surfaces\.stubbedCapabilities\.exec.*forbidden/i.test(e)));
+  assert.ok(badOracle.errors.some((e) => /surfaces\.stubbedCapabilities must be an array/i.test(e)));
+  assert.ok(badOracle.errors.some((e) => /surfaces\.notTestable\[0\].*exceeds maximum length/i.test(e)));
+  assert.ok(badOracle.errors.some((e) => /surfaces\.notTestable\[1\]\.script.*forbidden/i.test(e)));
 });

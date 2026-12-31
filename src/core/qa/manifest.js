@@ -1,7 +1,19 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { QA_CRITICAL_JOURNEY_SEVERITIES } from './coverage.js';
 
 export const QA_MANIFEST_REL_PATH = '.handoff/qa.json';
+
+export const QA_ORACLE_LIMITS = Object.freeze({
+  maxAssertionsPerJourney: 12,
+  maxAssertionLength: 300,
+  maxIntendedBehaviors: 20,
+  maxStubbedCapabilities: 20,
+  maxNotTestable: 20,
+  maxDeclarationLength: 300,
+});
+
+const CRITICAL_JOURNEY_SEVERITY_SET = new Set(QA_CRITICAL_JOURNEY_SEVERITIES);
 
 export const SUPPORTED_QA_ADAPTERS = Object.freeze([
   'node-http',
@@ -69,9 +81,22 @@ const READINESS_ALLOWED_KEYS = new Set([
 
 const ISOLATION_ALLOWED_KEYS = new Set(['tempDataEnvVar']);
 
-const SURFACES_ALLOWED_KEYS = new Set(['uiRoutes', 'apiSpecPath', 'criticalJourneys']);
+const SURFACES_ALLOWED_KEYS = new Set([
+  'uiRoutes',
+  'apiSpecPath',
+  'criticalJourneys',
+  'intendedBehaviors',
+  'stubbedCapabilities',
+  'notTestable',
+]);
 
-const CRITICAL_JOURNEY_ALLOWED_KEYS = new Set(['name', 'route', 'description']);
+const CRITICAL_JOURNEY_ALLOWED_KEYS = new Set([
+  'name',
+  'route',
+  'description',
+  'assertions',
+  'severity',
+]);
 
 const MCP_SERVER_ALLOWED_KEYS = new Set(['name', 'runtime', 'entry', 'module', 'env']);
 
@@ -453,13 +478,84 @@ function validateReadiness(rawReadiness, adapter, errors) {
   return { method, path: cleanPath, expectedStatus, timeoutMs, intervalMs };
 }
 
+function checkForbiddenHookKeys(obj, contextLabel, errors) {
+  for (const key of Object.keys(obj)) {
+    if (FORBIDDEN_HOOK_KEYS.has(key)) {
+      errors.push(
+        `Arbitrary shell/hook key "${contextLabel ? `${contextLabel}.` : ''}${key}" is forbidden in ${QA_MANIFEST_REL_PATH}.`
+      );
+    }
+  }
+}
+
+function validateBoundedStringArray(raw, label, { maxItems, maxLength }, errors) {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    if (isPlainObject(raw)) {
+      checkForbiddenHookKeys(raw, label, errors);
+    }
+    errors.push(`${label} must be an array of non-empty strings.`);
+    return [];
+  }
+  if (raw.length > maxItems) {
+    errors.push(`${label} exceeds maximum of ${maxItems} items (got ${raw.length}).`);
+  }
+
+  const out = [];
+  const seen = new Set();
+  const limit = Math.min(raw.length, maxItems + 10);
+  for (let i = 0; i < limit; i++) {
+    const item = raw[i];
+    if (isPlainObject(item)) {
+      checkForbiddenHookKeys(item, `${label}[${i}]`, errors);
+      errors.push(`${label}[${i}] must be a non-empty string.`);
+      continue;
+    }
+    if (typeof item !== 'string') {
+      errors.push(`${label}[${i}] must be a non-empty string.`);
+      continue;
+    }
+    if (item.includes('\0') || /[\r\n]/.test(item)) {
+      errors.push(`${label}[${i}] must not contain NUL or newline control characters.`);
+      continue;
+    }
+    const trimmed = item.trim();
+    if (!trimmed) {
+      errors.push(`${label}[${i}] must be a non-empty string.`);
+      continue;
+    }
+    if (trimmed.length > maxLength) {
+      errors.push(
+        `${label}[${i}] exceeds maximum length of ${maxLength} characters (got ${trimmed.length}).`
+      );
+      continue;
+    }
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function emptySurfaces() {
+  return {
+    uiRoutes: [],
+    apiSpecPath: '',
+    criticalJourneys: [],
+    intendedBehaviors: [],
+    stubbedCapabilities: [],
+    notTestable: [],
+  };
+}
+
 function validateSurfaces(rawSurfaces, { repoRoot, checkFilesExist, fsImpl = fs, errors }) {
   if (rawSurfaces === undefined) {
-    return { uiRoutes: [], apiSpecPath: '', criticalJourneys: [] };
+    return emptySurfaces();
   }
   if (!isPlainObject(rawSurfaces)) {
     errors.push('surfaces must be an object.');
-    return { uiRoutes: [], apiSpecPath: '', criticalJourneys: [] };
+    return emptySurfaces();
   }
   checkObjectKeys(rawSurfaces, SURFACES_ALLOWED_KEYS, 'surfaces', errors);
 
@@ -500,31 +596,119 @@ function validateSurfaces(rawSurfaces, { repoRoot, checkFilesExist, fsImpl = fs,
     } else {
       for (let i = 0; i < rawSurfaces.criticalJourneys.length; i++) {
         const j = rawSurfaces.criticalJourneys[i];
-        if (typeof j === 'string' && j.trim()) {
-          criticalJourneys.push(j.trim());
-        } else if (isPlainObject(j) && typeof j.name === 'string' && j.name.trim()) {
-          checkObjectKeys(j, CRITICAL_JOURNEY_ALLOWED_KEYS, `surfaces.criticalJourneys[${i}]`, errors);
-          if (j.route !== undefined && (typeof j.route !== 'string' || !j.route.startsWith('/') || ROUTE_UNSAFE_RE.test(j.route))) {
-            errors.push(`surfaces.criticalJourneys[${i}].route must start with "/".`);
-          } else if (j.description !== undefined && typeof j.description !== 'string') {
-            errors.push(`surfaces.criticalJourneys[${i}].description must be a string.`);
+        const jLabel = `surfaces.criticalJourneys[${i}]`;
+        if (typeof j === 'string') {
+          if (j.includes('\0') || /[\r\n]/.test(j)) {
+            errors.push(`${jLabel} must not contain NUL or newline control characters.`);
+          } else if (j.trim()) {
+            criticalJourneys.push(j.trim());
           } else {
+            errors.push(`${jLabel} must be a non-empty string or object with a "name" string.`);
+          }
+        } else if (isPlainObject(j)) {
+          const errCountBefore = errors.length;
+          checkObjectKeys(j, CRITICAL_JOURNEY_ALLOWED_KEYS, jLabel, errors);
+
+          const hasValidName =
+            typeof j.name === 'string' &&
+            j.name.trim().length > 0 &&
+            !j.name.includes('\0') &&
+            !/[\r\n]/.test(j.name);
+          if (!hasValidName) {
+            errors.push(`${jLabel} must be a non-empty string or object with a "name" string.`);
+          }
+
+          if (
+            j.route !== undefined &&
+            (typeof j.route !== 'string' || !j.route.startsWith('/') || ROUTE_UNSAFE_RE.test(j.route))
+          ) {
+            errors.push(`${jLabel}.route must start with "/".`);
+          }
+
+          if (
+            j.description !== undefined &&
+            (typeof j.description !== 'string' || j.description.includes('\0') || /[\r\n]/.test(j.description))
+          ) {
+            errors.push(`${jLabel}.description must be a single-line string.`);
+          }
+
+          let severity = 'blocker';
+          if (j.severity !== undefined) {
+            if (typeof j.severity !== 'string' || !CRITICAL_JOURNEY_SEVERITY_SET.has(j.severity)) {
+              errors.push(
+                `${jLabel}.severity must be one of: ${QA_CRITICAL_JOURNEY_SEVERITIES.join(', ')}.`
+              );
+            } else {
+              severity = j.severity;
+            }
+          }
+
+          const assertions = validateBoundedStringArray(
+            j.assertions,
+            `${jLabel}.assertions`,
+            {
+              maxItems: QA_ORACLE_LIMITS.maxAssertionsPerJourney,
+              maxLength: QA_ORACLE_LIMITS.maxAssertionLength,
+            },
+            errors
+          );
+
+          if (errors.length === errCountBefore) {
             criticalJourneys.push({
               name: j.name.trim(),
               ...(j.route ? { route: j.route } : {}),
               ...(typeof j.description === 'string' && j.description.trim()
                 ? { description: j.description.trim() }
                 : {}),
+              severity,
+              ...(j.assertions !== undefined ? { assertions } : {}),
             });
           }
         } else {
-          errors.push(`surfaces.criticalJourneys[${i}] must be a non-empty string or object with a "name" string.`);
+          errors.push(`${jLabel} must be a non-empty string or object with a "name" string.`);
         }
       }
     }
   }
 
-  return { uiRoutes, apiSpecPath, criticalJourneys };
+  const intendedBehaviors = validateBoundedStringArray(
+    rawSurfaces.intendedBehaviors,
+    'surfaces.intendedBehaviors',
+    {
+      maxItems: QA_ORACLE_LIMITS.maxIntendedBehaviors,
+      maxLength: QA_ORACLE_LIMITS.maxDeclarationLength,
+    },
+    errors
+  );
+
+  const stubbedCapabilities = validateBoundedStringArray(
+    rawSurfaces.stubbedCapabilities,
+    'surfaces.stubbedCapabilities',
+    {
+      maxItems: QA_ORACLE_LIMITS.maxStubbedCapabilities,
+      maxLength: QA_ORACLE_LIMITS.maxDeclarationLength,
+    },
+    errors
+  );
+
+  const notTestable = validateBoundedStringArray(
+    rawSurfaces.notTestable,
+    'surfaces.notTestable',
+    {
+      maxItems: QA_ORACLE_LIMITS.maxNotTestable,
+      maxLength: QA_ORACLE_LIMITS.maxDeclarationLength,
+    },
+    errors
+  );
+
+  return {
+    uiRoutes,
+    apiSpecPath,
+    criticalJourneys,
+    intendedBehaviors,
+    stubbedCapabilities,
+    notTestable,
+  };
 }
 
 function validateMcpServers(rawServers, { repoRoot, checkFilesExist, fsImpl = fs, errors }) {
