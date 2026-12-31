@@ -246,6 +246,20 @@ test('FEAT-064: runSecurityDoctor accurately grades hardened-pass, standard-warn
       hardenedMap.get('features').detail,
       `All ${Object.keys(hardenedCfg.features).length} high-risk features disabled`
     );
+    assert.equal(hardenedCfg.features.orphanAutoResumeReadOnly, false);
+
+    // Selectively enabling orphanAutoResumeReadOnly in hardened profile produces a features warning
+    const selectiveOrphanResumeReport = runSecurityDoctor({
+      config: {
+        ...hardenedCfg,
+        features: { ...hardenedCfg.features, orphanAutoResumeReadOnly: true },
+      },
+      configPath: secureCfgPath,
+      platform: 'linux',
+    });
+    const selectiveMap = makeCheckMap(selectiveOrphanResumeReport);
+    assert.equal(selectiveMap.get('features').status, 'warn');
+    assert.match(selectiveMap.get('features').detail, /orphanAutoResumeReadOnly/);
     const formattedHardened = formatSecurityDoctorReport(hardenedReport);
     assert.match(formattedHardened, /HARDENED/);
     assert.match(formattedHardened, /profile=hardened/);

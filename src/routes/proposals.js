@@ -59,6 +59,10 @@ export function createProposalHandlers({
         verification: body.verification ?? body.verdict,
         delivery_policy: body.deliveryPolicy ?? body.delivery_policy,
         change_map: body.changeMap ?? body.change_map,
+        ...(typeof body.sandbox === 'boolean' ? { sandbox: body.sandbox } : {}),
+        ...(body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
+          ? { metadata: body.metadata }
+          : {}),
       };
       const result = await store.createProposal({
         mode: body.mode || 'update',

@@ -1126,12 +1126,14 @@ export function createAppServer({
             hub.emitGlobal('runner_updated', { reason: 'liveness_check' });
           }
         }
+        const liveCfg = resolveConfig();
         await reconcileStaleRunnerSessions({
           store,
           hub,
           notifyPermissionWaiters,
           notifySessionWaiters,
           staleThresholdMs: staleRunnerThresholdMs,
+          orphanAutoResumeEnabled: isFeatureEnabled(liveCfg, 'orphanAutoResumeReadOnly'),
           nowFn,
         });
       } catch {

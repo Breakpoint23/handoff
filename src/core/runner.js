@@ -43,6 +43,10 @@ import { formatCompactNumber, formatDuration } from './stream-parser.js';
 import { spawnAcpAgent, buildAgyAcpArgs } from './acp-client.js';
 import { buildHandoffMcpServerConfig } from './acp-session.js';
 import { buildQaMcpServerForStage } from './qa/mcp-server.js';
+import { loadQaManifest } from './qa/manifest.js';
+import { bootQaSandbox } from './qa/sandbox.js';
+import { discoverQaBrowser } from './qa/browser-setup.js';
+import { runBugHuntSession } from './qa/bug-hunt-runner.js';
 import {
   DEFAULT_HARNESS_ID,
   normalizeHarnessId,
@@ -172,6 +176,10 @@ export async function startRunnerLoop({
   nowFn = () => Date.now(),
   collectGitSnapshotFn = collectLocalGitSnapshot,
   runFailureTriageFn = runFailureTriage,
+  bootQaSandboxFn = bootQaSandbox,
+  loadQaManifestFn = null,
+  discoverQaBrowserFn = discoverQaBrowser,
+  runBugHuntSessionFn = runBugHuntSession,
   fetchImpl = fetch,
   logger = console,
 }) {
@@ -1014,8 +1022,14 @@ export async function startRunnerLoop({
     const isWorkspaceAgent = isAgent && item.project === 'general';
     const isEphemeralAsk = isEphemeralAskSession(session);
     const isFailureTriage = Boolean(session?.metadata?.is_failure_triage);
-    const isPlan = !isEphemeralAsk && session.action === 'plan';
-    const isAgentReadOnly = isAgent && (Boolean(session.sandbox) || isPlan || isEphemeralAsk);
+    const isBugHunt =
+      isAgent &&
+      String(session?.metadata?.qa_mode ?? session?.metadata?.qaMode ?? '')
+        .trim()
+        .toLowerCase() === 'bug-hunt';
+    const isPlan = !isEphemeralAsk && !isBugHunt && session.action === 'plan';
+    const isAgentReadOnly =
+      isAgent && (Boolean(session.sandbox) || isPlan || isEphemeralAsk || isBugHunt);
     // Ticket Plan mode is prompt-driven (same execution permissions as Work/Orchestrate, differing in prompt & Plan card output);
     // hard read-only sandboxing applies to Project/Workspace Agent Advisor mode, ephemeral asks, or explicitly sandboxed runs.
     const isReadOnlySession = isAgentReadOnly || Boolean(session.sandbox) || isEphemeralAsk;
@@ -1040,11 +1054,11 @@ export async function startRunnerLoop({
     );
     const harnessOverride = harnessOverrides[sessionHarness] || {};
 
-    // Per-harness resume safety: ephemeral asks ALWAYS start with an empty resumeChatId
+    // Per-harness resume safety: ephemeral asks and bug-hunt sweeps ALWAYS start fresh with empty resumeChatId
     const itemChatHarness = normalizeHarnessId(
       item.chat_harness || (item.chat_id ? DEFAULT_HARNESS_ID : '')
     );
-    const resumeChatId = isEphemeralAsk
+    const resumeChatId = isEphemeralAsk || isBugHunt
       ? ''
       : session.external_session_id ||
         (sessionHarness === DEFAULT_HARNESS_ID ? session.agy_conversation_id : '') ||
@@ -1612,6 +1626,8 @@ export async function startRunnerLoop({
             cwd,
             logsDir,
             env: runEnv,
+            liveCfg,
+            serverFeatures,
             cliPath,
             mode: sessionMode,
             timeoutSeconds: effectiveTimeout,
@@ -1632,6 +1648,9 @@ export async function startRunnerLoop({
             onSubmitMergeProposal: submitMergeProposal,
             inspectRepoStateFn,
             checkReadinessFn,
+            bootQaSandboxFn,
+            loadQaManifestFn,
+            discoverQaBrowserFn,
             isCancelled: () => Boolean(activeChildren.get(session.id)?.cancelled),
             acpSpawnFn,
             streamSpawnFn: effectiveSpawnFn,
@@ -1725,6 +1744,41 @@ export async function startRunnerLoop({
             isCancelled: () => Boolean(activeChildren.get(session.id)?.cancelled),
             acpSpawnFn,
             streamSpawnFn: effectiveSpawnFn,
+            logger,
+          });
+        } else if (isBugHunt) {
+          runRes = await runBugHuntSessionFn({
+            session,
+            item,
+            project,
+            cwd,
+            logsDir,
+            env: runEnv,
+            liveCfg,
+            serverFeatures,
+            config,
+            harnessSettings,
+            modelSettings,
+            registry,
+            harnessDetectionCache,
+            harnessOverrides,
+            configuredDefaultHarness,
+            effectiveModel,
+            agentCommand,
+            allowUninstalled: Boolean(spawnFn || acpSpawnFn !== spawnAcpAgent),
+            timeoutSeconds: effectiveTimeout,
+            idleTimeoutSeconds: sessionIdleTimeout,
+            onSpawn: handleSpawn,
+            onEvents: handleEvents,
+            onPermissionRequest: handlePermissionRequest,
+            onDiscoveredConfig: handleDiscoveredConfig,
+            buildMcpServersForTurn,
+            isCancelled: () => Boolean(activeChildren.get(session.id)?.cancelled),
+            acpSpawnFn,
+            streamSpawnFn: effectiveSpawnFn,
+            bootQaSandboxFn,
+            loadQaManifestFn: loadQaManifestFn || loadQaManifest,
+            discoverQaBrowserFn,
             logger,
           });
         } else {

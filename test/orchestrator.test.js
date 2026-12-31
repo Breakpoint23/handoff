@@ -306,8 +306,26 @@ test('buildImplementStagePrompt and buildReviewFixStagePrompt stay local-only be
   assert.match(deliverPr, /Stage 4 — Delivery/);
   assert.match(deliverPr, /git push -u origin feat\/feat-036/);
   assert.match(deliverPr, /gh pr create --base v2 --head feat\/feat-036/);
+  assert.match(deliverPr, /separate standalone commands/i);
+  assert.match(deliverPr, /never chain with `&&` when `--body` is multiline/i);
+  assert.match(deliverPr, /prefer single-quoted `--body '\.\.\.'`/i);
+  assert.match(deliverPr, /avoid `--body-file` or heredocs \(`<<EOF`\)/i);
   assert.match(deliverPr, /PR\/Merge Readiness Check/);
   assert.match(deliverPr, /do NOT call `propose-merge`/i);
+
+  // Stage 4 Delivery prompt: pr_approval with existing PR uses gh pr edit and keeps standalone/quoting guidance
+  const deliverPrEdit = buildDeliveryStagePrompt({
+    item: sampleItem,
+    project: sampleProject,
+    session: sessionPr,
+    sourceBranch: 'feat/feat-036',
+    codePr: 'https://github.com/org/repo/pull/42',
+    reviewVerdict: 'APPROVE',
+  });
+  assert.match(deliverPrEdit, /gh pr edit/);
+  assert.match(deliverPrEdit, /separate standalone commands/i);
+  assert.match(deliverPrEdit, /prefer single-quoted `--body '\.\.\.'`/i);
+  assert.match(deliverPrEdit, /avoid `--body-file` or heredocs \(`<<EOF`\)/i);
 
   // Stage 4 Delivery prompt: branch_only pushes feature branch + checkpoint, never opens PR or Merge Card
   const deliverBranch = buildDeliveryStagePrompt({
@@ -321,6 +339,8 @@ test('buildImplementStagePrompt and buildReviewFixStagePrompt stay local-only be
   assert.match(deliverBranch, /do NOT open a Pull Request/i);
   assert.match(deliverBranch, /propose-update FEAT-036 --status in_progress --branch feat\/feat-036/);
   assert.doesNotMatch(deliverBranch, /gh pr create/);
+  assert.doesNotMatch(deliverBranch, /gh pr edit/);
+  assert.doesNotMatch(deliverBranch, /--body-file/);
 
   // Quick Work prompt: local feature-branch commit only; explicitly forbids push, PR, and propose-merge
   const quickWork = buildQuickWorkImplementPrompt({

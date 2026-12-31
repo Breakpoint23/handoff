@@ -47,6 +47,7 @@ export function normalizeOrchestrationConfig(raw = null) {
       explore: normalizeStageSpec(stages.explore || src.explore, true),
       implement: normalizeStageSpec(stages.implement || src.implement, true),
       review: normalizeStageSpec(stages.review || src.review, true),
+      qa: normalizeStageSpec(stages.qa || src.qa, true),
     },
   };
 }
@@ -640,7 +641,7 @@ export function buildDeliveryStagePrompt({
 4. Report the pushed branch name and final HEAD SHA in your response.`
       : `1. Verify the working tree is clean (\`git status --porcelain\` empty) on feature branch \`${activeBranch}\` (NEVER push \`${ctx.targetBranch}\`, \`main\`, or \`master\`).
 2. Push your verified feature branch to \`origin\` via \`git push -u origin ${activeBranch}\` (non-force only).
-3. When \`gh\` is authenticated, ${activePr ? `update existing Pull Request ${activePr} via \`gh pr edit\` (or verify it targets \`${ctx.targetBranch}\`)` : `open (or update) a Pull Request targeting \`${ctx.targetBranch}\` via \`gh pr create --base ${ctx.targetBranch} --head ${activeBranch} --title '<title>' --body '<concise summary, Reviewer Verdict: ${verdictText}, and verification results>'\``} and include the exact PR URL in your final response.
+3. When \`gh\` is authenticated, ${activePr ? `update existing Pull Request ${activePr} via \`gh pr edit\` (or verify it targets \`${ctx.targetBranch}\`)` : `open (or update) a Pull Request targeting \`${ctx.targetBranch}\` via \`gh pr create --base ${ctx.targetBranch} --head ${activeBranch} --title '<title>' --body '<concise summary, Reviewer Verdict: ${verdictText}, and verification results>'\``} and include the exact PR URL in your final response. Run \`git push\` and \`gh pr create\` / \`gh pr edit\` as separate standalone commands (never chain with \`&&\` when \`--body\` is multiline), prefer single-quoted \`--body '...'\`, and avoid \`--body-file\` or heredocs (\`<<EOF\`).
 4. Keep ${item.id} in \`in_progress\` and do NOT call \`propose-merge\` — immediately after this stage finishes, the Handoff runner will execute a deterministic **PR/Merge Readiness Check** (clean tree, remote HEAD match, open mergeable PR, reviewer verdict) and submit the Merge Approval Card automatically.`;
 
   return `You are in **Stage 4 — Delivery** (Handoff Unified Orchestration, session: ${session?.id || 'local'}) for item ${item.id}.

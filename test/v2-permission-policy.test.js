@@ -1977,18 +1977,29 @@ test('permission-policy auto-allows explicitly named read-only web-search tools 
   }
 });
 
-test('BUG-007: tokenizeShellCommand tracks hasQuotedNewline for single-quoted LF and rejects unquoted, double-quoted, escaped, and CR/control newlines', () => {
+test('BUG-007: tokenizeShellCommand tracks hasQuotedNewline and hasDoubleQuotedNewline for quoted LF and rejects unquoted, escaped, and CR/control newlines', () => {
   const singleLine = tokenizeShellCommand('git status --short');
   assert.equal(singleLine.ok, true);
   assert.equal(singleLine.hasQuotedNewline, false);
+  assert.equal(singleLine.hasDoubleQuotedNewline, false);
 
   const quotedLf = tokenizeShellCommand(
     `node ${CLI_PATH} propose-create --project handoff --type bug --title 'Title' --body '## Summary\n- item 1\n- item 2'`
   );
   assert.equal(quotedLf.ok, true);
   assert.equal(quotedLf.hasQuotedNewline, true);
+  assert.equal(quotedLf.hasDoubleQuotedNewline, false);
   assert.equal(quotedLf.segments.length, 1);
   assert.equal(quotedLf.segments[0].at(-1), '## Summary\n- item 1\n- item 2');
+
+  const doubleQuotedLf = tokenizeShellCommand(
+    'gh pr create --base v2 --head feat/x --title "Title" --body "## Summary\n- \\`code\\`\n- item 2"'
+  );
+  assert.equal(doubleQuotedLf.ok, true);
+  assert.equal(doubleQuotedLf.hasQuotedNewline, false);
+  assert.equal(doubleQuotedLf.hasDoubleQuotedNewline, true);
+  assert.equal(doubleQuotedLf.segments.length, 1);
+  assert.equal(doubleQuotedLf.segments[0].at(-1), '## Summary\n- `code`\n- item 2');
 
   const rejectedInputs = [
     '\nls -la',
@@ -1996,11 +2007,12 @@ test('BUG-007: tokenizeShellCommand tracks hasQuotedNewline for single-quoted LF
     '   \n   ',
     'ls -la\npwd',
     "handoff propose-create --body 'line1'\n'line2'",
-    'handoff propose-create --body "line1\nline2"',
     'handoff propose-create --body "line1\\\nline2"',
     'handoff propose-create --body \\\n foo',
     "handoff propose-create --body 'line1\r\nline2'",
     "handoff propose-create --body 'line1\rline2'",
+    'handoff propose-create --body "line1\r\nline2"',
+    'handoff propose-create --body "line1\rline2"',
     "handoff propose-create --body 'line1\0line2'",
     "handoff propose-create --body 'line1\x0bline2'",
   ];
@@ -2009,6 +2021,7 @@ test('BUG-007: tokenizeShellCommand tracks hasQuotedNewline for single-quoted LF
     const parsed = tokenizeShellCommand(raw);
     assert.equal(parsed.ok, false, `Expected parse failure for ${JSON.stringify(raw)}`);
     assert.equal(parsed.hasQuotedNewline, false);
+    assert.equal(parsed.hasDoubleQuotedNewline, false);
     assert.equal(parsed.rule, 'shell_multiline', `Expected shell_multiline for ${JSON.stringify(raw)}, got ${parsed.rule}`);
   }
 });
@@ -2168,11 +2181,10 @@ test('BUG-007: scoped single-quoted multiline allowlist permits standalone hando
     assert.equal(evaluatePermissionRequest(shellReq(cmd), advisorDirectCtx).decision, 'deny');
   }
 
-  // 6. Double-quoted and unquoted multiline remain denied/asked even on allowlisted commands
+  // 6. Double-quoted and unquoted multiline remain denied/asked on non-delivery allowlisted commands
   const badQuoteAllowlisted = [
     `node ${CLI_PATH} propose-create --project handoff --type bug --title 'T' --body "line1\nline2"`,
     `node ${CLI_PATH} propose-create --project handoff --type bug --title 'T' --body 'line1'\n'line2'`,
-    'gh pr create --base v2 --head fix/bug-007-scoped-multiline-quoting --title "T" --body "line1\nline2"',
   ];
   for (const cmd of badQuoteAllowlisted) {
     const classified = classifyShellCommand(cmd, {
@@ -2184,6 +2196,240 @@ test('BUG-007: scoped single-quoted multiline allowlist permits standalone hando
     assert.equal(classified.rule, 'shell_multiline');
     assert.equal(evaluatePermissionRequest(shellReq(cmd), advisorDirectCtx).decision, 'deny');
     assert.equal(evaluatePermissionRequest(shellReq(cmd), deliveryPrCtx).decision, 'ask');
+  }
+
+  // Double-quoted multiline gh pr create is strictly scoped to stage-deliver (pr_approval)
+  const doubleQuotedPrCreate =
+    'gh pr create --base v2 --head fix/bug-007-scoped-multiline-quoting --title "T" --body "line1\nline2"';
+  const dqDeliverAllow = evaluatePermissionRequest(shellReq(doubleQuotedPrCreate), deliveryPrCtx);
+  assert.equal(dqDeliverAllow.decision, 'allow');
+  assert.equal(dqDeliverAllow.rule, 'delivery_approved_gh_pr_create');
+  assert.equal(dqDeliverAllow.resolution?.optionId, 'allow_once');
+  assert.equal(evaluatePermissionRequest(shellReq(doubleQuotedPrCreate), advisorDirectCtx).decision, 'deny');
+  assert.equal(
+    evaluatePermissionRequest(shellReq(doubleQuotedPrCreate), {
+      ...deliveryPrCtx,
+      deliveryContext: { ...deliveryPrCtx.deliveryContext, deliveryPolicy: 'branch_only' },
+    }).decision,
+    'ask'
+  );
+});
+
+test('BUG-021: stage-deliver auto-approves safe double-quoted multiline gh pr create/edit while preserving hard-denies and rejecting injections/breakouts', () => {
+  const deliveryPrCtx = {
+    isAgent: false,
+    action: 'orchestrate',
+    sandbox: false,
+    readOnly: false,
+    stageKey: 'stage-deliver',
+    deliveryContext: {
+      approved: true,
+      deliveryPolicy: 'pr_approval',
+      targetBranch: 'v2',
+      sourceBranch: 'fix/bug-020-runner-terminal-502-crash',
+      codePr: 'https://github.com/Breakpoint23/handoff/pull/91',
+      repoOwnerSlug: 'breakpoint23/handoff',
+    },
+    cliPath: CLI_PATH,
+    cwd: TOOL_ROOT,
+  };
+  const deliveryBranchOnlyCtx = {
+    ...deliveryPrCtx,
+    deliveryContext: { ...deliveryPrCtx.deliveryContext, deliveryPolicy: 'branch_only' },
+  };
+  const workCtx = {
+    isAgent: false,
+    action: 'work',
+    sandbox: false,
+    readOnly: false,
+    cliPath: CLI_PATH,
+    cwd: TOOL_ROOT,
+  };
+  const implementCtx = {
+    isAgent: false,
+    action: 'orchestrate',
+    sandbox: false,
+    readOnly: false,
+    stageKey: 'stage-implement',
+    cliPath: CLI_PATH,
+    cwd: TOOL_ROOT,
+  };
+  const advisorDirectCtx = {
+    isAgent: true,
+    action: 'message',
+    sandbox: true,
+    dispatchPolicy: 'direct',
+    cliPath: CLI_PATH,
+    cwd: TOOL_ROOT,
+  };
+  const planCtx = {
+    isAgent: false,
+    action: 'plan',
+    sandbox: true,
+    readOnly: true,
+    cliPath: CLI_PATH,
+    cwd: TOOL_ROOT,
+  };
+  const mergeCtx = {
+    isAgent: false,
+    action: 'merge',
+    sandbox: false,
+    readOnly: false,
+    mergeContext: {
+      approved: true,
+      targetBranch: 'v2',
+      sourceBranch: 'fix/bug-020-runner-terminal-502-crash',
+      codePr: 'https://github.com/Breakpoint23/handoff/pull/91',
+      repoOwnerSlug: 'breakpoint23/handoff',
+    },
+    cliPath: CLI_PATH,
+    cwd: TOOL_ROOT,
+  };
+
+  // 1. Exact live BUG-020 gh pr create payload (multiline double-quoted --body with escaped backticks)
+  const bug020PrCreate = [
+    'gh pr create --base v2 --head fix/bug-020-runner-terminal-502-crash --title "fix(BUG-020): prevent runner crash on Web Terminal HTTP 502 / unexpected upgrade response" --body "## Summary',
+    '- Extract unified module-private \\`safeTeardownSocket()\\` helper in \\`src/core/runner-terminal-client.js\\` that atomically detaches Handoff listeners (\\`_handoffDetach?.()\\`), attaches a no-op \\`\'error\'\\` sink on EventEmitter sockets, and executes \\`terminate()\\` or \\`close()\\` (+ \\`.unref()\\`\'d fallback terminate cleared on \\`\'close\'\\`).',
+    '- Route \\`onUnexpectedResponse\\`, \\`haltOnForbidden\\`, and \\`stop\\` through \\`safeTeardownSocket()\\`, preventing unhandled next-tick \\`ws\\` \\`\'error\'\\` crashes during \\`CONNECTING\\` on HTTP 502/503/500 upgrade rejections.',
+    '- Attach \\`res?.on?.(\'error\', NOOP)\\` in \\`onUnexpectedResponse()\\` prior to \\`res?.resume?.()\\` / \\`res?.destroy?.()\\`.',
+    '- Add bounded equal jitter (\\`computeReconnectDelayMs\\` + \\`clamp01\\`) with injectable \\`randomFn\\`, \\`setTimeoutFn\\`, and \\`clearTimeoutFn\\` to \\`scheduleReconnect()\\`.',
+    '- Add real-\\`ws\\` integration tests (502/503/500 -> 101 recovery, 403 permanent halt, \\`stop()\\` during \\`CONNECTING\\`, \\`res.destroy()\\` error sink) and deterministic jitter backoff unit tests in \\`test/v2-web-terminal.test.js\\`.',
+    '',
+    '## Independent Code Review',
+    '- Reviewer Verdict: \\`APPROVE\\`',
+    '',
+    '## Verification',
+    '- \\`npm test\\`: 458/458 passed',
+    '- \\`find src bin public/js test -name \'*.js\' -print0 | xargs -0 -n1 node --check\\`: passed',
+    '- \\`npm run audit:unused\\`: passed (0 orphan files, 0 unused exports, 0 orphan CSS selectors)"',
+  ].join('\n');
+
+  const prCreateAllow = evaluatePermissionRequest(shellReq(bug020PrCreate), deliveryPrCtx);
+  assert.equal(prCreateAllow.decision, 'allow', `Expected ALLOW for BUG-020 payload, got ${prCreateAllow.decision}: ${prCreateAllow.reason}`);
+  assert.equal(prCreateAllow.rule, 'delivery_approved_gh_pr_create');
+  assert.equal(prCreateAllow.resolution?.optionId, 'allow_once');
+
+  const safePrEdit =
+    'gh pr edit 91 --title "fix(BUG-020): updated title" --body "## Updated\n- Verified \\`npm test\\`\n- Ready for review"';
+  const prEditAllow = evaluatePermissionRequest(shellReq(safePrEdit), deliveryPrCtx);
+  assert.equal(prEditAllow.decision, 'allow', `Expected ALLOW for multiline gh pr edit, got ${prEditAllow.decision}: ${prEditAllow.reason}`);
+  assert.equal(prEditAllow.rule, 'delivery_approved_gh_pr_edit');
+  assert.equal(prEditAllow.resolution?.optionId, 'allow_once');
+
+  // 2. Hard-deny preservation: never downgrade protected branch / force push / branch delete denies to ask
+  const hardDenyCases = [
+    {
+      cmd: 'gh pr create --base v2 --head main --title "Bad" --body "Line 1\nLine 2"',
+      ctx: deliveryPrCtx,
+      expectedRule: 'delivery_deny_protected_branch',
+    },
+    {
+      cmd: 'gh pr edit main --body "Line 1\nLine 2"',
+      ctx: deliveryPrCtx,
+      expectedRule: 'delivery_deny_protected_branch',
+    },
+    {
+      cmd: 'git push --force origin "feat/x\ny"',
+      ctx: deliveryPrCtx,
+      expectedRule: 'delivery_deny_force_push',
+    },
+    {
+      cmd: 'git push --force origin "v2\nx"',
+      ctx: mergeCtx,
+      expectedRule: 'merge_deny_force_push',
+    },
+    {
+      cmd: 'git branch -D "v2\nx"',
+      ctx: mergeCtx,
+      expectedRule: 'merge_deny_branch_delete',
+    },
+  ];
+  for (const { cmd, ctx, expectedRule } of hardDenyCases) {
+    const res = evaluatePermissionRequest(shellReq(cmd), ctx);
+    assert.equal(res.decision, 'deny', `Expected hard DENY (not ask) for: ${cmd}`);
+    assert.equal(res.rule, expectedRule, `Expected rule ${expectedRule} for: ${cmd}, got ${res.rule}`);
+    assert.equal(res.resolution?.optionId, 'reject_once');
+  }
+
+  // 3. Double-quoted multiline remains rejected outside stage-deliver/pr_approval and on non-delivery commands
+  for (const cmd of [bug020PrCreate, safePrEdit]) {
+    for (const ctx of [deliveryBranchOnlyCtx, workCtx, implementCtx]) {
+      const res = evaluatePermissionRequest(shellReq(cmd), ctx);
+      assert.equal(res.decision, 'ask', `Expected ASK for ${cmd.slice(0, 30)} in ${ctx.action}/${ctx.stageKey || ''}`);
+      assert.equal(res.rule, 'shell_multiline');
+    }
+    for (const ctx of [advisorDirectCtx, planCtx]) {
+      const res = evaluatePermissionRequest(shellReq(cmd), ctx);
+      assert.equal(res.decision, 'deny', `Expected DENY for ${cmd.slice(0, 30)} in read-only ${ctx.action}`);
+      assert.equal(res.rule, 'shell_multiline');
+    }
+  }
+
+  const nonDeliveryDoubleQuoted = [
+    `node ${CLI_PATH} propose-create --project handoff --type bug --title "T" --body "Line 1\nLine 2"`,
+    `node ${CLI_PATH} dispatch BUG-021 --action orchestrate --message "Step 1\nStep 2"`,
+    'sed "a\ne id" package.json',
+    'git commit -m "Line 1\nLine 2"',
+    'git status "a\nb"',
+  ];
+  for (const cmd of nonDeliveryDoubleQuoted) {
+    const classified = classifyShellCommand(cmd, {
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+      deliveryContext: deliveryPrCtx.deliveryContext,
+    });
+    assert.equal(classified.category, 'unsafe', `Expected unsafe for: ${cmd}`);
+    assert.equal(classified.rule, 'shell_multiline', `Expected shell_multiline for: ${cmd}`);
+    assert.equal(evaluatePermissionRequest(shellReq(cmd), advisorDirectCtx).decision, 'deny');
+    assert.equal(evaluatePermissionRequest(shellReq(cmd), planCtx).decision, 'deny');
+    assert.equal(evaluatePermissionRequest(shellReq(cmd), workCtx).decision, 'ask');
+    assert.equal(evaluatePermissionRequest(shellReq(cmd), implementCtx).decision, 'ask');
+    assert.equal(evaluatePermissionRequest(shellReq(cmd), deliveryPrCtx).decision, 'ask');
+  }
+
+  // 4. Injection, breakout, continuation, CR, and chained payloads remain fail-closed
+  const prefix =
+    'gh pr create --base v2 --head fix/bug-020-runner-terminal-502-crash --title "T" --body ';
+  const adversarialPayloads = [
+    { cmd: `${prefix}"Summary\n$(id)"`, expectedRule: 'shell_substitution' },
+    { cmd: `${prefix}"Summary\n\${HOME}"`, expectedRule: 'shell_substitution' },
+    { cmd: `${prefix}"Summary\n$HOME"`, expectedRule: 'shell_substitution' },
+    { cmd: `${prefix}"Summary\n$((1+1))"`, expectedRule: 'shell_substitution' },
+    { cmd: `${prefix}"Summary\n\`id\`"`, expectedRule: 'shell_substitution' },
+    { cmd: `${prefix}"Summary\n\\\\$(id)"`, expectedRule: 'shell_substitution' },
+    { cmd: `${prefix}"Summary\n\\\\\`id\`"`, expectedRule: 'shell_substitution' },
+    // 2-backslash quote breakout: \\ closes the double quote, exposing `; id` as a second segment
+    { cmd: `${prefix}"Summary\n\\\\" ; id`, expectedRule: 'shell_multiline_chain' },
+    // 3-backslash unclosed quote: \\ leaves \" escaped so double quote stays open
+    { cmd: `${prefix}"Summary\n\\\\\\"`, expectedRule: 'shell_malformed_quote' },
+    // Escaped newline and CRLF inside double quotes
+    { cmd: `${prefix}"Summary\\\nLine 2"`, expectedRule: 'shell_multiline' },
+    { cmd: `${prefix}"Summary\r\nLine 2"`, expectedRule: 'shell_multiline' },
+    // Chained push + double-quoted multiline gh pr create
+    {
+      cmd: `git push -u origin fix/bug-020-runner-terminal-502-crash && ${prefix}"a\nb"`,
+      expectedRule: 'shell_multiline_chain',
+    },
+  ];
+  for (const { cmd, expectedRule } of adversarialPayloads) {
+    const classified = classifyShellCommand(cmd, {
+      cliPath: CLI_PATH,
+      cwd: TOOL_ROOT,
+      deliveryContext: deliveryPrCtx.deliveryContext,
+    });
+    assert.equal(classified.category, 'unsafe', `Expected unsafe for adversarial payload: ${cmd}`);
+    assert.equal(
+      classified.rule,
+      expectedRule,
+      `Expected rule ${expectedRule} for ${JSON.stringify(cmd)}, got ${classified.rule}`
+    );
+
+    const deliverRes = evaluatePermissionRequest(shellReq(cmd), deliveryPrCtx);
+    assert.equal(deliverRes.decision, 'ask', `Expected ASK (never allow) in stage-deliver for: ${cmd}`);
+    assert.equal(deliverRes.rule, expectedRule);
+
+    const advisorRes = evaluatePermissionRequest(shellReq(cmd), advisorDirectCtx);
+    assert.equal(advisorRes.decision, 'deny', `Expected DENY in read-only Advisor for: ${cmd}`);
   }
 });
 

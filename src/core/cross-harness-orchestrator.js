@@ -1,9 +1,29 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import {
   DEFAULT_HARNESS_ID,
   normalizeHarnessId,
   normalizeTurnResult,
 } from './harnesses/base.js';
+import { isFeatureEnabled } from './hardening.js';
+import { QA_MANIFEST_REL_PATH, loadQaManifest } from './qa/manifest.js';
+import { bootQaSandbox } from './qa/sandbox.js';
+import { discoverQaBrowser } from './qa/browser-setup.js';
+import {
+  QA_VERDICTS,
+  buildQaCoverageMatrix,
+  buildQaCoverageSummary,
+  formatQaCoverageMarkdown,
+} from './qa/coverage.js';
+import {
+  recordObservedQaTools,
+  collectGitDiffPaths,
+  scopeQaDiffToSurfaces,
+  buildStageQaPrompt,
+  buildStageQaFixPrompt,
+  parseQaVerdict,
+} from './qa/prompts.js';
+import { resolveAcpQaTarget } from './qa/bug-hunt-runner.js';
 import {
   DEFAULT_DELIVERY_POLICY,
   normalizeDeliveryPolicy,
@@ -86,6 +106,7 @@ function mergeOrchestrationLayers(...layers) {
         explore: mergeStageLayer(merged.stages.explore, rawStages.explore || raw.explore),
         implement: mergeStageLayer(merged.stages.implement, rawStages.implement || raw.implement),
         review: mergeStageLayer(merged.stages.review, rawStages.review || raw.review),
+        qa: mergeStageLayer(merged.stages.qa, rawStages.qa || raw.qa),
       },
     };
   }
@@ -293,6 +314,54 @@ export function resolveOrchestrationPipeline({
     preferFastModel: true,
   });
 
+  const qaSpec = merged.stages.qa || { enabled: true, harness: '', model: '' };
+  let qa;
+  if (qaSpec.enabled === false) {
+    qa = {
+      stage: 'qa',
+      enabled: false,
+      harness: '',
+      requestedHarness: qaSpec.harness || '',
+      model: '',
+      reasoningEffort: '',
+      transport: 'acp',
+      command: '',
+      adapter: null,
+      fallbackReason: '',
+      skippedReason: 'QA stage disabled in orchestration config',
+    };
+  } else {
+    const qaResolution = resolveAcpQaTarget({
+      requestedHarness: qaSpec.harness || '',
+      requestedModel: qaSpec.model || '',
+      registry,
+      harnessDetectionCache,
+      harnessOverrides,
+      configuredDefaultHarness,
+      effectiveModel,
+      agentCommand,
+      allowUninstalled,
+      config,
+      harnessSettings,
+      modelSettings,
+    });
+    qa = qaResolution.available
+      ? { ...qaResolution.target, enabled: true, skippedReason: '' }
+      : {
+          stage: 'qa',
+          enabled: true,
+          harness: '',
+          requestedHarness: qaSpec.harness || '',
+          model: '',
+          reasoningEffort: '',
+          transport: 'acp',
+          command: '',
+          adapter: null,
+          fallbackReason: '',
+          skippedReason: qaResolution.skippedReason,
+        };
+  }
+
   return {
     engine: merged.engine,
     maxReviewCycles: merged.maxReviewCycles,
@@ -301,6 +370,7 @@ export function resolveOrchestrationPipeline({
       explore,
       implement,
       review,
+      qa,
     },
   };
 }
@@ -376,6 +446,7 @@ function createStageExecutor({
     retryStageKey = '',
     retryRole = '',
     planScope = '',
+    onStageEvents = null,
   }) => {
     if (!target?.adapter) {
       const errorMsg = `Harness adapter "${target?.harness || 'unknown'}" not available on this runner.`;
@@ -498,6 +569,9 @@ function createStageExecutor({
           idleTimeoutSeconds,
           onSpawn,
           onEvents: (evList) => {
+            if (typeof onStageEvents === 'function') {
+              onStageEvents(evList);
+            }
             // Tag streamed deltas with subagentKey so the UI distinguishes stage output cleanly
             const tagged = (Array.isArray(evList) ? evList : [])
               .map((ev) => {
@@ -1762,6 +1836,8 @@ export async function runCrossHarnessOrchestration({
   cwd,
   logsDir,
   env = {},
+  liveCfg = null,
+  serverFeatures = null,
   cliPath,
   mode = 'auto',
   timeoutSeconds = 0,
@@ -1783,6 +1859,10 @@ export async function runCrossHarnessOrchestration({
   inspectRepoStateFn = null,
   checkReadinessFn = null,
   buildChangeMapFn = null,
+  bootQaSandboxFn = bootQaSandbox,
+  loadQaManifestFn = null,
+  discoverQaBrowserFn = discoverQaBrowser,
+  collectGitDiffPathsFn = collectGitDiffPaths,
   isCancelled = () => false,
   acpSpawnFn,
   streamSpawnFn,
@@ -1815,6 +1895,7 @@ export async function runCrossHarnessOrchestration({
       'stage-implement',
       'stage-implement-fix-1',
       'stage-implement-fix-2',
+      'stage-qa-fix-1',
       'stage-deliver',
     ]),
     logPrefix: '[runner][orchestrate]',
@@ -1844,6 +1925,17 @@ export async function runCrossHarnessOrchestration({
   let reviewVerdict = 'SKIPPED';
   let fixSummary = '';
   let fixCyclesCompleted = 0;
+  let qaAttempted = false;
+  let qaOutput = '';
+  let qaVerdict = 'SKIPPED';
+  let qaSkippedReason = '';
+  let qaParsed = null;
+  let qaFixSummary = '';
+  let qaFixCyclesCompleted = 0;
+  let qaCoverageMatrix = null;
+  let qaCoverageSummary = null;
+  let qaCoverageMarkdown = '';
+  let qaObservedTools = [];
   let deliverySummary = '';
   let stoppedForApproval = false;
   let readinessFailureMessage = '';
@@ -2086,19 +2178,281 @@ export async function runCrossHarnessOrchestration({
     }
   }
 
-  // ---- Stage 4: Delivery (Push Feature Branch & Open/Update PR, AFTER Review Completes) ----
+  // ---- Stage 3.5: Opt-In Diff-Scoped Adversarial QA (stage-qa + max-1 stage-qa-fix-1) ----
   const reviewApprovedOrFixed =
     !review.enabled ||
     reviewVerdict === 'APPROVE' ||
     reviewVerdict === 'UNKNOWN' ||
     (reviewVerdict === 'CHANGES_REQUESTED' && fixCyclesCompleted > 0);
 
+  const qaStage = pipeline.stages?.qa || null;
+  const effectiveQaEnv = {
+    ...process.env,
+    ...(env && typeof env === 'object' ? env : {}),
+  };
+  const qaPluginsEnabled =
+    serverFeatures?.qaPlugins !== false &&
+    isFeatureEnabled(liveCfg || {}, 'qaPlugins', effectiveQaEnv);
+
+  if (
+    reviewApprovedOrFixed &&
+    !stoppedForApproval &&
+    !isCancelled() &&
+    !state.quotaAlert &&
+    lastExitCode === 0 &&
+    qaPluginsEnabled &&
+    (!qaStage || qaStage.enabled !== false)
+  ) {
+    let loadedQa = null;
+    if (typeof loadQaManifestFn === 'function') {
+      loadedQa = loadQaManifestFn(cwd);
+    } else if (cwd && fs.existsSync(path.join(cwd, QA_MANIFEST_REL_PATH))) {
+      loadedQa = loadQaManifest(cwd);
+    }
+
+    if (loadedQa && loadedQa.exists !== false) {
+      if (!loadedQa.ok || !loadedQa.manifest) {
+        qaSkippedReason =
+          Array.isArray(loadedQa.errors) && loadedQa.errors.length > 0
+            ? `Invalid ${QA_MANIFEST_REL_PATH}: ${loadedQa.errors.join('; ')}`
+            : `Invalid ${QA_MANIFEST_REL_PATH}`;
+        qaVerdict = 'SKIPPED';
+        state.stageRecords.push({
+          stage: 'stage-qa',
+          role: 'Adversarial QA Verifier',
+          harness: qaStage?.harness || 'none',
+          model: qaStage?.model || '',
+          transport: 'acp',
+          status: 'skipped',
+          durationMs: 0,
+          tokens: 0,
+          externalSessionId: '',
+          skippedReason: qaSkippedReason,
+        });
+      } else if (!qaStage?.adapter) {
+        qaSkippedReason =
+          qaStage?.skippedReason ||
+          'No ACP-capable harness installed on this runner; skipping stage-qa.';
+        qaVerdict = 'SKIPPED';
+        logger.log(`[runner][orchestrate] Skipping stage-qa for ${item.id}: ${qaSkippedReason}`);
+        state.stageRecords.push({
+          stage: 'stage-qa',
+          role: 'Adversarial QA Verifier',
+          harness: 'none',
+          model: '',
+          transport: 'acp',
+          status: 'skipped',
+          durationMs: 0,
+          tokens: 0,
+          externalSessionId: '',
+          skippedReason: qaSkippedReason,
+        });
+      } else {
+        qaAttempted = true;
+        const manifest = loadedQa.manifest;
+        const diffRes =
+          typeof collectGitDiffPathsFn === 'function'
+            ? collectGitDiffPathsFn({ cwd, targetBranch })
+            : { ok: false, paths: [] };
+        const qaScope = scopeQaDiffToSurfaces({
+          diffPaths: diffRes?.paths || [],
+          manifest,
+        });
+        const browser =
+          typeof discoverQaBrowserFn === 'function'
+            ? discoverQaBrowserFn({ env: effectiveQaEnv })
+            : null;
+
+        let qaSandbox = null;
+        let qaStageFailedEarly = false;
+        try {
+          try {
+            qaSandbox = await bootQaSandboxFn({
+              repoRoot: cwd,
+              manifest,
+            });
+          } catch (bootErr) {
+            qaVerdict = 'ERROR';
+            lastExitCode = 1;
+            lastError = `QA sandbox failed to boot for stage-qa: ${bootErr?.message || String(bootErr)}`;
+            state.stageRecords.push({
+              stage: 'stage-qa',
+              role: 'Adversarial QA Verifier',
+              harness: qaStage.harness,
+              model: qaStage.model || '',
+              transport: 'acp',
+              status: 'failed',
+              durationMs: 0,
+              tokens: 0,
+              externalSessionId: '',
+              fallbackReason: qaStage.fallbackReason || '',
+            });
+            qaStageFailedEarly = true;
+          }
+
+          if (!qaStageFailedEarly && !isCancelled()) {
+            const observedSet = new Set();
+            const qaPrompt = buildStageQaPrompt({
+              item,
+              project,
+              session,
+              manifest,
+              sandbox: qaSandbox,
+              scope: qaScope,
+              browser,
+              targetBranch,
+            });
+
+            // Preserve activeStageKey === 'stage-qa' across any recovery retry (no retryStageKey)
+            // so permission-policy.js and buildQaMcpServerForStage() remain authorized.
+            const qaRes = await runStage({
+              stageKey: 'stage-qa',
+              role: 'Adversarial QA Verifier',
+              target: qaStage,
+              prompt: qaPrompt,
+              stageMode: 'plan',
+              stageSandbox: true,
+              stageResumeId: '',
+              stageMeta: {
+                qaSandbox,
+                qaMode: 'stage-qa',
+              },
+              ignoreDeniedActions: true,
+              requireNonEmptyResponse: true,
+              onStageEvents: (evList) => recordObservedQaTools(evList, observedSet),
+            });
+
+            qaObservedTools = [...observedSet];
+            const qaText = (qaRes.response || '').trim();
+            const qaDeniedSummary = formatDeniedSummary(collectDeniedEntries(qaRes));
+
+            if (qaRes.stageQuota || isCancelled()) {
+              lastExitCode = qaRes.code;
+              lastError = qaRes.error || qaRes.stageQuota?.message || '';
+              lastStderr = qaRes.stderr || '';
+              qaStageFailedEarly = true;
+            } else if (!qaRes.ok || !qaText) {
+              qaVerdict = 'ERROR';
+              lastExitCode = qaRes.code || 1;
+              lastError = !qaText
+                ? `QA stage stage-qa (${qaStage.harness}) ${formatSkippedDiagnosticReason({
+                    res: qaRes,
+                    text: qaText,
+                    retried: Boolean(qaRes.retried),
+                    deniedSummary: qaDeniedSummary,
+                    emptyLabel: 'returned empty output',
+                  })}`
+                : qaRes.error || 'QA stage stage-qa failed';
+              lastStderr = qaRes.stderr || '';
+              qaStageFailedEarly = true;
+            } else {
+              qaOutput = qaText;
+              qaParsed = parseQaVerdict(qaOutput, {
+                intendedBehaviors: manifest.surfaces?.intendedBehaviors || [],
+                observedQaTools: observedSet,
+              });
+              qaVerdict = qaParsed.verdict;
+              qaCoverageMatrix = buildQaCoverageMatrix({
+                manifest,
+                browser,
+                activePlugins: qaScope.activePlugins,
+                executedTools: qaObservedTools,
+                executedJourneys: qaParsed.executedJourneys,
+                diffScopedOut: qaScope.diffScopedOut,
+              });
+              qaCoverageSummary = buildQaCoverageSummary(qaCoverageMatrix);
+              qaCoverageMarkdown = formatQaCoverageMarkdown(qaCoverageMatrix);
+            }
+          }
+        } finally {
+          if (qaSandbox && typeof qaSandbox.teardown === 'function') {
+            await qaSandbox.teardown().catch((err) => {
+              logger.error(
+                `[runner][orchestrate] QA sandbox teardown error for ${item.id} (non-fatal): ${err?.message || String(err)}`
+              );
+            });
+          }
+        }
+
+        if (qaStageFailedEarly || isCancelled()) {
+          return buildFinalResult();
+        }
+
+        // Max-1 stage-qa-fix-1 cycle strictly on verified blocking FAIL findings
+        if (
+          qaVerdict === QA_VERDICTS.FAIL &&
+          Array.isArray(qaParsed?.blockers) &&
+          qaParsed.blockers.length > 0 &&
+          !isCancelled()
+        ) {
+          const qaFixPrompt = buildStageQaFixPrompt({
+            item,
+            project,
+            session,
+            qaVerdict: qaParsed,
+            qaOutput,
+            cliPath,
+            harnessId: implement.harness,
+            resumeChatId: implementExternalSessionId,
+          });
+          const qaFixRes = await runStage({
+            stageKey: 'stage-qa-fix-1',
+            role: 'QA Fixer',
+            target: implement,
+            prompt: qaFixPrompt,
+            stageMode: mode,
+            stageSandbox: false,
+            stageResumeId: implementExternalSessionId,
+            stageAddDir: addDir,
+            stageAddDirs: addDirs,
+          });
+
+          qaFixSummary = qaFixRes.response || '';
+          if (qaFixRes.externalSessionId) {
+            implementExternalSessionId = qaFixRes.externalSessionId;
+            if (implement.harness === sessionHarness) {
+              lastExternalSessionId = qaFixRes.externalSessionId;
+            }
+          }
+          lastExitCode = qaFixRes.code;
+          lastError = qaFixRes.error || '';
+          lastStderr = qaFixRes.stderr || '';
+
+          if (
+            isCancelled() ||
+            qaFixRes.stageQuota ||
+            !qaFixRes.ok ||
+            (qaFixRes.deniedActions && qaFixRes.deniedActions.length > 0)
+          ) {
+            return buildFinalResult();
+          }
+
+          if (/(?:^|\n)NEEDS APPROVAL:/i.test(qaFixSummary)) {
+            stoppedForApproval = true;
+            return buildFinalResult();
+          }
+
+          qaFixCyclesCompleted = 1;
+        }
+      }
+    }
+  }
+
+  // ---- Stage 4: Delivery (Push Feature Branch & Open/Update PR, AFTER Review & QA Complete) ----
+  const qaPassedOrFixed =
+    !qaAttempted ||
+    qaVerdict === 'SKIPPED' ||
+    qaVerdict === QA_VERDICTS.PASS ||
+    qaVerdict === QA_VERDICTS.PASS_WITH_NOTES ||
+    (qaVerdict === QA_VERDICTS.FAIL && qaFixCyclesCompleted > 0);
+
   const shouldDeliver =
     !stoppedForApproval &&
     !isCancelled() &&
     !state.quotaAlert &&
     lastExitCode === 0 &&
-    reviewApprovedOrFixed;
+    reviewApprovedOrFixed &&
+    qaPassedOrFixed;
 
   if (shouldDeliver) {
     // Resolve checked-out feature branch right before stage-deliver (critical on fresh ticket runs
@@ -2302,6 +2656,38 @@ export async function runCrossHarnessOrchestration({
         }
       }
 
+      const qaVerdictLabel =
+        qaVerdict === QA_VERDICTS.FAIL && qaFixCyclesCompleted > 0
+          ? `FAIL (fixed in ${qaFixCyclesCompleted} cycle)`
+          : qaSkippedReason
+            ? `SKIPPED (${qaSkippedReason})`
+            : qaVerdict;
+      const qaNotesList = Array.isArray(qaParsed?.inconveniences)
+        ? qaParsed.inconveniences
+            .map((entry) => {
+              const f = entry?.finding || {};
+              return f.title || f.summary || '';
+            })
+            .filter(Boolean)
+        : [];
+      const qaVerificationPart =
+        qaAttempted || qaSkippedReason
+          ? `; QA Verdict: ${qaVerdictLabel}${qaCoverageSummary ? `; QA Coverage: ${qaCoverageSummary.summary}` : ''}${qaNotesList.length > 0 ? `; UX Notes: ${qaNotesList.join('; ')}` : ''}`
+          : '';
+      const qaSummaryLines = [];
+      if (qaAttempted || qaSkippedReason) {
+        qaSummaryLines.push(`QA Verdict: ${qaVerdictLabel}.`);
+      }
+      if (qaNotesList.length > 0) {
+        qaSummaryLines.push(
+          `Non-blocking UX Notes (PASS_WITH_NOTES): ${qaNotesList.map((t) => `- ${t}`).join(' ')}`
+        );
+      }
+      if (qaCoverageMarkdown) {
+        qaSummaryLines.push('', qaCoverageMarkdown);
+      }
+      const qaSummarySuffix = qaSummaryLines.length > 0 ? `\n\n${qaSummaryLines.join('\n')}` : '';
+
       const mergePayload = {
         mode: 'merge',
         itemId: item.id,
@@ -2311,11 +2697,12 @@ export async function runCrossHarnessOrchestration({
         codePr: finalPrUrl || undefined,
         headSha: finalHeadSha || undefined,
         batchItems: batchItems.length > 0 ? batchItems : undefined,
-        verification: `Reviewer Verdict: ${verdictLabel}${readinessCheck.summary ? `; ${readinessCheck.summary}` : ''}`,
+        verification: `Reviewer Verdict: ${verdictLabel}${qaVerificationPart}${readinessCheck.summary ? `; ${readinessCheck.summary}` : ''}`,
         reviewerVerdict: reviewVerdict,
+        ...(qaAttempted || qaSkippedReason ? { qaVerdict } : {}),
         chatId: lastExternalSessionId || undefined,
         ...(changeMap ? { changeMap } : {}),
-        summary: `Orchestrated run completed on branch ${finalBranch || '(current)'}${finalHeadSha ? ` (${finalHeadSha})` : ''} targeting ${targetBranch}.${finalPrUrl ? ` PR: ${finalPrUrl}.` : ''} Reviewer Verdict: ${verdictLabel}.`,
+        summary: `Orchestrated run completed on branch ${finalBranch || '(current)'}${finalHeadSha ? ` (${finalHeadSha})` : ''} targeting ${targetBranch}.${finalPrUrl ? ` PR: ${finalPrUrl}.` : ''} Reviewer Verdict: ${verdictLabel}.${qaSummarySuffix}`,
         author: `agent:${sessionHarness}-orchestrator`,
       };
 
@@ -2350,7 +2737,7 @@ export async function runCrossHarnessOrchestration({
     if (readinessFailureMessage) {
       response = readinessFailureMessage;
     } else if (stoppedForApproval) {
-      response = deliverySummary || fixSummary || implementSummary;
+      response = deliverySummary || qaFixSummary || fixSummary || implementSummary;
     } else if (!cancelledNow && !state.quotaAlert) {
       const lines = ['### Cross-Harness Orchestration Summary', ''];
       for (const s of state.stageRecords) {
@@ -2366,6 +2753,17 @@ export async function runCrossHarnessOrchestration({
       if (reviewVerdict !== 'SKIPPED') {
         lines.push(`- **Reviewer Verdict:** \`${reviewVerdict}\``);
       }
+      if (qaAttempted || qaSkippedReason) {
+        const qaSuffix = qaSkippedReason
+          ? ` (${qaSkippedReason})`
+          : qaFixCyclesCompleted > 0
+            ? ` (fixed in ${qaFixCyclesCompleted} cycle)`
+            : '';
+        lines.push(`- **QA Verdict:** \`${qaVerdict}\`${qaSuffix}`);
+      }
+      if (qaCoverageSummary?.summary) {
+        lines.push(`- **QA Coverage:** ${qaCoverageSummary.summary}`);
+      }
       if (readinessCheck?.summary) {
         lines.push(`- **Readiness Check:** ${readinessCheck.summary}`);
       }
@@ -2377,6 +2775,19 @@ export async function runCrossHarnessOrchestration({
       }
       if (fixSummary) {
         lines.push('', '#### Review Fixes', fixSummary.trim());
+      }
+      if (qaParsed?.inconveniences?.length > 0) {
+        lines.push('', '#### Non-Blocking QA Notes (`PASS_WITH_NOTES`)');
+        for (const entry of qaParsed.inconveniences) {
+          const f = entry?.finding || {};
+          lines.push(`- **${f.title || 'UX friction'}** (\`${f.tool || 'qa'}\`): ${f.evidence || ''}`);
+        }
+      }
+      if (qaFixSummary) {
+        lines.push('', '#### QA Fixes', qaFixSummary.trim());
+      }
+      if (qaCoverageMarkdown) {
+        lines.push('', qaCoverageMarkdown);
       }
       if (deliverySummary) {
         lines.push('', '#### Delivery', deliverySummary.trim());
@@ -2390,8 +2801,13 @@ export async function runCrossHarnessOrchestration({
     const implStageRecord =
       [...state.stageRecords]
         .reverse()
-        .find((s) => (s.stage.startsWith('stage-implement') || s.stage === 'stage-deliver') && s.model) ||
-      null;
+        .find(
+          (s) =>
+            (s.stage.startsWith('stage-implement') ||
+              s.stage === 'stage-qa-fix-1' ||
+              s.stage === 'stage-deliver') &&
+            s.model
+        ) || null;
     return {
       ...normalizeTurnResult(
         {
@@ -2426,6 +2842,28 @@ export async function runCrossHarnessOrchestration({
         ...(planRevisionSkippedReason ? { planRevisionSkippedReason } : {}),
         reviewerVerdict: reviewVerdict,
         reviewCycles: fixCyclesCompleted,
+        ...(qaAttempted || qaSkippedReason
+          ? {
+              qaVerdict,
+              qaFixCycles: qaFixCyclesCompleted,
+              ...(qaSkippedReason ? { qaSkippedReason } : {}),
+              ...(qaParsed ? { qaCounts: qaParsed.counts } : {}),
+              ...(qaParsed?.inconveniences?.length
+                ? {
+                    qaInconveniences: qaParsed.inconveniences.map((n) => ({
+                      title: n.finding?.title || '',
+                      tool: n.finding?.tool || '',
+                      route: n.finding?.route || '',
+                      evidence: n.finding?.evidence || '',
+                    })),
+                  }
+                : {}),
+              ...(qaObservedTools.length > 0 ? { qaObservedTools } : {}),
+              ...(qaCoverageMatrix
+                ? { qaCoverage: { summary: qaCoverageSummary, matrix: qaCoverageMatrix } }
+                : {}),
+            }
+          : {}),
         ...(readinessCheck ? { readinessCheck } : {}),
         ...(state.recoveryStages.length > 0
           ? {

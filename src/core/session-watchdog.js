@@ -7,6 +7,8 @@
  * `runnerLivenessTimer` tick in `src/server.js` (no duplicate server interval).
  */
 
+import { maybeRequeueOrphanedReadOnlySession } from './orphan-recovery.js';
+
 const DEFAULT_STALE_RUNNER_SECONDS = 180;
 const MIN_STALE_RUNNER_SECONDS = 90;
 
@@ -34,6 +36,7 @@ export async function reconcileStaleRunnerSessions({
   notifyPermissionWaiters = () => {},
   notifySessionWaiters = () => {},
   staleThresholdMs = DEFAULT_STALE_RUNNER_SECONDS * 1000,
+  orphanAutoResumeEnabled = false,
   nowFn = () => Date.now(),
   logger = console,
 } = {}) {
@@ -128,6 +131,18 @@ export async function reconcileStaleRunnerSessions({
         reason: 'stale_runner_watchdog',
       });
       summary.reconciled += 1;
+
+      await maybeRequeueOrphanedReadOnlySession({
+        store,
+        hub,
+        session: {
+          ...s,
+          cancel_requested: Boolean(s.cancel_requested || closed.cancel_requested),
+        },
+        reason: 'stale_runner_watchdog',
+        enabled: orphanAutoResumeEnabled === true,
+        logger,
+      });
     } catch (err) {
       summary.errors += 1;
       logger?.error?.(

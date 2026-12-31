@@ -705,6 +705,8 @@ export class MemoryDbStore {
     deliveryPolicy,
     metadata = {},
     excludeProposalIds = [],
+    skipUserMessage = false,
+    skipSupersede = false,
   }) {
     const item = await this.getItem(itemId);
     if (!item) throw new Error(`Item "${itemId}" not found.`);
@@ -875,7 +877,12 @@ export class MemoryDbStore {
     this.sessions.set(session.id, session);
     const isAgentDelegate = sessionMeta.bus_kind === 'agent_delegate';
     let supersededProposals = [];
-    if (!isEphemeral && !isAgentDelegate && AUTO_SUPERSEDE_DISPATCH_ACTIONS.includes(action)) {
+    if (
+      !skipSupersede &&
+      !isEphemeral &&
+      !isAgentDelegate &&
+      AUTO_SUPERSEDE_DISPATCH_ACTIONS.includes(action)
+    ) {
       supersededProposals = await this.supersedeStaleProposals(item.id, {
         reason:
           action === 'message'
@@ -885,7 +892,9 @@ export class MemoryDbStore {
         excludeProposalIds,
       });
     }
-    const msg = await this.addMessage({
+    const msg = skipUserMessage
+      ? null
+      : await this.addMessage({
       itemId: item.id,
       sessionId: session.id,
       senderType: isEphemeral || isAgentDelegate ? 'agent' : 'user',
@@ -1588,6 +1597,13 @@ export class MemoryDbStore {
       const reqBatchItems = normalizeBatchItems(
         normalizedPayload.batch_items ?? normalizedPayload.batchItems
       );
+      const hasValidSandbox = typeof normalizedPayload.sandbox === 'boolean';
+      const rawDispatchMeta =
+        normalizedPayload.metadata &&
+        typeof normalizedPayload.metadata === 'object' &&
+        !Array.isArray(normalizedPayload.metadata)
+          ? { ...normalizedPayload.metadata }
+          : null;
       normalizedPayload = {
         ...normalizedPayload,
         target_item_id: targetItem.id,
@@ -1606,7 +1622,11 @@ export class MemoryDbStore {
         ).trim(),
         ...(reqDeliveryPolicy ? { delivery_policy: reqDeliveryPolicy } : {}),
         ...(reqBatchItems.length > 0 ? { batch_items: reqBatchItems } : {}),
+        ...(hasValidSandbox ? { sandbox: normalizedPayload.sandbox } : {}),
+        ...(rawDispatchMeta ? { metadata: rawDispatchMeta } : {}),
       };
+      if (!hasValidSandbox) delete normalizedPayload.sandbox;
+      if (!rawDispatchMeta) delete normalizedPayload.metadata;
       delete normalizedPayload.deliveryPolicy;
       delete normalizedPayload.batchItems;
       resolvedItem = (itemId && (await this.getItem(itemId))) || targetItem;
@@ -2005,7 +2025,14 @@ export class MemoryDbStore {
         prop.payload?.inter_agent && typeof prop.payload.inter_agent === 'object'
           ? prop.payload.inter_agent
           : null;
+      const payloadMeta =
+        prop.payload?.metadata &&
+        typeof prop.payload.metadata === 'object' &&
+        !Array.isArray(prop.payload.metadata)
+          ? { ...prop.payload.metadata }
+          : {};
       const dispatchMetadata = {
+        ...payloadMeta,
         ...(Array.isArray(prop.payload.batch_items) && prop.payload.batch_items.length > 0
           ? { batch_items: normalizeBatchItems(prop.payload.batch_items) }
           : {}),
@@ -2029,7 +2056,11 @@ export class MemoryDbStore {
         itemId: targetId,
         action: effectiveAction,
         message: effectiveMsg,
-        ...(interAgent ? { sandbox: effectiveAction === 'work' ? false : true } : {}),
+        ...(interAgent
+          ? { sandbox: effectiveAction === 'work' ? false : true }
+          : typeof prop.payload.sandbox === 'boolean'
+            ? { sandbox: prop.payload.sandbox }
+            : {}),
         forceAgentSandbox,
         harness: effectiveHarness,
         model: effectiveModel,

@@ -17,6 +17,7 @@ import {
 import { QA_MANIFEST_REL_PATH, loadQaManifest } from './qa/manifest.js';
 import { resolvePythonExecutable } from './qa/adapters.js';
 import { discoverQaBrowser } from './qa/browser-setup.js';
+import { buildQaCoverageMatrix, buildQaCoverageSummary } from './qa/coverage.js';
 
 /**
  * `handoff doctor` Diagnostics Engine (FEAT-020).
@@ -1300,6 +1301,14 @@ export async function runQaDoctor({
   };
   const status = summary.fail > 0 ? 'fail' : summary.warn > 0 ? 'warn' : 'pass';
 
+  const coverage = buildQaCoverageMatrix({
+    manifest: manifestRes.ok ? manifestRes.manifest : null,
+    browser,
+    python: pythonInfo,
+    activePlugins: manifestRes.ok ? manifestRes.manifest.plugins : [],
+  });
+  const coverageSummary = buildQaCoverageSummary(coverage);
+
   return {
     ok: summary.fail === 0,
     mode: 'qa',
@@ -1317,6 +1326,8 @@ export async function runQaDoctor({
       adapter,
       errors: manifestRes.errors || [],
     },
+    coverage,
+    coverageSummary,
   };
 }
 
@@ -1331,6 +1342,52 @@ export function formatQaDoctorReport(report) {
     lines.push(`  [${statusIcon(check.status)}] ${check.label.padEnd(30)} ${check.detail}`);
     if (check.hint) {
       lines.push(`      ↳ ${check.hint}`);
+    }
+  }
+
+  if (report.coverage) {
+    const cov = report.coverage;
+    const tested = Array.isArray(cov.tested) ? cov.tested : [];
+    const stubbed = Array.isArray(cov.stubbed) ? cov.stubbed : [];
+    const notTestable = Array.isArray(cov.notTestable) ? cov.notTestable : [];
+
+    lines.push(
+      '',
+      'QA Coverage Preview (Testable / Stubbed / Cannot Be Tested)',
+      '------------------------------------------------------------------------',
+      `  Testable (${tested.length}):`
+    );
+    if (tested.length === 0) {
+      lines.push(
+        report.manifest?.ok
+          ? '    • None (resolve blocking runtime prerequisite above first)'
+          : '    • None (configure .handoff/qa.json first)'
+      );
+    } else {
+      for (const item of tested) {
+        lines.push(`    • ${item.area}`);
+      }
+    }
+
+    lines.push(`  Stubbed (${stubbed.length}):`);
+    if (stubbed.length === 0) {
+      lines.push('    • None declared in .handoff/qa.json');
+    } else {
+      for (const item of stubbed) {
+        lines.push(`    • ${item.area}`);
+      }
+    }
+
+    lines.push(`  Cannot Be Tested (${notTestable.length}):`);
+    if (notTestable.length === 0) {
+      lines.push('    • None');
+    } else {
+      for (const item of notTestable) {
+        lines.push(`    • ${item.area}${item.reason ? ` — ${item.reason}` : ''}`);
+        if (item.remediation) {
+          lines.push(`      ↳ ${item.remediation}`);
+        }
+      }
     }
   }
 

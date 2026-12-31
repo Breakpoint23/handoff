@@ -1448,6 +1448,8 @@ export class DbStore {
       deliveryPolicy,
       metadata = {},
       excludeProposalIds = [],
+      skipUserMessage = false,
+      skipSupersede = false,
     }
   ) {
     if (!VALID_DISPATCH_ACTIONS.includes(action)) {
@@ -1685,7 +1687,12 @@ export class DbStore {
 
     const isAgentDelegate = sessionMeta.bus_kind === 'agent_delegate';
     let supersededProposals = [];
-    if (!isEphemeral && !isAgentDelegate && AUTO_SUPERSEDE_DISPATCH_ACTIONS.includes(action)) {
+    if (
+      !skipSupersede &&
+      !isEphemeral &&
+      !isAgentDelegate &&
+      AUTO_SUPERSEDE_DISPATCH_ACTIONS.includes(action)
+    ) {
       supersededProposals = await this._supersedeStaleProposalsWithClient(client, item.id, {
         reason:
           action === 'message'
@@ -1696,7 +1703,9 @@ export class DbStore {
       });
     }
 
-    const msg = await this.addMessage(
+    const msg = skipUserMessage
+      ? null
+      : await this.addMessage(
       {
         itemId: item.id,
         sessionId: session.id,
@@ -2904,6 +2913,13 @@ export class DbStore {
         const reqBatchItems = normalizeBatchItems(
           normalizedPayload.batch_items ?? normalizedPayload.batchItems
         );
+        const hasValidSandbox = typeof normalizedPayload.sandbox === 'boolean';
+        const rawDispatchMeta =
+          normalizedPayload.metadata &&
+          typeof normalizedPayload.metadata === 'object' &&
+          !Array.isArray(normalizedPayload.metadata)
+            ? { ...normalizedPayload.metadata }
+            : null;
         normalizedPayload = {
           ...normalizedPayload,
           target_item_id: targetItem.id,
@@ -2922,7 +2938,11 @@ export class DbStore {
           ).trim(),
           ...(reqDeliveryPolicy ? { delivery_policy: reqDeliveryPolicy } : {}),
           ...(reqBatchItems.length > 0 ? { batch_items: reqBatchItems } : {}),
+          ...(hasValidSandbox ? { sandbox: normalizedPayload.sandbox } : {}),
+          ...(rawDispatchMeta ? { metadata: rawDispatchMeta } : {}),
         };
+        if (!hasValidSandbox) delete normalizedPayload.sandbox;
+        if (!rawDispatchMeta) delete normalizedPayload.metadata;
         delete normalizedPayload.deliveryPolicy;
         delete normalizedPayload.batchItems;
         const sourceId = itemId || targetItem.id;
@@ -3407,7 +3427,12 @@ export class DbStore {
 
         const interAgent =
           payload.inter_agent && typeof payload.inter_agent === 'object' ? payload.inter_agent : null;
+        const payloadMeta =
+          payload.metadata && typeof payload.metadata === 'object' && !Array.isArray(payload.metadata)
+            ? { ...payload.metadata }
+            : {};
         const dispatchMetadata = {
+          ...payloadMeta,
           ...(Array.isArray(payload.batch_items) && payload.batch_items.length > 0
             ? { batch_items: normalizeBatchItems(payload.batch_items) }
             : {}),
@@ -3432,7 +3457,11 @@ export class DbStore {
           itemId: targetId,
           action: effectiveAction,
           message: effectiveMessage,
-          ...(interAgent ? { sandbox: effectiveAction === 'work' ? false : true } : {}),
+          ...(interAgent
+            ? { sandbox: effectiveAction === 'work' ? false : true }
+            : typeof payload.sandbox === 'boolean'
+              ? { sandbox: payload.sandbox }
+              : {}),
           forceAgentSandbox,
           harness: effectiveHarness,
           model: effectiveModel,
