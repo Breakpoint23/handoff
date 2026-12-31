@@ -21,6 +21,7 @@ import {
   proposeDispatch,
   proposeMerge,
   dispatchItem,
+  dispatchBugHunt,
 } from '../src/core/handoff-ops.js';
 import {
   runBusNotifyCli,
@@ -65,6 +66,7 @@ Usage:
   handoff proposals [--status pending|all] [--json]
   handoff message <ID> "<text>" [--action message|plan|work|orchestrate|merge] [--delivery-policy pr_approval|branch_only] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model <m>] [--runner <runner-id>]
   handoff dispatch <ID> [--action plan|work|orchestrate|merge|message] [--delivery-policy pr_approval|branch_only] [--message "<msg>"] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model <m>] [--runner <runner-id>] [--branch "<branch>"] [--code-pr "<url>"]
+  handoff bug-hunt <project-slug> [--propose] [--message "<msg>"] [--harness agy|opencode|gemini|<custom>] [--model <m>] [--effort <e>] [--runner <runner-id>] [--json]
   handoff status [--json]
 
 Propose changes for user review (saved in PostgreSQL & posted inline in chat):
@@ -792,6 +794,41 @@ async function main() {
         console.log(
           `Submitted dispatch proposal ${res.proposal.id} for ${targetId} (${action}) in ${fromItemId}.`
         );
+      return;
+    }
+
+    case 'bug-hunt': {
+      const projectSlug = args[0];
+      if (!projectSlug) {
+        throw new Error(
+          'Usage: handoff bug-hunt <project-slug> [--propose] [--message "..."] [--harness <h>] [--model <m>] [--runner <id>] [--json]'
+        );
+      }
+      const message = typeof flags.message === 'string' ? flags.message : args.slice(1).join(' ');
+      const res = await dispatchBugHunt(api, {
+        projectSlug,
+        message,
+        propose: Boolean(flags.propose),
+        harness: typeof flags.harness === 'string' ? flags.harness : '',
+        model: typeof flags.model === 'string' ? flags.model : '',
+        effort: typeof flags.effort === 'string' ? flags.effort : '',
+        targetRunnerId: typeof flags.runner === 'string' ? flags.runner.trim() : undefined,
+        fromItemId: typeof flags['from-item'] === 'string' ? flags['from-item'] : '',
+        author: typeof flags.author === 'string' ? flags.author : 'user',
+        sessionId: process.env.HANDOFF_SESSION_ID || null,
+      });
+      if (flags.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else if (res.mode === 'proposal') {
+        const reasonNote = res.fallbackReason ? ` (${res.fallbackReason})` : '';
+        console.log(
+          `Submitted Bug-Hunt dispatch proposal ${res.proposal.id} for ${res.targetItemId}${reasonNote}.`
+        );
+      } else {
+        console.log(
+          `Dispatched read-only Bug-Hunt QA sweep (${res.session.id}) on ${res.targetItemId}.`
+        );
+      }
       return;
     }
 

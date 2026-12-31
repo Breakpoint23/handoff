@@ -47,6 +47,7 @@ export function normalizeOrchestrationConfig(raw = null) {
       explore: normalizeStageSpec(stages.explore || src.explore, true),
       implement: normalizeStageSpec(stages.implement || src.implement, true),
       review: normalizeStageSpec(stages.review || src.review, true),
+      qa: normalizeStageSpec(stages.qa || src.qa, true),
     },
   };
 }

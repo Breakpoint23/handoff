@@ -7,8 +7,14 @@
  * - Zero stdout/stderr side effects.
  */
 
+import { getAgentItemId, slugify } from './markdown.js';
+
 function cleanStr(value) {
   return typeof value === 'string' ? value.trim() : '';
+}
+
+function cleanPlainObject(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) ? { ...value } : undefined;
 }
 
 export async function listProjects(api) {
@@ -102,6 +108,7 @@ export async function proposeDispatch(api, opts = {}) {
     throw new Error('targetItemId is required for proposeDispatch.');
   }
   const itemId = String(opts.fromItemId || opts.itemId || targetItemId).trim();
+  const metadata = cleanPlainObject(opts.metadata);
   return api.request('/api/proposals', {
     method: 'POST',
     body: {
@@ -119,6 +126,8 @@ export async function proposeDispatch(api, opts = {}) {
           : opts.targetRunnerId,
       deliveryPolicy: opts.deliveryPolicy || undefined,
       batchItems: opts.batchItems || undefined,
+      ...(typeof opts.sandbox === 'boolean' ? { sandbox: opts.sandbox } : {}),
+      ...(metadata ? { metadata } : {}),
       summary: opts.summary || '',
       author: opts.author || 'agent:project',
       sessionId: opts.sessionId || null,
@@ -164,6 +173,7 @@ export async function dispatchItem(api, opts = {}) {
     fromItemId && fromItemId.toLowerCase() !== itemId.toLowerCase()
       ? fromItemId
       : undefined;
+  const metadata = cleanPlainObject(opts.metadata);
   return api.request(`/api/items/${encodeURIComponent(itemId)}/dispatch`, {
     method: 'POST',
     body: {
@@ -180,9 +190,98 @@ export async function dispatchItem(api, opts = {}) {
           ? opts.targetRunnerId.trim()
           : opts.targetRunnerId,
       deliveryPolicy: opts.deliveryPolicy || undefined,
+      ...(typeof opts.sandbox === 'boolean' ? { sandbox: opts.sandbox } : {}),
+      ...(metadata ? { metadata } : {}),
       author: opts.author || undefined,
       fromItemId: effectiveFromItemId,
       sessionId: opts.sessionId || null,
     },
   });
+}
+
+/**
+ * Dispatch (or propose when `--propose` is set or direct dispatch returns HTTP 403)
+ * a dedicated read-only Bug-Hunt QA sweep targeting `AGENT-<SLUG>` (or `AGENT-WORKSPACE` for `general`).
+ */
+export async function dispatchBugHunt(
+  api,
+  {
+    projectSlug,
+    message = '',
+    propose = false,
+    harness = '',
+    model = '',
+    effort = '',
+    targetRunnerId = undefined,
+    fromItemId = '',
+    author = 'user',
+    sessionId = null,
+  } = {}
+) {
+  const slug = slugify(projectSlug || '');
+  if (!slug) {
+    throw new Error('Project slug is required for bug-hunt (e.g., handoff bug-hunt handoff).');
+  }
+  const targetItemId = getAgentItemId(slug);
+  const sweepMessage =
+    cleanStr(message) ||
+    `Run an adversarial Bug-Hunt QA sweep for project "${slug}" across all configured surfaces and propose verified bugs.`;
+  const bugHuntMetadata = { qa_mode: 'bug-hunt' };
+
+  const submitProposal = async (fallbackReason = '') => {
+    const proposalRes = await proposeDispatch(api, {
+      fromItemId: cleanStr(fromItemId) || targetItemId,
+      targetItemId,
+      action: 'message',
+      message: sweepMessage,
+      harness: cleanStr(harness),
+      model: cleanStr(model),
+      effort: cleanStr(effort),
+      targetRunnerId,
+      sandbox: true,
+      metadata: bugHuntMetadata,
+      summary: `Proposed read-only Bug-Hunt QA sweep on ${targetItemId}.`,
+      author: cleanStr(author) || 'user',
+      sessionId: sessionId || null,
+    });
+    return {
+      mode: 'proposal',
+      targetItemId,
+      projectSlug: slug,
+      ...(fallbackReason ? { fallbackReason } : {}),
+      ...proposalRes,
+    };
+  };
+
+  if (propose) {
+    return submitProposal();
+  }
+
+  try {
+    const dispatchRes = await dispatchItem(api, {
+      itemId: targetItemId,
+      action: 'message',
+      message: sweepMessage,
+      harness: cleanStr(harness),
+      model: cleanStr(model),
+      effort: cleanStr(effort),
+      targetRunnerId,
+      sandbox: true,
+      metadata: bugHuntMetadata,
+      author: cleanStr(author) || 'user',
+      fromItemId: cleanStr(fromItemId) || undefined,
+      sessionId: sessionId || null,
+    });
+    return {
+      mode: 'direct',
+      targetItemId,
+      projectSlug: slug,
+      ...dispatchRes,
+    };
+  } catch (err) {
+    if (Number(err?.status || 0) === 403) {
+      return submitProposal(err?.message || 'Direct dispatch disabled (HTTP 403).');
+    }
+    throw err;
+  }
 }

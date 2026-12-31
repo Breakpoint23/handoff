@@ -1597,6 +1597,13 @@ export class MemoryDbStore {
       const reqBatchItems = normalizeBatchItems(
         normalizedPayload.batch_items ?? normalizedPayload.batchItems
       );
+      const hasValidSandbox = typeof normalizedPayload.sandbox === 'boolean';
+      const rawDispatchMeta =
+        normalizedPayload.metadata &&
+        typeof normalizedPayload.metadata === 'object' &&
+        !Array.isArray(normalizedPayload.metadata)
+          ? { ...normalizedPayload.metadata }
+          : null;
       normalizedPayload = {
         ...normalizedPayload,
         target_item_id: targetItem.id,
@@ -1615,7 +1622,11 @@ export class MemoryDbStore {
         ).trim(),
         ...(reqDeliveryPolicy ? { delivery_policy: reqDeliveryPolicy } : {}),
         ...(reqBatchItems.length > 0 ? { batch_items: reqBatchItems } : {}),
+        ...(hasValidSandbox ? { sandbox: normalizedPayload.sandbox } : {}),
+        ...(rawDispatchMeta ? { metadata: rawDispatchMeta } : {}),
       };
+      if (!hasValidSandbox) delete normalizedPayload.sandbox;
+      if (!rawDispatchMeta) delete normalizedPayload.metadata;
       delete normalizedPayload.deliveryPolicy;
       delete normalizedPayload.batchItems;
       resolvedItem = (itemId && (await this.getItem(itemId))) || targetItem;
@@ -2014,7 +2025,14 @@ export class MemoryDbStore {
         prop.payload?.inter_agent && typeof prop.payload.inter_agent === 'object'
           ? prop.payload.inter_agent
           : null;
+      const payloadMeta =
+        prop.payload?.metadata &&
+        typeof prop.payload.metadata === 'object' &&
+        !Array.isArray(prop.payload.metadata)
+          ? { ...prop.payload.metadata }
+          : {};
       const dispatchMetadata = {
+        ...payloadMeta,
         ...(Array.isArray(prop.payload.batch_items) && prop.payload.batch_items.length > 0
           ? { batch_items: normalizeBatchItems(prop.payload.batch_items) }
           : {}),
@@ -2038,7 +2056,11 @@ export class MemoryDbStore {
         itemId: targetId,
         action: effectiveAction,
         message: effectiveMsg,
-        ...(interAgent ? { sandbox: effectiveAction === 'work' ? false : true } : {}),
+        ...(interAgent
+          ? { sandbox: effectiveAction === 'work' ? false : true }
+          : typeof prop.payload.sandbox === 'boolean'
+            ? { sandbox: prop.payload.sandbox }
+            : {}),
         forceAgentSandbox,
         harness: effectiveHarness,
         model: effectiveModel,
