@@ -18,7 +18,10 @@ import {
 } from '../src/core/qa/sandbox-entry.js';
 import { bootQaSandbox } from '../src/core/qa/sandbox.js';
 import { loadQaManifest } from '../src/core/qa/manifest.js';
-import { compileFunctionalityTree } from '../src/core/qa/functionality-tree.js';
+import {
+  compileFunctionalityTree,
+  matchDiffPathsToTreeModules,
+} from '../src/core/qa/functionality-tree.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -435,6 +438,93 @@ test('FEAT-097: bootQaSandbox boots Handoff v2 .handoff/qa.json end-to-end with 
     assert.equal(invalidExchangeRes.status, 401);
     const invalidExchangeData = await invalidExchangeRes.json();
     assert.equal(invalidExchangeData.code, 'PAIRING_TOKEN_INVALID');
+
+    // 9. Harnesses, quota, usage & settings policy contract parity (FEAT-100)
+    const harnessesRes = await fetch(`${sandbox.url}/api/harnesses`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(harnessesRes.status, 200);
+    const harnessesData = await harnessesRes.json();
+    assert.ok(harnessesData.harnessSettings);
+    assert.ok(harnessesData.modelSettings);
+
+    const quotaRes = await fetch(`${sandbox.url}/api/quota`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(quotaRes.status, 200);
+    const quotaData = await quotaRes.json();
+    assert.ok(quotaData.harnessSettings);
+
+    const usageRes = await fetch(`${sandbox.url}/api/usage/summary`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(usageRes.status, 200);
+
+    for (const settingsPath of [
+      '/api/settings/models',
+      '/api/settings/harness',
+      '/api/settings/agent-policy',
+    ]) {
+      const getSettingsRes = await fetch(`${sandbox.url}${settingsPath}`, {
+        headers: { Cookie: cookieHeader },
+      });
+      assert.equal(getSettingsRes.status, 200, `Expected 200 on GET ${settingsPath}`);
+
+      const runnerPutRes = await fetch(`${sandbox.url}${settingsPath}`, {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${SANDBOX_DEMO_AUTH.runnerToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({}),
+      });
+      assert.equal(runnerPutRes.status, 403, `Expected 403 for runner Bearer on PUT ${settingsPath}`);
+    }
+
+    // 10. Project agent, sessions, item creation guardrails & chat SSE boundaries (FEAT-100)
+    const projectAgentRes = await fetch(`${sandbox.url}/api/projects/demo-app/agent`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(projectAgentRes.status, 200);
+    const projectAgentData = await projectAgentRes.json();
+    assert.equal(projectAgentData.item?.id, 'AGENT-DEMO-APP');
+    assert.equal(projectAgentData.item?.type, 'agent');
+
+    const sessionsRes = await fetch(`${sandbox.url}/api/sessions`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(sessionsRes.status, 200);
+    const sessionsData = await sessionsRes.json();
+    assert.ok(Array.isArray(sessionsData.sessions));
+
+    const runnerCreateItemRes = await fetch(`${sandbox.url}/api/items`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${SANDBOX_DEMO_AUTH.runnerToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ project: 'demo-app', title: 'Should fail for runner token' }),
+    });
+    assert.equal(runnerCreateItemRes.status, 403);
+
+    const multiStreamNoIdsRes = await fetch(`${sandbox.url}/api/items/stream`, {
+      headers: { Cookie: cookieHeader },
+    });
+    assert.equal(multiStreamNoIdsRes.status, 400);
+
+    const demoItemId = bootData.items[0].id;
+    const runnerChatPrefsRes = await fetch(
+      `${sandbox.url}/api/items/${encodeURIComponent(demoItemId)}/chat-preferences`,
+      {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${SANDBOX_DEMO_AUTH.runnerToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ harness: 'codex' }),
+      }
+    );
+    assert.equal(runnerChatPrefsRes.status, 403);
   } finally {
     await sandbox.teardown();
   }
@@ -455,11 +545,12 @@ test('FEAT-097: Handoff v2 .handoff/qa.json validates as schema v2 with zero dan
   });
   assert.equal(compiled.synthesized, false);
   assert.deepEqual(compiled.danglingCodePaths, []);
-  assert.equal(compiled.counts.modules, 8);
+  assert.equal(compiled.counts.modules, 9);
   const moduleIds = compiled.modules.map((m) => m.id);
   for (const expectedId of [
     'auth-2fa',
     'board-proposals',
+    'harnesses-settings',
     'chat-sse',
     'runners-activity',
     'web-terminal',
@@ -471,15 +562,59 @@ test('FEAT-097: Handoff v2 .handoff/qa.json validates as schema v2 with zero dan
   }
 
   const boardModule = compiled.modules.find((m) => m.id === 'board-proposals');
+  assert.ok(boardModule.features.some((f) => f.id === 'project-item-lifecycle'));
   assert.ok(boardModule.features.some((f) => f.id === 'repo-discovery-import'));
   assert.ok(boardModule.codePaths.includes('public/index.html'));
   assert.ok(boardModule.codePaths.includes('src/routes/repos.js'));
+  assert.ok(boardModule.codePaths.includes('src/db'));
+
+  const harnessesModule = compiled.modules.find((m) => m.id === 'harnesses-settings');
+  assert.ok(harnessesModule.features.some((f) => f.id === 'harnesses-and-quota'));
+  assert.ok(harnessesModule.features.some((f) => f.id === 'settings-policy-controls'));
+  assert.ok(harnessesModule.codePaths.includes('src/core/harnesses'));
+  assert.ok(harnessesModule.codePaths.includes('src/core/quota.js'));
+  assert.ok(harnessesModule.codePaths.includes('src/core/model-policy.js'));
 
   const runnersModule = compiled.modules.find((m) => m.id === 'runners-activity');
   assert.ok(runnersModule.features.some((f) => f.id === 'runner-pairing'));
   assert.ok(runnersModule.codePaths.includes('src/routes/pairing.js'));
+  assert.ok(runnersModule.codePaths.includes('bin/handoff.js'));
 
   const qaModule = compiled.modules.find((m) => m.id === 'qa-workbench');
   assert.ok(qaModule.codePaths.includes('src/core/qa/tree-discovery.js'));
   assert.ok(qaModule.codePaths.includes('src/core/qa/qa-db-store.js'));
+  assert.ok(qaModule.codePaths.includes('src/core/qa/plugins'));
+
+  // FEAT-100: Deterministic TIA mapping across newly reconciled source, UI, and CLI paths
+  const representativePaths = [
+    ['src/core/qr-svg.js', 'auth-2fa'],
+    ['src/db/migrate.js', 'board-proposals'],
+    ['src/core/project-agent.js', 'board-proposals'],
+    ['public/js/modules/themes.js', 'board-proposals'],
+    ['public/vendor/mermaid/mermaid.esm.min.mjs', 'board-proposals'],
+    ['src/core/harnesses/catalog.js', 'harnesses-settings'],
+    ['src/core/quota.js', 'harnesses-settings'],
+    ['public/js/modules/harness-picker.js', 'harnesses-settings'],
+    ['public/js/modules/chat-pane.js', 'chat-sse'],
+    ['src/core/acp-client.js', 'runners-activity'],
+    ['bin/handoff.js', 'runners-activity'],
+    ['src/core/pty-bridge.js', 'web-terminal'],
+    ['public/vendor/xterm.mjs', 'web-terminal'],
+    ['src/core/permissions/shell-parser.js', 'security-hardening'],
+    ['src/core/mcp-server.js', 'agent-bus'],
+    ['bin/handoff-mcp.js', 'agent-bus'],
+    ['src/core/qa/plugins/http-fuzzer.js', 'qa-workbench'],
+    ['bin/handoff-qa-mcp.js', 'qa-workbench'],
+  ];
+  const tia = matchDiffPathsToTreeModules(
+    loaded.manifest.tree,
+    representativePaths.map(([filePath]) => filePath)
+  );
+  assert.deepEqual(tia.unmatchedPaths, []);
+  for (const [filePath, expectedModuleId] of representativePaths) {
+    assert.ok(
+      (tia.changedPathsByModule[expectedModuleId] || []).includes(filePath),
+      `Expected TIA to map "${filePath}" to module "${expectedModuleId}"`
+    );
+  }
 });
