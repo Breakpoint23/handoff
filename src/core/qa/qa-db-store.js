@@ -770,7 +770,7 @@ export async function dbApplyQaTreeChange(
   }
 
   let explicitCommentIds = null;
-  if (commentIds !== null && commentIds !== undefined) {
+  if (cleanMode === 'apply_comments' && commentIds !== null && commentIds !== undefined) {
     if (!Array.isArray(commentIds)) {
       throw httpError(400, 'commentIds must be an array of UUID strings.');
     }

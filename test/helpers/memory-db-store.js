@@ -3762,7 +3762,7 @@ export class MemoryDbStore {
     }
 
     let explicitCommentIds = null;
-    if (commentIds !== null && commentIds !== undefined) {
+    if (cleanMode === 'apply_comments' && commentIds !== null && commentIds !== undefined) {
       if (!Array.isArray(commentIds)) {
         const err = new Error('commentIds must be an array of UUID strings.');
         err.status = 400;
@@ -3771,6 +3771,12 @@ export class MemoryDbStore {
       explicitCommentIds = [...new Set(commentIds.map((c) => String(c || '').trim()).filter(Boolean))];
       if (explicitCommentIds.length === 0) {
         const err = new Error('commentIds must contain at least one comment ID.');
+        err.status = 400;
+        throw err;
+      }
+      const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      if (explicitCommentIds.some((id) => !uuidRe.test(id))) {
+        const err = new Error('commentIds must contain valid UUIDs.');
         err.status = 400;
         throw err;
       }

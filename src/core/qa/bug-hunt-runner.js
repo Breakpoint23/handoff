@@ -410,26 +410,35 @@ export async function runBugHuntSession({
 
   if (requestedModuleIds.length > 0 && Array.isArray(manifest.tree?.modules) && manifest.tree.modules.length > 0) {
     const filtered = filterTreeByModuleIds(manifest.tree, requestedModuleIds);
-    if (filtered.modules.length > 0) {
-      effectiveScopeModuleIds = filtered.filteredModuleIds;
-      const matchedSet = new Set(effectiveScopeModuleIds);
-      const projected = projectTreeToLegacySurfaces(filtered, null);
-      coverageManifest = {
-        ...manifest,
-        surfaces: {
-          ...(manifest.surfaces || {}),
-          uiRoutes: projected.uiRoutes,
-          criticalJourneys: projected.criticalJourneys,
-        },
-      };
-      moduleScopedOut = manifest.tree.modules
-        .filter((m) => !matchedSet.has(m.id))
-        .map((m) => ({
-          id: `module-scope-${m.id}`,
-          area: `Out-of-scope module: ${m.name} (${m.id})`,
-          reason: 'Excluded by module-scoped bug-hunt filter.',
-        }));
+    if (filtered.modules.length === 0) {
+      const validIds = manifest.tree.modules.map((m) => m.id).join(', ');
+      return failFast(
+        `Bug-Hunt QA sweep requested unknown module(s): ${requestedModuleIds.join(', ')}. Available modules in .handoff/qa.json: ${validIds}.`,
+        {
+          invalidModules: requestedModuleIds,
+          qaHarness: target.harness,
+          qaTransport: 'acp',
+        }
+      );
     }
+    effectiveScopeModuleIds = filtered.filteredModuleIds;
+    const matchedSet = new Set(effectiveScopeModuleIds);
+    const projected = projectTreeToLegacySurfaces(filtered, null);
+    coverageManifest = {
+      ...manifest,
+      surfaces: {
+        ...(manifest.surfaces || {}),
+        uiRoutes: projected.uiRoutes,
+        criticalJourneys: projected.criticalJourneys,
+      },
+    };
+    moduleScopedOut = manifest.tree.modules
+      .filter((m) => !matchedSet.has(m.id))
+      .map((m) => ({
+        id: `module-scope-${m.id}`,
+        area: `Out-of-scope module: ${m.name} (${m.id})`,
+        reason: 'Excluded by module-scoped bug-hunt filter.',
+      }));
   }
 
   let activeLensIds = QA_LENSES.map((l) => l.id);
@@ -455,7 +464,9 @@ export async function runBugHuntSession({
 
   const gitInfo = readGitHeadAndBranch(cwd, execFileSyncFn);
   const qaHeadSha = gitInfo.headSha;
-  const qaBranch = gitInfo.branch || String(project?.default_branch || '').trim();
+  // Never fabricate project.default_branch when git is detached or unavailable,
+  // otherwise detached HEAD sweeps could advance default-branch QA baselines.
+  const qaBranch = gitInfo.branch;
 
   let sandbox = null;
   try {

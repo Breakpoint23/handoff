@@ -271,14 +271,23 @@ export function createQaSnapshotSyncer({
     let baselinesBySlug = {};
     try {
       const baseRes = await client.request('/api/runner/qa-baselines');
-      if (baseRes && baseRes.baselines && typeof baseRes.baselines === 'object') {
-        baselinesBySlug = baseRes.baselines;
+      if (!baseRes || typeof baseRes.baselines !== 'object' || baseRes.baselines === null) {
+        throw new Error('Invalid /api/runner/qa-baselines response payload.');
       }
+      baselinesBySlug = baseRes.baselines;
     } catch (err) {
-      // Gracefully continue with empty baselines (e.g. older server or transient error)
+      // Never upload snapshots without authoritative baselines; doing so would
+      // overwrite persisted changed_paths_by_module / stale_unknown_base with empty state.
       if (err?.status !== 404) {
         logger?.error?.(`[runner][qa-sync] Failed to fetch QA baselines: ${err?.message || String(err)}`);
       }
+      return {
+        ok: false,
+        synced: 0,
+        skipped: 0,
+        error: err?.message || String(err),
+        snapshots: [],
+      };
     }
 
     const toUpload = [];

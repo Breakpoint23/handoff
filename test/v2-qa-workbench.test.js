@@ -1409,3 +1409,135 @@ test('FEAT-095 CLI bin/handoff.js bug-hunt parses repeated --module and --lens f
     await new Promise((r) => server.close(r));
   }
 });
+
+test('FEAT-095 review regressions: detached HEAD never advances baselines, unknown modules fail fast, transient baseline errors abort snapshot upload, and commentIds only validates in apply_comments', async () => {
+  // 1. Detached HEAD emits qaBranch: '' and does NOT advance qa_project_state.last_qa_sha
+  const detachedRegistry = createFakeAcpRegistry(async () => ({
+    ok: true,
+    code: 0,
+    response: '```qa-verdict\n{"verdict":"PASS","summary":"Detached sweep","findings":[]}\n```',
+  }));
+  const detachedRes = await runBugHuntSession({
+    session: { id: 'sess-detached-1', project: 'demo', harness: 'agy', metadata: { qa_mode: 'bug-hunt' } },
+    item: { id: 'AGENT-DEMO', project: 'demo', type: 'agent' },
+    project: { slug: 'demo', name: 'Demo', default_branch: 'v2' },
+    cwd: process.cwd(),
+    logsDir: os.tmpdir(),
+    registry: detachedRegistry,
+    harnessDetectionCache: { installedIds: ['agy'] },
+    loadQaManifestFn: () => ({ ok: true, exists: true, manifest: V2_MANIFEST }),
+    bootQaSandboxFn: async () => ({ url: 'http://127.0.0.1:4199', adapter: 'node-http', teardown: async () => {} }),
+    discoverQaBrowserFn: () => ({ available: false, detail: 'test' }),
+    // git rev-parse HEAD -> SHA; git rev-parse --abbrev-ref HEAD -> 'HEAD' (detached)
+    execFileSyncFn: (_cmd, args) => (args[1] === 'HEAD' ? 'detached9999999' : 'HEAD'),
+  });
+  assert.equal(detachedRes.ok, true);
+  assert.equal(detachedRes.orchestrationMeta.qaHeadSha, 'detached9999999');
+  assert.equal(detachedRes.orchestrationMeta.qaBranch, '', 'Detached HEAD must never fabricate project.default_branch');
+
+  const store = new MemoryDbStore();
+  await store.createProject({ name: 'Demo', slug: 'demo', default_branch: 'v2' });
+  const agentItem = await store.ensureProjectAgent('demo');
+  await store.recordQaRunFromSession({
+    session: { id: '88888888-8888-4888-8888-888888888888', project: 'demo', item_id: agentItem.id, status: 'completed' },
+    item: agentItem,
+    orchestration: detachedRes.orchestrationMeta,
+  });
+  assert.equal((await store.getQaProjectState('demo')).last_qa_sha, '', 'Detached HEAD sweep must not advance last_qa_sha');
+
+  // 2. Unknown --module IDs against v2 tree manifest fail fast without running sandbox or agent
+  let sandboxBooted = false;
+  const badModRes = await runBugHuntSession({
+    session: {
+      id: 'sess-bad-mod',
+      project: 'demo',
+      harness: 'agy',
+      metadata: { qa_mode: 'bug-hunt', qa_modules: ['nonexistent-mod'] },
+    },
+    item: { id: 'AGENT-DEMO', project: 'demo', type: 'agent' },
+    project: { slug: 'demo', name: 'Demo', default_branch: 'v2' },
+    cwd: process.cwd(),
+    logsDir: os.tmpdir(),
+    registry: detachedRegistry,
+    harnessDetectionCache: { installedIds: ['agy'] },
+    loadQaManifestFn: () => ({ ok: true, exists: true, manifest: V2_MANIFEST }),
+    bootQaSandboxFn: async () => {
+      sandboxBooted = true;
+      return { url: 'http://127.0.0.1:4199', adapter: 'node-http', teardown: async () => {} };
+    },
+    discoverQaBrowserFn: () => ({ available: false, detail: 'test' }),
+  });
+  assert.equal(badModRes.ok, false);
+  assert.equal(sandboxBooted, false);
+  assert.match(badModRes.error, /unknown module\(s\): nonexistent-mod/i);
+
+  // 3. Transient GET /api/runner/qa-baselines failure aborts sync() without posting empty staleness
+  const repo = makeTempGitRepo('handoff-qa-baseline-err-');
+  try {
+    fs.writeFileSync(path.join(repo.dir, 'index.html'), '<h1>Hi</h1>\n');
+    repo.git('add', '.');
+    repo.git('commit', '-m', 'init');
+
+    let baselineShouldFail = false;
+    let postCalls = 0;
+    const mockClient = {
+      request: async (url, opts = {}) => {
+        if (url === '/api/runner/qa-baselines') {
+          if (baselineShouldFail) {
+            const err = new Error('503 Service Unavailable');
+            err.status = 503;
+            throw err;
+          }
+          return { ok: true, baselines: { demo: { default_branch: 'main', last_qa_sha: 'abc1234', module_qa_shas: {} } } };
+        }
+        if (url === '/api/runner/qa-snapshots' && opts.method === 'POST') {
+          postCalls += 1;
+          return { ok: true, updatedCount: opts.body.snapshots.length };
+        }
+        throw new Error(`Unexpected URL ${url}`);
+      },
+    };
+    const syncer = createQaSnapshotSyncer({
+      client: mockClient,
+      runnerId: 'runner-1',
+      getCwdByProject: () => ({ demo: repo.dir }),
+      getProjects: () => [{ slug: 'demo', default_branch: 'main' }],
+      logger: { log: () => {}, error: () => {} },
+    });
+
+    const ok1 = await syncer.sync();
+    assert.equal(ok1.ok, true);
+    assert.equal(ok1.synced, 1);
+    assert.equal(postCalls, 1);
+
+    baselineShouldFail = true;
+    const failRes = await syncer.sync();
+    assert.equal(failRes.ok, false);
+    assert.equal(failRes.synced, 0);
+    assert.equal(postCalls, 1, 'Transient baselines error must never POST snapshots with empty baselines');
+
+    // Recovery after transient failure preserves cached sync key (skips redundant upload)
+    baselineShouldFail = false;
+    const recoverRes = await syncer.sync();
+    assert.equal(recoverRes.ok, true);
+    assert.equal(recoverRes.synced, 0);
+    assert.equal(recoverRes.skipped, 1);
+    assert.equal(postCalls, 1);
+  } finally {
+    fs.rmSync(repo.dir, { recursive: true, force: true });
+  }
+
+  // 4. commentIds validation is scoped to apply_comments & UUID_RE enforced in MemoryDbStore
+  const bootWithEmptyCommentIds = await store.applyQaTreeChange('demo', {
+    mode: 'bootstrap',
+    commentIds: [],
+    dispatchNow: false,
+  });
+  assert.equal(bootWithEmptyCommentIds.applyMode, 'bootstrap');
+  assert.ok(bootWithEmptyCommentIds.item?.id);
+
+  await assert.rejects(
+    () => store.applyQaTreeChange('demo', { mode: 'apply_comments', commentIds: ['not-a-valid-uuid'] }),
+    (err) => err.status === 400
+  );
+});
