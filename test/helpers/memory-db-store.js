@@ -40,6 +40,17 @@ import {
   resolveEffectiveEffort,
   resolveOrchestratorSubagentModels,
 } from '../../src/core/model-policy.js';
+import { computeTreeStaleness } from '../../src/core/qa/functionality-tree.js';
+import {
+  QA_FINDING_STATUSES,
+  QA_FINDING_TRIAGE_ACTIONS,
+  QA_TREE_APPLY_MODES,
+  computeQaFindingFingerprint,
+  normalizeQaTelemetryPayload,
+  shouldAdvanceQaBaseline,
+  computeProjectQaOnboardingStatus,
+  buildQaTreeApplyTicket,
+} from '../../src/core/qa/workbench.js';
 
 /**
  * Shared in-memory Store conforming to DbStore's full v2 contract for fast,
@@ -80,6 +91,10 @@ export class MemoryDbStore {
     this.terminalSessions = new Map();
     this.pairingTokens = new Map();
     this.settings = new Map();
+    this.qaProjectStates = new Map();
+    this.qaRuns = new Map();
+    this.qaFindings = new Map();
+    this.qaTreeComments = new Map();
     this.agentPolicy = { defaultDispatchPolicy: 'approval', byProject: {} };
     this._ensureAgentSync('general');
   }
@@ -287,6 +302,16 @@ export class MemoryDbStore {
     for (const [id, it] of this.items.entries()) {
       if (it.project === slug && it.type === ITEM_AGENT_TYPE) this.items.delete(id);
     }
+    this.qaProjectStates.delete(slug);
+    for (const [id, r] of this.qaRuns.entries()) {
+      if (r.project_slug === slug) this.qaRuns.delete(id);
+    }
+    for (const [id, f] of this.qaFindings.entries()) {
+      if (f.project_slug === slug) this.qaFindings.delete(id);
+    }
+    for (const [id, c] of this.qaTreeComments.entries()) {
+      if (c.project_slug === slug) this.qaTreeComments.delete(id);
+    }
     this.projects.delete(slug);
     return { deleted: slug };
   }
@@ -477,7 +502,7 @@ export class MemoryDbStore {
     id,
     updates,
     _client = null,
-    { supersededOut = null, excludeProposalIds = [] } = {}
+    { supersededOut = null, excludeProposalIds = [], appliedSessionId = null } = {}
   ) {
     const existing = await this.getItem(id);
     if (!existing) throw new Error(`Item "${id}" not found.`);
@@ -544,6 +569,20 @@ export class MemoryDbStore {
       if (Array.isArray(supersededOut) && superseded.length > 0) {
         supersededOut.push(...superseded);
       }
+      const nowIso = new Date().toISOString();
+      for (const c of this.qaTreeComments.values()) {
+        if (c.status !== 'applying' || c.apply_item_id !== existing.id) continue;
+        if (merged.status === 'done') {
+          c.status = 'applied';
+          if (appliedSessionId) c.applied_session_id = appliedSessionId;
+          c.updated_at = nowIso;
+        } else if (merged.status === 'wont_fix') {
+          c.status = 'open';
+          c.apply_item_id = null;
+          c.apply_proposal_id = null;
+          c.updated_at = nowIso;
+        }
+      }
     }
     return this._hydrateItem(merged);
   }
@@ -553,6 +592,25 @@ export class MemoryDbStore {
     if (!item) throw new Error(`Item "${id}" not found.`);
     if (item.type === ITEM_AGENT_TYPE) {
       throw new Error('Cannot delete a built-in Project/Workspace Agent channel.');
+    }
+    const nowIso = new Date().toISOString();
+    for (const c of this.qaTreeComments.values()) {
+      if (c.apply_item_id === item.id) {
+        if (c.status === 'applying') {
+          c.status = 'open';
+          c.apply_item_id = null;
+          c.apply_proposal_id = null;
+          c.updated_at = nowIso;
+        } else {
+          c.apply_item_id = null;
+        }
+      }
+    }
+    for (const f of this.qaFindings.values()) {
+      if (f.linked_item_id === item.id) f.linked_item_id = null;
+    }
+    for (const r of this.qaRuns.values()) {
+      if (r.item_id === item.id) r.item_id = null;
     }
     this.items.delete(item.id);
     return { deleted: item.id };
@@ -1534,7 +1592,8 @@ export class MemoryDbStore {
           append_note: completionNote,
           author: String(author || 'system'),
         },
-        { supersededOut: supersededProposals }
+        null,
+        { supersededOut: supersededProposals, appliedSessionId: sess.id }
       );
       closedItems.push(updated);
 
@@ -1944,6 +2003,16 @@ export class MemoryDbStore {
         const msgObj = this.messages.find((m) => m.id === prop.message_id);
         if (msgObj) msgObj.metadata = { ...msgObj.metadata, status: 'rejected', resolution };
       }
+      if (prop.mode === 'create') {
+        for (const c of this.qaTreeComments.values()) {
+          if (c.status === 'applying' && c.apply_proposal_id === prop.id) {
+            c.status = 'open';
+            c.apply_proposal_id = null;
+            c.apply_item_id = null;
+            c.updated_at = now;
+          }
+        }
+      }
       dismissed.push(prop);
     }
 
@@ -2179,6 +2248,13 @@ export class MemoryDbStore {
       resultItem = sourceItem || targetItem;
     } else if (prop.mode === 'create') {
       resultItem = await this.createItem({ ...prop.payload, author: prop.author });
+      const promoteNow = new Date().toISOString();
+      for (const c of this.qaTreeComments.values()) {
+        if (c.status === 'applying' && c.apply_proposal_id === proposalId) {
+          c.apply_item_id = resultItem.id;
+          c.updated_at = promoteNow;
+        }
+      }
       resolution = {
         created_item_id: resultItem.id,
         decidedBy: String(author || 'user'),
@@ -2569,6 +2645,16 @@ export class MemoryDbStore {
     prop.status = 'rejected';
     prop.decision_note = dismiss ? trimmedNote || 'Dismissed' : trimmedNote;
     prop.resolved_at = new Date().toISOString();
+    if (prop.mode === 'create') {
+      for (const c of this.qaTreeComments.values()) {
+        if (c.status === 'applying' && c.apply_proposal_id === proposalId) {
+          c.status = 'open';
+          c.apply_proposal_id = null;
+          c.apply_item_id = null;
+          c.updated_at = prop.resolved_at;
+        }
+      }
+    }
 
     if (prop.message_id) {
       const msgObj = this.messages.find((m) => m.id === prop.message_id);
@@ -3112,6 +3198,701 @@ export class MemoryDbStore {
     if (!rec || rec.used_at || rec.revoked_at) return null;
     rec.revoked_at = now || new Date().toISOString();
     return this._publicPairingRecord(rec);
+  }
+
+  // ---- QA Workbench & Living Functionality Tree (FEAT-095) ----
+
+  async getQaProjectBaselines() {
+    const baselines = {};
+    for (const proj of this.projects.values()) {
+      if (proj.slug === 'general') continue;
+      const state = this.qaProjectStates.get(proj.slug) || null;
+      baselines[proj.slug] = {
+        project_slug: proj.slug,
+        default_branch: proj.default_branch || state?.default_branch || 'main',
+        head_sha: state?.head_sha || '',
+        last_qa_sha: state?.last_qa_sha || '',
+        module_qa_shas: state?.module_qa_shas ? structuredClone(state.module_qa_shas) : {},
+      };
+    }
+    return baselines;
+  }
+
+  async upsertQaProjectSnapshots(runnerId, snapshots = []) {
+    const list = Array.isArray(snapshots) ? snapshots : [];
+    const cleanRunnerId = String(runnerId || '').trim().slice(0, 120);
+    const updated = [];
+    const now = new Date().toISOString();
+
+    for (const raw of list) {
+      if (!raw || typeof raw !== 'object') continue;
+      const slug = slugify(raw.projectSlug ?? raw.project_slug ?? '');
+      if (!slug || slug === 'general' || !this.projects.has(slug)) continue;
+      const proj = this.projects.get(slug);
+      const prev = this.qaProjectStates.get(slug) || null;
+
+      const next = {
+        project_slug: slug,
+        runner_id: cleanRunnerId,
+        head_sha: String(raw.headSha ?? raw.head_sha ?? '').trim().slice(0, 80),
+        default_branch:
+          String(raw.defaultBranch ?? raw.default_branch ?? proj?.default_branch ?? 'main').trim() ||
+          'main',
+        manifest_present: Boolean(raw.manifestPresent ?? raw.manifest_present),
+        manifest_valid: Boolean(raw.manifestValid ?? raw.manifest_valid),
+        schema_version: Math.max(
+          0,
+          Math.floor(Number(raw.schemaVersion ?? raw.schema_version ?? 0) || 0)
+        ),
+        detected_adapter: String(raw.detectedAdapter ?? raw.detected_adapter ?? '').trim().slice(0, 64),
+        manifest_errors: Array.isArray(raw.manifestErrors ?? raw.manifest_errors)
+          ? structuredClone((raw.manifestErrors ?? raw.manifest_errors).slice(0, 50))
+          : [],
+        dangling_code_paths: Array.isArray(raw.danglingCodePaths ?? raw.dangling_code_paths)
+          ? structuredClone((raw.danglingCodePaths ?? raw.dangling_code_paths).slice(0, 100))
+          : [],
+        tree_snapshot:
+          raw.treeSnapshot && typeof raw.treeSnapshot === 'object' && !Array.isArray(raw.treeSnapshot)
+            ? structuredClone(raw.treeSnapshot)
+            : raw.tree_snapshot && typeof raw.tree_snapshot === 'object' && !Array.isArray(raw.tree_snapshot)
+              ? structuredClone(raw.tree_snapshot)
+              : {},
+        changed_paths_by_module:
+          raw.changedPathsByModule &&
+          typeof raw.changedPathsByModule === 'object' &&
+          !Array.isArray(raw.changedPathsByModule)
+            ? structuredClone(raw.changedPathsByModule)
+            : raw.changed_paths_by_module &&
+                typeof raw.changed_paths_by_module === 'object' &&
+                !Array.isArray(raw.changed_paths_by_module)
+              ? structuredClone(raw.changed_paths_by_module)
+              : {},
+        stale_unknown_base: Boolean(raw.staleUnknownBase ?? raw.stale_unknown_base),
+        last_qa_sha: prev?.last_qa_sha || '',
+        module_qa_shas: prev?.module_qa_shas ? structuredClone(prev.module_qa_shas) : {},
+        last_qa_run_id: prev?.last_qa_run_id || null,
+        updated_at: now,
+      };
+      this.qaProjectStates.set(slug, next);
+      updated.push(structuredClone(next));
+    }
+    return { updated };
+  }
+
+  async getQaProjectState(slug) {
+    const clean = slugify(slug || '');
+    const state = this.qaProjectStates.get(clean);
+    return state ? structuredClone(state) : null;
+  }
+
+  async listQaOverview() {
+    const projects = Array.from(this.projects.values())
+      .filter((p) => p.slug !== 'general')
+      .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+
+    return projects.map((p) => {
+      const state = this.qaProjectStates.get(p.slug)
+        ? structuredClone(this.qaProjectStates.get(p.slug))
+        : null;
+      const runs = Array.from(this.qaRuns.values())
+        .filter((r) => r.project_slug === p.slug)
+        .sort((a, b) => Date.parse(b.created_at || 0) - Date.parse(a.created_at || 0));
+      const latestRun = runs[0] ? structuredClone(runs[0]) : null;
+      const projFindings = Array.from(this.qaFindings.values()).filter(
+        (f) => f.project_slug === p.slug && (f.status === 'open' || f.status === 'reverify_requested')
+      );
+      const projComments = Array.from(this.qaTreeComments.values()).filter(
+        (c) => c.project_slug === p.slug
+      );
+      const staleness = state?.tree_snapshot?.modules
+        ? computeTreeStaleness({
+            tree: state.tree_snapshot,
+            changedPathsByModule: state.changed_paths_by_module,
+            staleUnknownBase: state.stale_unknown_base,
+          })
+        : {
+            staleUnknownBase: Boolean(state?.stale_unknown_base),
+            staleModuleIds: [],
+            freshModuleIds: [],
+            modulesById: {},
+            summary: {
+              total: 0,
+              stale: 0,
+              fresh: 0,
+              staleUnknownBase: Boolean(state?.stale_unknown_base),
+            },
+          };
+
+      return {
+        project: {
+          slug: p.slug,
+          name: p.name,
+          description: p.description || '',
+          repo: p.repo || '',
+          default_branch: p.default_branch || 'main',
+          color: p.color || '#6366f1',
+        },
+        onboardingStatus: computeProjectQaOnboardingStatus(state),
+        state,
+        latestRun,
+        counts: {
+          openFindings: projFindings.length,
+          openBlockers: projFindings.filter((f) => f.tier === 'blocker').length,
+          openInconveniences: projFindings.filter((f) => f.tier === 'inconvenience').length,
+          openComments: projComments.filter((c) => c.status === 'open').length,
+          applyingComments: projComments.filter((c) => c.status === 'applying').length,
+        },
+        staleness,
+      };
+    });
+  }
+
+  async recordQaRunFromSession({ session, item = null, orchestration = null } = {}) {
+    const rawOrch = orchestration || session?.metadata?.orchestration || null;
+    const telemetry = normalizeQaTelemetryPayload(rawOrch, {
+      branch: item?.code_branch || '',
+    });
+    if (!telemetry) return null;
+
+    const projectSlug = slugify(session?.project || item?.project || '');
+    if (!projectSlug || !this.projects.has(projectSlug)) return null;
+    const project = this.projects.get(projectSlug);
+
+    const now = new Date().toISOString();
+    const run = {
+      id: crypto.randomUUID(),
+      project_slug: projectSlug,
+      session_id: session?.id || null,
+      item_id: session?.item_id || item?.id || null,
+      mode: telemetry.mode,
+      scope_module_ids: [...telemetry.scopeModuleIds],
+      lenses: [...telemetry.lenses],
+      head_sha: telemetry.headSha,
+      branch: telemetry.branch,
+      verdict: telemetry.verdict,
+      summary: telemetry.summary,
+      observed_tools: [...telemetry.observedTools],
+      counts: structuredClone(telemetry.counts),
+      coverage_summary: structuredClone(telemetry.coverageSummary),
+      coverage_matrix: structuredClone(telemetry.coverageMatrix),
+      created_at: now,
+      completed_at: now,
+    };
+    this.qaRuns.set(run.id, run);
+
+    const findings = [];
+    const seenFingerprints = new Set();
+    for (const f of telemetry.findings) {
+      const fingerprint = computeQaFindingFingerprint(projectSlug, f);
+      if (seenFingerprints.has(fingerprint)) continue;
+      seenFingerprints.add(fingerprint);
+
+      const existing = Array.from(this.qaFindings.values()).find(
+        (rec) => rec.project_slug === projectSlug && rec.fingerprint === fingerprint
+      );
+      if (existing) {
+        existing.run_id = run.id;
+        existing.tier = f.tier;
+        if (f.moduleId) existing.module_id = f.moduleId;
+        if (f.featureId) existing.feature_id = f.featureId;
+        if (f.nodeId) existing.node_id = f.nodeId;
+        existing.title = f.title;
+        existing.tool = f.tool;
+        existing.route = f.route;
+        existing.evidence = f.evidence;
+        existing.repro = f.repro;
+        if (existing.status === 'reverify_requested' || existing.status === 'resolved') {
+          existing.status = 'open';
+        }
+        existing.updated_at = now;
+        findings.push(structuredClone(existing));
+      } else {
+        const rec = {
+          id: crypto.randomUUID(),
+          run_id: run.id,
+          project_slug: projectSlug,
+          fingerprint,
+          tier: f.tier,
+          status: 'open',
+          module_id: f.moduleId,
+          feature_id: f.featureId,
+          node_id: f.nodeId,
+          title: f.title,
+          tool: f.tool,
+          route: f.route,
+          evidence: f.evidence,
+          repro: f.repro,
+          linked_item_id: null,
+          triage_note: '',
+          created_at: now,
+          updated_at: now,
+        };
+        this.qaFindings.set(rec.id, rec);
+        findings.push(structuredClone(rec));
+      }
+    }
+
+    const prevState = this.qaProjectStates.get(projectSlug) || null;
+    const defaultBranch =
+      String(project?.default_branch || '').trim() ||
+      String(prevState?.default_branch || '').trim() ||
+      'main';
+
+    const canAdvanceBaseline = shouldAdvanceQaBaseline({
+      sessionStatus: session?.status || '',
+      mode: telemetry.mode,
+      verdict: telemetry.verdict,
+      branch: telemetry.branch,
+      defaultBranch,
+      headSha: telemetry.headSha,
+    });
+
+    let nextLastQaSha = prevState?.last_qa_sha || '';
+    let nextModuleQaShas = prevState?.module_qa_shas ? structuredClone(prevState.module_qa_shas) : {};
+    let nextChangedPaths = prevState?.changed_paths_by_module
+      ? structuredClone(prevState.changed_paths_by_module)
+      : {};
+    let nextStaleUnknownBase = Boolean(prevState?.stale_unknown_base);
+
+    if (canAdvanceBaseline) {
+      if (telemetry.scopeModuleIds.length === 0) {
+        nextLastQaSha = telemetry.headSha;
+        nextModuleQaShas = {};
+        nextChangedPaths = {};
+        nextStaleUnknownBase = false;
+      } else {
+        for (const mid of telemetry.scopeModuleIds) {
+          nextModuleQaShas[mid] = telemetry.headSha;
+          nextChangedPaths[mid] = [];
+        }
+      }
+    }
+
+    const nextState = {
+      project_slug: projectSlug,
+      runner_id: prevState?.runner_id || '',
+      head_sha: prevState?.head_sha || '',
+      default_branch: defaultBranch,
+      manifest_present: Boolean(prevState?.manifest_present),
+      manifest_valid: Boolean(prevState?.manifest_valid),
+      schema_version: Number(prevState?.schema_version || 0),
+      detected_adapter: prevState?.detected_adapter || '',
+      manifest_errors: prevState?.manifest_errors ? structuredClone(prevState.manifest_errors) : [],
+      dangling_code_paths: prevState?.dangling_code_paths
+        ? structuredClone(prevState.dangling_code_paths)
+        : [],
+      tree_snapshot: prevState?.tree_snapshot ? structuredClone(prevState.tree_snapshot) : {},
+      changed_paths_by_module: nextChangedPaths,
+      stale_unknown_base: nextStaleUnknownBase,
+      last_qa_sha: nextLastQaSha,
+      module_qa_shas: nextModuleQaShas,
+      last_qa_run_id: run.id,
+      updated_at: now,
+    };
+    this.qaProjectStates.set(projectSlug, nextState);
+
+    return {
+      run: structuredClone(run),
+      findings,
+      state: structuredClone(nextState),
+    };
+  }
+
+  async listQaRuns(slug, { limit = 20 } = {}) {
+    const clean = slugify(slug || '');
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(Number(limit) || 20)));
+    return Array.from(this.qaRuns.values())
+      .filter((r) => r.project_slug === clean)
+      .sort((a, b) => Date.parse(b.created_at || 0) - Date.parse(a.created_at || 0))
+      .slice(0, safeLimit)
+      .map((r) => structuredClone(r));
+  }
+
+  async listQaFindings(slug, { status = '', tier = '', moduleId = '', limit = 100 } = {}) {
+    const clean = slugify(slug || '');
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(Number(limit) || 100)));
+    const cleanStatus = String(status || '').trim();
+    const cleanTier = String(tier || '').trim();
+    const cleanMod = String(moduleId || '').trim();
+    return Array.from(this.qaFindings.values())
+      .filter(
+        (f) =>
+          f.project_slug === clean &&
+          (!cleanStatus || f.status === cleanStatus) &&
+          (!cleanTier || f.tier === cleanTier) &&
+          (!cleanMod || f.module_id === cleanMod)
+      )
+      .sort((a, b) => Date.parse(b.updated_at || 0) - Date.parse(a.updated_at || 0))
+      .slice(0, safeLimit)
+      .map((f) => structuredClone(f));
+  }
+
+  async triageQaFinding(
+    slug,
+    findingId,
+    {
+      action,
+      note = '',
+      author = 'user',
+      qaPluginsEnabled = true,
+      harness = '',
+      model = '',
+      effort = '',
+    } = {}
+  ) {
+    const cleanSlug = slugify(slug || '');
+    const cleanAction = String(action || '').trim().toLowerCase();
+    if (!QA_FINDING_TRIAGE_ACTIONS.includes(cleanAction)) {
+      const err = new Error(
+        `Invalid triage action "${action}". Use one of: ${QA_FINDING_TRIAGE_ACTIONS.join(', ')}.`
+      );
+      err.status = 400;
+      throw err;
+    }
+    if (cleanAction === 'reverify' && !qaPluginsEnabled) {
+      const err = new Error('QA plugins are disabled by server security profile.');
+      err.status = 403;
+      err.code = 'FEATURE_DISABLED';
+      throw err;
+    }
+    const finding = this.qaFindings.get(String(findingId || '').trim());
+    if (!finding || finding.project_slug !== cleanSlug) {
+      const err = new Error(`QA finding "${findingId}" not found.`);
+      err.status = 404;
+      throw err;
+    }
+    const trimmedNote = String(note || '').trim().slice(0, 1000);
+    const now = new Date().toISOString();
+
+    let createdItem = null;
+    let createdComment = null;
+    let dispatchedSession = null;
+    let dispatchedMessage = null;
+    let nextStatus = finding.status;
+    let nextLinkedItemId = finding.linked_item_id;
+
+    if (cleanAction === 'dismiss') {
+      nextStatus = 'dismissed';
+    } else if (cleanAction === 'reopen') {
+      nextStatus = 'open';
+    } else if (cleanAction === 'mark_intended_behavior') {
+      nextStatus = 'intended_behavior';
+      const loc = finding.node_id || finding.module_id || finding.route || 'root';
+      const commentText = `Mark as intended_behavior in .handoff/qa.json: "${finding.title}"${trimmedNote ? ` — ${trimmedNote}` : ''}`;
+      createdComment = await this.createQaTreeComment(cleanSlug, {
+        nodeId: finding.node_id || finding.module_id || '',
+        nodePath: loc,
+        comment: commentText,
+      });
+    } else if (cleanAction === 'create_ticket') {
+      if (finding.linked_item_id) {
+        createdItem = await this.getItem(finding.linked_item_id);
+      }
+      if (!createdItem) {
+        const bodyParts = [
+          `## QA Finding (${finding.tier})`,
+          finding.route ? `- **Route:** \`${finding.route}\`` : '',
+          finding.tool ? `- **Observed Tool:** \`${finding.tool}\`` : '',
+          finding.module_id ? `- **Module:** \`${finding.module_id}\`` : '',
+          finding.feature_id ? `- **Feature:** \`${finding.feature_id}\`` : '',
+          finding.node_id ? `- **Tree Node:** \`${finding.node_id}\`` : '',
+          '',
+          '### Evidence',
+          finding.evidence || '(none)',
+          finding.repro ? `\n### Reproduction Steps\n${finding.repro}` : '',
+          trimmedNote ? `\n### Triage Note\n${trimmedNote}` : '',
+        ].filter(Boolean);
+        createdItem = await this.createItem({
+          project: cleanSlug,
+          type: 'bug',
+          title: finding.title || `QA Finding (${finding.tier})`,
+          priority: finding.tier === 'blocker' ? 'high' : 'low',
+          status: 'todo',
+          labels: finding.tier === 'blocker' ? ['qa', 'bug-hunt'] : ['qa', 'ux-friction'],
+          body: bodyParts.join('\n'),
+          author: String(author || 'user'),
+        });
+      }
+      nextStatus = 'ticket_created';
+      nextLinkedItemId = createdItem.id;
+    } else if (cleanAction === 'reverify') {
+      nextStatus = 'reverify_requested';
+      const agentItemId = getAgentItemId(cleanSlug);
+      const reverifyMsg = [
+        `Re-verify QA finding "${finding.title}" (${finding.tier}) against the live ephemeral sandbox.`,
+        finding.route ? `Route: ${finding.route}` : '',
+        finding.tool ? `Tool: ${finding.tool}` : '',
+        finding.repro ? `Repro: ${finding.repro}` : '',
+        trimmedNote ? `Operator note: ${trimmedNote}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      const dispatched = await this.enqueueSession({
+        itemId: agentItemId,
+        action: 'message',
+        sandbox: true,
+        message: reverifyMsg,
+        harness: String(harness || '').trim(),
+        model: String(model || '').trim(),
+        reasoningEffort: String(effort || '').trim(),
+        author: String(author || 'user'),
+        metadata: {
+          qa_mode: 'bug-hunt',
+          qa_modules: finding.module_id ? [finding.module_id] : [],
+          reverify_finding_id: finding.id,
+        },
+      });
+      dispatchedSession = dispatched.session;
+      dispatchedMessage = dispatched.message;
+    }
+
+    if (!QA_FINDING_STATUSES.includes(nextStatus)) {
+      const err = new Error(`Invalid next finding status "${nextStatus}".`);
+      err.status = 400;
+      throw err;
+    }
+
+    finding.status = nextStatus;
+    finding.linked_item_id = nextLinkedItemId;
+    if (trimmedNote) finding.triage_note = trimmedNote;
+    finding.updated_at = now;
+
+    return {
+      finding: structuredClone(finding),
+      item: createdItem,
+      comment: createdComment,
+      session: dispatchedSession,
+      message: dispatchedMessage,
+    };
+  }
+
+  async listQaTreeComments(slug, { status = '' } = {}) {
+    const clean = slugify(slug || '');
+    const cleanStatus = String(status || '').trim();
+    return Array.from(this.qaTreeComments.values())
+      .filter((c) => c.project_slug === clean && (!cleanStatus || c.status === cleanStatus))
+      .sort((a, b) => Date.parse(a.created_at || 0) - Date.parse(b.created_at || 0))
+      .map((c) => structuredClone(c));
+  }
+
+  async createQaTreeComment(slug, { nodeId = '', nodePath = '', comment = '' } = {}) {
+    const clean = slugify(slug || '');
+    const trimmed = String(comment || '').trim();
+    if (!trimmed) {
+      const err = new Error('Comment text is required.');
+      err.status = 400;
+      throw err;
+    }
+    if (trimmed.length > 2000) {
+      const err = new Error('Comment exceeds 2000 character limit.');
+      err.status = 400;
+      throw err;
+    }
+    if (!this.projects.has(clean)) {
+      const err = new Error(`Project "${clean}" not found.`);
+      err.status = 404;
+      throw err;
+    }
+    const now = new Date().toISOString();
+    const rec = {
+      id: crypto.randomUUID(),
+      project_slug: clean,
+      node_id: String(nodeId || '').trim().slice(0, 240),
+      node_path: String(nodePath || nodeId || '').trim().slice(0, 300),
+      comment: trimmed,
+      status: 'open',
+      apply_item_id: null,
+      apply_proposal_id: null,
+      applied_session_id: null,
+      created_at: now,
+      updated_at: now,
+    };
+    this.qaTreeComments.set(rec.id, rec);
+    return structuredClone(rec);
+  }
+
+  async deleteQaTreeComment(slug, commentId) {
+    const clean = slugify(slug || '');
+    const rec = this.qaTreeComments.get(String(commentId || '').trim());
+    if (!rec || rec.project_slug !== clean) {
+      const err = new Error(`Tree comment "${commentId}" not found.`);
+      err.status = 404;
+      throw err;
+    }
+    if (rec.status === 'applying') {
+      const err = new Error(
+        'Cannot delete a tree comment while it is bound to an active apply ticket/proposal.'
+      );
+      err.status = 409;
+      err.code = 'COMMENT_APPLYING';
+      throw err;
+    }
+    this.qaTreeComments.delete(rec.id);
+    return { deleted: rec.id };
+  }
+
+  async applyQaTreeChange(
+    slug,
+    {
+      mode = 'bootstrap',
+      commentIds = null,
+      createProposalOnly = false,
+      dispatchNow = true,
+      note = '',
+      author = 'user',
+      harness = '',
+      model = '',
+      effort = '',
+    } = {}
+  ) {
+    const cleanSlug = slugify(slug || '');
+    const cleanMode = String(mode || '').trim().toLowerCase();
+    if (!QA_TREE_APPLY_MODES.includes(cleanMode)) {
+      const err = new Error(
+        `Invalid tree apply mode "${mode}". Use one of: ${QA_TREE_APPLY_MODES.join(', ')}.`
+      );
+      err.status = 400;
+      throw err;
+    }
+    const project = this.projects.get(cleanSlug);
+    if (!project) {
+      const err = new Error(`Project "${cleanSlug}" not found.`);
+      err.status = 404;
+      throw err;
+    }
+
+    let explicitCommentIds = null;
+    if (commentIds !== null && commentIds !== undefined) {
+      if (!Array.isArray(commentIds)) {
+        const err = new Error('commentIds must be an array of UUID strings.');
+        err.status = 400;
+        throw err;
+      }
+      explicitCommentIds = [...new Set(commentIds.map((c) => String(c || '').trim()).filter(Boolean))];
+      if (explicitCommentIds.length === 0) {
+        const err = new Error('commentIds must contain at least one comment ID.');
+        err.status = 400;
+        throw err;
+      }
+    }
+
+    const state = this.qaProjectStates.get(cleanSlug) || null;
+    let targetComments = [];
+    if (cleanMode === 'apply_comments') {
+      const openComments = Array.from(this.qaTreeComments.values())
+        .filter((c) => c.project_slug === cleanSlug && c.status === 'open')
+        .sort((a, b) => Date.parse(a.created_at || 0) - Date.parse(b.created_at || 0));
+      if (explicitCommentIds) {
+        const reqSet = new Set(explicitCommentIds);
+        targetComments = openComments.filter((c) => reqSet.has(c.id));
+        if (targetComments.length !== explicitCommentIds.length) {
+          const err = new Error(
+            'One or more requested tree comments are no longer open (already applying, applied, or missing).'
+          );
+          err.status = 409;
+          err.code = 'COMMENTS_NOT_OPEN';
+          throw err;
+        }
+      } else {
+        targetComments = openComments;
+      }
+      if (targetComments.length === 0) {
+        const err = new Error('No open tree comments available to apply.');
+        err.status = 400;
+        throw err;
+      }
+    }
+
+    const spec = buildQaTreeApplyTicket({
+      project,
+      state,
+      mode: cleanMode,
+      comments: targetComments,
+      note,
+    });
+    const now = new Date().toISOString();
+    const lockedIds = targetComments.map((c) => c.id);
+
+    if (createProposalOnly) {
+      const propRes = await this.createProposal({
+        mode: 'create',
+        itemId: getAgentItemId(cleanSlug),
+        title: spec.title,
+        summary: spec.title,
+        author: String(author || 'user'),
+        payload: {
+          project: cleanSlug,
+          type: spec.type,
+          title: spec.title,
+          priority: spec.priority,
+          status: spec.status,
+          labels: spec.labels,
+          body: spec.body,
+        },
+        postChatMessage: true,
+      });
+      for (const c of targetComments) {
+        c.status = 'applying';
+        c.apply_proposal_id = propRes.proposal.id;
+        c.apply_item_id = null;
+        c.updated_at = now;
+      }
+      return {
+        mode: 'proposal',
+        applyMode: cleanMode,
+        proposal: propRes.proposal,
+        item: null,
+        session: null,
+        message: propRes.message || null,
+        comments: targetComments.map((c) => structuredClone(c)),
+      };
+    }
+
+    const createdItem = await this.createItem({
+      project: cleanSlug,
+      type: spec.type,
+      title: spec.title,
+      priority: spec.priority,
+      status: spec.status,
+      labels: spec.labels,
+      body: spec.body,
+      author: String(author || 'user'),
+    });
+
+    let dispatched = null;
+    if (dispatchNow !== false) {
+      dispatched = await this.enqueueSession({
+        itemId: createdItem.id,
+        action: 'orchestrate',
+        message: spec.dispatchMessage,
+        deliveryPolicy: DEFAULT_DELIVERY_POLICY,
+        harness: String(harness || '').trim(),
+        model: String(model || '').trim(),
+        reasoningEffort: String(effort || '').trim(),
+        author: String(author || 'user'),
+        metadata: {
+          qa_tree_apply_mode: cleanMode,
+          ...(lockedIds.length > 0 ? { qa_tree_comment_ids: lockedIds } : {}),
+        },
+      });
+    }
+
+    for (const c of targetComments) {
+      c.status = 'applying';
+      c.apply_item_id = createdItem.id;
+      c.apply_proposal_id = null;
+      c.updated_at = now;
+    }
+
+    return {
+      mode: 'item',
+      applyMode: cleanMode,
+      proposal: null,
+      item: dispatched?.item || createdItem,
+      session: dispatched?.session || null,
+      message: dispatched?.message || null,
+      comments: targetComments.map((c) => structuredClone(c)),
+    };
   }
 }
 

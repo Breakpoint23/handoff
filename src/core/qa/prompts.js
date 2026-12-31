@@ -6,6 +6,7 @@ import { QA_VERDICTS, QA_FINDING_TIERS, evaluateQaFindingsVerdict } from './cove
 import {
   matchDiffPathsToTreeModules,
   projectTreeToLegacySurfaces,
+  filterTreeByModuleIds,
 } from './functionality-tree.js';
 import { QA_MCP_TOOL_NAMES, extractMcpToolInvocation } from '../permissions/mcp-policy.js';
 
@@ -582,6 +583,8 @@ ${findingsBlock}
 
 /**
  * Build the dedicated read-only `bug-hunt` sweep prompt targeting `AGENT-<SLUG>`.
+ * Supports optional module scoping (`moduleIds`) and lens scoping (`lenses`) while
+ * always preserving global `intendedBehaviors`, `stubbedCapabilities`, and `notTestable` rules.
  */
 export function buildBugHuntPrompt({
   project,
@@ -590,9 +593,67 @@ export function buildBugHuntPrompt({
   sandbox,
   browser = null,
   userMessage = '',
+  moduleIds = [],
+  lenses = [],
 } = {}) {
-  const oracleSection = formatOracleSections(manifest);
-  const lensSection = QA_LENSES.map(
+  const requestedModuleIds = Array.isArray(moduleIds)
+    ? [...new Set(moduleIds.map((m) => String(m || '').trim()).filter(Boolean))]
+    : [];
+  const requestedLensIds = Array.isArray(lenses)
+    ? [...new Set(lenses.map((l) => String(l || '').trim()).filter(Boolean))]
+    : [];
+
+  let scopedRoutes = null;
+  let scopedJourneys = null;
+  let scopedModuleSection = '';
+  let effectiveLenses = [...QA_LENSES];
+
+  if (requestedModuleIds.length > 0 && Array.isArray(manifest?.tree?.modules) && manifest.tree.modules.length > 0) {
+    const filtered = filterTreeByModuleIds(manifest.tree, requestedModuleIds);
+    if (filtered.modules.length > 0) {
+      const projected = projectTreeToLegacySurfaces(filtered, null);
+      scopedRoutes = projected.uiRoutes;
+      scopedJourneys = projected.criticalJourneys;
+      const modLines = filtered.modules.map((m) => {
+        const pathsStr = Array.isArray(m.codePaths) && m.codePaths.length > 0 ? m.codePaths.join(', ') : '(none)';
+        const routesStr = Array.isArray(m.routes) && m.routes.length > 0 ? m.routes.join(', ') : '(none)';
+        return `- **${m.name}** (\`${m.id}\`, risk: \`${m.risk || 'medium'}\`) — paths: \`${pathsStr}\`; routes: \`${routesStr}\``;
+      });
+      scopedModuleSection = `\n### Scoped Functionality Tree Modules\nFocus this bug-hunt sweep strictly on the following L1 module(s) and tag every finding with its \`moduleId\`, \`featureId\`, and \`nodeId\` when applicable:\n${modLines.join('\n')}\n`;
+
+      if (requestedLensIds.length === 0) {
+        const modLensSet = new Set();
+        for (const m of filtered.modules) {
+          for (const lid of Array.isArray(m.lenses) ? m.lenses : []) modLensSet.add(lid);
+          for (const feat of Array.isArray(m.features) ? m.features : []) {
+            for (const beh of Array.isArray(feat.behaviors) ? feat.behaviors : []) {
+              for (const lid of Array.isArray(beh.lenses) ? beh.lenses : []) modLensSet.add(lid);
+            }
+          }
+        }
+        const matchedModLenses = QA_LENSES.filter((l) => modLensSet.has(l.id));
+        if (matchedModLenses.length > 0) {
+          effectiveLenses = matchedModLenses;
+        }
+      }
+    }
+  } else if (requestedModuleIds.length > 0) {
+    scopedModuleSection = `\n### Scoped Modules\nFocus this bug-hunt sweep on module(s): ${requestedModuleIds.map((m) => `\`${m}\``).join(', ')}.\n`;
+  }
+
+  if (requestedLensIds.length > 0) {
+    const lensSet = new Set(requestedLensIds);
+    const filteredLenses = QA_LENSES.filter((l) => lensSet.has(l.id));
+    if (filteredLenses.length > 0) {
+      effectiveLenses = filteredLenses;
+    }
+  }
+
+  const oracleSection = formatOracleSections(manifest, {
+    scopedRoutes,
+    scopedJourneys,
+  });
+  const lensSection = effectiveLenses.map(
     (l) => `- **${l.name}** (\`${l.tools.join(', ')}\`): ${l.focus}`
   ).join('\n');
   const sandboxTarget = sandbox?.url
@@ -614,7 +675,7 @@ This sweep is strictly **READ-ONLY** against the repository — do NOT edit sour
 - **Target:** ${sandboxTarget}
 - **Browser Runtime:** ${browserLine}
 - **Configured QA Plugins:** ${(manifest?.plugins || []).join(', ') || '(default)'}
-${focusNote}
+${scopedModuleSection}${focusNote}
 ### Adversarial Lenses to Run (Bounded Sweep)
 ${lensSection}
 

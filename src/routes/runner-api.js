@@ -53,6 +53,59 @@ export function createRunnerApiHandlers({
       return true;
     }
 
+    // ---- Runner QA Baselines & Snapshot Sync (FEAT-095) ----
+    if (method === 'GET' && pathname === '/api/runner/qa-baselines') {
+      const baselines =
+        typeof store.getQaProjectBaselines === 'function'
+          ? await store.getQaProjectBaselines()
+          : {};
+      sendJson(res, 200, { ok: true, baselines });
+      return true;
+    }
+
+    if (method === 'POST' && pathname === '/api/runner/qa-snapshots') {
+      let body;
+      try {
+        body = await readJsonBody(req, 2 * 1024 * 1024);
+      } catch (err) {
+        const isTooLarge = err?.status === 413 || /too large/i.test(String(err?.message || ''));
+        sendJson(
+          res,
+          isTooLarge ? 413 : 400,
+          {
+            error: isTooLarge
+              ? 'QA snapshot payload exceeds 2 MB limit.'
+              : err?.message || 'Invalid JSON body.',
+          },
+          isTooLarge ? { Connection: 'close' } : {}
+        );
+        return true;
+      }
+      if (!Array.isArray(body.snapshots)) {
+        sendJson(res, 400, { error: 'snapshots array is required.' });
+        return true;
+      }
+      if (body.snapshots.length > 100) {
+        sendJson(res, 400, { error: 'snapshots batch exceeds maximum of 100 projects.' });
+        return true;
+      }
+      if (typeof store.upsertQaProjectSnapshots !== 'function') {
+        sendJson(res, 501, { error: 'QA snapshot persistence is not supported by this store.' });
+        return true;
+      }
+      const runnerId = String(body.runnerId ?? body.runner_id ?? '').trim();
+      const { updated = [] } = await store.upsertQaProjectSnapshots(runnerId, body.snapshots);
+      for (const state of updated) {
+        hub?.emitGlobal('qa_updated', {
+          projectSlug: state.project_slug,
+          runnerId,
+          reason: 'snapshot_sync',
+        });
+      }
+      sendJson(res, 200, { ok: true, updatedCount: updated.length, updated });
+      return true;
+    }
+
     // ---- Runners Dashboard & Runner Protocol ----
     if (method === 'GET' && pathname === '/api/runners/dashboard') {
       const [dashboard, terminalSessions, projects] = await Promise.all([
@@ -896,6 +949,49 @@ export function createRunnerApiHandlers({
       }
 
       const item = await store.getItem(session.item_id);
+
+      // Persist unified QA run & fingerprint-deduplicated findings (both bug_hunt & stage_qa)
+      let qaRun = null;
+      if (
+        completeMeta.orchestration &&
+        typeof completeMeta.orchestration === 'object' &&
+        typeof store.recordQaRunFromSession === 'function'
+      ) {
+        try {
+          const qaRes = await store.recordQaRunFromSession({
+            session,
+            item,
+            orchestration: completeMeta.orchestration,
+          });
+          if (qaRes?.run) {
+            qaRun = qaRes.run;
+            hub?.emitGlobal('qa_updated', {
+              projectSlug: qaRes.run.project_slug,
+              runId: qaRes.run.id,
+              mode: qaRes.run.mode,
+              verdict: qaRes.run.verdict,
+              reason: 'qa_run_completed',
+            });
+          }
+        } catch (err) {
+          auditLogger?.(
+            `[runner-api] Failed to persist QA run for session ${session.id}: ${err?.message || String(err)}`
+          );
+        }
+      }
+
+      if (autoClosedItems.length > 0) {
+        const closedProjects = new Set(
+          autoClosedItems.map((c) => c?.project).filter((s) => s && s !== 'general')
+        );
+        for (const projectSlug of closedProjects) {
+          hub?.emitGlobal('qa_updated', {
+            projectSlug,
+            reason: 'item_auto_closed',
+          });
+        }
+      }
+
       notifyPermissionWaiters(null, session.id);
       notifySessionWaiters(session.id);
       for (const pid of session.cancelledProposalIds || []) {
@@ -909,7 +1005,7 @@ export function createRunnerApiHandlers({
       hub?.emitItem(session.item_id, 'session_update', { session });
       hub?.emitGlobal('item_updated', { item });
       hub?.emitGlobal('runner_updated', { sessionId: session.id });
-      sendJson(res, 200, { ok: true, session, proposal, autoClosedItems });
+      sendJson(res, 200, { ok: true, session, proposal, autoClosedItems, qaRun });
       return true;
     }
 

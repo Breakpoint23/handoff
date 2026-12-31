@@ -30,23 +30,33 @@ import {
   DEFAULT_ASK_TIMEOUT_SECONDS,
 } from '../src/core/agent-bus.js';
 
+const MULTI_VALUE_FLAGS = new Set(['module', 'lens']);
+
 function parseArgs(argv) {
   const positionals = [];
   const flags = {};
+  const setFlag = (key, val) => {
+    if (MULTI_VALUE_FLAGS.has(key)) {
+      if (!Array.isArray(flags[key])) flags[key] = [];
+      if (typeof val === 'string' && val.trim()) flags[key].push(val);
+    } else {
+      flags[key] = val;
+    }
+  };
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (token.startsWith('--')) {
       const eq = token.indexOf('=');
       if (eq !== -1) {
-        flags[token.slice(2, eq)] = token.slice(eq + 1);
+        setFlag(token.slice(2, eq), token.slice(eq + 1));
       } else {
         const key = token.slice(2);
         const next = argv[i + 1];
         if (next !== undefined && !next.startsWith('--')) {
-          flags[key] = next;
+          setFlag(key, next);
           i++;
         } else {
-          flags[key] = true;
+          setFlag(key, true);
         }
       }
     } else {
@@ -54,6 +64,22 @@ function parseArgs(argv) {
     }
   }
   return { command: positionals[0] || 'help', args: positionals.slice(1), flags };
+}
+
+function parseListFlagValues(raw) {
+  const items = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : [];
+  const out = [];
+  const seen = new Set();
+  for (const entry of items) {
+    for (const part of String(entry || '').split(',')) {
+      const clean = part.trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+  }
+  return out;
 }
 
 function printHelp() {
@@ -66,7 +92,7 @@ Usage:
   handoff proposals [--status pending|all] [--json]
   handoff message <ID> "<text>" [--action message|plan|work|orchestrate|merge] [--delivery-policy pr_approval|branch_only] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model <m>] [--runner <runner-id>]
   handoff dispatch <ID> [--action plan|work|orchestrate|merge|message] [--delivery-policy pr_approval|branch_only] [--message "<msg>"] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model <m>] [--runner <runner-id>] [--branch "<branch>"] [--code-pr "<url>"]
-  handoff bug-hunt <project-slug> [--propose] [--message "<msg>"] [--harness agy|opencode|gemini|<custom>] [--model <m>] [--effort <e>] [--runner <runner-id>] [--json]
+  handoff bug-hunt <project-slug> [--module <id>...] [--lens <id>...] [--propose] [--message "<msg>"] [--harness agy|opencode|gemini|<custom>] [--model <m>] [--effort <e>] [--runner <runner-id>] [--json]
   handoff status [--json]
 
 Propose changes for user review (saved in PostgreSQL & posted inline in chat):
@@ -843,13 +869,17 @@ async function main() {
       const projectSlug = args[0];
       if (!projectSlug) {
         throw new Error(
-          'Usage: handoff bug-hunt <project-slug> [--propose] [--message "..."] [--harness <h>] [--model <m>] [--runner <id>] [--json]'
+          'Usage: handoff bug-hunt <project-slug> [--module <id>...] [--lens <id>...] [--propose] [--message "..."] [--harness <h>] [--model <m>] [--runner <id>] [--json]'
         );
       }
       const message = typeof flags.message === 'string' ? flags.message : args.slice(1).join(' ');
+      const modules = parseListFlagValues(flags.module);
+      const lenses = parseListFlagValues(flags.lens);
       const res = await dispatchBugHunt(api, {
         projectSlug,
         message,
+        modules,
+        lenses,
         propose: Boolean(flags.propose),
         harness: typeof flags.harness === 'string' ? flags.harness : '',
         model: typeof flags.model === 'string' ? flags.model : '',

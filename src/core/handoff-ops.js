@@ -199,6 +199,24 @@ export async function dispatchItem(api, opts = {}) {
   });
 }
 
+function cleanStringList(value) {
+  const arr = Array.isArray(value)
+    ? value
+    : typeof value === 'string'
+      ? value.split(',')
+      : [];
+  const out = [];
+  const seen = new Set();
+  for (const item of arr) {
+    const clean = cleanStr(item);
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
 /**
  * Dispatch (or propose when `--propose` is set or direct dispatch returns HTTP 403)
  * a dedicated read-only Bug-Hunt QA sweep targeting `AGENT-<SLUG>` (or `AGENT-WORKSPACE` for `general`).
@@ -208,6 +226,8 @@ export async function dispatchBugHunt(
   {
     projectSlug,
     message = '',
+    modules = [],
+    lenses = [],
     propose = false,
     harness = '',
     model = '',
@@ -222,11 +242,23 @@ export async function dispatchBugHunt(
   if (!slug) {
     throw new Error('Project slug is required for bug-hunt (e.g., handoff bug-hunt handoff).');
   }
+  const cleanModules = cleanStringList(modules);
+  const cleanLenses = cleanStringList(lenses);
   const targetItemId = getAgentItemId(slug);
+  const scopeDesc = [
+    cleanModules.length > 0 ? `modules [${cleanModules.join(', ')}]` : 'all configured surfaces',
+    cleanLenses.length > 0 ? `lenses [${cleanLenses.join(', ')}]` : '',
+  ]
+    .filter(Boolean)
+    .join(' with ');
   const sweepMessage =
     cleanStr(message) ||
-    `Run an adversarial Bug-Hunt QA sweep for project "${slug}" across all configured surfaces and propose verified bugs.`;
-  const bugHuntMetadata = { qa_mode: 'bug-hunt' };
+    `Run an adversarial Bug-Hunt QA sweep for project "${slug}" across ${scopeDesc} and propose verified bugs.`;
+  const bugHuntMetadata = {
+    qa_mode: 'bug-hunt',
+    ...(cleanModules.length > 0 ? { qa_modules: cleanModules } : {}),
+    ...(cleanLenses.length > 0 ? { qa_lenses: cleanLenses } : {}),
+  };
 
   const submitProposal = async (fallbackReason = '') => {
     const proposalRes = await proposeDispatch(api, {

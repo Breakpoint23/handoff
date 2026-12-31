@@ -24,6 +24,7 @@ import {
   parseQaVerdict,
 } from './qa/prompts.js';
 import { resolveAcpQaTarget } from './qa/bug-hunt-runner.js';
+import { serializeQaFindingTelemetry } from './qa/workbench.js';
 import {
   DEFAULT_DELIVERY_POLICY,
   normalizeDeliveryPolicy,
@@ -1936,6 +1937,9 @@ export async function runCrossHarnessOrchestration({
   let qaCoverageSummary = null;
   let qaCoverageMarkdown = '';
   let qaObservedTools = [];
+  let qaScope = null;
+  let qaHeadSha = '';
+  let qaBranch = '';
   let deliverySummary = '';
   let stoppedForApproval = false;
   let readinessFailureMessage = '';
@@ -2250,11 +2254,34 @@ export async function runCrossHarnessOrchestration({
       } else {
         qaAttempted = true;
         const manifest = loadedQa.manifest;
+        // Capture git HEAD SHA & branch immediately when stage-qa runs (before stage-qa-fix-1 or stage-deliver mutates commits)
+        const qaRepoState =
+          typeof inspectRepoStateFn === 'function'
+            ? await inspectRepoStateFn({
+                cwd,
+                targetBranch,
+                item,
+                session,
+                implementSummary,
+                fixSummary,
+              })
+            : inspectGitAndPrState({
+                cwd,
+                targetBranch,
+                item,
+                session,
+                implementSummary,
+                fixSummary,
+              });
+        qaHeadSha = String(qaRepoState?.headSha || '').trim();
+        qaBranch = String(
+          qaRepoState?.branch || session?.metadata?.source_branch || item?.code_branch || ''
+        ).trim();
         const diffRes =
           typeof collectGitDiffPathsFn === 'function'
             ? collectGitDiffPathsFn({ cwd, targetBranch })
             : { ok: false, paths: [] };
-        const qaScope = scopeQaDiffToSurfaces({
+        qaScope = scopeQaDiffToSurfaces({
           diffPaths: diffRes?.paths || [],
           manifest,
         });
@@ -2844,21 +2871,23 @@ export async function runCrossHarnessOrchestration({
         reviewCycles: fixCyclesCompleted,
         ...(qaAttempted || qaSkippedReason
           ? {
+              qaMode: 'stage_qa',
               qaVerdict,
+              qaSummary: qaParsed?.summary || '',
               qaFixCycles: qaFixCyclesCompleted,
               ...(qaSkippedReason ? { qaSkippedReason } : {}),
+              qaHeadSha,
+              qaBranch,
+              qaScopeModuleIds: Array.isArray(qaScope?.moduleIds) ? qaScope.moduleIds : [],
+              qaLenses: Array.isArray(qaScope?.lenses) ? qaScope.lenses.map((l) => l.id) : [],
               ...(qaParsed ? { qaCounts: qaParsed.counts } : {}),
-              ...(qaParsed?.inconveniences?.length
-                ? {
-                    qaInconveniences: qaParsed.inconveniences.map((n) => ({
-                      title: n.finding?.title || '',
-                      tool: n.finding?.tool || '',
-                      route: n.finding?.route || '',
-                      evidence: n.finding?.evidence || '',
-                    })),
-                  }
-                : {}),
-              ...(qaObservedTools.length > 0 ? { qaObservedTools } : {}),
+              qaBlockers: Array.isArray(qaParsed?.blockers)
+                ? qaParsed.blockers.map((b) => serializeQaFindingTelemetry(b))
+                : [],
+              qaInconveniences: Array.isArray(qaParsed?.inconveniences)
+                ? qaParsed.inconveniences.map((n) => serializeQaFindingTelemetry(n))
+                : [],
+              qaObservedTools,
               ...(qaCoverageMatrix
                 ? { qaCoverage: { summary: qaCoverageSummary, matrix: qaCoverageMatrix } }
                 : {}),

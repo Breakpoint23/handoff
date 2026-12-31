@@ -47,6 +47,7 @@ import { loadQaManifest } from './qa/manifest.js';
 import { bootQaSandbox } from './qa/sandbox.js';
 import { discoverQaBrowser } from './qa/browser-setup.js';
 import { runBugHuntSession } from './qa/bug-hunt-runner.js';
+import { createQaSnapshotSyncer } from './qa/snapshot-sync.js';
 import {
   DEFAULT_HARNESS_ID,
   normalizeHarnessId,
@@ -180,6 +181,7 @@ export async function startRunnerLoop({
   loadQaManifestFn = null,
   discoverQaBrowserFn = discoverQaBrowser,
   runBugHuntSessionFn = runBugHuntSession,
+  syncQaSnapshotsFn = null,
   fetchImpl = fetch,
   logger = console,
 }) {
@@ -305,6 +307,7 @@ export async function startRunnerLoop({
   const provisionedPaths = {};
   const startedAt = new Date().toISOString();
   let latestCwdByProject = { ...liveProjectPaths };
+  let latestProjects = [];
   let serverFeatures = null;
   let terminalDisabledByServer = false;
   let latestProjectsDir = searchRoot || getDefaultProjectsDir(config);
@@ -348,6 +351,27 @@ export async function startRunnerLoop({
   let provisioningBusy = false;
   let pendingDiscoveryHeartbeat = null;
 
+  const qaSnapshotSyncer = createQaSnapshotSyncer({
+    client,
+    runnerId,
+    getCwdByProject: () => latestCwdByProject,
+    getProjects: () => latestProjects,
+    logger,
+  });
+  async function syncQaSnapshots(opts = {}) {
+    if (dryRun) return { ok: true, synced: 0, skipped: 0, snapshots: [] };
+    if (typeof syncQaSnapshotsFn === 'function') {
+      return syncQaSnapshotsFn({
+        ...opts,
+        runnerId,
+        cwdByProject: latestCwdByProject,
+        projects: latestProjects,
+        client,
+      });
+    }
+    return qaSnapshotSyncer.sync(opts);
+  }
+
   const utilityScheduler = createUtilityScheduler({ randomFn, logger });
   const guardUtilityRun = (fn) => async (ctx) => {
     if (restartInProgress || runnerStatus === 'restarting') {
@@ -355,26 +379,38 @@ export async function startRunnerLoop({
     }
     return fn(ctx);
   };
+  const baseGitHygieneJob = createGitHygieneJob({
+    logsDir,
+    maxAgeDays: effectiveLogRetentionDays,
+    maxFiles: effectiveLogMaxFiles,
+    getActiveSessionIds: () => Array.from(new Set([...claimedSessionIds, ...completingSessionIds])),
+    getRepoEntries: () =>
+      Object.entries(latestCwdByProject)
+        .filter(([slug, cwd]) => slug && slug !== 'general' && cwd)
+        .map(([slug, cwd]) => ({ slug, cwd })),
+    dryRun,
+    pruneLogsFn,
+    listPrunableBranchesFn,
+    logger,
+  });
   utilityScheduler.registerJob({
     id: 'git-hygiene',
     intervalMs: effectiveHygieneIntervalMs,
     minDelayMs: Math.min(5000, Math.floor(effectiveHygieneIntervalMs * 0.1)),
-    run: guardUtilityRun(
-      createGitHygieneJob({
-        logsDir,
-        maxAgeDays: effectiveLogRetentionDays,
-        maxFiles: effectiveLogMaxFiles,
-        getActiveSessionIds: () => Array.from(new Set([...claimedSessionIds, ...completingSessionIds])),
-        getRepoEntries: () =>
-          Object.entries(latestCwdByProject)
-            .filter(([slug, cwd]) => slug && slug !== 'general' && cwd)
-            .map(([slug, cwd]) => ({ slug, cwd })),
-        dryRun,
-        pruneLogsFn,
-        listPrunableBranchesFn,
-        logger,
-      })
-    ),
+    run: guardUtilityRun(async (ctx) => {
+      const res = await baseGitHygieneJob(ctx);
+      if (!dryRun && ctx?.reason !== 'startup') {
+        try {
+          const syncRes = await syncQaSnapshots({ force: false });
+          if (res && typeof res === 'object' && res.summary && typeof res.summary === 'object') {
+            res.summary.qaSnapshotsSynced = Number(syncRes?.synced || 0);
+          }
+        } catch {
+          // Non-fatal QA snapshot sync during hygiene
+        }
+      }
+      return res;
+    }),
   });
   utilityScheduler.registerJob({
     id: 'runner-doctor',
@@ -613,9 +649,10 @@ export async function startRunnerLoop({
     if (!cwdByProject.general) {
       cwdByProject.general = findCommonWorkspaceRoot(cwdByProject, TOOL_ROOT);
     }
+    latestProjects = Array.isArray(projects) ? projects : [];
     latestCwdByProject = { ...cwdByProject };
     latestProjectsDir = liveCfg.projectsDir;
-    return { projects: projects || [], cwdByProject, liveCfg };
+    return { projects: latestProjects, cwdByProject, liveCfg };
   }
 
   async function sendHeartbeat(cwdByProject, liveCfg = null, { commandAck = null, retry = false } = {}) {
@@ -2316,6 +2353,19 @@ export async function startRunnerLoop({
     completingSessionIds.delete(session.id);
     claimedSessionIds.delete(session.id);
 
+    // Refresh QA snapshot for the project after QA or merge completion (change-gated / forced)
+    if (
+      item?.project &&
+      item.project !== 'general' &&
+      (isBugHunt || session.action === 'merge' || Boolean(runRes?.orchestrationMeta?.qaVerdict))
+    ) {
+      try {
+        await syncQaSnapshots({ projectSlugs: [item.project], force: true });
+      } catch {
+        // Non-fatal post-QA/merge snapshot refresh
+      }
+    }
+
     if (
       finalStatus === 'failed' &&
       !wasCancelled &&
@@ -2519,6 +2569,9 @@ export async function startRunnerLoop({
       `[runner] Mapped local projects (${Object.keys(cwdByProject).length}): ${Object.keys(cwdByProject).join(', ') || '(none — run handoff map-project <slug> <path>)'}`
     );
     await sendHeartbeat(cwdByProject, liveCfg);
+    if (!dryRun) {
+      await syncQaSnapshots({ force: false }).catch(() => {});
+    }
   } catch (err) {
     logger.error(`[runner] Initial server connection failed: ${err.message}`);
   }

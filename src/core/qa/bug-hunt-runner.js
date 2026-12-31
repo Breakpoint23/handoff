@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import {
   DEFAULT_HARNESS_ID,
   normalizeHarnessId,
@@ -15,11 +16,16 @@ import {
   formatQaCoverageMarkdown,
 } from './coverage.js';
 import {
+  filterTreeByModuleIds,
+  projectTreeToLegacySurfaces,
+} from './functionality-tree.js';
+import {
   QA_LENSES,
   recordObservedQaTools,
   buildBugHuntPrompt,
   parseQaVerdict,
 } from './prompts.js';
+import { serializeQaFindingTelemetry } from './workbench.js';
 
 const PREFERRED_ACP_HARNESS_ORDER = ['agy', 'opencode', 'gemini'];
 
@@ -213,6 +219,56 @@ function resolveEffectiveQaEnv(env = {}) {
   };
 }
 
+function normalizeScopeList(raw) {
+  const arr = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(',')
+      : [];
+  const out = [];
+  const seen = new Set();
+  for (const v of arr) {
+    const clean = String(v || '').trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+function readGitHeadAndBranch(cwd, execFileSyncFn = execFileSync) {
+  if (!cwd) return { headSha: '', branch: '' };
+  let headSha = '';
+  let branch = '';
+  try {
+    headSha = String(
+      execFileSyncFn('git', ['rev-parse', 'HEAD'], {
+        cwd,
+        encoding: 'utf8',
+        timeout: 5000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }) || ''
+    ).trim();
+  } catch {
+    headSha = '';
+  }
+  try {
+    const b = String(
+      execFileSyncFn('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+        cwd,
+        encoding: 'utf8',
+        timeout: 5000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }) || ''
+    ).trim();
+    branch = b && b !== 'HEAD' ? b : '';
+  } catch {
+    branch = '';
+  }
+  return { headSha, branch };
+}
+
 /**
  * Execute a dedicated read-only `bug-hunt` QA sweep targeting `AGENT-<SLUG>`.
  *
@@ -258,6 +314,7 @@ export async function runBugHuntSession({
   bootQaSandboxFn = bootQaSandbox,
   loadQaManifestFn = loadQaManifest,
   discoverQaBrowserFn = discoverQaBrowser,
+  execFileSyncFn = execFileSync,
   logger = console,
 } = {}) {
   const startedAt = Date.now();
@@ -340,6 +397,65 @@ export async function runBugHuntSession({
 
   const manifest = loaded.manifest;
   const browser = discoverQaBrowserFn({ env: effectiveQaEnv });
+  const requestedModuleIds = normalizeScopeList(
+    session?.metadata?.qa_modules ?? session?.metadata?.qaModules
+  );
+  const requestedLensIds = normalizeScopeList(
+    session?.metadata?.qa_lenses ?? session?.metadata?.qaLenses
+  );
+
+  let effectiveScopeModuleIds = requestedModuleIds;
+  let coverageManifest = manifest;
+  let moduleScopedOut = [];
+
+  if (requestedModuleIds.length > 0 && Array.isArray(manifest.tree?.modules) && manifest.tree.modules.length > 0) {
+    const filtered = filterTreeByModuleIds(manifest.tree, requestedModuleIds);
+    if (filtered.modules.length > 0) {
+      effectiveScopeModuleIds = filtered.filteredModuleIds;
+      const matchedSet = new Set(effectiveScopeModuleIds);
+      const projected = projectTreeToLegacySurfaces(filtered, null);
+      coverageManifest = {
+        ...manifest,
+        surfaces: {
+          ...(manifest.surfaces || {}),
+          uiRoutes: projected.uiRoutes,
+          criticalJourneys: projected.criticalJourneys,
+        },
+      };
+      moduleScopedOut = manifest.tree.modules
+        .filter((m) => !matchedSet.has(m.id))
+        .map((m) => ({
+          id: `module-scope-${m.id}`,
+          area: `Out-of-scope module: ${m.name} (${m.id})`,
+          reason: 'Excluded by module-scoped bug-hunt filter.',
+        }));
+    }
+  }
+
+  let activeLensIds = QA_LENSES.map((l) => l.id);
+  if (requestedLensIds.length > 0) {
+    const reqSet = new Set(requestedLensIds);
+    const matchedLenses = QA_LENSES.filter((l) => reqSet.has(l.id)).map((l) => l.id);
+    if (matchedLenses.length > 0) activeLensIds = matchedLenses;
+  } else if (effectiveScopeModuleIds.length > 0 && Array.isArray(manifest.tree?.modules)) {
+    const matchedSet = new Set(effectiveScopeModuleIds);
+    const declared = new Set();
+    for (const m of manifest.tree.modules) {
+      if (!matchedSet.has(m.id)) continue;
+      for (const lid of Array.isArray(m.lenses) ? m.lenses : []) declared.add(lid);
+      for (const feat of Array.isArray(m.features) ? m.features : []) {
+        for (const beh of Array.isArray(feat.behaviors) ? feat.behaviors : []) {
+          for (const lid of Array.isArray(beh.lenses) ? beh.lenses : []) declared.add(lid);
+        }
+      }
+    }
+    const matchedLenses = QA_LENSES.filter((l) => declared.has(l.id)).map((l) => l.id);
+    if (matchedLenses.length > 0) activeLensIds = matchedLenses;
+  }
+
+  const gitInfo = readGitHeadAndBranch(cwd, execFileSyncFn);
+  const qaHeadSha = gitInfo.headSha;
+  const qaBranch = gitInfo.branch || String(project?.default_branch || '').trim();
 
   let sandbox = null;
   try {
@@ -367,6 +483,8 @@ export async function runBugHuntSession({
       sandbox,
       browser,
       userMessage: session?.user_message || '',
+      moduleIds: effectiveScopeModuleIds,
+      lenses: activeLensIds,
     });
 
     const mcpServers =
@@ -465,11 +583,12 @@ export async function runBugHuntSession({
     });
 
     const coverageMatrix = buildQaCoverageMatrix({
-      manifest,
+      manifest: coverageManifest,
       browser,
       activePlugins: manifest.plugins,
       executedTools: [...observedQaTools],
       executedJourneys: parsed.executedJourneys,
+      diffScopedOut: moduleScopedOut,
     });
     const coverageSummary = buildQaCoverageSummary(coverageMatrix);
     const coverageMarkdown = formatQaCoverageMarkdown(coverageMatrix);
@@ -522,29 +641,25 @@ export async function runBugHuntSession({
       orchestrationMeta: {
         engine: 'runner',
         mode: 'bug_hunt',
+        qaMode: 'bug_hunt',
         qaVerdict: parsed.verdict,
+        qaSummary: parsed.summary || '',
         qaCounts: parsed.counts,
         qaObservedTools: [...observedQaTools],
-        qaBlockers: parsed.blockers.map((b) => ({
-          title: b.finding?.title || '',
-          tool: b.finding?.tool || '',
-          route: b.finding?.route || '',
-          evidence: b.finding?.evidence || '',
-        })),
-        qaInconveniences: parsed.inconveniences.map((n) => ({
-          title: n.finding?.title || '',
-          tool: n.finding?.tool || '',
-          route: n.finding?.route || '',
-          evidence: n.finding?.evidence || '',
-          proposalCategory: 'ux-friction',
-        })),
+        qaHeadSha,
+        qaBranch,
+        qaScopeModuleIds: effectiveScopeModuleIds,
+        qaLenses: activeLensIds,
+        qaBlockers: parsed.blockers.map((b) => serializeQaFindingTelemetry(b)),
+        qaInconveniences: parsed.inconveniences.map((n) =>
+          serializeQaFindingTelemetry(n, { proposalCategory: 'ux-friction' })
+        ),
         qaCoverage: {
           summary: coverageSummary,
           matrix: coverageMatrix,
         },
         qaHarness: target.harness,
         qaTransport: 'acp',
-        qaLenses: QA_LENSES.map((l) => l.id),
         ...(target.fallbackReason ? { fallbackReason: target.fallbackReason } : {}),
       },
     };
