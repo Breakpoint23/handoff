@@ -13,6 +13,7 @@ import {
   isFeatureEnabled,
   sendFeatureDisabled,
 } from '../core/hardening.js';
+import { maybeRequeueOrphanedReadOnlySession } from '../core/orphan-recovery.js';
 
 /**
  * Runners Dashboard & Host Runner Protocol HTTP routes.
@@ -210,7 +211,7 @@ export function createRunnerApiHandlers({
                 metadata: { orphan_reconciled: true },
               });
               reconciledIds.add(s.id);
-              if (closed?.alreadyFinal) continue;
+              if (!closed || closed.alreadyFinal) continue;
               notifyPermissionWaiters(null, s.id);
               notifySessionWaiters(s.id);
               const msg = await store.addMessage({
@@ -223,8 +224,20 @@ export function createRunnerApiHandlers({
                 metadata: { status: finalStatus, orphan_reconciled: true },
               });
               hub?.emitItem(s.item_id, 'message', { message: msg });
-              if (closed) hub?.emitItem(s.item_id, 'session_update', { session: closed });
+              hub?.emitItem(s.item_id, 'session_update', { session: closed });
               hub?.emitGlobal('item_updated', { itemId: s.item_id });
+              if (bootChanged) {
+                await maybeRequeueOrphanedReadOnlySession({
+                  store,
+                  hub,
+                  session: {
+                    ...s,
+                    cancel_requested: Boolean(s.cancel_requested || closed.cancel_requested),
+                  },
+                  reason: 'runner_restart',
+                  enabled: isFeatureEnabled(effectiveCfg, 'orphanAutoResumeReadOnly'),
+                });
+              }
             } catch {
               // Never fail heartbeat on orphan cleanup error
             }

@@ -1448,6 +1448,8 @@ export class DbStore {
       deliveryPolicy,
       metadata = {},
       excludeProposalIds = [],
+      skipUserMessage = false,
+      skipSupersede = false,
     }
   ) {
     if (!VALID_DISPATCH_ACTIONS.includes(action)) {
@@ -1685,7 +1687,12 @@ export class DbStore {
 
     const isAgentDelegate = sessionMeta.bus_kind === 'agent_delegate';
     let supersededProposals = [];
-    if (!isEphemeral && !isAgentDelegate && AUTO_SUPERSEDE_DISPATCH_ACTIONS.includes(action)) {
+    if (
+      !skipSupersede &&
+      !isEphemeral &&
+      !isAgentDelegate &&
+      AUTO_SUPERSEDE_DISPATCH_ACTIONS.includes(action)
+    ) {
       supersededProposals = await this._supersedeStaleProposalsWithClient(client, item.id, {
         reason:
           action === 'message'
@@ -1696,7 +1703,9 @@ export class DbStore {
       });
     }
 
-    const msg = await this.addMessage(
+    const msg = skipUserMessage
+      ? null
+      : await this.addMessage(
       {
         itemId: item.id,
         sessionId: session.id,

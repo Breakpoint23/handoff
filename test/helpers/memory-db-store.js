@@ -705,6 +705,8 @@ export class MemoryDbStore {
     deliveryPolicy,
     metadata = {},
     excludeProposalIds = [],
+    skipUserMessage = false,
+    skipSupersede = false,
   }) {
     const item = await this.getItem(itemId);
     if (!item) throw new Error(`Item "${itemId}" not found.`);
@@ -875,7 +877,12 @@ export class MemoryDbStore {
     this.sessions.set(session.id, session);
     const isAgentDelegate = sessionMeta.bus_kind === 'agent_delegate';
     let supersededProposals = [];
-    if (!isEphemeral && !isAgentDelegate && AUTO_SUPERSEDE_DISPATCH_ACTIONS.includes(action)) {
+    if (
+      !skipSupersede &&
+      !isEphemeral &&
+      !isAgentDelegate &&
+      AUTO_SUPERSEDE_DISPATCH_ACTIONS.includes(action)
+    ) {
       supersededProposals = await this.supersedeStaleProposals(item.id, {
         reason:
           action === 'message'
@@ -885,7 +892,9 @@ export class MemoryDbStore {
         excludeProposalIds,
       });
     }
-    const msg = await this.addMessage({
+    const msg = skipUserMessage
+      ? null
+      : await this.addMessage({
       itemId: item.id,
       sessionId: session.id,
       senderType: isEphemeral || isAgentDelegate ? 'agent' : 'user',

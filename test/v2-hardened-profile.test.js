@@ -97,6 +97,7 @@ test('FEAT-063: resolveSecurityProfile, getDefaultConfig, and sanitizeConfigForC
     handsOnAgents: true,
     autoTriage: true,
     qaPlugins: true,
+    orphanAutoResumeReadOnly: true,
   });
 
   const stdCfg = getDefaultConfig({ env: {} });
@@ -125,6 +126,7 @@ test('FEAT-063: resolveSecurityProfile, getDefaultConfig, and sanitizeConfigForC
     handsOnAgents: false,
     autoTriage: false,
     qaPlugins: false,
+    orphanAutoResumeReadOnly: false,
   });
 
   // Granular HANDOFF_FEATURE_* overrides in hardened profile
@@ -143,7 +145,37 @@ test('FEAT-063: resolveSecurityProfile, getDefaultConfig, and sanitizeConfigForC
   assert.equal(overridden.features.handsOnAgents, false);
   assert.equal(overridden.features.autoTriage, false);
   assert.equal(overridden.features.qaPlugins, false);
+  assert.equal(overridden.features.orphanAutoResumeReadOnly, false);
   assert.equal(overridden.securityAuditLog, false);
+
+  const orphanResumeEnabledInHardened = resolveSecurityProfile(
+    { profile: 'hardened' },
+    {
+      HANDOFF_PROFILE: 'hardened',
+      HANDOFF_FEATURE_ORPHAN_AUTO_RESUME_READONLY: 'true',
+    }
+  );
+  assert.equal(orphanResumeEnabledInHardened.features.orphanAutoResumeReadOnly, true);
+  assert.equal(isFeatureEnabled(hardCfg, 'orphanAutoResumeReadOnly', {}), false);
+  assert.equal(
+    isFeatureEnabled(stdCfg, 'orphanAutoResumeReadOnly', { HANDOFF_PROFILE: 'hardened' }),
+    false,
+    'HANDOFF_PROFILE=hardened must override pre-populated standard cfg.features.orphanAutoResumeReadOnly=true'
+  );
+  assert.equal(
+    isFeatureEnabled(stdCfg, 'orphanAutoResumeReadOnly', {
+      HANDOFF_FEATURE_ORPHAN_AUTO_RESUME_READONLY: 'false',
+    }),
+    false,
+    'Explicit HANDOFF_FEATURE_ORPHAN_AUTO_RESUME_READONLY=false must override pre-populated cfg.features.orphanAutoResumeReadOnly=true'
+  );
+  assert.equal(
+    isFeatureEnabled(hardCfg, 'orphanAutoResumeReadOnly', {
+      HANDOFF_PROFILE: 'hardened',
+      HANDOFF_FEATURE_ORPHAN_AUTO_RESUME_READONLY: 'true',
+    }),
+    true
+  );
 
   const qaPluginsEnabledInHardened = resolveSecurityProfile(
     { profile: 'hardened' },
@@ -470,6 +502,7 @@ test('FEAT-063: Hardened server enforces all 7 fail-closed kill-switches across 
       handsOnAgents: false,
       autoTriage: false,
       qaPlugins: false,
+      orphanAutoResumeReadOnly: false,
     });
     assert.equal(boot.agentPolicy.defaultDispatchPolicy, 'approval');
     assert.equal(boot.agentPolicy.byProject.alpha, 'approval');
