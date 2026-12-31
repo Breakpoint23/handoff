@@ -227,6 +227,8 @@ export async function dispatchBugHunt(
     projectSlug,
     message = '',
     modules = [],
+    nodes = [],
+    scopeNodeIds = [],
     lenses = [],
     propose = false,
     harness = '',
@@ -242,11 +244,18 @@ export async function dispatchBugHunt(
   if (!slug) {
     throw new Error('Project slug is required for bug-hunt (e.g., handoff bug-hunt handoff).');
   }
-  const cleanModules = cleanStringList(modules);
+  const cleanScopes = cleanStringList([
+    ...cleanStringList(modules),
+    ...cleanStringList(nodes),
+    ...cleanStringList(scopeNodeIds),
+  ]);
   const cleanLenses = cleanStringList(lenses);
   const targetItemId = getAgentItemId(slug);
+  const hasFeatureScopes = cleanScopes.some((s) => s.includes('/'));
   const scopeDesc = [
-    cleanModules.length > 0 ? `modules [${cleanModules.join(', ')}]` : 'all configured surfaces',
+    cleanScopes.length > 0
+      ? `${hasFeatureScopes ? 'targets' : 'modules'} [${cleanScopes.join(', ')}]`
+      : 'all configured surfaces',
     cleanLenses.length > 0 ? `lenses [${cleanLenses.join(', ')}]` : '',
   ]
     .filter(Boolean)
@@ -256,7 +265,7 @@ export async function dispatchBugHunt(
     `Run an adversarial Bug-Hunt QA sweep for project "${slug}" across ${scopeDesc} and propose verified bugs.`;
   const bugHuntMetadata = {
     qa_mode: 'bug-hunt',
-    ...(cleanModules.length > 0 ? { qa_modules: cleanModules } : {}),
+    ...(cleanScopes.length > 0 ? { qa_modules: cleanScopes } : {}),
     ...(cleanLenses.length > 0 ? { qa_lenses: cleanLenses } : {}),
   };
 

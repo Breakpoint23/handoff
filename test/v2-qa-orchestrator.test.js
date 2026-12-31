@@ -1008,3 +1008,190 @@ test('FEAT-084: runBugHuntSession fails fast when qaPlugins disabled or no ACP h
   assert.equal(noAcpRes.ok, false);
   assert.match(noAcpRes.error, /No ACP-capable harness/i);
 });
+
+test('FEAT-102: parseQaVerdict Proof-or-Silence gating for executedBehaviors & v2 tree steps/expected/surface in prompts', async () => {
+  const verdictWithBehaviors = `Verification complete.
+\`\`\`qa-verdict
+{
+  "verdict": "PASS",
+  "summary": "Probed login behavior.",
+  "executedJourneys": ["Auth: Login"],
+  "executedBehaviors": [
+    { "nodeId": "auth/login/valid-login", "status": "pass", "tool": "qa_http_probe" },
+    { "nodeId": "auth/login/valid-login", "status": "fail", "tool": "qa_http_probe" },
+    { "nodeId": "auth/login/empty-body", "status": "fail", "tool": "handoff-qa__qa_http_probe" },
+    { "nodeId": "auth/login/oauth", "status": "skipped", "tool": "" },
+    { "nodeId": "auth/login/spoofed-browser", "status": "pass", "tool": "qa_browser_navigate" },
+    { "nodeId": "auth/login/missing-tool", "status": "pass", "tool": "" },
+    { "nodeId": "auth/login/non-qa-tool", "status": "pass", "tool": "bash" },
+    { "nodeId": "auth/login/bad-status", "status": "maybe", "tool": "qa_http_probe" },
+    { "nodeId": "auth/login/bad\\nline", "status": "pass", "tool": "qa_http_probe" }
+  ],
+  "findings": []
+}
+\`\`\``;
+
+  // 1. Toolless run (empty observedQaTools or omitted) MUST return executedBehaviors: []
+  const zeroRes = parseQaVerdict(verdictWithBehaviors, { observedQaTools: [] });
+  assert.deepEqual(zeroRes.executedBehaviors, []);
+  const omittedRes = parseQaVerdict(verdictWithBehaviors);
+  assert.deepEqual(omittedRes.executedBehaviors, []);
+
+  // 2. Observed qa_http_probe keeps only valid, deduplicated, observed-tool entries (rejects spoofed qa_browser_navigate)
+  const verifiedRes = parseQaVerdict(verdictWithBehaviors, {
+    observedQaTools: new Set(['qa_http_probe']),
+  });
+  assert.deepEqual(verifiedRes.executedBehaviors, [
+    { nodeId: 'auth/login/valid-login', status: 'pass', tool: 'qa_http_probe' },
+    { nodeId: 'auth/login/empty-body', status: 'fail', tool: 'qa_http_probe' },
+    { nodeId: 'auth/login/oauth', status: 'skipped', tool: '' },
+  ]);
+
+  // 3. Stage-QA and Bug-Hunt prompts include steps[], expected, surface, nodeId, and executedBehaviors rubric
+  const v2TreeManifest = makeValidManifest({
+    schemaVersion: 2,
+    tree: {
+      modules: [
+        {
+          id: 'auth',
+          name: 'Authentication',
+          surface: 'api',
+          codePaths: ['src/auth'],
+          routes: ['/login'],
+          lenses: ['api-auth-sse-fuzzer'],
+          features: [
+            {
+              id: 'login',
+              name: 'Login',
+              surface: 'ui',
+              route: '/login',
+              steps: ['Open /login form'],
+              expected: 'Login form renders with CSRF token',
+              behaviors: [
+                {
+                  id: 'valid-login',
+                  nodeId: 'auth/login/valid-login',
+                  title: 'Valid credentials create a session cookie',
+                  surface: 'api',
+                  kind: 'assertion',
+                  partition: 'happy',
+                  severity: 'blocker',
+                  route: '/login',
+                  steps: ['POST /login with valid credentials', 'Inspect Set-Cookie header'],
+                  expected: 'HTTP 200 with HttpOnly session cookie',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  });
+
+  const stageScope = scopeQaDiffToSurfaces({ diffPaths: ['src/auth/login.js'], manifest: v2TreeManifest });
+  const stagePrompt = buildStageQaPrompt({
+    item: { id: 'FEAT-102', title: 'Telemetry', project: 'handoff' },
+    project: { slug: 'handoff', name: 'Handoff' },
+    session: { id: 'sess-stage-qa' },
+    manifest: v2TreeManifest,
+    sandbox: { url: 'http://127.0.0.1:4111', adapter: 'node-http' },
+    scope: stageScope,
+    targetBranch: 'v2',
+  });
+  assert.match(stagePrompt, /"executedBehaviors"/);
+  assert.match(stagePrompt, /`auth\/login\/valid-login`/);
+  assert.match(stagePrompt, /surface: `api`/);
+  assert.match(stagePrompt, /POST \/login with valid credentials/);
+  assert.match(stagePrompt, /HTTP 200 with HttpOnly session cookie/);
+
+  // 4. runCrossHarnessOrchestration persists executedBehaviors into qaCoverage.matrix & qaExecutedBehaviors
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-feat102-stageqa-'));
+  try {
+    const registry = makeFakeRegistry({
+      agy: async (opts) => {
+        if (opts.prompt.includes('Adversarial QA Verifier')) {
+          opts.onEvents?.([
+            {
+              type: 'message',
+              kind: 'tool_call',
+              senderName: 'handoff-qa__qa_http_probe',
+              metadata: { tool: 'handoff-qa__qa_http_probe', input: { path: '/login' } },
+            },
+          ]);
+          return {
+            ok: true,
+            code: 0,
+            response: verdictWithBehaviors,
+          };
+        }
+        if (opts.prompt.includes('Independent Code Reviewer')) {
+          return { ok: true, code: 0, response: 'LGTM\nVerdict: APPROVE' };
+        }
+        return { ok: true, code: 0, response: 'Done.' };
+      },
+    });
+
+    const pipeline = resolveOrchestrationPipeline({
+      session: { id: 'sess-orch-102', action: 'orchestrate', harness: 'agy' },
+      item: { id: 'FEAT-102', project: 'handoff', body: '## Proposed Plan\nReady' },
+      orchestrationConfig: normalizeOrchestrationConfig({
+        plan: { enabled: false },
+        review: { enabled: true, maxCycles: 0 },
+        qa: { enabled: true },
+      }),
+      registry,
+      harnessDetectionCache: { installedIds: ['agy'] },
+    });
+
+    const orchRes = await runCrossHarnessOrchestration({
+      pipeline,
+      session: {
+        id: 'sess-orch-102',
+        action: 'orchestrate',
+        harness: 'agy',
+        metadata: { delivery_policy: 'branch_only' },
+      },
+      item: {
+        id: 'FEAT-102',
+        title: 'Telemetry',
+        project: 'handoff',
+        code_branch: 'feat/test',
+        body: '## Proposed Plan\nReady',
+      },
+      project: { slug: 'handoff', name: 'Handoff', default_branch: 'v2' },
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      sleepFn: async () => {},
+      loadQaManifestFn: () => ({ ok: true, exists: true, manifest: v2TreeManifest }),
+      discoverQaBrowserFn: () => ({ available: false, detail: 'test' }),
+      bootQaSandboxFn: async () => ({
+        adapter: 'node-http',
+        url: 'http://127.0.0.1:45689',
+        tempDir: tmpDir,
+        teardown: async () => {},
+      }),
+      collectGitDiffPathsFn: () => ({ ok: true, paths: ['src/auth/login.js'] }),
+      inspectRepoStateFn: async () => ({
+        branch: 'feat/test',
+        headSha: 'abc1234',
+        dirty: false,
+        remoteSynced: true,
+        prUrl: '',
+      }),
+      logger: { log() {}, error() {} },
+    });
+
+    assert.equal(orchRes.ok, true);
+    assert.deepEqual(orchRes.orchestrationMeta.qaExecutedBehaviors, [
+      { nodeId: 'auth/login/valid-login', status: 'pass', tool: 'qa_http_probe' },
+      { nodeId: 'auth/login/empty-body', status: 'fail', tool: 'qa_http_probe' },
+      { nodeId: 'auth/login/oauth', status: 'skipped', tool: '' },
+    ]);
+    assert.deepEqual(
+      orchRes.orchestrationMeta.qaCoverage.matrix.executedBehaviors,
+      orchRes.orchestrationMeta.qaExecutedBehaviors
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

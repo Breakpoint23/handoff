@@ -16,7 +16,7 @@ import {
   formatQaCoverageMarkdown,
 } from './coverage.js';
 import {
-  filterTreeByModuleIds,
+  filterTreeByScopes,
   projectTreeToLegacySurfaces,
 } from './functionality-tree.js';
 import {
@@ -397,32 +397,39 @@ export async function runBugHuntSession({
 
   const manifest = loaded.manifest;
   const browser = discoverQaBrowserFn({ env: effectiveQaEnv });
-  const requestedModuleIds = normalizeScopeList(
-    session?.metadata?.qa_modules ?? session?.metadata?.qaModules
-  );
+  const requestedScopes = normalizeScopeList([
+    ...normalizeScopeList(
+      session?.metadata?.qa_scope_node_ids ?? session?.metadata?.qaScopeNodeIds
+    ),
+    ...normalizeScopeList(
+      session?.metadata?.qa_modules ?? session?.metadata?.qaModules
+    ),
+  ]);
   const requestedLensIds = normalizeScopeList(
     session?.metadata?.qa_lenses ?? session?.metadata?.qaLenses
   );
 
-  let effectiveScopeModuleIds = requestedModuleIds;
+  let effectiveScopeNodeIds = requestedScopes;
+  let scopedTreeModules = null;
   let coverageManifest = manifest;
   let moduleScopedOut = [];
 
-  if (requestedModuleIds.length > 0 && Array.isArray(manifest.tree?.modules) && manifest.tree.modules.length > 0) {
-    const filtered = filterTreeByModuleIds(manifest.tree, requestedModuleIds);
+  if (requestedScopes.length > 0 && Array.isArray(manifest.tree?.modules) && manifest.tree.modules.length > 0) {
+    const filtered = filterTreeByScopes(manifest.tree, requestedScopes);
     if (filtered.modules.length === 0) {
       const validIds = manifest.tree.modules.map((m) => m.id).join(', ');
       return failFast(
-        `Bug-Hunt QA sweep requested unknown module(s): ${requestedModuleIds.join(', ')}. Available modules in .handoff/qa.json: ${validIds}.`,
+        `Bug-Hunt QA sweep requested unknown module(s): ${requestedScopes.join(', ')}. Available modules in .handoff/qa.json: ${validIds}.`,
         {
-          invalidModules: requestedModuleIds,
+          invalidModules: requestedScopes,
           qaHarness: target.harness,
           qaTransport: 'acp',
         }
       );
     }
-    effectiveScopeModuleIds = filtered.filteredModuleIds;
-    const matchedSet = new Set(effectiveScopeModuleIds);
+    effectiveScopeNodeIds = filtered.filteredScopes;
+    scopedTreeModules = filtered.modules;
+    const filteredModById = new Map(filtered.modules.map((m) => [m.id, m]));
     const projected = projectTreeToLegacySurfaces(filtered, null);
     coverageManifest = {
       ...manifest,
@@ -432,13 +439,29 @@ export async function runBugHuntSession({
         criticalJourneys: projected.criticalJourneys,
       },
     };
-    moduleScopedOut = manifest.tree.modules
-      .filter((m) => !matchedSet.has(m.id))
-      .map((m) => ({
-        id: `module-scope-${m.id}`,
-        area: `Out-of-scope module: ${m.name} (${m.id})`,
-        reason: 'Excluded by module-scoped bug-hunt filter.',
-      }));
+    for (const mod of manifest.tree.modules) {
+      const matchedMod = filteredModById.get(mod.id);
+      if (!matchedMod) {
+        moduleScopedOut.push({
+          id: `module-scope-${mod.id}`,
+          area: `Out-of-scope module: ${mod.name} (${mod.id})`,
+          reason: 'Excluded by module-scoped bug-hunt filter.',
+        });
+        continue;
+      }
+      const includedFeatIds = new Set(
+        (Array.isArray(matchedMod.features) ? matchedMod.features : []).map((f) => f.id)
+      );
+      for (const feat of Array.isArray(mod.features) ? mod.features : []) {
+        if (!includedFeatIds.has(feat.id)) {
+          moduleScopedOut.push({
+            id: `feature-scope-${mod.id}/${feat.id}`,
+            area: `Out-of-scope feature: ${mod.name} / ${feat.name} (${mod.id}/${feat.id})`,
+            reason: 'Excluded by feature-scoped bug-hunt filter.',
+          });
+        }
+      }
+    }
   }
 
   let activeLensIds = QA_LENSES.map((l) => l.id);
@@ -446,11 +469,9 @@ export async function runBugHuntSession({
     const reqSet = new Set(requestedLensIds);
     const matchedLenses = QA_LENSES.filter((l) => reqSet.has(l.id)).map((l) => l.id);
     if (matchedLenses.length > 0) activeLensIds = matchedLenses;
-  } else if (effectiveScopeModuleIds.length > 0 && Array.isArray(manifest.tree?.modules)) {
-    const matchedSet = new Set(effectiveScopeModuleIds);
+  } else if (Array.isArray(scopedTreeModules) && scopedTreeModules.length > 0) {
     const declared = new Set();
-    for (const m of manifest.tree.modules) {
-      if (!matchedSet.has(m.id)) continue;
+    for (const m of scopedTreeModules) {
       for (const lid of Array.isArray(m.lenses) ? m.lenses : []) declared.add(lid);
       for (const feat of Array.isArray(m.features) ? m.features : []) {
         for (const beh of Array.isArray(feat.behaviors) ? feat.behaviors : []) {
@@ -494,7 +515,7 @@ export async function runBugHuntSession({
       sandbox,
       browser,
       userMessage: session?.user_message || '',
-      moduleIds: effectiveScopeModuleIds,
+      scopeNodeIds: effectiveScopeNodeIds,
       lenses: activeLensIds,
     });
 
@@ -601,6 +622,9 @@ export async function runBugHuntSession({
       executedJourneys: parsed.executedJourneys,
       diffScopedOut: moduleScopedOut,
     });
+    if (Array.isArray(parsed.executedBehaviors) && parsed.executedBehaviors.length > 0) {
+      coverageMatrix.executedBehaviors = parsed.executedBehaviors;
+    }
     const coverageSummary = buildQaCoverageSummary(coverageMatrix);
     const coverageMarkdown = formatQaCoverageMarkdown(coverageMatrix);
 
@@ -657,9 +681,11 @@ export async function runBugHuntSession({
         qaSummary: parsed.summary || '',
         qaCounts: parsed.counts,
         qaObservedTools: [...observedQaTools],
+        qaExecutedBehaviors: Array.isArray(parsed.executedBehaviors) ? parsed.executedBehaviors : [],
         qaHeadSha,
         qaBranch,
-        qaScopeModuleIds: effectiveScopeModuleIds,
+        qaScopeModuleIds: effectiveScopeNodeIds,
+        qaScopeNodeIds: effectiveScopeNodeIds,
         qaLenses: activeLensIds,
         qaBlockers: parsed.blockers.map((b) => serializeQaFindingTelemetry(b)),
         qaInconveniences: parsed.inconveniences.map((n) =>
