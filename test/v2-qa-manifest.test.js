@@ -50,13 +50,20 @@ test('FEAT-082: validateQaManifest rejects invalid schema, unknown adapters, she
     'static-dir',
   ]);
 
-  // Wrong schemaVersion
+  // Wrong schemaVersion (1 and 2 are valid; 3 is rejected)
   const badVer = validateQaManifest({
-    schemaVersion: 2,
+    schemaVersion: 3,
     runtime: { adapter: 'static-dir', dir: '.' },
   });
   assert.equal(badVer.ok, false);
-  assert.ok(badVer.errors.some((e) => /schemaVersion must be 1/i.test(e)));
+  assert.ok(badVer.errors.some((e) => /schemaVersion must be 1 or 2/i.test(e)));
+
+  const okV2 = validateQaManifest({
+    schemaVersion: 2,
+    runtime: { adapter: 'static-dir', dir: '.' },
+  });
+  assert.equal(okV2.ok, true);
+  assert.equal(okV2.manifest.schemaVersion, 2);
 
   // Unknown adapter
   const badAdapter = validateQaManifest({

@@ -84,6 +84,7 @@ Host Runner & Setup:
   handoff setup [--mode all-in-one|connect-runner] [--tls caddy|tailscale|local] [--domain <host>] [--url <url>] [--pair <token>] [--name <runner-name>] [--install-service] [--start] [--non-interactive] [--json]
   handoff pair <pairing-token> --url <server-url> [--name <runner-name>] [--projects-dir <dir>] [--install-service] [--no-sync-skills] [--json]
   handoff doctor [--security|--qa [--path <dir>]] [--skip-ssh] [--json]
+  handoff qa-seed [--path <dir>] [--json]
   handoff init-qa [--path <dir>] [--adapter node-http|python-uvicorn|python-module|mcp-stdio|static-dir] [--entry <path|module>] [--module <mod>] [--dir <dir>] [--factory] [--force] [--json]
   handoff setup-qa-browser [--with-deps] [--dir <path>] [--json]
   handoff prune-branches [--path <dir>|--project <slug>] [--target <branch>] [--apply] [--remote] [--include-squashed] [--json]
@@ -262,6 +263,47 @@ async function main() {
       }
       if (!report.ok) {
         process.exitCode = 1;
+      }
+      return;
+    }
+
+    case 'qa-seed': {
+      const { discoverRepoFunctionalitySeed } = await import('../src/core/qa/tree-discovery.js');
+      const targetCwd =
+        typeof flags.path === 'string' && flags.path.trim()
+          ? path.resolve(expandHome(flags.path.trim()))
+          : process.cwd();
+      const seed = discoverRepoFunctionalitySeed(targetCwd);
+      if (flags.json) {
+        console.log(JSON.stringify(seed, null, 2));
+        return;
+      }
+      console.log(`Handoff v2 QA Seed Discovery (${seed.repoRoot})`);
+      console.log(`  Adapter:           ${seed.stack.adapter}`);
+      console.log(`  Languages:         ${seed.stack.languages.join(', ') || '(none)'}`);
+      console.log(`  Frameworks:        ${seed.stack.frameworks.join(', ') || '(none)'}`);
+      console.log(`  HTTP Routes:       ${seed.httpRoutes.length} across ${seed.routeFiles.length} file(s)`);
+      console.log(`  OpenAPI Specs:     ${seed.openApiSpecs.join(', ') || '(none)'}`);
+      console.log(`  UI Views:          ${seed.uiViews.length}`);
+      console.log(`  CLI Binaries:      ${seed.cliBinaries.map((b) => b.file).join(', ') || '(none)'}`);
+      console.log(`  MCP Entries:       ${seed.mcpEntries.map((m) => m.file).join(', ') || '(none)'}`);
+      console.log(`  Test Suites:       ${seed.testSuites.length}`);
+      console.log(
+        `  Existing qa.json:  ${
+          seed.existingQaManifest.exists
+            ? seed.existingQaManifest.valid
+              ? `valid (schema v${seed.existingQaManifest.schemaVersion}, adapter=${seed.existingQaManifest.adapter})`
+              : `invalid (${seed.existingQaManifest.errors.join('; ')})`
+            : 'none'
+        }`
+      );
+      if (seed.suggestedModules.length > 0) {
+        console.log(`  Suggested Modules (${seed.suggestedModules.length}):`);
+        for (const mod of seed.suggestedModules) {
+          console.log(
+            `    • ${mod.id} (${mod.name}) — paths=[${mod.codePaths.join(', ')}] routes=[${mod.routes.join(', ')}]`
+          );
+        }
       }
       return;
     }

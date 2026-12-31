@@ -3,6 +3,10 @@ import path from 'node:path';
 import { TOOL_ROOT } from '../config.js';
 import { normalizeHarnessId } from '../harnesses/base.js';
 import { QA_VERDICTS, QA_FINDING_TIERS, evaluateQaFindingsVerdict } from './coverage.js';
+import {
+  matchDiffPathsToTreeModules,
+  projectTreeToLegacySurfaces,
+} from './functionality-tree.js';
 import { QA_MCP_TOOL_NAMES, extractMcpToolInvocation } from '../permissions/mcp-policy.js';
 
 export const QA_LENSES = Object.freeze([
@@ -154,6 +158,106 @@ export function scopeQaDiffToSurfaces({ diffPaths = [], manifest = null } = {}) 
       .map((s) => normalizeRelPath(s?.entry || ''))
       .filter(Boolean)
   );
+  const isMcpOnlyProject = adapter === 'mcp-stdio';
+
+  // Prefer deterministic v2 Functionality Tree module codePaths when declared
+  const treeModules = Array.isArray(manifest?.tree?.modules) ? manifest.tree.modules : [];
+  if (treeModules.length > 0) {
+    const { changedPathsByModule, matchedModuleIds, unmatchedPaths } =
+      matchDiffPathsToTreeModules(manifest.tree, cleanPaths);
+    const qaConfigChanged = cleanPaths.some((p) => /(?:^|\/)\.handoff\/qa\.json$/i.test(p));
+    const allDocsOrTests =
+      cleanPaths.length > 0 && cleanPaths.every((p) => TEST_OR_DOC_PATH_RE.test(p));
+    const unmatchedNonDoc = unmatchedPaths.filter((p) => !TEST_OR_DOC_PATH_RE.test(p));
+
+    const broadScope =
+      cleanPaths.length === 0 ||
+      qaConfigChanged ||
+      allDocsOrTests ||
+      unmatchedNonDoc.length > 0 ||
+      matchedModuleIds.length === 0;
+
+    const matchedSet = new Set(matchedModuleIds);
+    const scopedModules = broadScope
+      ? treeModules
+      : treeModules.filter((m) => matchedSet.has(m.id));
+    const untouchedModules = broadScope
+      ? []
+      : treeModules.filter((m) => !matchedSet.has(m.id));
+
+    const scopedProjected = broadScope
+      ? null
+      : projectTreeToLegacySurfaces({ modules: scopedModules }, null);
+
+    const declaredLensIds = new Set();
+    for (const mod of scopedModules) {
+      for (const lid of Array.isArray(mod.lenses) ? mod.lenses : []) declaredLensIds.add(lid);
+      for (const feat of Array.isArray(mod.features) ? mod.features : []) {
+        for (const beh of Array.isArray(feat.behaviors) ? feat.behaviors : []) {
+          for (const lid of Array.isArray(beh.lenses) ? beh.lenses : []) declaredLensIds.add(lid);
+        }
+      }
+    }
+
+    const lenses =
+      declaredLensIds.size > 0
+        ? QA_LENSES.filter((l) => declaredLensIds.has(l.id))
+        : isMcpOnlyProject
+          ? [QA_LENSES[1], QA_LENSES[2]]
+          : [...QA_LENSES];
+
+    const lensIdSet = new Set(lenses.map((l) => l.id));
+    const scopedUiRoutes = isMcpOnlyProject
+      ? []
+      : broadScope
+        ? allUiRoutes
+        : scopedProjected.uiRoutes;
+    const includeUi = !isMcpOnlyProject && (broadScope || lensIdSet.has('ui-theme-console-csp'));
+    const includeApi = !isMcpOnlyProject && (broadScope || lensIdSet.has('api-auth-sse-fuzzer'));
+    const includeSse = includeApi;
+    const includeMcp =
+      isMcpOnlyProject ||
+      broadScope ||
+      scopedModules.some(
+        (m) =>
+          /mcp/i.test(m.id) ||
+          (Array.isArray(m.codePaths) &&
+            m.codePaths.some((cp) => MCP_PATH_RE.test(cp) || mcpEntryPaths.has(cp)))
+      );
+
+    const activePlugins = manifestPlugins.filter((plugin) => {
+      const p = String(plugin || '').trim().toLowerCase();
+      if (!p) return false;
+      if (broadScope) return true;
+      if (p.includes('browser') || p.includes('ui')) return includeUi;
+      if (p.includes('sse')) return includeSse;
+      if (p.includes('mcp')) return includeMcp;
+      if (p.includes('http') || p.includes('api') || p.includes('fuzz')) return includeApi;
+      return true;
+    });
+
+    const diffScopedOut = untouchedModules.map((m) => ({
+      id: `diff-scope-module-${m.id}`,
+      area: `Unchanged module: ${m.name} (${m.id})`,
+      reason: 'Diff touched no codePaths declared for this module; scoped out of diff-scoped stage-qa.',
+    }));
+
+    return {
+      diffPaths: cleanPaths,
+      broadScope,
+      scopeSource: 'tree',
+      moduleIds: scopedModules.map((m) => m.id),
+      changedPathsByModule,
+      touchedCategories: broadScope ? ['tree_broad'] : scopedModules.map((m) => `module:${m.id}`),
+      lenses,
+      activePlugins: activePlugins.length > 0 ? activePlugins : manifestPlugins,
+      uiRoutes: scopedUiRoutes,
+      apiSpecPath: includeApi ? allApiSpecPath : '',
+      mcpServers: includeMcp ? allMcpServers : [],
+      criticalJourneys: broadScope ? allJourneys : scopedProjected.criticalJourneys,
+      diffScopedOut,
+    };
+  }
 
   const touched = new Set();
   for (const filePath of cleanPaths) {
@@ -194,7 +298,6 @@ export function scopeQaDiffToSurfaces({ diffPaths = [], manifest = null } = {}) 
     touched.has('qa') ||
     (touched.size === 1 && touched.has('docs_or_tests'));
 
-  const isMcpOnlyProject = adapter === 'mcp-stdio';
   const includeUi = !isMcpOnlyProject && (broadScope || touched.has('ui'));
   const includeApi = !isMcpOnlyProject && (broadScope || touched.has('api') || touched.has('sse'));
   const includeSse = !isMcpOnlyProject && (broadScope || touched.has('sse') || touched.has('api'));
@@ -242,6 +345,8 @@ export function scopeQaDiffToSurfaces({ diffPaths = [], manifest = null } = {}) 
   return {
     diffPaths: cleanPaths,
     broadScope,
+    scopeSource: 'heuristics',
+    moduleIds: [],
     touchedCategories: [...touched],
     lenses,
     activePlugins: activePlugins.length > 0 ? activePlugins : manifestPlugins,
@@ -342,6 +447,9 @@ End your response with a fenced \`\`\`qa-verdict JSON block:
       "tier": "blocker | inconvenience | silence",
       "tool": "qa_http_probe",
       "route": "/api/example",
+      "moduleId": "optional-l1-module-id",
+      "featureId": "optional-l2-feature-id",
+      "nodeId": "optional-module/feature/behavior-id",
       "evidence": "Concrete tool-observed status code, console/log error, or DOM assertion failure",
       "repro": "Exact request or browser action sequence that reproduced it"
     }
@@ -642,7 +750,11 @@ export function parseQaVerdict(
       citedTools.length > 0 &&
       matchesObservedTool;
 
-    return {
+    const moduleId = typeof f.moduleId === 'string' ? f.moduleId.trim() : '';
+    const featureId = typeof f.featureId === 'string' ? f.featureId.trim() : '';
+    const nodeId = typeof f.nodeId === 'string' ? f.nodeId.trim() : '';
+
+    const normalized = {
       ...f,
       tool: citedTools[0] || String(f.tool || '').trim(),
       tools: citedTools,
@@ -650,6 +762,13 @@ export function parseQaVerdict(
       repro: reproText,
       verified: hasConcreteEvidence,
     };
+    if (moduleId) normalized.moduleId = moduleId;
+    else delete normalized.moduleId;
+    if (featureId) normalized.featureId = featureId;
+    else delete normalized.featureId;
+    if (nodeId) normalized.nodeId = nodeId;
+    else delete normalized.nodeId;
+    return normalized;
   });
 
   const evaluated = evaluateQaFindingsVerdict(normalizedFindings, { intendedBehaviors });

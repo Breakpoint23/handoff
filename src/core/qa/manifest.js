@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { QA_CRITICAL_JOURNEY_SEVERITIES } from './coverage.js';
+import {
+  QA_TREE_LIMITS,
+  validateFunctionalityTree,
+  projectTreeToLegacySurfaces,
+} from './functionality-tree.js';
 
 export const QA_MANIFEST_REL_PATH = '.handoff/qa.json';
 
@@ -52,6 +57,7 @@ const TOP_LEVEL_ALLOWED_KEYS = new Set([
   'readiness',
   'isolation',
   'surfaces',
+  'tree',
   'mcpServers',
   'plugins',
   'env',
@@ -549,7 +555,10 @@ function emptySurfaces() {
   };
 }
 
-function validateSurfaces(rawSurfaces, { repoRoot, checkFilesExist, fsImpl = fs, errors }) {
+function validateSurfaces(
+  rawSurfaces,
+  { repoRoot, checkFilesExist, fsImpl = fs, errors, relaxedProjectedLimits = false }
+) {
   if (rawSurfaces === undefined) {
     return emptySurfaces();
   }
@@ -671,11 +680,16 @@ function validateSurfaces(rawSurfaces, { repoRoot, checkFilesExist, fsImpl = fs,
     }
   }
 
+  const maxProjectedItems =
+    QA_TREE_LIMITS.maxModules *
+    QA_TREE_LIMITS.maxFeaturesPerModule *
+    QA_TREE_LIMITS.maxBehaviorsPerFeature;
+
   const intendedBehaviors = validateBoundedStringArray(
     rawSurfaces.intendedBehaviors,
     'surfaces.intendedBehaviors',
     {
-      maxItems: QA_ORACLE_LIMITS.maxIntendedBehaviors,
+      maxItems: relaxedProjectedLimits ? maxProjectedItems : QA_ORACLE_LIMITS.maxIntendedBehaviors,
       maxLength: QA_ORACLE_LIMITS.maxDeclarationLength,
     },
     errors
@@ -685,7 +699,7 @@ function validateSurfaces(rawSurfaces, { repoRoot, checkFilesExist, fsImpl = fs,
     rawSurfaces.stubbedCapabilities,
     'surfaces.stubbedCapabilities',
     {
-      maxItems: QA_ORACLE_LIMITS.maxStubbedCapabilities,
+      maxItems: relaxedProjectedLimits ? maxProjectedItems : QA_ORACLE_LIMITS.maxStubbedCapabilities,
       maxLength: QA_ORACLE_LIMITS.maxDeclarationLength,
     },
     errors
@@ -695,7 +709,7 @@ function validateSurfaces(rawSurfaces, { repoRoot, checkFilesExist, fsImpl = fs,
     rawSurfaces.notTestable,
     'surfaces.notTestable',
     {
-      maxItems: QA_ORACLE_LIMITS.maxNotTestable,
+      maxItems: relaxedProjectedLimits ? maxProjectedItems : QA_ORACLE_LIMITS.maxNotTestable,
       maxLength: QA_ORACLE_LIMITS.maxDeclarationLength,
     },
     errors
@@ -813,8 +827,14 @@ export function validateQaManifest(raw, { repoRoot = null, checkFilesExist = fal
 
   checkObjectKeys(raw, TOP_LEVEL_ALLOWED_KEYS, '', errors);
 
-  if (raw.schemaVersion !== 1) {
-    errors.push(`schemaVersion must be 1 (got ${JSON.stringify(raw.schemaVersion)}).`);
+  const isV1 = raw.schemaVersion === 1;
+  const isV2 = raw.schemaVersion === 2;
+  if (!isV1 && !isV2) {
+    errors.push(`schemaVersion must be 1 or 2 (got ${JSON.stringify(raw.schemaVersion)}).`);
+  }
+
+  if (raw.tree !== undefined && !isV2) {
+    errors.push('tree is only supported when schemaVersion is 2.');
   }
 
   if (!isPlainObject(raw.runtime)) {
@@ -953,8 +973,27 @@ export function validateQaManifest(raw, { repoRoot = null, checkFilesExist = fal
   const runtimeEnv = validateEnvMap(raw.runtime.env, 'runtime.env', errors, extraReserved);
   const mergedEnv = { ...topEnv, ...runtimeEnv };
 
+  const hasV2Tree = isV2 && raw.tree !== undefined;
   const readiness = validateReadiness(raw.readiness, adapter, errors);
-  const surfaces = validateSurfaces(raw.surfaces, { repoRoot, checkFilesExist, fsImpl, errors });
+  const rawValidatedSurfaces = validateSurfaces(raw.surfaces, {
+    repoRoot,
+    checkFilesExist,
+    fsImpl,
+    errors,
+    relaxedProjectedLimits: hasV2Tree,
+  });
+
+  let validatedTree = null;
+  if (hasV2Tree) {
+    const treeRes = validateFunctionalityTree(raw.tree, { errors });
+    if (treeRes.ok) {
+      validatedTree = treeRes.tree;
+    }
+  }
+
+  const surfaces = validatedTree
+    ? projectTreeToLegacySurfaces(validatedTree, rawValidatedSurfaces)
+    : rawValidatedSurfaces;
   const mcpServers = validateMcpServers(raw.mcpServers, { repoRoot, checkFilesExist, fsImpl, errors });
 
   const plugins = [];
@@ -989,12 +1028,13 @@ export function validateQaManifest(raw, { repoRoot = null, checkFilesExist = fal
   return {
     ok: true,
     manifest: {
-      schemaVersion: 1,
+      schemaVersion: isV2 ? 2 : 1,
       runtime: normalizedRuntime,
       readiness,
       tempDataEnvVar,
       env: mergedEnv,
       surfaces,
+      ...(validatedTree ? { tree: validatedTree } : {}),
       mcpServers,
       plugins,
       ...(ttlMs !== null ? { ttlMs } : {}),
@@ -1076,15 +1116,15 @@ export function loadQaManifest(repoRoot, { checkFilesExist = false, fsImpl = fs 
   };
 }
 
-function detectStarterManifest(repoRoot) {
+export function detectStarterManifest(repoRoot, { fsImpl = fs } = {}) {
   const pkgPath = path.join(repoRoot, 'package.json');
-  if (fs.existsSync(pkgPath)) {
+  if (fsImpl.existsSync(pkgPath)) {
     for (const candidate of ['src/server.js', 'server.js', 'src/index.js', 'index.js']) {
       const full = path.join(repoRoot, candidate);
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+      if (fsImpl.existsSync(full) && fsImpl.statSync(full).isFile()) {
         let healthPath = '/healthz';
         try {
-          const content = fs.readFileSync(full, 'utf8');
+          const content = fsImpl.readFileSync(full, 'utf8');
           if (content.includes('/api/health')) healthPath = '/api/health';
         } catch {
           // ignore read error
@@ -1113,10 +1153,10 @@ function detectStarterManifest(repoRoot) {
   const pyprojectPath = path.join(repoRoot, 'pyproject.toml');
   const requirementsPath = path.join(repoRoot, 'requirements.txt');
   const pyMeta = [pyprojectPath, requirementsPath]
-    .filter((p) => fs.existsSync(p))
+    .filter((p) => fsImpl.existsSync(p))
     .map((p) => {
       try {
-        return fs.readFileSync(p, 'utf8');
+        return fsImpl.readFileSync(p, 'utf8');
       } catch {
         return '';
       }
@@ -1128,10 +1168,10 @@ function detectStarterManifest(repoRoot) {
     let factory = false;
     for (const candidate of ['app.py', 'main.py', 'server.py']) {
       const full = path.join(repoRoot, candidate);
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+      if (fsImpl.existsSync(full) && fsImpl.statSync(full).isFile()) {
         const modName = path.basename(candidate, '.py');
         try {
-          const src = fs.readFileSync(full, 'utf8');
+          const src = fsImpl.readFileSync(full, 'utf8');
           if (/def\s+create_app\s*\(/.test(src)) {
             entry = `${modName}:create_app`;
             factory = true;
@@ -1166,7 +1206,7 @@ function detectStarterManifest(repoRoot) {
 
   for (const staticCandidate of ['public', 'dist', '.']) {
     const idxFile = path.join(repoRoot, staticCandidate, 'index.html');
-    if (fs.existsSync(idxFile)) {
+    if (fsImpl.existsSync(idxFile)) {
       return {
         schemaVersion: 1,
         runtime: {
