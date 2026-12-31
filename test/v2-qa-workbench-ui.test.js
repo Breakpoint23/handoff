@@ -1326,3 +1326,142 @@ test('FEAT-103 controller wires L2 Hunt Feature, L1 Deepen Module, Cover Blind S
   assert.equal(appState.qa.rightTab, 'inspector');
   assert.equal(commentInput.value, 'Add MCP tool coverage');
 });
+
+test('FEAT-103 review fix: W3C APG keyboard order matches domain-grouped Outline DOM order, no duplicate title attrs, and >300-char path guard', () => {
+  // Raw manifest places cli-mcp first, backend-api second, frontend-ui third
+  const outOfOrderTree = {
+    schemaVersion: 2,
+    modules: [
+      {
+        id: 'cli-mod',
+        nodeId: 'cli-mod',
+        name: 'CLI Module',
+        domain: 'cli-mcp',
+        surface: 'cli',
+        features: [
+          {
+            id: 'cmd',
+            nodeId: 'cli-mod/cmd',
+            name: 'CLI Command',
+            behaviors: [{ id: 'b1', nodeId: 'cli-mod/cmd/b1', title: 'Runs', kind: 'assertion' }],
+          },
+        ],
+      },
+      {
+        id: 'api-mod',
+        nodeId: 'api-mod',
+        name: 'API Module',
+        domain: 'backend-api',
+        surface: 'api',
+        features: [
+          {
+            id: 'ep',
+            nodeId: 'api-mod/ep',
+            name: 'API Endpoint',
+            behaviors: [{ id: 'b2', nodeId: 'api-mod/ep/b2', title: 'Returns 200', kind: 'assertion' }],
+          },
+        ],
+      },
+      {
+        id: 'ui-mod',
+        nodeId: 'ui-mod',
+        name: 'UI Module',
+        domain: 'frontend-ui',
+        surface: 'ui',
+        features: [
+          {
+            id: 'view',
+            nodeId: 'ui-mod/view',
+            name: 'UI View',
+            behaviors: [{ id: 'b3', nodeId: 'ui-mod/view/b3', title: 'Renders', kind: 'assertion' }],
+          },
+        ],
+      },
+    ],
+  };
+
+  const vm = buildFunctionalityTreeViewModel({ treeSnapshot: outOfOrderTree });
+  // Visual domain order: frontend-ui -> backend-api -> cli-mcp
+  assert.deepEqual(
+    vm.domainGroups.map((g) => g.domain),
+    ['frontend-ui', 'backend-api', 'cli-mcp']
+  );
+  assert.deepEqual(
+    vm.modules.map((m) => m.id),
+    ['ui-mod', 'api-mod', 'cli-mod']
+  );
+
+  const visibleCollapsed = flattenVisibleTreeNodes(vm.modules, new Set());
+  assert.deepEqual(
+    visibleCollapsed.map((n) => n.nodeId),
+    ['ui-mod', 'api-mod', 'cli-mod']
+  );
+
+  // ArrowDown from top visual node moves to api-mod; ArrowUp from cli-mod moves to api-mod
+  assert.equal(resolveTreeKeyAction(visibleCollapsed, 'ui-mod', 'ArrowDown').focusNodeId, 'api-mod');
+  assert.equal(resolveTreeKeyAction(visibleCollapsed, 'api-mod', 'ArrowDown').focusNodeId, 'cli-mod');
+  assert.equal(resolveTreeKeyAction(visibleCollapsed, 'cli-mod', 'ArrowUp').focusNodeId, 'api-mod');
+  assert.equal(resolveTreeKeyAction(visibleCollapsed, 'api-mod', 'ArrowUp').focusNodeId, 'ui-mod');
+  assert.equal(resolveTreeKeyAction(visibleCollapsed, 'cli-mod', 'Home').focusNodeId, 'ui-mod');
+  assert.equal(resolveTreeKeyAction(visibleCollapsed, 'ui-mod', 'End').focusNodeId, 'cli-mod');
+
+  // Rendered Outline DOM order and fallback selection (no selectedNodeId) match visual order,
+  // and disabled Hunt buttons emit a single title attribute
+  const html = renderProjectQaWorkbenchHtml({
+    projectQa: {
+      project: { slug: 'demo', name: 'Demo' },
+      onboardingStatus: 'ready',
+      qaPluginsEnabled: false,
+      state: {
+        manifest_present: true,
+        manifest_valid: true,
+        schema_version: 2,
+        tree_snapshot: outOfOrderTree,
+      },
+      runs: [],
+      findings: [],
+      comments: [],
+    },
+    uiState: {
+      viewMode: 'outline',
+      expandedIds: new Set(['ui-mod']),
+      rightTab: 'inspector',
+    },
+    qaPluginsEnabled: false,
+  });
+
+  const uiIdx = html.indexOf('data-qa-node-id="ui-mod"');
+  const apiIdx = html.indexOf('data-qa-node-id="api-mod"');
+  const cliIdx = html.indexOf('data-qa-node-id="cli-mod"');
+  assert.ok(uiIdx > -1 && apiIdx > uiIdx && cliIdx > apiIdx, 'DOM order must match domainGroups order');
+  // Fallback selection chooses visual first node (ui-mod)
+  assert.ok(html.includes('data-qa-node-id="ui-mod"\n      aria-level="1"\n      aria-selected="true"'));
+  // Zero duplicate title= attributes on any single HTML tag
+  const tagsWithDupTitle = html.match(/<[^>]*\btitle="[^"]*"[^>]*\btitle="[^"]*"[^>]*>/g);
+  assert.equal(tagsWithDupTitle, null, 'HTML elements must never contain duplicate title attributes');
+
+  const vmapDisabledHtml = renderVisualHierarchyMapHtml({
+    domainGroups: vm.domainGroups,
+    selectedNodeId: 'ui-mod',
+    qaPluginsEnabled: false,
+  });
+  assert.equal(
+    vmapDisabledHtml.match(/<[^>]*\btitle="[^"]*"[^>]*\btitle="[^"]*"[^>]*>/g),
+    null,
+    'Visual map buttons must never contain duplicate title attributes'
+  );
+
+  // Blind-spots >300-char path falls back to prefilled comment instead of invalid deepen_module path
+  const overlongPath = `src/${'a'.repeat(305)}.js`;
+  const drawerHtml = renderBlindSpotsDrawerHtml({
+    completeness: {
+      completenessPct: 80,
+      blindSpotCount: 1,
+      unmappedFiles: [overlongPath],
+    },
+    open: true,
+    projectSlug: 'demo',
+  });
+  assert.equal(drawerHtml.includes('data-qa-cover-path='), false);
+  assert.ok(drawerHtml.includes('data-qa-prefill-comment='));
+});

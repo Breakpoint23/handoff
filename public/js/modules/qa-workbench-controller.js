@@ -352,10 +352,16 @@ export function createQaWorkbenchController({
       if (qa.expandedInitForProject !== targetSlug) {
         qa.expandedIds = new Set(mods.map((m) => m.nodeId || m.id).filter(Boolean));
         qa.expandedInitForProject = targetSlug;
-        if (!qa.selectedNodeId && mods[0]) {
-          const firstId = mods[0].nodeId || mods[0].id;
-          qa.selectedNodeId = firstId;
-          qa.focusedNodeId = firstId;
+        if (!qa.selectedNodeId && mods.length > 0) {
+          const orderedFirst =
+            buildFunctionalityTreeViewModel({
+              treeSnapshot: projectQa?.state?.tree_snapshot || null,
+            }).modules[0] || mods[0];
+          const firstId = orderedFirst?.nodeId || orderedFirst?.id || '';
+          if (firstId) {
+            qa.selectedNodeId = firstId;
+            qa.focusedNodeId = firstId;
+          }
         }
       }
 

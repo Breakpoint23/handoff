@@ -943,13 +943,14 @@ export function buildFunctionalityTreeViewModel({
     };
   };
 
-  const modules = [];
+  const filteredModules = [];
   for (const mod of fullModules) {
     const kept = filterNode(mod, false);
-    if (kept) modules.push(kept);
+    if (kept) filteredModules.push(kept);
   }
 
-  const domainGroups = groupModulesByDomain(modules);
+  const domainGroups = groupModulesByDomain(filteredModules);
+  const modules = domainGroups.flatMap((g) => g.modules);
 
   const summary = {
     totalModules: fullModules.length,
@@ -1340,7 +1341,7 @@ function renderTreeNodeHtml(node, { selectedNodeId, focusedNodeId, expandedIds, 
     `;
     actionsHtml = `
       <button type="button" class="btn btn-ghost btn-xs qa-tree-action" data-qa-deepen-module="${escapeHtml(node.id)}" tabindex="-1" title="Deepen this module's behaviors via PR">${renderIcon('sparkles', { size: 11 })} Deepen Module</button>
-      <button type="button" class="btn btn-ghost btn-xs qa-tree-action" data-qa-hunt-module="${escapeHtml(node.id)}" tabindex="-1" ${qaPluginsEnabled ? '' : 'disabled title="QA plugins disabled"'} title="Run module-scoped Bug Hunt">${renderIcon('play', { size: 11 })} Hunt Module</button>
+      <button type="button" class="btn btn-ghost btn-xs qa-tree-action" data-qa-hunt-module="${escapeHtml(node.id)}" tabindex="-1" ${qaPluginsEnabled ? '' : 'disabled '}title="${qaPluginsEnabled ? 'Run module-scoped Bug Hunt' : 'QA plugins disabled'}">${renderIcon('play', { size: 11 })} Hunt Module</button>
       <button type="button" class="btn btn-ghost btn-xs qa-tree-action" data-qa-comment-node="${escapeHtml(node.nodeId)}" tabindex="-1" title="Comment on this module">${renderIcon('message-square', { size: 11 })} Comment</button>
     `;
   } else if (node.level === 2) {
@@ -1370,7 +1371,7 @@ function renderTreeNodeHtml(node, { selectedNodeId, focusedNodeId, expandedIds, 
       ${commentPill}
     `;
     actionsHtml = `
-      <button type="button" class="btn btn-ghost btn-xs qa-tree-action" data-qa-hunt-feature="${escapeHtml(node.nodeId)}" tabindex="-1" ${qaPluginsEnabled ? '' : 'disabled title="QA plugins disabled"'} title="Run feature-scoped Bug Hunt">${renderIcon('play', { size: 11 })} Hunt Feature</button>
+      <button type="button" class="btn btn-ghost btn-xs qa-tree-action" data-qa-hunt-feature="${escapeHtml(node.nodeId)}" tabindex="-1" ${qaPluginsEnabled ? '' : 'disabled '}title="${qaPluginsEnabled ? 'Run feature-scoped Bug Hunt' : 'QA plugins disabled'}">${renderIcon('play', { size: 11 })} Hunt Feature</button>
       <button type="button" class="btn btn-ghost btn-xs qa-tree-action" data-qa-comment-node="${escapeHtml(node.nodeId)}" tabindex="-1" title="Comment on this feature">${renderIcon('message-square', { size: 11 })}</button>
     `;
   } else {

@@ -20,7 +20,8 @@ function isSafeRepoRelPath(raw) {
   }
   const parts = s.replace(/\\/g, '/').split('/');
   if (parts.some((p) => p === '..')) return false;
-  return parts.some((p) => p !== '' && p !== '.');
+  const normalized = parts.filter((p) => p !== '' && p !== '.').join('/');
+  return Boolean(normalized && normalized.length <= 300);
 }
 
 function renderCoverActionButton({ moduleId = '', filePath = '', note = '', fallbackComment = '' }) {
@@ -348,7 +349,7 @@ export function renderVisualHierarchyMapHtml({
                                       <div class="qa-vmap-feature-card ${featSelected ? 'is-selected' : ''}" data-qa-select-node="${escapeHtml(feat.nodeId)}">
                                         <div class="qa-vmap-feature-top">
                                           <span class="qa-vmap-feature-name">${escapeHtml(feat.name)}</span>
-                                          <button type="button" class="btn btn-ghost btn-xs qa-vmap-hunt-feat-btn" data-qa-hunt-feature="${escapeHtml(feat.nodeId)}" ${qaPluginsEnabled ? '' : 'disabled title="QA plugins disabled"'} title="Run feature-scoped Bug Hunt">${renderIcon('play', { size: 10 })} Hunt</button>
+                                          <button type="button" class="btn btn-ghost btn-xs qa-vmap-hunt-feat-btn" data-qa-hunt-feature="${escapeHtml(feat.nodeId)}" ${qaPluginsEnabled ? '' : 'disabled '}title="${qaPluginsEnabled ? 'Run feature-scoped Bug Hunt' : 'QA plugins disabled'}">${renderIcon('play', { size: 10 })} Hunt</button>
                                         </div>
                                         <div class="qa-vmap-feature-meta">
                                           ${statusBadge}
