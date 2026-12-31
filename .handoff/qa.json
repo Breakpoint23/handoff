@@ -13,39 +13,620 @@
   "surfaces": {
     "uiRoutes": ["/"]
   },
-  "plugins": ["smoke"],
+  "plugins": ["smoke", "browser"],
   "tree": {
     "modules": [
       {
-        "id": "auth-2fa",
-        "name": "Auth & 2FA",
+        "id": "ui-shell-navigation",
+        "name": "App Shell, Views & Workspace Navigation",
+        "description": "SPA shell bootstrap, workspace project switcher, inbox/board/list/proposals/runners/usage views, onboarding, and item/project modals.",
+        "domain": "frontend-ui",
+        "surface": "ui",
+        "risk": "high",
+        "codePaths": [
+          "public/index.html",
+          "public/js/app.js",
+          "public/js/api.js",
+          "public/js/modules/workspace-nav.js",
+          "public/js/modules/sidebar-menu.js",
+          "public/js/modules/onboarding.js",
+          "public/js/modules/minimal-views.js"
+        ],
+        "routes": ["/"],
+        "lenses": ["ui-theme-console-csp", "fresh-first-run-explorer"],
+        "features": [
+          {
+            "id": "shell-and-views",
+            "name": "Main Views & Workspace Navigation",
+            "description": "Navigation across inbox, board, list, proposals, runners, and usage views with zero CSP or console errors.",
+            "surface": "ui",
+            "route": "/",
+            "codePaths": [
+              "public/index.html",
+              "public/js/app.js",
+              "public/js/api.js",
+              "public/js/modules/workspace-nav.js"
+            ],
+            "testRefs": [
+              "test/v2-workspace-nav.test.js",
+              "test/v2-minimal-inbox-runners.test.js"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "shell-loads-csp-clean",
+                "title": "GET / loads public/index.html, app.js, and api.js cleanly with zero console or CSP violations",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "steps": [
+                  "Open / in a browser session after operator login",
+                  "Inspect console messages and CSP violation reports"
+                ],
+                "expected": "SPA shell renders main workspace with zero console errors or CSP violations.",
+                "testRefs": ["test/v2-workspace-nav.test.js"]
+              },
+              {
+                "id": "workspace-views-switch",
+                "title": "Top navigation switches cleanly across inbox, board, list, proposals, runners, and usage views via workspace-nav",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/",
+                "steps": [
+                  "Click each top-level nav tab (inbox, board, list, proposals, runners, usage)",
+                  "Verify active tab state and rendered view container update"
+                ],
+                "expected": "Each view renders without runtime errors and preserves active project scope.",
+                "testRefs": [
+                  "test/v2-workspace-nav.test.js",
+                  "test/v2-minimal-inbox-runners.test.js"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "modals-sidebar-onboarding",
+            "name": "Sidebar Menu, Onboarding & Core Modals",
+            "description": "Sidebar project controls, first-run onboarding flows, minimal views, and itemModal, projectModal, agentModal, and projectSheetModal dialogs.",
+            "surface": "ui",
+            "route": "/",
+            "codePaths": [
+              "public/js/modules/sidebar-menu.js",
+              "public/js/modules/onboarding.js",
+              "public/js/modules/minimal-views.js"
+            ],
+            "testRefs": ["test/v2-minimal-inbox-runners.test.js"],
+            "risk": "medium",
+            "behaviors": [
+              {
+                "id": "core-modals-open-and-close",
+                "title": "itemModal, projectModal, agentModal, and projectSheetModal open, validate fields, and dismiss cleanly on Escape or Cancel",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "inconvenience",
+                "risk": "medium",
+                "route": "/",
+                "steps": [
+                  "Trigger itemModal, projectModal, agentModal, and projectSheetModal",
+                  "Press Escape or click cancel to dismiss"
+                ],
+                "expected": "Modals trap focus cleanly and restore page interaction without orphaned backdrops."
+              },
+              {
+                "id": "sidebar-and-onboarding-render",
+                "title": "sidebar-menu, onboarding, and minimal-views render project controls and escaped empty states safely",
+                "kind": "assertion",
+                "partition": "empty",
+                "severity": "inconvenience",
+                "risk": "low",
+                "route": "/",
+                "expected": "Sidebar project picker and onboarding hints render safely with strict HTML escaping.",
+                "testRefs": ["test/v2-minimal-inbox-runners.test.js"]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "ui-chat-workbench",
+        "name": "Live Chat Workbench & Quick Switcher",
+        "description": "Split-pane live chat workspace, quick switcher modal, scroll stickiness, tool activity cards, and inline approval cards.",
+        "domain": "frontend-ui",
+        "surface": "ui",
+        "risk": "high",
+        "codePaths": [
+          "public/js/modules/chat-workbench.js",
+          "public/js/modules/chat-workspace.js",
+          "public/js/modules/chat-pane.js",
+          "public/js/modules/chat-picker.js",
+          "public/js/modules/chat-scroll.js",
+          "public/js/modules/chat-activity.js",
+          "public/js/modules/chat-approvals-ui.js"
+        ],
+        "routes": ["/"],
+        "lenses": ["ui-theme-console-csp", "fresh-first-run-explorer"],
+        "features": [
+          {
+            "id": "chat-workspace-and-switcher",
+            "name": "Chat Workspace, Pane & Quick Switcher",
+            "description": "Multi-pane chat-workbench, chat-workspace, chat-pane, chat-picker, and chatSwitcherModal thread switching.",
+            "surface": "ui",
+            "route": "/",
+            "codePaths": [
+              "public/js/modules/chat-workbench.js",
+              "public/js/modules/chat-workspace.js",
+              "public/js/modules/chat-pane.js",
+              "public/js/modules/chat-picker.js"
+            ],
+            "testRefs": [
+              "test/v2-chat-workspace.test.js",
+              "test/v2-minimal-chat-workbench.test.js",
+              "test/v2-split-chat.test.js"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "chat-workbench-opens-thread",
+                "title": "chat-workbench, chat-workspace, and chat-pane open item and AGENT-* threads with split-pane layout support",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "steps": [
+                  "Select an item or AGENT-* channel in the chat workbench",
+                  "Toggle split-pane view and send a message"
+                ],
+                "expected": "Conversation transcript hydrates without flicker and streams live updates.",
+                "testRefs": [
+                  "test/v2-chat-workspace.test.js",
+                  "test/v2-minimal-chat-workbench.test.js"
+                ]
+              },
+              {
+                "id": "chat-switcher-modal-filters",
+                "title": "chatSwitcherModal and chat-picker filter active chats by keyboard search and jump to the selected thread",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "inconvenience",
+                "risk": "medium",
+                "route": "/",
+                "expected": "Quick switcher lists matching chats and switches focus to the chosen thread.",
+                "testRefs": ["test/v2-split-chat.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "chat-scroll-activity-approvals",
+            "name": "Chat Scroll, Tool Activity & Inline Approvals",
+            "description": "Smart auto-scroll pinning, collapsible tool/thinking activity cards, and inline permission/plan approval controls.",
+            "surface": "ui",
+            "route": "/",
+            "codePaths": [
+              "public/js/modules/chat-scroll.js",
+              "public/js/modules/chat-activity.js",
+              "public/js/modules/chat-approvals-ui.js"
+            ],
+            "testRefs": [
+              "test/v2-chat-scroll.test.js",
+              "test/v2-chat-activity.test.js",
+              "test/v2-chat-approvals-ui.test.js"
+            ],
+            "risk": "medium",
+            "behaviors": [
+              {
+                "id": "chat-scroll-pins-when-at-bottom",
+                "title": "chat-scroll keeps bottom-pinned transcripts following new chunks while respecting manual upward scroll",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "inconvenience",
+                "risk": "medium",
+                "route": "/",
+                "expected": "Reading history does not jump to bottom until the user scrolls back down.",
+                "testRefs": ["test/v2-chat-scroll.test.js"]
+              },
+              {
+                "id": "chat-activity-and-approvals-render",
+                "title": "chat-activity and chat-approvals-ui render tool execution pills and inline approval actions with strict XSS escaping",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "expected": "Tool call events and approval cards render safely without inline event handlers.",
+                "testRefs": [
+                  "test/v2-chat-activity.test.js",
+                  "test/v2-chat-approvals-ui.test.js"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "ui-canvas-previews",
+        "name": "Visual Previews, Markdown & Review Canvas",
+        "description": "Markdown rendering, visual preview cards, change maps, approval details modal, and tabbed chat canvas slots.",
+        "domain": "frontend-ui",
+        "surface": "ui",
+        "risk": "medium",
+        "codePaths": [
+          "public/js/markdown-core.js",
+          "public/js/markdown-preview.js",
+          "public/js/modules/canvas-sheet.js",
+          "public/js/modules/change-map-ui.js",
+          "public/js/modules/visual-preview.js",
+          "public/js/modules/approvals.js"
+        ],
+        "routes": ["/"],
+        "lenses": ["ui-theme-console-csp"],
+        "features": [
+          {
+            "id": "canvas-slots-and-sheet",
+            "name": "Canvas Review, Artifact & Details Slots",
+            "description": "Side canvas sheet hosting chatCanvasReviewSlot, chatCanvasArtifactSlot, chatCanvasDetailsSlot, change-map-ui, and visual-preview.",
+            "surface": "ui",
+            "route": "/",
+            "codePaths": [
+              "public/js/modules/canvas-sheet.js",
+              "public/js/modules/change-map-ui.js",
+              "public/js/modules/visual-preview.js"
+            ],
+            "testRefs": [
+              "test/v2-canvas-sheet.test.js",
+              "test/v2-visual-preview.test.js"
+            ],
+            "risk": "medium",
+            "behaviors": [
+              {
+                "id": "canvas-tabs-switch-slots",
+                "title": "canvas-sheet switches cleanly between chatCanvasReviewSlot, chatCanvasArtifactSlot, and chatCanvasDetailsSlot",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "inconvenience",
+                "risk": "medium",
+                "route": "/",
+                "expected": "Each canvas slot displays its active artifact, diff review, or item details.",
+                "testRefs": ["test/v2-canvas-sheet.test.js"]
+              },
+              {
+                "id": "visual-preview-and-change-map-safe",
+                "title": "visual-preview and change-map-ui render Mermaid diagrams, diffs, and screenshots without XSS or layout overflow",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "inconvenience",
+                "risk": "medium",
+                "route": "/",
+                "expected": "Visual preview artifacts and change maps sanitize HTML and stay responsive.",
+                "testRefs": ["test/v2-visual-preview.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "markdown-and-approval-detail",
+            "name": "Markdown Preview & Approval Detail Modal",
+            "description": "Safe markdown rendering via markdown-core/markdown-preview and full proposal inspection in approvals and approvalDetailModal.",
+            "surface": "ui",
+            "route": "/",
+            "codePaths": [
+              "public/js/markdown-core.js",
+              "public/js/markdown-preview.js",
+              "public/js/modules/approvals.js"
+            ],
+            "testRefs": [
+              "test/v2-chat-history-markdown.test.js",
+              "test/v2-chat-markdown-thinking.test.js",
+              "test/v2-actionable-approvals.test.js"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "markdown-sanitizes-untrusted-html",
+                "title": "markdown-core and markdown-preview sanitize raw HTML and javascript: links while rendering code blocks and lists",
+                "kind": "assertion",
+                "partition": "error",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "expected": "Untrusted HTML tags and script payloads are escaped rather than executed.",
+                "testRefs": [
+                  "test/v2-chat-history-markdown.test.js",
+                  "test/v2-chat-markdown-thinking.test.js"
+                ]
+              },
+              {
+                "id": "approval-detail-modal-displays-proposal",
+                "title": "approvals and approvalDetailModal render plan, merge, and QA notes with approve/reject actions",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "expected": "Operator can inspect full proposal payload and approve or reject safely.",
+                "testRefs": ["test/v2-actionable-approvals.test.js"]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "ui-qa-workbench",
+        "name": "QA Workbench UI & Visual Map",
+        "description": "Top-nav QA Workbench view with honest Tree Completeness % vs QA Verified %, Behavioral Blind-Spots Drawer, Dual Outline/Visual Map view, and Inspector.",
+        "domain": "frontend-ui",
+        "surface": "ui",
+        "risk": "high",
+        "codePaths": [
+          "public/js/modules/qa-workbench.js",
+          "public/js/modules/qa-workbench-controller.js",
+          "public/js/modules/qa-tree-visuals.js"
+        ],
+        "routes": ["/"],
+        "lenses": ["ui-theme-console-csp", "fresh-first-run-explorer"],
+        "features": [
+          {
+            "id": "qa-tree-and-honest-metrics",
+            "name": "Honest Metrics, Surface Filters & W3C APG Tree",
+            "description": "QA view displaying honest Tree Completeness % vs QA Verified %, status/surface filter chips, Expand/Collapse All, and L1/L2 actions.",
+            "surface": "ui",
+            "route": "/",
+            "codePaths": [
+              "public/js/modules/qa-workbench.js",
+              "public/js/modules/qa-workbench-controller.js"
+            ],
+            "testRefs": ["test/v2-qa-workbench-ui.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "qa-view-shows-honest-verified-pct",
+                "title": "qa view displays Tree Completeness % separately from QA Verified % and reports 0% (Untested) until QA runs execute behaviors",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "steps": [
+                  "Open the qa view for an untested project tree",
+                  "Inspect the Tree Completeness and QA Verified metric pills"
+                ],
+                "expected": "Untested projects show 0% (Untested) for QA Verified instead of misleading 100% declaration ratios.",
+                "testRefs": ["test/v2-qa-workbench-ui.test.js"]
+              },
+              {
+                "id": "qa-surface-filters-and-feature-hunt",
+                "title": "qa-workbench and qa-workbench-controller support Surface filter chips, Expand/Collapse All, L2 Hunt Feature, and L1 Deepen Module",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/",
+                "expected": "Surface chips filter nodes by ui/api/cli/mcp/engine/security and action buttons emit valid API payloads.",
+                "testRefs": ["test/v2-qa-workbench-ui.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "qa-blind-spots-and-visual-map",
+            "name": "Behavioral Blind-Spots Drawer & Visual Hierarchy Map",
+            "description": "Collapsible blind-spots drawer and zero-dependency Domain -> Module -> Feature visual map in qa-tree-visuals.",
+            "surface": "ui",
+            "route": "/",
+            "codePaths": ["public/js/modules/qa-tree-visuals.js"],
+            "testRefs": ["test/v2-qa-workbench-ui.test.js"],
+            "risk": "medium",
+            "behaviors": [
+              {
+                "id": "blind-spots-drawer-lists-gaps",
+                "title": "qa-tree-visuals renders Behavioral Blind-Spots Drawer with uncovered UI, routes, CLI/MCP, shallow modules, and 1-click + Cover buttons",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/",
+                "expected": "Every blind-spot item escapes HTML safely and dispatches fail-closed deepen_module or prefilled comment actions.",
+                "testRefs": ["test/v2-qa-workbench-ui.test.js"]
+              },
+              {
+                "id": "visual-map-syncs-inspector",
+                "title": "Toggling Outline and Visual Map switches views cleanly and selecting Visual Map nodes syncs the Inspector pane",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "inconvenience",
+                "risk": "medium",
+                "route": "/",
+                "expected": "Visual Map displays Domain -> Module -> Feature cards with health bars and clicks select the matching tree node.",
+                "testRefs": ["test/v2-qa-workbench-ui.test.js"]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "ui-settings-themes-quota",
+        "name": "Themes, Icons, Settings & Quota Dashboard",
+        "description": "Theme switcher, Studio Lucide SVG icons, model/harness/security settings modals, runner pairing UI, and quota dashboard.",
+        "domain": "frontend-ui",
+        "surface": "ui",
+        "risk": "medium",
+        "codePaths": [
+          "public/js/modules/themes.js",
+          "public/js/modules/icons.js",
+          "public/js/modules/model-settings.js",
+          "public/js/modules/harness-picker.js",
+          "public/js/modules/quota-dashboard.js",
+          "public/js/modules/security-settings.js",
+          "public/js/modules/multi-runner-ui.js",
+          "public/js/modules/runner-pairing.js"
+        ],
+        "routes": ["/"],
+        "lenses": ["ui-theme-console-csp"],
+        "features": [
+          {
+            "id": "themes-and-icons",
+            "name": "Themes & Studio SVG Icons",
+            "description": "Light/dark/studio theme switching via themes.js and CSP-safe vector icon rendering via icons.js.",
+            "surface": "ui",
+            "route": "/",
+            "codePaths": [
+              "public/js/modules/themes.js",
+              "public/js/modules/icons.js"
+            ],
+            "testRefs": [
+              "test/v2-themes.test.js",
+              "test/v2-icons.test.js"
+            ],
+            "risk": "low",
+            "behaviors": [
+              {
+                "id": "themes-apply-css-tokens",
+                "title": "themes switches color palettes cleanly without contrast regressions or inline style CSP violations",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "inconvenience",
+                "risk": "low",
+                "route": "/",
+                "expected": "Theme preference persists and updates CSS variables across all views.",
+                "testRefs": ["test/v2-themes.test.js"]
+              },
+              {
+                "id": "icons-render-safe-svg",
+                "title": "icons renders uniform 24x24 SVG glyphs and returns empty string for unknown icon names",
+                "kind": "assertion",
+                "partition": "boundary",
+                "severity": "inconvenience",
+                "risk": "low",
+                "route": "/",
+                "expected": "Every registered icon outputs valid escaped SVG markup.",
+                "testRefs": ["test/v2-icons.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "settings-quota-and-runners-ui",
+            "name": "Settings Modals, Quota Dashboard & Runner Pairing UI",
+            "description": "settingsModal, modelSettingsModal, pairRunnerModal, model-settings, harness-picker, quota-dashboard, security-settings, multi-runner-ui, and runner-pairing.",
+            "surface": "ui",
+            "route": "/",
+            "codePaths": [
+              "public/js/modules/model-settings.js",
+              "public/js/modules/harness-picker.js",
+              "public/js/modules/quota-dashboard.js",
+              "public/js/modules/security-settings.js",
+              "public/js/modules/multi-runner-ui.js",
+              "public/js/modules/runner-pairing.js"
+            ],
+            "testRefs": [
+              "test/v2-live-agy-models-ui.test.js",
+              "test/v2-quota-usage.test.js"
+            ],
+            "risk": "medium",
+            "behaviors": [
+              {
+                "id": "settings-and-model-modals-render",
+                "title": "settingsModal, modelSettingsModal, model-settings, harness-picker, and security-settings display live harness/model and 2FA controls",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "inconvenience",
+                "risk": "medium",
+                "route": "/",
+                "expected": "Model defaults, harness pickers, and security 2FA settings render cleanly.",
+                "testRefs": ["test/v2-live-agy-models-ui.test.js"]
+              },
+              {
+                "id": "quota-runners-and-pairing-ui-render",
+                "title": "quota-dashboard, multi-runner-ui, runner-pairing, and pairRunnerModal display usage gauges, runner cards, and pairing tokens",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "inconvenience",
+                "risk": "medium",
+                "route": "/",
+                "expected": "Quota telemetry, runner status badges, and one-time pairing wizard render cleanly.",
+                "testRefs": ["test/v2-quota-usage.test.js"]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "ui-web-terminal",
+        "name": "Web Terminal UI & Step-Up Modal",
+        "description": "Browser xterm.js terminal drawer, toolbar controls, and 2FA step-up modal.",
+        "domain": "frontend-ui",
+        "surface": "ui",
+        "risk": "medium",
+        "codePaths": [
+          "public/js/terminal.js",
+          "public/js/modules/terminal-ui.js"
+        ],
+        "routes": ["/"],
+        "lenses": ["ui-theme-console-csp"],
+        "features": [
+          {
+            "id": "terminal-drawer-and-stepup",
+            "name": "Terminal Drawer & Step-Up Dialog",
+            "description": "Client terminal module, terminal-ui state transitions, and terminalStepUpModal prompt.",
+            "surface": "ui",
+            "route": "/",
+            "codePaths": [
+              "public/js/terminal.js",
+              "public/js/modules/terminal-ui.js"
+            ],
+            "testRefs": ["test/v2-web-terminal.test.js"],
+            "risk": "medium",
+            "behaviors": [
+              {
+                "id": "terminal-ui-stepup-modal",
+                "title": "terminal, terminal-ui, and terminalStepUpModal enforce TOTP step-up verification before requesting a PTY ticket",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "expected": "Opening web terminal prompts terminalStepUpModal when grace period is not active.",
+                "testRefs": ["test/v2-web-terminal.test.js"]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "api-auth-2fa",
+        "name": "Auth & 2FA API",
         "description": "Operator cookie session authentication, login/logout lifecycle, and TOTP 2FA enrollment and recovery.",
+        "domain": "backend-api",
+        "surface": "api",
         "risk": "high",
         "codePaths": [
           "src/routes/auth-security.js",
           "src/core/auth.js",
           "src/core/totp.js",
-          "src/core/qr-svg.js",
-          "public/js/modules/security-settings.js"
+          "src/core/qr-svg.js"
         ],
         "routes": [
           "/api/auth/me",
           "/api/auth/login",
           "/api/auth/logout",
+          "/api/auth/2fa/",
           "/api/auth/2fa/status",
           "/api/auth/2fa/enroll",
           "/api/auth/2fa/verify-enrollment",
           "/api/auth/2fa/recovery-codes/regenerate",
           "/api/auth/2fa/disable"
         ],
-        "lenses": ["api-auth-sse-fuzzer", "ui-theme-console-csp"],
+        "lenses": ["api-auth-sse-fuzzer"],
         "features": [
           {
             "id": "session-auth",
             "name": "Session Login & Logout",
             "description": "Signed HttpOnly cookie authentication and fail-closed enforcement on protected /api/* routes.",
+            "surface": "api",
             "route": "/api/auth/login",
             "routes": ["/api/auth/me", "/api/auth/login", "/api/auth/logout"],
+            "testRefs": ["test/v2-security-foundation.test.js"],
             "risk": "high",
             "behaviors": [
               {
@@ -55,7 +636,13 @@
                 "partition": "happy",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/auth/login"
+                "route": "/api/auth/login",
+                "steps": [
+                  "POST /api/auth/login with valid operator username and password",
+                  "Inspect HTTP status and Set-Cookie flags"
+                ],
+                "expected": "Returns 200 OK with HttpOnly SameSite session cookie.",
+                "testRefs": ["test/v2-security-foundation.test.js"]
               },
               {
                 "id": "auth-me-reports-session-state",
@@ -64,7 +651,8 @@
                 "partition": "happy",
                 "severity": "blocker",
                 "risk": "medium",
-                "route": "/api/auth/me"
+                "route": "/api/auth/me",
+                "testRefs": ["test/v2-security-foundation.test.js"]
               },
               {
                 "id": "protected-routes-reject-unauthenticated",
@@ -73,7 +661,8 @@
                 "partition": "auth",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/auth/2fa/status"
+                "route": "/api/auth/2fa/status",
+                "testRefs": ["test/v2-security-foundation.test.js"]
               },
               {
                 "id": "invalid-password-rejected",
@@ -82,7 +671,8 @@
                 "partition": "error",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/auth/login"
+                "route": "/api/auth/login",
+                "testRefs": ["test/v2-security-foundation.test.js"]
               },
               {
                 "id": "logout-clears-session",
@@ -91,20 +681,26 @@
                 "partition": "happy",
                 "severity": "blocker",
                 "risk": "medium",
-                "route": "/api/auth/logout"
+                "route": "/api/auth/logout",
+                "testRefs": ["test/v2-security-foundation.test.js"]
               }
             ]
           },
           {
             "id": "totp-2fa",
-            "name": "TOTP 2FA Enrollment & Verification",
-            "description": "Authenticator app enrollment, QR generation, verification, and recovery code lifecycle.",
+            "name": "TOTP 2FA Enrollment & Recovery",
+            "description": "Authenticator app enrollment, QR SVG generation, verification, disablement, and recovery code lifecycle.",
+            "surface": "api",
             "route": "/api/auth/2fa/status",
             "routes": [
+              "/api/auth/2fa/",
               "/api/auth/2fa/status",
               "/api/auth/2fa/enroll",
-              "/api/auth/2fa/verify-enrollment"
+              "/api/auth/2fa/verify-enrollment",
+              "/api/auth/2fa/recovery-codes/regenerate",
+              "/api/auth/2fa/disable"
             ],
+            "testRefs": ["test/v2-security-foundation.test.js"],
             "risk": "high",
             "behaviors": [
               {
@@ -114,7 +710,8 @@
                 "partition": "happy",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/auth/2fa/enroll"
+                "route": "/api/auth/2fa/enroll",
+                "testRefs": ["test/v2-security-foundation.test.js"]
               },
               {
                 "id": "totp-invalid-code-rejected",
@@ -123,7 +720,8 @@
                 "partition": "error",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/auth/2fa/verify-enrollment"
+                "route": "/api/auth/2fa/verify-enrollment",
+                "testRefs": ["test/v2-security-foundation.test.js"]
               },
               {
                 "id": "totp-recovery-codes-single-use",
@@ -132,52 +730,32 @@
                 "partition": "auth",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/auth/2fa/status"
+                "route": "/api/auth/2fa/recovery-codes/regenerate",
+                "testRefs": ["test/v2-security-foundation.test.js"]
               }
             ]
           }
         ]
       },
       {
-        "id": "board-proposals",
-        "name": "Board & Proposals",
-        "description": "Project board bootstrap, issue/feature CRUD, canonical agent channel filtering, and approval proposals.",
+        "id": "api-board-items",
+        "name": "Board, Projects, Items & Sessions API",
+        "description": "Bootstrap hydration, project and item CRUD, canonical AGENT-* channel filtering, PostgreSQL/in-memory stores, and session management.",
+        "domain": "backend-api",
+        "surface": "api",
         "risk": "high",
         "codePaths": [
           "src/routes/board.js",
-          "src/routes/proposals.js",
-          "src/routes/repos.js",
           "src/core/db-store.js",
           "src/core/memory-db-store.js",
-          "src/core/repo-discovery.js",
-          "src/db",
           "src/core/markdown.js",
           "src/core/import-markdown.js",
           "src/core/project-agent.js",
           "src/core/project-provisioner.js",
-          "public/index.html",
-          "public/icon.svg",
-          "public/manifest.webmanifest",
-          "public/styles.css",
-          "public/js/app.js",
-          "public/js/api.js",
-          "public/js/markdown-core.js",
-          "public/js/markdown-preview.js",
-          "public/js/modules/approvals.js",
-          "public/js/modules/onboarding.js",
-          "public/js/modules/workspace-nav.js",
-          "public/js/modules/sidebar-menu.js",
-          "public/js/modules/themes.js",
-          "public/js/modules/icons.js",
-          "public/js/modules/minimal-views.js",
-          "public/js/modules/canvas-sheet.js",
-          "public/js/modules/change-map-ui.js",
-          "public/js/modules/visual-preview.js",
-          "public/vendor/fonts",
-          "public/vendor/mermaid"
+          "src/db/migrate.js",
+          "src/db/pool.js"
         ],
         "routes": [
-          "/",
           "/api/bootstrap",
           "/api/projects",
           "/api/projects/:slug",
@@ -189,34 +767,23 @@
           "/api/items/:id/dispatch",
           "/api/sessions",
           "/api/sessions/:id",
-          "/api/sessions/:id/cancel",
-          "/api/proposals",
-          "/api/proposals/create",
-          "/api/proposals/:id/approve",
-          "/api/proposals/:id/reject",
-          "/api/proposals/dismiss-stale",
-          "/api/repos/discovered",
-          "/api/repos/import"
+          "/api/sessions/:id/cancel"
         ],
-        "lenses": ["ui-theme-console-csp", "api-auth-sse-fuzzer", "fresh-first-run-explorer"],
+        "lenses": ["api-auth-sse-fuzzer", "fresh-first-run-explorer"],
         "features": [
           {
             "id": "board-bootstrap",
-            "name": "Web Shell & Board Bootstrap",
-            "description": "Initial Web UI shell rendering and authenticated /api/bootstrap hydration.",
+            "name": "Board Bootstrap & Item Filtering",
+            "description": "Authenticated /api/bootstrap hydration and canonical type=agent channel isolation.",
+            "surface": "api",
             "route": "/api/bootstrap",
-            "routes": ["/", "/api/bootstrap", "/api/projects", "/api/items"],
+            "routes": ["/api/bootstrap", "/api/projects", "/api/items"],
+            "testRefs": [
+              "test/v2-project-agents.test.js",
+              "test/v2-db-store-claim.test.js"
+            ],
             "risk": "high",
             "behaviors": [
-              {
-                "id": "ui-shell-loads-cleanly",
-                "title": "GET / serves the Handoff v2 HTML shell with zero console or CSP violations",
-                "kind": "assertion",
-                "partition": "happy",
-                "severity": "blocker",
-                "risk": "high",
-                "route": "/"
-              },
               {
                 "id": "bootstrap-excludes-agent-items",
                 "title": "GET /api/bootstrap returns seeded projects, items, and proposalsCount while keeping type=agent channels out of the normal board list",
@@ -224,7 +791,8 @@
                 "partition": "happy",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/bootstrap"
+                "route": "/api/bootstrap",
+                "testRefs": ["test/v2-project-agents.test.js"]
               },
               {
                 "id": "unknown-project-filter-empty",
@@ -239,8 +807,9 @@
           },
           {
             "id": "project-item-lifecycle",
-            "name": "Project Agents, Item CRUD & Sessions",
-            "description": "Canonical project agent channel hydration, operator-only item creation guardrails, and session listing.",
+            "name": "Project Agents, Provisioning, Item CRUD & Sessions",
+            "description": "Canonical project agent channels, provisioning lifecycle, operator-only item creation, and session controls.",
+            "surface": "api",
             "route": "/api/projects/:slug/agent",
             "routes": [
               "/api/projects/:slug",
@@ -253,6 +822,11 @@
               "/api/sessions/:id",
               "/api/sessions/:id/cancel"
             ],
+            "testRefs": [
+              "test/v2-project-agents.test.js",
+              "test/v2-project-provisioning.test.js",
+              "test/v2-db-store-claim.test.js"
+            ],
             "risk": "high",
             "behaviors": [
               {
@@ -262,7 +836,8 @@
                 "partition": "happy",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/projects/:slug/agent"
+                "route": "/api/projects/:slug/agent",
+                "testRefs": ["test/v2-project-agents.test.js"]
               },
               {
                 "id": "runner-token-blocked-from-creating-items",
@@ -271,7 +846,8 @@
                 "partition": "auth",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/items"
+                "route": "/api/items",
+                "testRefs": ["test/v2-security-audit.test.js"]
               },
               {
                 "id": "sessions-list-returns-array",
@@ -283,11 +859,37 @@
                 "route": "/api/sessions"
               }
             ]
-          },
+          }
+        ]
+      },
+      {
+        "id": "api-proposals-repos",
+        "name": "Proposals & Repo Discovery API",
+        "description": "Operator-only proposal approvals/rejections/stale dismissal and runner repository discovery/import endpoints.",
+        "domain": "backend-api",
+        "surface": "api",
+        "risk": "high",
+        "codePaths": [
+          "src/routes/proposals.js",
+          "src/routes/repos.js",
+          "src/core/repo-discovery.js"
+        ],
+        "routes": [
+          "/api/proposals",
+          "/api/proposals/create",
+          "/api/proposals/:id/approve",
+          "/api/proposals/:id/reject",
+          "/api/proposals/dismiss-stale",
+          "/api/repos/discovered",
+          "/api/repos/import"
+        ],
+        "lenses": ["api-auth-sse-fuzzer"],
+        "features": [
           {
             "id": "proposal-approvals",
             "name": "Proposal Approval & Dismissal",
             "description": "Operator-only approval, rejection, and stale dismissal of agent proposals.",
+            "surface": "api",
             "route": "/api/proposals",
             "routes": [
               "/api/proposals",
@@ -296,6 +898,7 @@
               "/api/proposals/:id/reject",
               "/api/proposals/dismiss-stale"
             ],
+            "testRefs": ["test/v2-pr-merge-approvals.test.js"],
             "risk": "high",
             "behaviors": [
               {
@@ -305,7 +908,8 @@
                 "partition": "happy",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/proposals"
+                "route": "/api/proposals",
+                "testRefs": ["test/v2-pr-merge-approvals.test.js"]
               },
               {
                 "id": "runner-token-blocked-from-proposal-decisions",
@@ -314,7 +918,8 @@
                 "partition": "auth",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/proposals/dismiss-stale"
+                "route": "/api/proposals/dismiss-stale",
+                "testRefs": ["test/v2-security-audit.test.js"]
               },
               {
                 "id": "dismiss-stale-validates-proposal-ids",
@@ -331,6 +936,7 @@
             "id": "repo-discovery-import",
             "name": "Repo Discovery & Import",
             "description": "Discovered runner repository catalog hydration and operator-only repository import validation.",
+            "surface": "api",
             "route": "/api/repos/discovered",
             "routes": ["/api/repos/discovered", "/api/repos/import"],
             "codePaths": ["src/routes/repos.js", "src/core/repo-discovery.js"],
@@ -368,18 +974,16 @@
         ]
       },
       {
-        "id": "harnesses-settings",
-        "name": "Harnesses, Quota & Settings",
-        "description": "Harness and model catalog hydration, quota and usage aggregation, and operator-only model, harness, and agent-policy settings.",
+        "id": "api-harnesses-quota",
+        "name": "Harnesses, Quota & Settings API",
+        "description": "Harness and model catalog hydration, quota and usage aggregation, and operator-only model/harness/policy settings.",
+        "domain": "backend-api",
+        "surface": "api",
         "risk": "medium",
         "codePaths": [
           "src/routes/board.js",
-          "src/core/harnesses",
           "src/core/quota.js",
-          "src/core/model-policy.js",
-          "public/js/modules/harness-picker.js",
-          "public/js/modules/model-settings.js",
-          "public/js/modules/quota-dashboard.js"
+          "src/core/model-policy.js"
         ],
         "routes": [
           "/api/harnesses",
@@ -389,14 +993,19 @@
           "/api/settings/harness",
           "/api/settings/agent-policy"
         ],
-        "lenses": ["api-auth-sse-fuzzer", "ui-theme-console-csp"],
+        "lenses": ["api-auth-sse-fuzzer"],
         "features": [
           {
             "id": "harnesses-and-quota",
             "name": "Harnesses Catalog, Quota & Usage Summary",
             "description": "Authenticated hydration of available AI CLI harnesses, quota snapshots, and usage summaries.",
+            "surface": "api",
             "route": "/api/harnesses",
             "routes": ["/api/harnesses", "/api/quota", "/api/usage/summary"],
+            "testRefs": [
+              "test/v2-quota-usage.test.js",
+              "test/v2-model-selection-phase1.test.js"
+            ],
             "risk": "medium",
             "behaviors": [
               {
@@ -406,7 +1015,8 @@
                 "partition": "happy",
                 "severity": "blocker",
                 "risk": "medium",
-                "route": "/api/harnesses"
+                "route": "/api/harnesses",
+                "testRefs": ["test/v2-model-selection-phase1.test.js"]
               },
               {
                 "id": "quota-returns-200",
@@ -415,7 +1025,8 @@
                 "partition": "happy",
                 "severity": "blocker",
                 "risk": "medium",
-                "route": "/api/quota"
+                "route": "/api/quota",
+                "testRefs": ["test/v2-quota-usage.test.js"]
               },
               {
                 "id": "usage-summary-returns-200",
@@ -424,7 +1035,8 @@
                 "partition": "happy",
                 "severity": "inconvenience",
                 "risk": "low",
-                "route": "/api/usage/summary"
+                "route": "/api/usage/summary",
+                "testRefs": ["test/v2-quota-usage.test.js"]
               }
             ]
           },
@@ -432,11 +1044,16 @@
             "id": "settings-policy-controls",
             "name": "Model, Harness & Agent Policy Settings",
             "description": "Operator inspection and runner-token exclusion on model, harness, and agent dispatch policy configuration.",
+            "surface": "api",
             "route": "/api/settings/models",
             "routes": [
               "/api/settings/models",
               "/api/settings/harness",
               "/api/settings/agent-policy"
+            ],
+            "testRefs": [
+              "test/v2-model-selection-phase2.test.js",
+              "test/v2-model-selection-phase3.test.js"
             ],
             "risk": "high",
             "behaviors": [
@@ -447,7 +1064,8 @@
                 "partition": "happy",
                 "severity": "blocker",
                 "risk": "medium",
-                "route": "/api/settings/models"
+                "route": "/api/settings/models",
+                "testRefs": ["test/v2-model-selection-phase2.test.js"]
               },
               {
                 "id": "runner-token-blocked-from-settings-mutations",
@@ -456,28 +1074,21 @@
                 "partition": "auth",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/settings/models"
+                "route": "/api/settings/models",
+                "testRefs": ["test/v2-security-audit.test.js"]
               }
             ]
           }
         ]
       },
       {
-        "id": "chat-sse",
-        "name": "Live Chat & SSE",
+        "id": "api-chat-sse",
+        "name": "Live Chat & SSE API",
         "description": "Server-Sent Events hub and per-item chat message persistence and streaming.",
+        "domain": "backend-api",
+        "surface": "api",
         "risk": "medium",
-        "codePaths": [
-          "src/core/sse-hub.js",
-          "src/routes/board.js",
-          "public/js/modules/chat-workbench.js",
-          "public/js/modules/chat-workspace.js",
-          "public/js/modules/chat-pane.js",
-          "public/js/modules/chat-picker.js",
-          "public/js/modules/chat-scroll.js",
-          "public/js/modules/chat-activity.js",
-          "public/js/modules/chat-approvals-ui.js"
-        ],
+        "codePaths": ["src/core/sse-hub.js", "src/routes/board.js"],
         "routes": [
           "/api/events",
           "/api/items/:id/chat",
@@ -487,14 +1098,16 @@
           "/api/items/:id/chat-preferences",
           "/api/items/:id/reset-chat"
         ],
-        "lenses": ["api-auth-sse-fuzzer", "ui-theme-console-csp"],
+        "lenses": ["api-auth-sse-fuzzer"],
         "features": [
           {
             "id": "sse-event-stream",
             "name": "Global & Item SSE Streams",
             "description": "Authenticated SSE channels broadcasting board, proposal, runner, and QA updates.",
+            "surface": "api",
             "route": "/api/events",
             "routes": ["/api/events", "/api/items/:id/stream", "/api/items/stream"],
+            "testRefs": ["test/v2-server-chat.test.js"],
             "risk": "medium",
             "behaviors": [
               {
@@ -504,7 +1117,8 @@
                 "partition": "auth",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/events"
+                "route": "/api/events",
+                "testRefs": ["test/v2-server-chat.test.js"]
               },
               {
                 "id": "multi-stream-requires-ids",
@@ -513,14 +1127,16 @@
                 "partition": "boundary",
                 "severity": "inconvenience",
                 "risk": "low",
-                "route": "/api/items/stream"
+                "route": "/api/items/stream",
+                "testRefs": ["test/v2-server-chat.test.js"]
               }
             ]
           },
           {
             "id": "item-chat-messages",
-            "name": "Item Chat History",
-            "description": "Paginated conversation message retrieval and item chat hydration for board items and agent channels.",
+            "name": "Item Chat History & Preferences",
+            "description": "Paginated conversation message retrieval, preferences, and item chat hydration.",
+            "surface": "api",
             "route": "/api/items/:id/chat",
             "routes": [
               "/api/items/:id/chat",
@@ -528,6 +1144,7 @@
               "/api/items/:id/chat-preferences",
               "/api/items/:id/reset-chat"
             ],
+            "testRefs": ["test/v2-server-chat.test.js"],
             "risk": "medium",
             "behaviors": [
               {
@@ -537,7 +1154,8 @@
                 "partition": "happy",
                 "severity": "blocker",
                 "risk": "medium",
-                "route": "/api/items/:id/messages"
+                "route": "/api/items/:id/messages",
+                "testRefs": ["test/v2-server-chat.test.js"]
               },
               {
                 "id": "chat-unknown-item-404",
@@ -562,40 +1180,20 @@
         ]
       },
       {
-        "id": "runners-activity",
-        "name": "Host Runners & Activity",
-        "description": "Host runner bearer authentication, heartbeat liveness, QA snapshot sync, and operator runner dashboard.",
+        "id": "api-runners-pairing",
+        "name": "Runner Protocol & Pairing API",
+        "description": "Host runner bearer authentication, heartbeat liveness, session claim/event relay, QA snapshot sync, and one-time runner pairing.",
+        "domain": "backend-api",
+        "surface": "api",
         "risk": "high",
         "codePaths": [
           "src/routes/runner-api.js",
-          "src/core/runner.js",
-          "src/core/runner-control.js",
-          "src/core/session-watchdog.js",
           "src/routes/pairing.js",
           "src/core/pairing.js",
-          "public/js/modules/runner-pairing.js",
-          "src/core/acp-client.js",
-          "src/core/acp-session.js",
-          "src/core/stream-parser.js",
-          "src/core/orchestrator.js",
-          "src/core/cross-harness-orchestrator.js",
-          "src/core/design-rubric.js",
-          "src/core/agent-tools-prompt.js",
-          "src/core/api-client.js",
-          "src/core/handoff-ops.js",
-          "src/core/failure-triage.js",
-          "src/core/git-delivery.js",
-          "src/core/git-hygiene.js",
-          "src/core/orphan-recovery.js",
-          "src/core/stall-recovery.js",
-          "src/core/turn-recovery.js",
-          "src/core/utility-scheduler.js",
-          "src/core/doctor.js",
-          "src/core/setup-wizard.js",
-          "public/js/modules/multi-runner-ui.js",
-          "bin/handoff.js"
+          "src/core/runner-control.js"
         ],
         "routes": [
+          "/api/runner/",
           "/api/runners/dashboard",
           "/api/runners/:id/restart",
           "/api/runner/ping",
@@ -620,14 +1218,22 @@
         "features": [
           {
             "id": "runner-bearer-protocol",
-            "name": "Runner Token Auth & Heartbeat",
-            "description": "Bearer token verification on /api/runner/* endpoints and heartbeat registration.",
+            "name": "Runner Token Auth, Claim & Heartbeat",
+            "description": "Bearer token verification on /api/runner/* endpoints, session/project claim, and QA snapshot sync.",
+            "surface": "api",
             "route": "/api/runner/ping",
             "routes": [
+              "/api/runner/",
               "/api/runner/ping",
               "/api/runner/heartbeat",
+              "/api/runner/claim",
+              "/api/runner/projects/claim",
               "/api/runner/qa-baselines",
               "/api/runner/qa-snapshots"
+            ],
+            "testRefs": [
+              "test/v2-db-store-claim.test.js",
+              "test/v2-runner-restart.test.js"
             ],
             "risk": "high",
             "behaviors": [
@@ -638,7 +1244,8 @@
                 "partition": "auth",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/runner/ping"
+                "route": "/api/runner/ping",
+                "testRefs": ["test/v2-security-foundation.test.js"]
               },
               {
                 "id": "qa-snapshots-validates-batch",
@@ -647,7 +1254,8 @@
                 "partition": "boundary",
                 "severity": "blocker",
                 "risk": "medium",
-                "route": "/api/runner/qa-snapshots"
+                "route": "/api/runner/qa-snapshots",
+                "testRefs": ["test/v2-qa-workbench.test.js"]
               }
             ]
           },
@@ -655,8 +1263,10 @@
             "id": "runners-dashboard",
             "name": "Runners Dashboard & Restart Control",
             "description": "Operator view of online runners, active sessions, and remote restart guardrails.",
+            "surface": "api",
             "route": "/api/runners/dashboard",
             "routes": ["/api/runners/dashboard", "/api/runners/:id/restart"],
+            "testRefs": ["test/v2-runner-restart.test.js"],
             "risk": "high",
             "behaviors": [
               {
@@ -666,7 +1276,8 @@
                 "partition": "happy",
                 "severity": "blocker",
                 "risk": "medium",
-                "route": "/api/runners/dashboard"
+                "route": "/api/runners/dashboard",
+                "testRefs": ["test/v2-runner-restart.test.js"]
               },
               {
                 "id": "runner-token-cannot-restart-runners",
@@ -675,14 +1286,16 @@
                 "partition": "auth",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/runners/:id/restart"
+                "route": "/api/runners/:id/restart",
+                "testRefs": ["test/v2-runner-restart.test.js"]
               }
             ]
           },
           {
             "id": "runner-pairing",
             "name": "One-Time Runner Pairing",
-            "description": "Operator-minted pairing tokens, one-time token exchange validation, and runner-token exclusion.",
+            "description": "Operator-minted pairing tokens, install script delivery, one-time token exchange validation, and revocation.",
+            "surface": "api",
             "route": "/api/pairing-tokens",
             "routes": [
               "/api/pairing/install.sh",
@@ -690,11 +1303,8 @@
               "/api/pairing-tokens/exchange",
               "/api/pairing-tokens/:id/revoke"
             ],
-            "codePaths": [
-              "src/routes/pairing.js",
-              "src/core/pairing.js",
-              "public/js/modules/runner-pairing.js"
-            ],
+            "codePaths": ["src/routes/pairing.js", "src/core/pairing.js"],
+            "testRefs": ["test/deploy-phase2.test.js"],
             "risk": "high",
             "behaviors": [
               {
@@ -704,7 +1314,8 @@
                 "partition": "happy",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/pairing-tokens"
+                "route": "/api/pairing-tokens",
+                "testRefs": ["test/deploy-phase2.test.js"]
               },
               {
                 "id": "pairing-exchange-rejects-missing-or-invalid-token",
@@ -713,7 +1324,8 @@
                 "partition": "error",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/pairing-tokens/exchange"
+                "route": "/api/pairing-tokens/exchange",
+                "testRefs": ["test/deploy-phase2.test.js"]
               },
               {
                 "id": "runner-token-blocked-from-pairing-management",
@@ -722,31 +1334,26 @@
                 "partition": "auth",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/pairing-tokens"
+                "route": "/api/pairing-tokens",
+                "testRefs": ["test/deploy-phase2.test.js"]
               }
             ]
           }
         ]
       },
       {
-        "id": "web-terminal",
-        "name": "Web Terminal",
-        "description": "Terminal readiness checks, single-use step-up ticket issuance, and operator-only terminal audit endpoints.",
+        "id": "api-terminal-relay",
+        "name": "Terminal Tickets & Relay API",
+        "description": "Terminal readiness checks, single-use step-up ticket issuance, PTY bridge, and WebSocket relay endpoints.",
+        "domain": "backend-api",
+        "surface": "api",
         "risk": "high",
         "codePaths": [
           "src/core/terminal-relay.js",
           "src/core/terminal-tickets.js",
           "src/core/pty-bridge.js",
           "src/core/pty-helper.py",
-          "src/core/runner-terminal-client.js",
-          "public/js/terminal.js",
-          "public/js/modules/terminal-ui.js",
-          "public/vendor/xterm.css",
-          "public/vendor/xterm.mjs",
-          "public/vendor/addon-fit.mjs",
-          "public/vendor/addon-search.mjs",
-          "public/vendor/addon-web-links.mjs",
-          "public/vendor/XTERM_LICENSE.txt"
+          "src/core/runner-terminal-client.js"
         ],
         "routes": [
           "/api/auth/terminal-readiness",
@@ -754,20 +1361,29 @@
           "/api/auth/terminal-security",
           "/api/auth/terminal-grace/revoke",
           "/api/terminal/status",
-          "/api/terminal/sessions"
+          "/api/terminal/sessions",
+          "/api/terminal/ws",
+          "/api/runner/terminal/ws"
         ],
         "lenses": ["api-auth-sse-fuzzer"],
         "features": [
           {
-            "id": "terminal-readiness-and-audit",
-            "name": "Terminal Readiness & Session Audit",
-            "description": "Operator readiness status, ticket policy inspection, and runner-token exclusion.",
+            "id": "terminal-readiness-and-tickets",
+            "name": "Terminal Readiness, Tickets & Session Audit",
+            "description": "Operator readiness status, single-use ticket issuance, grace revocation, and WebSocket relay boundaries.",
+            "surface": "api",
             "route": "/api/terminal/status",
             "routes": [
               "/api/auth/terminal-readiness",
+              "/api/auth/terminal-ticket",
+              "/api/auth/terminal-security",
+              "/api/auth/terminal-grace/revoke",
               "/api/terminal/status",
-              "/api/terminal/sessions"
+              "/api/terminal/sessions",
+              "/api/terminal/ws",
+              "/api/runner/terminal/ws"
             ],
+            "testRefs": ["test/v2-web-terminal.test.js"],
             "risk": "high",
             "behaviors": [
               {
@@ -777,7 +1393,8 @@
                 "partition": "happy",
                 "severity": "blocker",
                 "risk": "medium",
-                "route": "/api/terminal/status"
+                "route": "/api/terminal/status",
+                "testRefs": ["test/v2-web-terminal.test.js"]
               },
               {
                 "id": "runner-token-blocked-from-terminal-status",
@@ -786,7 +1403,8 @@
                 "partition": "auth",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/terminal/status"
+                "route": "/api/terminal/status",
+                "testRefs": ["test/v2-web-terminal.test.js"]
               },
               {
                 "id": "live-pty-websocket-not-testable",
@@ -795,78 +1413,20 @@
                 "partition": "happy",
                 "severity": "inconvenience",
                 "risk": "low",
-                "route": "/api/terminal/status"
+                "route": "/api/terminal/ws"
               }
             ]
           }
         ]
       },
       {
-        "id": "security-hardening",
-        "name": "Security & Hardening",
-        "description": "Healthcheck posture, CSP and HTTP security headers, secret redaction, and operator-vs-runner privilege separation.",
-        "risk": "high",
-        "codePaths": [
-          "src/core/hardening.js",
-          "src/core/security.js",
-          "src/core/config.js",
-          "src/core/permission-policy.js",
-          "src/core/permissions",
-          "src/server.js"
-        ],
-        "routes": ["/api/health", "/api/config", "/api/agent-prompt"],
-        "lenses": ["api-auth-sse-fuzzer", "ui-theme-console-csp"],
-        "features": [
-          {
-            "id": "health-and-redaction",
-            "name": "Healthcheck, Headers & Config Redaction",
-            "description": "Unauthenticated health probe, baseline security headers, and secret scrubbing in /api/config.",
-            "route": "/api/health",
-            "routes": ["/api/health", "/api/config"],
-            "risk": "high",
-            "behaviors": [
-              {
-                "id": "health-returns-200-with-headers",
-                "title": "GET /api/health returns 200 with ok=true, authEnabled=true, and security headers including CSP and nosniff",
-                "kind": "assertion",
-                "partition": "happy",
-                "severity": "blocker",
-                "risk": "high",
-                "route": "/api/health"
-              },
-              {
-                "id": "config-redacts-secrets",
-                "title": "GET /api/config never exposes plaintext passwords, passwordHash, sessionSecret, runnerToken, or databaseUrl",
-                "kind": "intended_behavior",
-                "partition": "auth",
-                "severity": "blocker",
-                "risk": "high",
-                "route": "/api/config"
-              },
-              {
-                "id": "runner-token-blocked-on-operator-routes",
-                "title": "Runner Bearer tokens are restricted to runner protocol routes and blocked with 403 on operator-only routes",
-                "kind": "intended_behavior",
-                "partition": "auth",
-                "severity": "blocker",
-                "risk": "high",
-                "route": "/api/qa/overview"
-              }
-            ]
-          }
-        ]
-      },
-      {
-        "id": "agent-bus",
-        "name": "Inter-Agent Bus",
+        "id": "api-agent-bus",
+        "name": "Inter-Agent Bus API",
         "description": "Cross-agent notify, ephemeral read-only ask, and policy-narrowed delegation endpoints.",
+        "domain": "backend-api",
+        "surface": "api",
         "risk": "medium",
-        "codePaths": [
-          "src/routes/agent-bus.js",
-          "src/core/agent-bus.js",
-          "src/core/mcp-server.js",
-          "bin/handoff-mcp.js"
-        ],
+        "codePaths": ["src/routes/agent-bus.js", "src/core/agent-bus.js"],
         "routes": [
           "/api/agent-bus/notify",
           "/api/agent-bus/ask",
@@ -879,8 +1439,15 @@
             "id": "bus-validation-and-guards",
             "name": "Notify, Ask & Delegation Guards",
             "description": "Input validation and read-only session provenance restrictions on inter-agent bus routes.",
+            "surface": "api",
             "route": "/api/agent-bus/notify",
-            "routes": ["/api/agent-bus/notify", "/api/agent-bus/ask", "/api/agent-bus/delegate"],
+            "routes": [
+              "/api/agent-bus/notify",
+              "/api/agent-bus/ask",
+              "/api/agent-bus/ask/:sessionId",
+              "/api/agent-bus/delegate"
+            ],
+            "testRefs": ["test/v2-agent-bus.test.js"],
             "risk": "medium",
             "behaviors": [
               {
@@ -890,7 +1457,8 @@
                 "partition": "error",
                 "severity": "blocker",
                 "risk": "medium",
-                "route": "/api/agent-bus/notify"
+                "route": "/api/agent-bus/notify",
+                "testRefs": ["test/v2-agent-bus.test.js"]
               },
               {
                 "id": "readonly-sessions-cannot-notify",
@@ -899,37 +1467,24 @@
                 "partition": "auth",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/agent-bus/notify"
+                "route": "/api/agent-bus/notify",
+                "testRefs": ["test/v2-agent-bus.test.js"]
               }
             ]
           }
         ]
       },
       {
-        "id": "qa-workbench",
-        "name": "QA Workbench",
-        "description": "Top-nav QA Workbench API, Functionality Tree inspection, module-scoped bug-hunt dispatch, finding triage, and tree comments.",
+        "id": "api-qa-workbench",
+        "name": "QA Workbench API",
+        "description": "Docker-safe DB-only QA Workbench endpoints for overview rollups, project trees, feature/module bug-hunts, finding triage, comments, and tree apply PRs.",
+        "domain": "backend-api",
+        "surface": "api",
         "risk": "high",
         "codePaths": [
           "src/routes/qa.js",
-          "src/core/qa/sandbox-entry.js",
-          "src/core/qa/functionality-tree.js",
-          "src/core/qa/manifest.js",
-          "src/core/qa/workbench.js",
-          "public/js/modules/qa-workbench.js",
-          "public/js/modules/qa-workbench-controller.js",
-          "src/core/qa/tree-discovery.js",
-          "src/core/qa/coverage.js",
-          "src/core/qa/sandbox.js",
-          "src/core/qa/snapshot-sync.js",
-          "src/core/qa/bug-hunt-runner.js",
           "src/core/qa/qa-db-store.js",
-          "src/core/qa/adapters.js",
-          "src/core/qa/browser-setup.js",
-          "src/core/qa/mcp-server.js",
-          "src/core/qa/prompts.js",
-          "src/core/qa/plugins",
-          "bin/handoff-qa-mcp.js"
+          "src/core/qa/workbench.js"
         ],
         "routes": [
           "/api/qa/overview",
@@ -940,19 +1495,22 @@
           "/api/projects/:slug/qa/comments/:id",
           "/api/projects/:slug/qa/tree/apply"
         ],
-        "lenses": ["ui-theme-console-csp", "api-auth-sse-fuzzer", "fresh-first-run-explorer"],
+        "lenses": ["api-auth-sse-fuzzer", "fresh-first-run-explorer"],
         "features": [
           {
             "id": "qa-overview-and-comments",
             "name": "QA Overview, Tree View & Comments",
-            "description": "Operator-only QA overview, project tree inspection, and tree node annotation lifecycle.",
+            "description": "Operator-only QA overview, project tree inspection, deepen_module tree apply, and tree node annotation lifecycle.",
+            "surface": "api",
             "route": "/api/qa/overview",
             "routes": [
               "/api/qa/overview",
               "/api/projects/:slug/qa",
               "/api/projects/:slug/qa/comments",
+              "/api/projects/:slug/qa/comments/:id",
               "/api/projects/:slug/qa/tree/apply"
             ],
+            "testRefs": ["test/v2-qa-workbench.test.js"],
             "risk": "high",
             "behaviors": [
               {
@@ -962,7 +1520,8 @@
                 "partition": "happy",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/qa/overview"
+                "route": "/api/qa/overview",
+                "testRefs": ["test/v2-qa-workbench.test.js"]
               },
               {
                 "id": "qa-routes-reject-runner-bearer",
@@ -971,38 +1530,43 @@
                 "partition": "auth",
                 "severity": "blocker",
                 "risk": "high",
-                "route": "/api/qa/overview"
+                "route": "/api/qa/overview",
+                "testRefs": ["test/v2-qa-workbench.test.js"]
               },
               {
                 "id": "qa-project-comments-crud",
-                "title": "Operator can inspect /api/projects/demo-app/qa and create/delete Functionality Tree comments",
+                "title": "Operator can inspect /api/projects/demo-app/qa, create/delete tree comments, and queue deepen_module PRs",
                 "kind": "assertion",
                 "partition": "happy",
                 "severity": "blocker",
                 "risk": "medium",
-                "route": "/api/projects/:slug/qa/comments"
+                "route": "/api/projects/:slug/qa/comments",
+                "testRefs": ["test/v2-qa-workbench.test.js"]
               }
             ]
           },
           {
             "id": "qa-bug-hunt-and-sandbox-boundaries",
-            "name": "Bug-Hunt Dispatch & Sandbox Boundaries",
-            "description": "Module-scoped bug-hunt validation plus explicit sandbox stubbed and non-testable boundaries.",
+            "name": "Feature/Module Bug-Hunt Dispatch & Sandbox Boundaries",
+            "description": "Feature- and module-scoped bug-hunt validation plus explicit sandbox stubbed and non-testable boundaries.",
+            "surface": "api",
             "route": "/api/projects/:slug/qa/bug-hunt",
             "routes": [
               "/api/projects/:slug/qa/bug-hunt",
               "/api/projects/:slug/qa/findings/:id/triage"
             ],
+            "testRefs": ["test/v2-qa-workbench.test.js"],
             "risk": "high",
             "behaviors": [
               {
                 "id": "bug-hunt-rejects-invalid-lens-or-general",
-                "title": "POST /api/projects/:slug/qa/bug-hunt rejects unknown lens IDs or the general slug with 400",
+                "title": "POST /api/projects/:slug/qa/bug-hunt rejects unknown lens IDs, malformed scopeNodeIds, or the general slug with 400",
                 "kind": "assertion",
                 "partition": "boundary",
                 "severity": "blocker",
                 "risk": "medium",
-                "route": "/api/projects/:slug/qa/bug-hunt"
+                "route": "/api/projects/:slug/qa/bug-hunt",
+                "testRefs": ["test/v2-qa-workbench.test.js"]
               },
               {
                 "id": "sandbox-uses-memory-db-store",
@@ -1021,6 +1585,912 @@
                 "severity": "inconvenience",
                 "risk": "low",
                 "route": "/api/projects/:slug/qa/bug-hunt"
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "security-hardening",
+        "name": "Server Hardening & Privilege Separation",
+        "description": "Healthcheck posture, CSP and HTTP security headers, secret redaction, and operator-vs-runner privilege separation.",
+        "domain": "security-ops",
+        "surface": "security",
+        "risk": "high",
+        "codePaths": [
+          "src/server.js",
+          "src/core/hardening.js",
+          "src/core/security.js",
+          "src/core/config.js"
+        ],
+        "routes": ["/api/", "/api/health", "/api/config", "/api/agent-prompt"],
+        "lenses": ["api-auth-sse-fuzzer", "ui-theme-console-csp"],
+        "features": [
+          {
+            "id": "health-and-redaction",
+            "name": "Healthcheck, Headers & Config Redaction",
+            "description": "Unauthenticated health probe, baseline security headers, API boundary guard, and secret scrubbing in /api/config.",
+            "surface": "security",
+            "route": "/api/health",
+            "routes": ["/api/", "/api/health", "/api/config", "/api/agent-prompt"],
+            "testRefs": [
+              "test/v2-hardened-profile.test.js",
+              "test/v2-hardening-pack.test.js",
+              "test/v2-security-audit.test.js"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "health-returns-200-with-headers",
+                "title": "GET /api/health returns 200 with ok=true, authEnabled=true, and security headers including CSP and nosniff",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/health",
+                "testRefs": ["test/v2-hardening-pack.test.js"]
+              },
+              {
+                "id": "config-redacts-secrets",
+                "title": "GET /api/config never exposes plaintext passwords, passwordHash, sessionSecret, runnerToken, or databaseUrl",
+                "kind": "intended_behavior",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/config",
+                "testRefs": ["test/v2-hardened-profile.test.js"]
+              },
+              {
+                "id": "runner-token-blocked-on-operator-routes",
+                "title": "Runner Bearer tokens are restricted to runner protocol routes and blocked with 403 on operator-only routes",
+                "kind": "intended_behavior",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/qa/overview",
+                "testRefs": ["test/v2-security-audit.test.js"]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "security-permission-validators",
+        "name": "Permission Policy & Command Validators",
+        "description": "Fail-closed shell command parsing, read-only/delivery/merge/python validators, and MCP tool allowlists for sandboxed agent turns.",
+        "domain": "security-ops",
+        "surface": "security",
+        "risk": "high",
+        "codePaths": [
+          "src/core/permission-policy.js",
+          "src/core/permissions/shell-parser.js",
+          "src/core/permissions/command-validators.js",
+          "src/core/permissions/delivery-validators.js",
+          "src/core/permissions/handoff-policy.js",
+          "src/core/permissions/mcp-policy.js",
+          "src/core/permissions/merge-validators.js",
+          "src/core/permissions/python-validators.js"
+        ],
+        "routes": [],
+        "lenses": ["api-auth-sse-fuzzer"],
+        "features": [
+          {
+            "id": "shell-and-command-validators",
+            "name": "Shell Parser & Read-Only Command Validators",
+            "description": "AST-safe shell tokenization and allowlist validation in shell-parser, command-validators, and python-validators.",
+            "surface": "security",
+            "codePaths": [
+              "src/core/permission-policy.js",
+              "src/core/permissions/shell-parser.js",
+              "src/core/permissions/command-validators.js",
+              "src/core/permissions/python-validators.js"
+            ],
+            "testRefs": [
+              "test/v2-permission-policy.test.js",
+              "test/v2-acp-permissions.test.js"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "shell-parser-blocks-chained-mutations",
+                "title": "shell-parser and command-validators reject chained shell escapes, output redirections, and destructive commands in read-only turns",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "expected": "Compound shell bypass attempts are denied fail-closed.",
+                "testRefs": ["test/v2-permission-policy.test.js"]
+              },
+              {
+                "id": "python-validator-blocks-side-effects",
+                "title": "python-validators restricts read-only inline python commands from executing mutating os/subprocess/file writes",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-permission-policy.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "delivery-merge-mcp-validators",
+            "name": "Delivery, Merge & MCP Tool Policy Guards",
+            "description": "Stage-scoped git push/PR delivery checks, merge guardrails, handoff CLI policy, and QA MCP tool gating.",
+            "surface": "security",
+            "codePaths": [
+              "src/core/permissions/delivery-validators.js",
+              "src/core/permissions/handoff-policy.js",
+              "src/core/permissions/mcp-policy.js",
+              "src/core/permissions/merge-validators.js"
+            ],
+            "testRefs": [
+              "test/v2-permission-policy.test.js",
+              "test/v2-acp-permissions.test.js"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "delivery-and-merge-validators-protect-default-branch",
+                "title": "delivery-validators and merge-validators block direct pushes or merges targeting protected default branches",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-permission-policy.test.js"]
+              },
+              {
+                "id": "mcp-and-handoff-policy-enforce-stage-scope",
+                "title": "mcp-policy and handoff-policy gate QA MCP tools and mutating handoff CLI commands by stage and sandbox policy",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": [
+                  "test/v2-permission-policy.test.js",
+                  "test/v2-acp-permissions.test.js"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "engine-orchestrator-recovery",
+        "name": "Orchestrator & Turn/Stall/Orphan Recovery",
+        "description": "Cross-harness multi-stage orchestration, design rubric prompts, failure triage, watchdog, and turn/stall/orphan recovery loops.",
+        "domain": "agent-engine",
+        "surface": "engine",
+        "risk": "high",
+        "codePaths": [
+          "src/core/orchestrator.js",
+          "src/core/cross-harness-orchestrator.js",
+          "src/core/design-rubric.js",
+          "src/core/agent-tools-prompt.js",
+          "src/core/failure-triage.js",
+          "src/core/orphan-recovery.js",
+          "src/core/stall-recovery.js",
+          "src/core/turn-recovery.js",
+          "src/core/session-watchdog.js",
+          "src/core/utility-scheduler.js"
+        ],
+        "routes": [],
+        "lenses": [],
+        "features": [
+          {
+            "id": "cross-harness-stages",
+            "name": "Cross-Harness Stage Orchestration & Rubric",
+            "description": "Plan, implement, independent review, stage QA, and delivery prompt orchestration with rubric and agent tool contracts.",
+            "surface": "engine",
+            "codePaths": [
+              "src/core/orchestrator.js",
+              "src/core/cross-harness-orchestrator.js",
+              "src/core/design-rubric.js",
+              "src/core/agent-tools-prompt.js"
+            ],
+            "testRefs": [
+              "test/orchestrator.test.js",
+              "test/cross-harness-orchestrator.test.js",
+              "test/design-rubric.test.js",
+              "test/v2-agent-tools-prompt.test.js"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "cross-harness-advances-stages-deterministically",
+                "title": "cross-harness-orchestrator transitions cleanly across plan, implement, review, stage-qa, and delivery without duplicate dispatches",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": [
+                  "test/cross-harness-orchestrator.test.js",
+                  "test/orchestrator.test.js"
+                ]
+              },
+              {
+                "id": "design-rubric-and-tool-prompts-inject-contracts",
+                "title": "design-rubric and agent-tools-prompt assemble deterministic stage instructions and inter-agent bus usage rules",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "inconvenience",
+                "risk": "medium",
+                "testRefs": [
+                  "test/design-rubric.test.js",
+                  "test/v2-agent-tools-prompt.test.js"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "recovery-and-watchdog",
+            "name": "Turn, Stall & Orphan Recovery + Watchdog",
+            "description": "Automatic detection and bounded recovery of stalled turns, orphaned sessions, failure triage, and utility scheduling.",
+            "surface": "engine",
+            "codePaths": [
+              "src/core/failure-triage.js",
+              "src/core/orphan-recovery.js",
+              "src/core/stall-recovery.js",
+              "src/core/turn-recovery.js",
+              "src/core/session-watchdog.js",
+              "src/core/utility-scheduler.js"
+            ],
+            "testRefs": [
+              "test/v2-turn-recovery.test.js",
+              "test/v2-session-watchdog.test.js",
+              "test/v2-failure-triage.test.js",
+              "test/v2-utility-scheduler.test.js"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "turn-and-stall-recovery-resume-cleanly",
+                "title": "turn-recovery and stall-recovery classify interrupted turns and retry safely within bounded limits",
+                "kind": "assertion",
+                "partition": "error",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-turn-recovery.test.js"]
+              },
+              {
+                "id": "watchdog-and-orphan-recovery-reclaim-dead-sessions",
+                "title": "session-watchdog and orphan-recovery fail or reclaim sessions orphaned by crashed runners",
+                "kind": "assertion",
+                "partition": "error",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-session-watchdog.test.js"]
+              },
+              {
+                "id": "failure-triage-and-utility-scheduler",
+                "title": "failure-triage categorizes transient vs fatal CLI errors and utility-scheduler paces background sweeps",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "inconvenience",
+                "risk": "medium",
+                "testRefs": [
+                  "test/v2-failure-triage.test.js",
+                  "test/v2-utility-scheduler.test.js"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "engine-runner-transports",
+        "name": "Runner Loop, ACP & Stream Transports",
+        "description": "Host runner polling loop, ACP JSON-RPC stdio client, NDJSON stream parser, API client, and shared handoff operations.",
+        "domain": "agent-engine",
+        "surface": "engine",
+        "risk": "high",
+        "codePaths": [
+          "src/core/runner.js",
+          "src/core/acp-client.js",
+          "src/core/acp-session.js",
+          "src/core/stream-parser.js",
+          "src/core/api-client.js",
+          "src/core/handoff-ops.js"
+        ],
+        "routes": [],
+        "lenses": [],
+        "features": [
+          {
+            "id": "acp-and-stream-transports",
+            "name": "ACP Client, Stream Parser & Runner Loop",
+            "description": "Session claiming, ACP JSON-RPC lifecycle, NDJSON event parsing, and authenticated API client operations.",
+            "surface": "engine",
+            "codePaths": [
+              "src/core/runner.js",
+              "src/core/acp-client.js",
+              "src/core/acp-session.js",
+              "src/core/stream-parser.js",
+              "src/core/api-client.js",
+              "src/core/handoff-ops.js"
+            ],
+            "testRefs": [
+              "test/v2-acp-client.test.js",
+              "test/v2-stream-runner.test.js",
+              "test/v2-api-client-ops.test.js"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "acp-client-streams-and-relays-permissions",
+                "title": "acp-client and acp-session stream JSON-RPC turns and relay interactive permission prompts cleanly",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-acp-client.test.js"]
+              },
+              {
+                "id": "stream-parser-handles-partial-ndjson",
+                "title": "stream-parser and runner assemble partial NDJSON lines and batch session events reliably",
+                "kind": "assertion",
+                "partition": "boundary",
+                "severity": "blocker",
+                "risk": "medium",
+                "testRefs": ["test/v2-stream-runner.test.js"]
+              },
+              {
+                "id": "api-client-and-handoff-ops-retry-and-format",
+                "title": "api-client and handoff-ops send authenticated runner requests and normalize CLI/MCP responses",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "testRefs": ["test/v2-api-client-ops.test.js"]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "engine-harnesses",
+        "name": "Harness Registry & Model Discovery",
+        "description": "Multi-harness CLI adapters (agy, claude, codex, gemini, opencode, custom), live model discovery, stream exec, and skill sync.",
+        "domain": "agent-engine",
+        "surface": "engine",
+        "risk": "medium",
+        "codePaths": [
+          "src/core/harnesses/index.js",
+          "src/core/harnesses/base.js",
+          "src/core/harnesses/catalog.js",
+          "src/core/harnesses/agy.js",
+          "src/core/harnesses/claude.js",
+          "src/core/harnesses/codex.js",
+          "src/core/harnesses/gemini.js",
+          "src/core/harnesses/opencode.js",
+          "src/core/harnesses/custom.js",
+          "src/core/harnesses/model-discovery.js",
+          "src/core/harnesses/skill-sync.js",
+          "src/core/harnesses/stream-exec.js"
+        ],
+        "routes": [],
+        "lenses": [],
+        "features": [
+          {
+            "id": "harness-adapters-and-catalog",
+            "name": "Harness Adapters & Model Catalog",
+            "description": "Command construction and capability registration across agy, claude, codex, gemini, opencode, and custom harnesses.",
+            "surface": "engine",
+            "codePaths": [
+              "src/core/harnesses/index.js",
+              "src/core/harnesses/base.js",
+              "src/core/harnesses/catalog.js",
+              "src/core/harnesses/agy.js",
+              "src/core/harnesses/claude.js",
+              "src/core/harnesses/codex.js",
+              "src/core/harnesses/gemini.js",
+              "src/core/harnesses/opencode.js",
+              "src/core/harnesses/custom.js"
+            ],
+            "testRefs": [
+              "test/v2-harnesses.test.js",
+              "test/v2-harnesses-phase2.test.js"
+            ],
+            "risk": "medium",
+            "behaviors": [
+              {
+                "id": "harness-registry-resolves-all-adapters",
+                "title": "Harness registry resolves agy, claude, codex, gemini, opencode, and custom adapters with deterministic CLI flags",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "testRefs": ["test/v2-harnesses.test.js"]
+              },
+              {
+                "id": "harness-catalog-validates-models-and-efforts",
+                "title": "catalog and base enforce valid model IDs and reasoning effort levels per harness",
+                "kind": "assertion",
+                "partition": "boundary",
+                "severity": "inconvenience",
+                "risk": "medium",
+                "testRefs": ["test/v2-harnesses-phase2.test.js"]
+              },
+              {
+                "id": "harness-sandbox-flags-enforced",
+                "title": "Read-only and QA sandbox sessions pass strict non-mutating flags to every CLI harness adapter",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-harnesses.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "model-discovery-and-skill-sync",
+            "name": "Model Discovery, Stream Exec & Skill Sync",
+            "description": "Live model catalog probing, subprocess stream execution, and cross-harness skill synchronization.",
+            "surface": "engine",
+            "codePaths": [
+              "src/core/harnesses/model-discovery.js",
+              "src/core/harnesses/skill-sync.js",
+              "src/core/harnesses/stream-exec.js"
+            ],
+            "testRefs": [
+              "test/v2-harnesses-phase2.test.js",
+              "test/v2-model-selection-phase1.test.js"
+            ],
+            "risk": "medium",
+            "behaviors": [
+              {
+                "id": "model-discovery-parses-live-lists",
+                "title": "model-discovery caches discovered models and degrades cleanly when a CLI binary is absent",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "inconvenience",
+                "risk": "low",
+                "testRefs": ["test/v2-model-selection-phase1.test.js"]
+              },
+              {
+                "id": "stream-exec-enforces-timeouts",
+                "title": "stream-exec handles stdout/stderr framing and cancels runaway child processes cleanly",
+                "kind": "assertion",
+                "partition": "error",
+                "severity": "blocker",
+                "risk": "medium",
+                "testRefs": ["test/v2-harnesses-phase2.test.js"]
+              },
+              {
+                "id": "skill-sync-installs-handoff-skill",
+                "title": "skill-sync writes idempotent Handoff skill instructions without clobbering unrelated user files",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "inconvenience",
+                "risk": "low",
+                "testRefs": ["test/v2-harnesses.test.js"]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "engine-git-delivery-ops",
+        "name": "Git Delivery, Hygiene, Doctor & Setup",
+        "description": "Deterministic PR/merge readiness checks, branch hygiene pruning, host diagnostics, and interactive setup wizard.",
+        "domain": "agent-engine",
+        "surface": "engine",
+        "risk": "high",
+        "codePaths": [
+          "src/core/git-delivery.js",
+          "src/core/git-hygiene.js",
+          "src/core/doctor.js",
+          "src/core/setup-wizard.js"
+        ],
+        "routes": [],
+        "lenses": [],
+        "features": [
+          {
+            "id": "git-delivery-and-hygiene",
+            "name": "Git Delivery Readiness & Branch Hygiene",
+            "description": "Branch/PR verification before merge cards and safe pruning of merged feature branches.",
+            "surface": "engine",
+            "codePaths": [
+              "src/core/git-delivery.js",
+              "src/core/git-hygiene.js"
+            ],
+            "testRefs": [
+              "test/v2-git-hygiene.test.js",
+              "test/v2-pr-merge-approvals.test.js"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "git-delivery-verifies-pr-and-clean-tree",
+                "title": "git-delivery verifies clean working tree, non-default branch, and PR readiness before merge approval",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-pr-merge-approvals.test.js"]
+              },
+              {
+                "id": "git-hygiene-prunes-merged-branches-safely",
+                "title": "git-hygiene skips protected branches and unmerged local work when pruning stale branches",
+                "kind": "assertion",
+                "partition": "boundary",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-git-hygiene.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "doctor-and-setup-wizard",
+            "name": "Host Diagnostics & Setup Wizard",
+            "description": "Runtime/QA doctor checks and initial deployment setup wizard.",
+            "surface": "engine",
+            "codePaths": [
+              "src/core/doctor.js",
+              "src/core/setup-wizard.js"
+            ],
+            "testRefs": [
+              "test/deploy-phase1.test.js",
+              "test/v2-qa-coverage.test.js"
+            ],
+            "risk": "medium",
+            "behaviors": [
+              {
+                "id": "doctor-reports-qa-tree-completeness",
+                "title": "doctor audits Node/Python/Chromium prerequisites, .handoff/qa.json validity, and tree completeness blind spots",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "testRefs": ["test/v2-qa-coverage.test.js"]
+              },
+              {
+                "id": "setup-wizard-generates-secure-config",
+                "title": "setup-wizard validates secrets and writes .handoff-config.json with safe defaults",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "inconvenience",
+                "risk": "medium",
+                "testRefs": ["test/deploy-phase1.test.js"]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "engine-qa-core",
+        "name": "QA Tree Compiler, Sandbox & Plugins",
+        "description": "Functionality Tree v2 schema compiler, static multi-surface discovery and completeness auditor, loopback sandbox, snapshot sync, bug-hunt runner, and QA plugins.",
+        "domain": "agent-engine",
+        "surface": "engine",
+        "risk": "high",
+        "codePaths": [
+          "src/core/qa/functionality-tree.js",
+          "src/core/qa/tree-discovery.js",
+          "src/core/qa/manifest.js",
+          "src/core/qa/coverage.js",
+          "src/core/qa/sandbox.js",
+          "src/core/qa/sandbox-entry.js",
+          "src/core/qa/snapshot-sync.js",
+          "src/core/qa/bug-hunt-runner.js",
+          "src/core/qa/adapters.js",
+          "src/core/qa/browser-setup.js",
+          "src/core/qa/prompts.js",
+          "src/core/qa/plugins/browser-bridge.js",
+          "src/core/qa/plugins/http-fuzzer.js",
+          "src/core/qa/plugins/mcp-probe.js",
+          "src/core/qa/plugins/sse-breaker.js"
+        ],
+        "routes": [],
+        "lenses": [],
+        "features": [
+          {
+            "id": "tree-schema-and-completeness",
+            "name": "Tree Schema v2, Discovery & Completeness Auditor",
+            "description": "Fail-closed v2 manifest/tree validation, dangling codePaths/testRefs detection, and blind-spot completeness scoring.",
+            "surface": "engine",
+            "codePaths": [
+              "src/core/qa/functionality-tree.js",
+              "src/core/qa/tree-discovery.js",
+              "src/core/qa/manifest.js",
+              "src/core/qa/coverage.js"
+            ],
+            "testRefs": [
+              "test/v2-qa-functionality-tree.test.js",
+              "test/v2-qa-manifest.test.js",
+              "test/v2-qa-coverage.test.js"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "tree-compiler-validates-and-detects-dangling-refs",
+                "title": "functionality-tree and manifest validate v2 schema fail-closed and report dangling codePaths and testRefs",
+                "kind": "assertion",
+                "partition": "boundary",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": [
+                  "test/v2-qa-functionality-tree.test.js",
+                  "test/v2-qa-manifest.test.js"
+                ]
+              },
+              {
+                "id": "completeness-auditor-flags-catchall-and-blindspots",
+                "title": "tree-discovery computes honest completenessPct across files, routes, UI surfaces, CLI/MCP, and shallow catch-all modules",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-qa-functionality-tree.test.js"]
+              },
+              {
+                "id": "coverage-rubric-enforces-proof-or-silence",
+                "title": "coverage applies Proof-or-Silence tiering and deterministic 3-bucket Tested/Stubbed/Cannot-Be-Tested matrices",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-qa-coverage.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "sandbox-snapshot-and-bughunt",
+            "name": "Loopback Sandbox, Snapshot Sync & Bug-Hunt Runner",
+            "description": "Ephemeral loopback sandbox lifecycle, change-gated snapshot sync, safe TIA baselines, and bug-hunt orchestration.",
+            "surface": "engine",
+            "codePaths": [
+              "src/core/qa/sandbox.js",
+              "src/core/qa/sandbox-entry.js",
+              "src/core/qa/snapshot-sync.js",
+              "src/core/qa/bug-hunt-runner.js",
+              "src/core/qa/adapters.js",
+              "src/core/qa/browser-setup.js",
+              "src/core/qa/prompts.js"
+            ],
+            "testRefs": [
+              "test/v2-qa-sandbox.test.js",
+              "test/qa-sandbox-entry.test.js",
+              "test/v2-qa-orchestrator.test.js"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "sandbox-boots-isolated-loopback",
+                "title": "sandbox, sandbox-entry, and adapters boot ephemeral 127.0.0.1 targets with stripped host secrets",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": [
+                  "test/v2-qa-sandbox.test.js",
+                  "test/qa-sandbox-entry.test.js"
+                ]
+              },
+              {
+                "id": "snapshot-sync-tracks-ancestor-tia",
+                "title": "snapshot-sync computes ancestor-checked TIA diffs and publishes tree completeness snapshots",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "testRefs": ["test/v2-qa-workbench.test.js"]
+              },
+              {
+                "id": "bug-hunt-runner-preserves-safe-tia-baselines",
+                "title": "bug-hunt-runner scopes L2 feature hunts without falsely advancing L1 module TIA baselines",
+                "kind": "assertion",
+                "partition": "boundary",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-qa-orchestrator.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "qa-verification-plugins",
+            "name": "QA Verification Plugins (Browser, HTTP, SSE, MCP)",
+            "description": "Sandboxed browser-bridge, http-fuzzer, sse-breaker, and mcp-probe plugins.",
+            "surface": "engine",
+            "codePaths": [
+              "src/core/qa/plugins/browser-bridge.js",
+              "src/core/qa/plugins/http-fuzzer.js",
+              "src/core/qa/plugins/mcp-probe.js",
+              "src/core/qa/plugins/sse-breaker.js"
+            ],
+            "testRefs": ["test/v2-qa-mcp.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "http-fuzzer-and-sse-breaker-stay-loopback",
+                "title": "http-fuzzer and sse-breaker probe only loopback sandbox URLs and report structured evidence",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-qa-mcp.test.js"]
+              },
+              {
+                "id": "browser-bridge-and-mcp-probe-gate-safely",
+                "title": "browser-bridge and mcp-probe enforce loopback origin guards and bounded timeouts",
+                "kind": "assertion",
+                "partition": "boundary",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-qa-mcp.test.js"]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "cli-handoff",
+        "name": "Handoff CLI Commands",
+        "description": "Command-line interface in bin/handoff.js covering setup, diagnostics, project lifecycle, proposals, bus commands, QA tools, and host runner control.",
+        "domain": "cli-mcp",
+        "surface": "cli",
+        "risk": "medium",
+        "codePaths": ["bin/handoff.js"],
+        "routes": [],
+        "lenses": ["fresh-first-run-explorer"],
+        "features": [
+          {
+            "id": "cli-setup-and-diagnostics",
+            "name": "Setup, Pairing, Config, Migrations & QA Diagnostics",
+            "description": "Host bootstrap, diagnostics, and QA tooling commands in bin/handoff.js.",
+            "surface": "cli",
+            "codePaths": ["bin/handoff.js"],
+            "testRefs": [
+              "test/deploy-phase1.test.js",
+              "test/deploy-phase2.test.js",
+              "test/v2-qa-functionality-tree.test.js"
+            ],
+            "risk": "medium",
+            "behaviors": [
+              {
+                "id": "cli-setup-pair-configure-set-password",
+                "title": "CLI setup, pair, configure, set-password, migrate, import-markdown, discover, and sync-skills execute cleanly",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "testRefs": ["test/deploy-phase1.test.js"]
+              },
+              {
+                "id": "cli-doctor-qa-seed-init-qa-browser-prune",
+                "title": "CLI doctor, qa-seed, init-qa, setup-qa-browser, bug-hunt, and prune-branches validate contracts and report structured status",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "testRefs": ["test/v2-qa-functionality-tree.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "cli-items-projects-proposals",
+            "name": "Projects, Items, Proposals, Bus & Runner Commands",
+            "description": "Board inspection, project lifecycle, proposal submission, inter-agent bus, and host runner daemon CLI subcommands.",
+            "surface": "cli",
+            "codePaths": ["bin/handoff.js"],
+            "testRefs": [
+              "test/v2-api-client-ops.test.js",
+              "test/v2-agent-bus.test.js"
+            ],
+            "risk": "medium",
+            "behaviors": [
+              {
+                "id": "cli-project-lifecycle-commands",
+                "title": "CLI projects, init-project, new-project, create-project, start-project, provision-project, and map-project manage workspaces",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "testRefs": ["test/v2-project-provisioning.test.js"]
+              },
+              {
+                "id": "cli-items-proposals-and-bus",
+                "title": "CLI list, show, proposals, message, dispatch, notify, ask, delegate, propose-create, propose-dispatch, propose-update, and propose-merge operate against server API",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": [
+                  "test/v2-api-client-ops.test.js",
+                  "test/v2-agent-bus.test.js"
+                ]
+              },
+              {
+                "id": "cli-status-runner-watch",
+                "title": "CLI status, runner, and watch report runner health, execute polling loop, and follow live events",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "testRefs": ["test/v2-stream-runner.test.js"]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "mcp-servers",
+        "name": "Handoff & QA MCP Servers",
+        "description": "Stdio MCP servers exposing Handoff workbench tools (handoff_*) and sandboxed QA verification tools (qa_*).",
+        "domain": "cli-mcp",
+        "surface": "mcp",
+        "risk": "high",
+        "codePaths": [
+          "bin/handoff-mcp.js",
+          "src/core/mcp-server.js",
+          "bin/handoff-qa-mcp.js",
+          "src/core/qa/mcp-server.js"
+        ],
+        "routes": [],
+        "lenses": ["api-auth-sse-fuzzer"],
+        "features": [
+          {
+            "id": "handoff-mcp-tools",
+            "name": "Handoff Workbench MCP Tools",
+            "description": "Read, proposal, dispatch, and inter-agent bus tools exposed by bin/handoff-mcp.js and src/core/mcp-server.js.",
+            "surface": "mcp",
+            "codePaths": ["bin/handoff-mcp.js", "src/core/mcp-server.js"],
+            "testRefs": ["test/v2-mcp-server.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "mcp-read-and-status-tools",
+                "title": "MCP tools handoff_projects, handoff_list, handoff_show, handoff_status, and handoff_proposals return structured JSON snapshots",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "testRefs": ["test/v2-mcp-server.test.js"]
+              },
+              {
+                "id": "mcp-proposal-and-dispatch-tools",
+                "title": "MCP tools handoff_propose_create, handoff_propose_update, handoff_propose_dispatch, handoff_propose_merge, and handoff_dispatch enforce input schemas",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-mcp-server.test.js"]
+              },
+              {
+                "id": "mcp-bus-tools",
+                "title": "MCP tools handoff_notify, handoff_ask, and handoff_delegate relay inter-agent communication with policy provenance",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-mcp-server.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "qa-mcp-tools",
+            "name": "Sandboxed QA Verification MCP Tools",
+            "description": "Loopback HTTP, SSE, MCP, log, and headless browser tools exposed by bin/handoff-qa-mcp.js and src/core/qa/mcp-server.js.",
+            "surface": "mcp",
+            "codePaths": ["bin/handoff-qa-mcp.js", "src/core/qa/mcp-server.js"],
+            "testRefs": ["test/v2-qa-mcp.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "qa-mcp-http-sse-mcp-log-tools",
+                "title": "QA MCP tools qa_sandbox_logs, qa_http_probe, qa_http_fuzz, qa_sse_probe, and qa_mcp_probe enforce loopback boundaries",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-qa-mcp.test.js"]
+              },
+              {
+                "id": "qa-mcp-browser-tools",
+                "title": "QA MCP tools qa_browser_navigate, qa_browser_snapshot, qa_browser_action, and qa_browser_screenshot drive Chromium safely inside loopback",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-qa-mcp.test.js"]
               }
             ]
           }

@@ -48,6 +48,7 @@ import {
   normalizeQaTelemetryPayload,
   shouldAdvanceQaBaseline,
   computeProjectQaOnboardingStatus,
+  validateDeepenModuleTarget,
   buildQaTreeApplyTicket,
 } from './qa/workbench.js';
 
@@ -3454,17 +3455,21 @@ export class MemoryDbStore {
     let nextStaleUnknownBase = Boolean(prevState?.stale_unknown_base);
 
     if (canAdvanceBaseline) {
-      if (telemetry.scopeModuleIds.length === 0) {
+      const l1ScopeModuleIds = telemetry.l1ScopeModuleIds;
+      const l2ScopeFeatureIds = telemetry.l2ScopeFeatureIds;
+      if (l1ScopeModuleIds.length === 0 && l2ScopeFeatureIds.length === 0) {
         nextLastQaSha = telemetry.headSha;
         nextModuleQaShas = {};
         nextChangedPaths = {};
         nextStaleUnknownBase = false;
-      } else {
-        for (const mid of telemetry.scopeModuleIds) {
+      } else if (l1ScopeModuleIds.length > 0) {
+        for (const mid of l1ScopeModuleIds) {
           nextModuleQaShas[mid] = telemetry.headSha;
           nextChangedPaths[mid] = [];
         }
       }
+      // Feature-only scoped sweeps (l1ScopeModuleIds.length === 0 && l2ScopeFeatureIds.length > 0)
+      // NEVER advance global last_qa_sha or parent L1 module_qa_shas[parentModuleId].
     }
 
     const nextState = {
@@ -3735,6 +3740,8 @@ export class MemoryDbStore {
     {
       mode = 'bootstrap',
       commentIds = null,
+      moduleId = '',
+      unmappedPaths = null,
       createProposalOnly = false,
       dispatchNow = true,
       note = '',
@@ -3753,6 +3760,12 @@ export class MemoryDbStore {
       err.status = 400;
       throw err;
     }
+
+    let deepenTarget = null;
+    if (cleanMode === 'deepen_module') {
+      deepenTarget = validateDeepenModuleTarget({ moduleId, unmappedPaths });
+    }
+
     const project = this.projects.get(cleanSlug);
     if (!project) {
       const err = new Error(`Project "${cleanSlug}" not found.`);
@@ -3814,6 +3827,8 @@ export class MemoryDbStore {
       mode: cleanMode,
       comments: targetComments,
       note,
+      moduleId: deepenTarget?.moduleId || '',
+      unmappedPaths: deepenTarget?.unmappedPaths || null,
     });
     const now = new Date().toISOString();
     const lockedIds = targetComments.map((c) => c.id);
@@ -3878,6 +3893,10 @@ export class MemoryDbStore {
         metadata: {
           qa_tree_apply_mode: cleanMode,
           ...(lockedIds.length > 0 ? { qa_tree_comment_ids: lockedIds } : {}),
+          ...(deepenTarget?.moduleId ? { qa_tree_module_id: deepenTarget.moduleId } : {}),
+          ...(deepenTarget?.unmappedPaths?.length > 0
+            ? { qa_tree_unmapped_paths: deepenTarget.unmappedPaths }
+            : {}),
         },
       });
     }

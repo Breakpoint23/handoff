@@ -4,7 +4,10 @@ import { getClientIp } from '../core/auth.js';
 import { isFeatureEnabled, sendFeatureDisabled } from '../core/hardening.js';
 import { computeTreeStaleness } from '../core/qa/functionality-tree.js';
 import { QA_LENSES } from '../core/qa/prompts.js';
-import { computeProjectQaOnboardingStatus } from '../core/qa/workbench.js';
+import {
+  QA_SLUG_ID_RE,
+  computeProjectQaOnboardingStatus,
+} from '../core/qa/workbench.js';
 
 /**
  * Docker-safe, DB-only QA Workbench HTTP routes (FEAT-095).
@@ -193,7 +196,25 @@ export function createQaHandlers({
       }
 
       const body = await readJsonBody(req);
-      const modules = parseStringList(body.modules ?? body.moduleIds ?? body.module_ids);
+      const scopeNodeIds = parseStringList([
+        ...parseStringList(body.scopeNodeIds ?? body.scope_node_ids ?? body.nodes),
+        ...parseStringList(body.modules ?? body.moduleIds ?? body.module_ids),
+      ]);
+      const invalidScopes = scopeNodeIds.filter((s) => {
+        if (!s || /[\s\0\r\n]/.test(s) || s.includes('..') || s.startsWith('/') || s.endsWith('/')) {
+          return true;
+        }
+        const parts = s.split('/');
+        if (parts.length > 2) return true;
+        return parts.some((p) => !p || !QA_SLUG_ID_RE.test(p));
+      });
+      if (invalidScopes.length > 0) {
+        sendJson(res, 400, {
+          error: `Malformed QA scope target(s): ${invalidScopes.join(', ')}. Use <moduleId> or <moduleId>/<featureId>.`,
+        });
+        return true;
+      }
+
       const lenses = parseStringList(body.lenses);
       const invalidLenses = lenses.filter((l) => !VALID_LENS_IDS.has(l));
       if (invalidLenses.length > 0) {
@@ -203,9 +224,12 @@ export function createQaHandlers({
         return true;
       }
 
+      const hasFeatureScopes = scopeNodeIds.some((s) => s.includes('/'));
       const userPrompt = String(body.message ?? body.prompt ?? '').trim();
       const scopeDesc = [
-        modules.length > 0 ? `modules [${modules.join(', ')}]` : 'all configured surfaces',
+        scopeNodeIds.length > 0
+          ? `${hasFeatureScopes ? 'targets' : 'modules'} [${scopeNodeIds.join(', ')}]`
+          : 'all configured surfaces',
         lenses.length > 0 ? `lenses [${lenses.join(', ')}]` : '',
       ]
         .filter(Boolean)
@@ -232,7 +256,7 @@ export function createQaHandlers({
         author: effectiveAuth.username || 'user',
         metadata: {
           qa_mode: 'bug-hunt',
-          ...(modules.length > 0 ? { qa_modules: modules } : {}),
+          ...(scopeNodeIds.length > 0 ? { qa_modules: scopeNodeIds } : {}),
           ...(lenses.length > 0 ? { qa_lenses: lenses } : {}),
         },
       });
@@ -253,7 +277,8 @@ export function createQaHandlers({
         ok: true,
         projectSlug: slug,
         targetItemId,
-        modules,
+        modules: scopeNodeIds,
+        scopeNodeIds,
         lenses,
         ...dispatched,
       });
@@ -398,6 +423,8 @@ export function createQaHandlers({
       const result = await store.applyQaTreeChange(slug, {
         mode: body.mode || 'bootstrap',
         commentIds: body.commentIds ?? body.comment_ids ?? null,
+        moduleId: body.moduleId ?? body.module_id ?? '',
+        unmappedPaths: body.unmappedPaths ?? body.unmapped_paths ?? null,
         createProposalOnly,
         dispatchNow,
         note: body.note || '',

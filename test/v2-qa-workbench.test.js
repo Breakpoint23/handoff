@@ -16,7 +16,13 @@ import {
   collectProjectQaSnapshot,
   createQaSnapshotSyncer,
 } from '../src/core/qa/snapshot-sync.js';
-import { computeQaFindingFingerprint } from '../src/core/qa/workbench.js';
+import {
+  QA_TREE_APPLY_MODES,
+  computeQaFindingFingerprint,
+  normalizeQaTelemetryPayload,
+  validateDeepenModuleTarget,
+  buildQaTreeApplyTicket,
+} from '../src/core/qa/workbench.js';
 import { createDefaultHarnessRegistry } from '../src/core/harnesses/index.js';
 import { hashPassword } from '../src/core/auth.js';
 
@@ -911,6 +917,16 @@ test('FEAT-095 snapshot-sync collects unconfigured repos, ancestor-checked TIA d
     assert.equal(snapValid.staleUnknownBase, false);
     assert.deepEqual(snapValid.changedPathsByModule.auth, ['src/auth/login.js']);
     assert.deepEqual(snapValid.changedPathsByModule.billing, []);
+    // FEAT-101: collectProjectQaSnapshot attaches bounded completeness inside treeSnapshot
+    assert.ok(snapValid.treeSnapshot.completeness, 'treeSnapshot.completeness must be populated');
+    assert.equal(typeof snapValid.treeSnapshot.completeness.completenessPct, 'number');
+    assert.ok(snapValid.treeSnapshot.completeness.totals);
+    assert.ok(Array.isArray(snapValid.treeSnapshot.completeness.unmappedFiles));
+    assert.ok(Array.isArray(snapValid.treeSnapshot.completeness.uncoveredRoutes));
+    assert.ok(Array.isArray(snapValid.treeSnapshot.completeness.uncoveredUiSurfaces));
+    assert.ok(Array.isArray(snapValid.treeSnapshot.completeness.uncoveredCliAndMcp));
+    assert.ok(Array.isArray(snapValid.treeSnapshot.completeness.shallowCatchAllModules));
+    assert.ok(snapValid.treeSnapshot.completeness.unmappedFiles.includes('src/server.js'));
 
     // Rebased / pruned non-existent SHA degrades cleanly to staleUnknownBase = true without calling git diff
     const snapUnknown = collectProjectQaSnapshot({
@@ -1540,4 +1556,664 @@ test('FEAT-095 review regressions: detached HEAD never advances baselines, unkno
     () => store.applyQaTreeChange('demo', { mode: 'apply_comments', commentIds: ['not-a-valid-uuid'] }),
     (err) => err.status === 400
   );
+});
+
+test('FEAT-102: L2 feature-scoped bug-hunt filtering, executedBehaviors persistence, and CLI --node support', async () => {
+  const multiFeatureManifest = {
+    ...V2_MANIFEST,
+    tree: {
+      modules: [
+        {
+          id: 'auth',
+          name: 'Authentication',
+          surface: 'api',
+          risk: 'high',
+          codePaths: ['src/auth'],
+          routes: ['/login', '/signup'],
+          lenses: ['api-auth-sse-fuzzer'],
+          features: [
+            {
+              id: 'login',
+              name: 'Login',
+              surface: 'api',
+              route: '/login',
+              risk: 'high',
+              behaviors: [
+                {
+                  id: 'valid-login',
+                  title: 'Valid credentials create a session cookie',
+                  kind: 'assertion',
+                  partition: 'happy',
+                  severity: 'blocker',
+                  route: '/login',
+                  steps: ['POST /login with admin creds'],
+                  expected: 'Returns 200 with session cookie',
+                },
+              ],
+            },
+            {
+              id: 'signup',
+              name: 'Signup',
+              surface: 'ui',
+              route: '/signup',
+              risk: 'medium',
+              behaviors: [
+                {
+                  id: 'create-account',
+                  title: 'New user registers account',
+                  kind: 'assertion',
+                  partition: 'happy',
+                  severity: 'blocker',
+                  route: '/signup',
+                  steps: ['Fill signup form and submit'],
+                  expected: 'Creates user and redirects to /',
+                },
+              ],
+            },
+          ],
+        },
+        V2_MANIFEST.tree.modules[1],
+      ],
+    },
+  };
+
+  // 1. L2-scoped prompt includes auth/login steps/expected/surface and excludes sibling auth/signup & billing
+  const featPrompt = buildBugHuntPrompt({
+    project: { slug: 'demo', name: 'Demo' },
+    session: { id: 'sess-l2-prompt' },
+    manifest: multiFeatureManifest,
+    sandbox: { url: 'http://127.0.0.1:4122', adapter: 'node-http' },
+    scopeNodeIds: ['auth/login'],
+  });
+  assert.match(featPrompt, /Scoped Functionality Tree Modules/);
+  assert.match(featPrompt, /`auth\/login`/);
+  assert.match(featPrompt, /`auth\/login\/valid-login`/);
+  assert.match(featPrompt, /POST \/login with admin creds/);
+  assert.match(featPrompt, /Returns 200 with session cookie/);
+  assert.doesNotMatch(featPrompt, /New user registers account/);
+  assert.doesNotMatch(featPrompt, /Checkout displays invoice summary/);
+
+  // 2. runBugHuntSession with L2 scope filters sibling feature into diffScopedOut & persists executedBehaviors
+  let capturedPrompt = '';
+  const registry = createFakeAcpRegistry(async (opts) => {
+    capturedPrompt = opts.prompt;
+    opts.onEvents?.([
+      {
+        type: 'message',
+        kind: 'tool_call',
+        senderName: 'handoff-qa__qa_http_probe',
+        metadata: { tool: 'handoff-qa__qa_http_probe', input: { path: '/login' } },
+      },
+    ]);
+    return {
+      ok: true,
+      code: 0,
+      response: [
+        'Probed auth/login.',
+        '```qa-verdict',
+        JSON.stringify({
+          verdict: 'PASS',
+          summary: 'Login verified.',
+          executedJourneys: ['Authentication: Login'],
+          executedBehaviors: [
+            { nodeId: 'auth/login/valid-login', status: 'pass', tool: 'qa_http_probe' },
+            { nodeId: 'auth/signup/create-account', status: 'pass', tool: 'qa_browser_navigate' },
+          ],
+          findings: [],
+        }),
+        '```',
+      ].join('\n'),
+    };
+  });
+
+  const l2Res = await runBugHuntSession({
+    session: {
+      id: 'sess-l2-run',
+      project: 'demo',
+      harness: 'agy',
+      metadata: { qa_mode: 'bug-hunt', qa_modules: ['auth/login'] },
+    },
+    item: { id: 'AGENT-DEMO', project: 'demo', type: 'agent' },
+    project: { slug: 'demo', name: 'Demo', default_branch: 'v2' },
+    cwd: process.cwd(),
+    logsDir: os.tmpdir(),
+    registry,
+    harnessDetectionCache: { installedIds: ['agy'] },
+    loadQaManifestFn: () => ({ ok: true, exists: true, manifest: multiFeatureManifest }),
+    bootQaSandboxFn: async () => ({
+      url: 'http://127.0.0.1:4122',
+      adapter: 'node-http',
+      teardown: async () => {},
+    }),
+    discoverQaBrowserFn: () => ({ available: false, detail: 'test' }),
+    execFileSyncFn: (_cmd, args) => (args.includes('--abbrev-ref') ? 'v2\n' : 'fedcba9\n'),
+  });
+
+  assert.equal(l2Res.ok, true);
+  assert.match(capturedPrompt, /`auth\/login`/);
+  assert.doesNotMatch(capturedPrompt, /New user registers account/);
+  assert.deepEqual(l2Res.orchestrationMeta.qaScopeModuleIds, ['auth/login']);
+  assert.deepEqual(l2Res.orchestrationMeta.qaExecutedBehaviors, [
+    { nodeId: 'auth/login/valid-login', status: 'pass', tool: 'qa_http_probe' },
+  ]);
+  assert.deepEqual(
+    l2Res.orchestrationMeta.qaCoverage.matrix.executedBehaviors,
+    [{ nodeId: 'auth/login/valid-login', status: 'pass', tool: 'qa_http_probe' }]
+  );
+  assert.ok(
+    l2Res.orchestrationMeta.qaCoverage.matrix.notTestable.some(
+      (entry) => entry.id === 'feature-scope-auth/signup'
+    ),
+    'Excluded sibling L2 feature must appear in coverageMatrix.notTestable'
+  );
+  assert.ok(
+    l2Res.orchestrationMeta.qaCoverage.matrix.notTestable.some(
+      (entry) => entry.id === 'module-scope-billing'
+    ),
+    'Out-of-scope L1 module must appear in coverageMatrix.notTestable'
+  );
+
+  // 3. Unknown L2 feature scope fails fast before booting sandbox
+  let badSandboxBooted = false;
+  const badL2Res = await runBugHuntSession({
+    session: {
+      id: 'sess-l2-bad',
+      project: 'demo',
+      harness: 'agy',
+      metadata: { qa_mode: 'bug-hunt', qa_modules: ['auth/nonexistent-feat'] },
+    },
+    item: { id: 'AGENT-DEMO', project: 'demo', type: 'agent' },
+    project: { slug: 'demo', name: 'Demo', default_branch: 'v2' },
+    cwd: process.cwd(),
+    logsDir: os.tmpdir(),
+    registry,
+    harnessDetectionCache: { installedIds: ['agy'] },
+    loadQaManifestFn: () => ({ ok: true, exists: true, manifest: multiFeatureManifest }),
+    bootQaSandboxFn: async () => {
+      badSandboxBooted = true;
+      return { url: 'http://127.0.0.1:4122', adapter: 'node-http', teardown: async () => {} };
+    },
+    discoverQaBrowserFn: () => ({ available: false, detail: 'test' }),
+  });
+  assert.equal(badL2Res.ok, false);
+  assert.equal(badSandboxBooted, false);
+  assert.match(badL2Res.error, /unknown module\(s\): auth\/nonexistent-feat/i);
+
+  // 4. dispatchBugHunt supports --node / scopeNodeIds and CLI bin/handoff.js parses repeated --node
+  const store = new MemoryDbStore();
+  await store.createProject({ name: 'Demo', slug: 'demo', default_branch: 'v2' });
+  await store.ensureProjectAgent('demo');
+  const { server, baseUrl } = await startTestServer(store, {
+    auth: { passwordHash: '', password: '' },
+    runnerToken: 'feat102-cli-tok',
+  });
+  try {
+    const cliPath = path.resolve(process.cwd(), 'bin/handoff.js');
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [
+        cliPath,
+        'bug-hunt',
+        'demo',
+        '--node',
+        'auth/login',
+        '--node',
+        'billing/checkout',
+        '--json',
+      ],
+      {
+        env: {
+          ...process.env,
+          HANDOFF_SERVER_URL: baseUrl,
+          HANDOFF_RUNNER_TOKEN: 'feat102-cli-tok',
+        },
+      }
+    );
+    const cliResult = JSON.parse(stdout);
+    assert.equal(cliResult.mode, 'direct');
+    assert.deepEqual(cliResult.session.metadata.qa_modules, ['auth/login', 'billing/checkout']);
+    assert.match(cliResult.session.user_message, /targets \[auth\/login, billing\/checkout\]/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('FEAT-102: Strict TIA baseline non-advancement invariant (MemoryDbStore & DbStore SQL parity) + normalizeQaTelemetryPayload defense-in-depth', async () => {
+  // 1. normalizeQaTelemetryPayload partitions L1 vs L2 and strips unverified executedBehaviors when observedTools is empty
+  const toollessTelemetry = normalizeQaTelemetryPayload({
+    qaMode: 'bug_hunt',
+    qaVerdict: 'PASS',
+    qaHeadSha: 'aaa1111',
+    qaBranch: 'v2',
+    qaScopeNodeIds: ['billing', 'auth/login'],
+    qaObservedTools: [],
+    qaExecutedBehaviors: [{ nodeId: 'auth/login/valid-login', status: 'pass', tool: 'qa_http_probe' }],
+    qaCoverage: {
+      summary: {},
+      matrix: {
+        tested: [],
+        stubbed: [],
+        notTestable: [],
+        executedBehaviors: [{ nodeId: 'auth/login/valid-login', status: 'pass', tool: 'qa_http_probe' }],
+      },
+    },
+  });
+  assert.deepEqual(toollessTelemetry.scopeModuleIds, ['billing', 'auth/login']);
+  assert.deepEqual(toollessTelemetry.l1ScopeModuleIds, ['billing']);
+  assert.deepEqual(toollessTelemetry.l2ScopeFeatureIds, ['auth/login']);
+  assert.deepEqual(toollessTelemetry.executedBehaviors, []);
+  assert.equal(toollessTelemetry.coverageMatrix.executedBehaviors, undefined);
+
+  const verifiedTelemetry = normalizeQaTelemetryPayload({
+    qaMode: 'bug_hunt',
+    qaVerdict: 'PASS',
+    qaHeadSha: 'aaa1111',
+    qaBranch: 'v2',
+    qaScopeNodeIds: ['auth/login'],
+    qaObservedTools: ['qa_http_probe'],
+    qaExecutedBehaviors: [
+      { nodeId: 'auth/login/valid-login', status: 'pass', tool: 'qa_http_probe' },
+      { nodeId: 'auth/login/spoofed', status: 'pass', tool: 'qa_browser_navigate' },
+    ],
+    qaCoverage: { summary: {}, matrix: { tested: [], stubbed: [], notTestable: [] } },
+  });
+  assert.deepEqual(verifiedTelemetry.executedBehaviors, [
+    { nodeId: 'auth/login/valid-login', status: 'pass', tool: 'qa_http_probe' },
+  ]);
+  assert.deepEqual(verifiedTelemetry.coverageMatrix.executedBehaviors, verifiedTelemetry.executedBehaviors);
+
+  // 2. MemoryDbStore parity: seed stale baseline across auth & billing
+  const store = new MemoryDbStore();
+  await store.createProject({ name: 'Demo', slug: 'demo', default_branch: 'v2' });
+  const agentItem = await store.ensureProjectAgent('demo');
+  store.qaProjectStates.set('demo', {
+    project_slug: 'demo',
+    runner_id: 'runner-1',
+    head_sha: 'new2222',
+    default_branch: 'v2',
+    manifest_present: true,
+    manifest_valid: true,
+    schema_version: 2,
+    detected_adapter: 'node-http',
+    manifest_errors: [],
+    dangling_code_paths: [],
+    tree_snapshot: V2_MANIFEST.tree,
+    changed_paths_by_module: {
+      auth: ['src/auth/login.js', 'src/auth/signup.js'],
+      billing: ['src/billing/checkout.js'],
+    },
+    stale_unknown_base: true,
+    last_qa_sha: 'old0000',
+    module_qa_shas: { auth: 'old0000', billing: 'old0000' },
+    last_qa_run_id: null,
+    updated_at: new Date().toISOString(),
+  });
+
+  // 2a. Feature-only L2 sweep MUST NEVER advance last_qa_sha or parent module_qa_shas.auth
+  const l2OnlyRun = await store.recordQaRunFromSession({
+    session: { id: '11111111-1111-4111-8111-111111111111', project: 'demo', item_id: agentItem.id, status: 'completed' },
+    item: agentItem,
+    orchestration: {
+      qaMode: 'bug_hunt',
+      qaVerdict: 'PASS',
+      qaHeadSha: 'new2222',
+      qaBranch: 'v2',
+      qaScopeModuleIds: ['auth/login'],
+      qaObservedTools: ['qa_http_probe'],
+      qaExecutedBehaviors: [{ nodeId: 'auth/login/valid-login', status: 'pass', tool: 'qa_http_probe' }],
+      qaCoverage: { summary: {}, matrix: { tested: [], stubbed: [], notTestable: [] } },
+    },
+  });
+  assert.deepEqual(l2OnlyRun.run.scope_module_ids, ['auth/login']);
+  assert.deepEqual(l2OnlyRun.run.coverage_matrix.executedBehaviors, [
+    { nodeId: 'auth/login/valid-login', status: 'pass', tool: 'qa_http_probe' },
+  ]);
+  assert.equal(l2OnlyRun.state.last_qa_run_id, l2OnlyRun.run.id);
+  assert.equal(l2OnlyRun.state.last_qa_sha, 'old0000', 'L2 feature sweep must NEVER advance global last_qa_sha');
+  assert.deepEqual(
+    l2OnlyRun.state.module_qa_shas,
+    { auth: 'old0000', billing: 'old0000' },
+    'L2 feature sweep must NEVER advance parent module_qa_shas or insert moduleId/featureId keys'
+  );
+  assert.deepEqual(l2OnlyRun.state.changed_paths_by_module.auth, ['src/auth/login.js', 'src/auth/signup.js']);
+  assert.equal(l2OnlyRun.state.stale_unknown_base, true);
+
+  // 2b. Mixed L1 + L2 sweep advances ONLY L1 module (billing), never auth or auth/login
+  const mixedRun = await store.recordQaRunFromSession({
+    session: { id: '22222222-2222-4222-8222-222222222222', project: 'demo', item_id: agentItem.id, status: 'completed' },
+    item: agentItem,
+    orchestration: {
+      qaMode: 'bug_hunt',
+      qaVerdict: 'PASS',
+      qaHeadSha: 'new2222',
+      qaBranch: 'v2',
+      qaScopeModuleIds: ['billing', 'auth/login'],
+      qaObservedTools: ['qa_http_probe'],
+      qaCoverage: { summary: {}, matrix: { tested: [], stubbed: [], notTestable: [] } },
+    },
+  });
+  assert.deepEqual(mixedRun.run.scope_module_ids, ['billing', 'auth/login']);
+  assert.equal(mixedRun.state.last_qa_sha, 'old0000');
+  assert.deepEqual(mixedRun.state.module_qa_shas, { auth: 'old0000', billing: 'new2222' });
+  assert.deepEqual(mixedRun.state.changed_paths_by_module.billing, []);
+  assert.deepEqual(mixedRun.state.changed_paths_by_module.auth, ['src/auth/login.js', 'src/auth/signup.js']);
+
+  // 2c. Whole-repo sweep advances last_qa_sha and clears module_qa_shas + changed_paths_by_module + stale_unknown_base
+  const fullRun = await store.recordQaRunFromSession({
+    session: { id: '33333333-3333-4333-8333-333333333333', project: 'demo', item_id: agentItem.id, status: 'completed' },
+    item: agentItem,
+    orchestration: {
+      qaMode: 'bug_hunt',
+      qaVerdict: 'PASS',
+      qaHeadSha: 'new3333',
+      qaBranch: 'v2',
+      qaScopeModuleIds: [],
+      qaObservedTools: ['qa_http_probe'],
+      qaCoverage: { summary: {}, matrix: { tested: [], stubbed: [], notTestable: [] } },
+    },
+  });
+  assert.equal(fullRun.state.last_qa_sha, 'new3333');
+  assert.deepEqual(fullRun.state.module_qa_shas, {});
+  assert.deepEqual(fullRun.state.changed_paths_by_module, {});
+  assert.equal(fullRun.state.stale_unknown_base, false);
+
+  // 3. DbStore SQL contract parity for L2-only and mixed L1+L2 baseline non-advancement
+  const dbStateRow = {
+    project_slug: 'demo',
+    runner_id: 'runner-1',
+    head_sha: 'new2222',
+    default_branch: 'v2',
+    manifest_present: true,
+    manifest_valid: true,
+    schema_version: 2,
+    detected_adapter: 'node-http',
+    manifest_errors: [],
+    dangling_code_paths: [],
+    tree_snapshot: {},
+    changed_paths_by_module: { auth: ['src/auth/login.js'], billing: ['src/billing.js'] },
+    stale_unknown_base: true,
+    last_qa_sha: 'old0000',
+    module_qa_shas: { auth: 'old0000', billing: 'old0000' },
+    last_qa_run_id: null,
+    updated_at: new Date(),
+  };
+  const executedSql = [];
+  const fakeClient = {
+    async query(sql, params = []) {
+      const norm = String(sql).replace(/\s+/g, ' ').trim();
+      executedSql.push({ sql: norm, params });
+      if (norm === 'BEGIN' || norm === 'COMMIT' || norm === 'ROLLBACK') {
+        return { rows: [], rowCount: 0 };
+      }
+      if (norm.startsWith('SELECT slug, default_branch FROM projects WHERE slug = $1')) {
+        return { rows: [{ slug: 'demo', default_branch: 'v2' }], rowCount: 1 };
+      }
+      if (norm.startsWith('INSERT INTO qa_runs')) {
+        return {
+          rows: [
+            {
+              id: params[0],
+              project_slug: params[1],
+              session_id: params[2],
+              item_id: params[3],
+              mode: params[4],
+              scope_module_ids: JSON.parse(params[5]),
+              lenses: JSON.parse(params[6]),
+              head_sha: params[7],
+              branch: params[8],
+              verdict: params[9],
+              summary: params[10],
+              observed_tools: JSON.parse(params[11]),
+              counts: JSON.parse(params[12]),
+              coverage_summary: JSON.parse(params[13]),
+              coverage_matrix: JSON.parse(params[14]),
+              created_at: new Date(),
+              completed_at: new Date(),
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      if (norm.startsWith('SELECT * FROM qa_project_state WHERE project_slug = $1')) {
+        return { rows: [dbStateRow], rowCount: 1 };
+      }
+      if (norm.startsWith('INSERT INTO qa_project_state')) {
+        return {
+          rows: [
+            {
+              ...dbStateRow,
+              default_branch: params[1],
+              last_qa_sha: params[2],
+              module_qa_shas: JSON.parse(params[3]),
+              changed_paths_by_module: JSON.parse(params[4]),
+              stale_unknown_base: params[5],
+              last_qa_run_id: params[6],
+              updated_at: new Date(),
+            },
+          ],
+          rowCount: 1,
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    release() {},
+  };
+  const db = new DbStore({ connect: async () => fakeClient, query: fakeClient.query });
+
+  // 3a. DbStore L2-only sweep
+  const dbL2Res = await db.recordQaRunFromSession({
+    session: { id: '44444444-4444-4444-8444-444444444444', project: 'demo', item_id: 'AGENT-DEMO', status: 'completed' },
+    orchestration: {
+      qaMode: 'bug_hunt',
+      qaVerdict: 'PASS',
+      qaHeadSha: 'new2222',
+      qaBranch: 'v2',
+      qaScopeModuleIds: ['auth/login'],
+      qaObservedTools: ['qa_http_probe'],
+      qaExecutedBehaviors: [{ nodeId: 'auth/login/valid-login', status: 'pass', tool: 'qa_http_probe' }],
+      qaCoverage: { summary: {}, matrix: { tested: [], stubbed: [], notTestable: [] } },
+    },
+  });
+  assert.deepEqual(dbL2Res.run.scope_module_ids, ['auth/login']);
+  assert.deepEqual(dbL2Res.run.coverage_matrix.executedBehaviors, [
+    { nodeId: 'auth/login/valid-login', status: 'pass', tool: 'qa_http_probe' },
+  ]);
+  assert.equal(dbL2Res.state.last_qa_sha, 'old0000');
+  assert.deepEqual(dbL2Res.state.module_qa_shas, { auth: 'old0000', billing: 'old0000' });
+  assert.deepEqual(dbL2Res.state.changed_paths_by_module, { auth: ['src/auth/login.js'], billing: ['src/billing.js'] });
+  assert.equal(dbL2Res.state.stale_unknown_base, true);
+
+  // 3b. DbStore mixed L1 + L2 sweep
+  const dbMixedRes = await db.recordQaRunFromSession({
+    session: { id: '55555555-5555-4555-8555-555555555555', project: 'demo', item_id: 'AGENT-DEMO', status: 'completed' },
+    orchestration: {
+      qaMode: 'bug_hunt',
+      qaVerdict: 'PASS',
+      qaHeadSha: 'new2222',
+      qaBranch: 'v2',
+      qaScopeModuleIds: ['billing', 'auth/login'],
+      qaObservedTools: ['qa_http_probe'],
+      qaCoverage: { summary: {}, matrix: { tested: [], stubbed: [], notTestable: [] } },
+    },
+  });
+  assert.equal(dbMixedRes.state.last_qa_sha, 'old0000');
+  assert.deepEqual(dbMixedRes.state.module_qa_shas, { auth: 'old0000', billing: 'new2222' });
+  assert.deepEqual(dbMixedRes.state.changed_paths_by_module, { auth: ['src/auth/login.js'], billing: [] });
+});
+
+test('FEAT-102: deepen_module validation, full-surface prompts, HTTP routes, and DbStore/MemoryDbStore parity', async () => {
+  assert.ok(QA_TREE_APPLY_MODES.includes('deepen_module'));
+
+  // 1. validateDeepenModuleTarget fail-closed boundary checks
+  const badTargets = [
+    {},
+    { moduleId: '   ', unmappedPaths: [] },
+    { moduleId: 'BAD_UPPER' },
+    { moduleId: 'auth/login' },
+    { moduleId: '../etc' },
+    { unmappedPaths: 'src/a.js' },
+    { unmappedPaths: ['../secrets.txt'] },
+    { unmappedPaths: ['src/../../etc/passwd'] },
+    { unmappedPaths: ['/etc/passwd'] },
+    { unmappedPaths: ['\\windows\\sys'] },
+    { unmappedPaths: ['~/private'] },
+    { unmappedPaths: ['C:\\secret.txt'] },
+    { unmappedPaths: ['.'] },
+    { unmappedPaths: ['./'] },
+    { unmappedPaths: ['src/bad\0null.js'] },
+    { unmappedPaths: ['src/bad\nline.js'] },
+    { unmappedPaths: Array.from({ length: 41 }, (_, i) => `src/f-${i}.js`) },
+  ];
+  for (const input of badTargets) {
+    assert.throws(
+      () => validateDeepenModuleTarget(input),
+      (err) => err.status === 400,
+      `Expected HTTP 400 for invalid deepen_module target: ${JSON.stringify(input)}`
+    );
+  }
+
+  const validTarget = validateDeepenModuleTarget({
+    moduleId: 'auth',
+    unmappedPaths: ['./src/auth/oauth.js', 'src/auth/oauth.js', 'src/auth/mfa.js'],
+  });
+  assert.deepEqual(validTarget, {
+    moduleId: 'auth',
+    unmappedPaths: ['src/auth/oauth.js', 'src/auth/mfa.js'],
+  });
+
+  // 2. Upgraded full-surface prompts for bootstrap, refresh, and deepen_module
+  for (const mode of ['bootstrap', 'refresh', 'deepen_module']) {
+    const spec = buildQaTreeApplyTicket({
+      project: { slug: 'demo', name: 'Demo App' },
+      state: { tree_snapshot: V2_MANIFEST.tree },
+      mode,
+      ...(mode === 'deepen_module'
+        ? { moduleId: 'auth', unmappedPaths: ['src/auth/oauth.js'] }
+        : {}),
+    });
+    assert.match(spec.body, /Full-Surface Behavioral Coverage Requirements/);
+    assert.match(spec.body, /`ui`, `api`, `cli`, `mcp`, `engine`, `security`/);
+    assert.match(spec.body, /`testRefs\[\]`/);
+    assert.match(spec.body, /"browser"/);
+    assert.match(spec.body, /No Catch-All `codePaths\[\]` Dumping/i);
+    if (mode === 'deepen_module') {
+      assert.match(spec.title, /Deepen.*"auth"/);
+      assert.match(spec.body, /`src\/auth\/oauth\.js`/);
+      assert.match(spec.body, /Current Snapshot:.*Authentication/);
+    }
+  }
+
+  // 3. DbStore.applyQaTreeChange enforces deepen_module validation & persists metadata
+  let capturedSessionMetadata = null;
+  const fakeClient = {
+    async query(sql, params = []) {
+      const norm = String(sql).replace(/\s+/g, ' ').trim();
+      if (norm === 'BEGIN' || norm === 'COMMIT' || norm === 'ROLLBACK') {
+        return { rows: [], rowCount: 0 };
+      }
+      if (norm.startsWith('SELECT * FROM projects WHERE slug = $1')) {
+        return { rows: [{ slug: 'demo', name: 'Demo', default_branch: 'v2' }], rowCount: 1 };
+      }
+      if (norm.startsWith('SELECT * FROM qa_project_state WHERE project_slug = $1')) {
+        return { rows: [], rowCount: 0 };
+      }
+      return { rows: [], rowCount: 0 };
+    },
+    release() {},
+  };
+  const db = new DbStore({ connect: async () => fakeClient, query: fakeClient.query });
+  db.createItem = async (payload) => ({ id: 'FEAT-777', ...payload });
+  db._enqueueSessionWithClient = async (_client, opts) => {
+    capturedSessionMetadata = opts.metadata;
+    return {
+      item: { id: opts.itemId },
+      session: { id: 'sess-db-deepen', metadata: opts.metadata },
+      message: { id: 1, item_id: opts.itemId },
+    };
+  };
+
+  await assert.rejects(
+    () => db.applyQaTreeChange('demo', { mode: 'deepen_module', unmappedPaths: ['../escape.js'] }),
+    (err) => err.status === 400
+  );
+  const dbDeepen = await db.applyQaTreeChange('demo', {
+    mode: 'deepen_module',
+    moduleId: 'auth',
+    unmappedPaths: ['src/auth/oauth.js'],
+    dispatchNow: true,
+  });
+  assert.equal(dbDeepen.applyMode, 'deepen_module');
+  assert.deepEqual(capturedSessionMetadata, {
+    qa_tree_apply_mode: 'deepen_module',
+    qa_tree_module_id: 'auth',
+    qa_tree_unmapped_paths: ['src/auth/oauth.js'],
+  });
+
+  // 4. HTTP API parity: POST /qa/tree/apply (deepen_module) & POST /qa/bug-hunt (scopeNodeIds + malformed rejection)
+  const store = new MemoryDbStore();
+  await store.createProject({ name: 'Demo', slug: 'demo', default_branch: 'v2' });
+  await store.ensureProjectAgent('demo');
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken: 'feat102-api-tok',
+    auth: { username: 'admin', passwordHash: hashPassword('secret-pass-102'), password: '' },
+  });
+  try {
+    const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'admin', password: 'secret-pass-102' }),
+    });
+    const opCookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+    const opHeaders = { 'Content-Type': 'application/json', Cookie: opCookie };
+
+    // 4a. Malformed bug-hunt scopes -> 400
+    for (const badScope of [['../etc'], ['auth/login/extra'], ['auth login']]) {
+      const badRes = await fetch(`${baseUrl}/api/projects/demo/qa/bug-hunt`, {
+        method: 'POST',
+        headers: opHeaders,
+        body: JSON.stringify({ scopeNodeIds: badScope }),
+      });
+      assert.equal(badRes.status, 400, `Expected 400 for malformed scope ${JSON.stringify(badScope)}`);
+    }
+
+    // 4b. Valid L2 bug-hunt scope -> 201 with modules + scopeNodeIds + metadata.qa_modules
+    const goodBhRes = await fetch(`${baseUrl}/api/projects/demo/qa/bug-hunt`, {
+      method: 'POST',
+      headers: opHeaders,
+      body: JSON.stringify({ scopeNodeIds: ['auth/login'], lenses: ['api-auth-sse-fuzzer'] }),
+    });
+    assert.equal(goodBhRes.status, 201);
+    const goodBh = await goodBhRes.json();
+    assert.deepEqual(goodBh.modules, ['auth/login']);
+    assert.deepEqual(goodBh.scopeNodeIds, ['auth/login']);
+    assert.deepEqual(goodBh.session.metadata.qa_modules, ['auth/login']);
+
+    // 4c. Invalid deepen_module traversal via HTTP -> 400
+    const badApplyRes = await fetch(`${baseUrl}/api/projects/demo/qa/tree/apply`, {
+      method: 'POST',
+      headers: opHeaders,
+      body: JSON.stringify({ mode: 'deepen_module', unmappedPaths: ['../secrets.env'] }),
+    });
+    assert.equal(badApplyRes.status, 400);
+
+    // 4d. Valid deepen_module via HTTP -> 201 with qa_tree_module_id + qa_tree_unmapped_paths metadata
+    const goodApplyRes = await fetch(`${baseUrl}/api/projects/demo/qa/tree/apply`, {
+      method: 'POST',
+      headers: opHeaders,
+      body: JSON.stringify({
+        mode: 'deepen_module',
+        moduleId: 'auth',
+        unmappedPaths: ['src/auth/oauth.js'],
+      }),
+    });
+    assert.equal(goodApplyRes.status, 201);
+    const goodApply = await goodApplyRes.json();
+    assert.equal(goodApply.applyMode, 'deepen_module');
+    assert.equal(goodApply.session.metadata.qa_tree_apply_mode, 'deepen_module');
+    assert.equal(goodApply.session.metadata.qa_tree_module_id, 'auth');
+    assert.deepEqual(goodApply.session.metadata.qa_tree_unmapped_paths, ['src/auth/oauth.js']);
+    assert.match(goodApply.item.body, /Full-Surface Behavioral Coverage Requirements/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
 });

@@ -14,6 +14,7 @@ import {
   normalizeQaTelemetryPayload,
   shouldAdvanceQaBaseline,
   computeProjectQaOnboardingStatus,
+  validateDeepenModuleTarget,
   buildQaTreeApplyTicket,
 } from './workbench.js';
 
@@ -452,17 +453,21 @@ export async function dbRecordQaRunFromSession(pool, { session, item = null, orc
     let nextStaleUnknownBase = Boolean(existingState?.stale_unknown_base);
 
     if (canAdvanceBaseline) {
-      if (telemetry.scopeModuleIds.length === 0) {
+      const l1ScopeModuleIds = telemetry.l1ScopeModuleIds;
+      const l2ScopeFeatureIds = telemetry.l2ScopeFeatureIds;
+      if (l1ScopeModuleIds.length === 0 && l2ScopeFeatureIds.length === 0) {
         nextLastQaSha = telemetry.headSha;
         nextModuleQaShas = {};
         nextChangedPaths = {};
         nextStaleUnknownBase = false;
-      } else {
-        for (const mid of telemetry.scopeModuleIds) {
+      } else if (l1ScopeModuleIds.length > 0) {
+        for (const mid of l1ScopeModuleIds) {
           nextModuleQaShas[mid] = telemetry.headSha;
           nextChangedPaths[mid] = [];
         }
       }
+      // Feature-only scoped sweeps (l1ScopeModuleIds.length === 0 && l2ScopeFeatureIds.length > 0)
+      // NEVER advance global last_qa_sha or parent L1 module_qa_shas[parentModuleId].
     }
 
     const stateRes = await client.query(
@@ -751,6 +756,8 @@ export async function dbApplyQaTreeChange(
   {
     mode = 'bootstrap',
     commentIds = null,
+    moduleId = '',
+    unmappedPaths = null,
     createProposalOnly = false,
     dispatchNow = true,
     note = '',
@@ -767,6 +774,11 @@ export async function dbApplyQaTreeChange(
       400,
       `Invalid tree apply mode "${mode}". Use one of: ${QA_TREE_APPLY_MODES.join(', ')}.`
     );
+  }
+
+  let deepenTarget = null;
+  if (cleanMode === 'deepen_module') {
+    deepenTarget = validateDeepenModuleTarget({ moduleId, unmappedPaths });
   }
 
   let explicitCommentIds = null;
@@ -830,6 +842,8 @@ export async function dbApplyQaTreeChange(
       mode: cleanMode,
       comments: lockedComments,
       note,
+      moduleId: deepenTarget?.moduleId || '',
+      unmappedPaths: deepenTarget?.unmappedPaths || null,
     });
 
     const lockedIds = lockedComments.map((c) => c.id);
@@ -910,6 +924,10 @@ export async function dbApplyQaTreeChange(
         metadata: {
           qa_tree_apply_mode: cleanMode,
           ...(lockedIds.length > 0 ? { qa_tree_comment_ids: lockedIds } : {}),
+          ...(deepenTarget?.moduleId ? { qa_tree_module_id: deepenTarget.moduleId } : {}),
+          ...(deepenTarget?.unmappedPaths?.length > 0
+            ? { qa_tree_unmapped_paths: deepenTarget.unmappedPaths }
+            : {}),
         },
       });
     }

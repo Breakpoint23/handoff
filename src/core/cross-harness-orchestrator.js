@@ -2387,6 +2387,12 @@ export async function runCrossHarnessOrchestration({
                 executedJourneys: qaParsed.executedJourneys,
                 diffScopedOut: qaScope.diffScopedOut,
               });
+              if (
+                Array.isArray(qaParsed.executedBehaviors) &&
+                qaParsed.executedBehaviors.length > 0
+              ) {
+                qaCoverageMatrix.executedBehaviors = qaParsed.executedBehaviors;
+              }
               qaCoverageSummary = buildQaCoverageSummary(qaCoverageMatrix);
               qaCoverageMarkdown = formatQaCoverageMarkdown(qaCoverageMatrix);
             }
@@ -2888,6 +2894,9 @@ export async function runCrossHarnessOrchestration({
                 ? qaParsed.inconveniences.map((n) => serializeQaFindingTelemetry(n))
                 : [],
               qaObservedTools,
+              qaExecutedBehaviors: Array.isArray(qaParsed?.executedBehaviors)
+                ? qaParsed.executedBehaviors
+                : [],
               ...(qaCoverageMatrix
                 ? { qaCoverage: { summary: qaCoverageSummary, matrix: qaCoverageMatrix } }
                 : {}),

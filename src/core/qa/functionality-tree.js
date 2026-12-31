@@ -10,15 +10,28 @@ import { QA_CRITICAL_JOURNEY_SEVERITIES } from './coverage.js';
  */
 
 export const QA_TREE_LIMITS = Object.freeze({
-  maxModules: 24,
-  maxFeaturesPerModule: 20,
-  maxBehaviorsPerFeature: 20,
-  maxCodePathsPerNode: 32,
-  maxRoutesPerNode: 32,
+  maxModules: 40,
+  maxFeaturesPerModule: 30,
+  maxBehaviorsPerFeature: 30,
+  maxCodePathsPerNode: 64,
+  maxRoutesPerNode: 64,
+  maxStepsPerNode: 8,
+  maxStepLength: 220,
+  maxExpectedLength: 300,
+  maxTestRefsPerNode: 32,
   maxNameLength: 160,
   maxDescriptionLength: 400,
   maxTextLength: 300,
 });
+
+export const QA_TREE_SURFACES = Object.freeze([
+  'ui',
+  'api',
+  'cli',
+  'mcp',
+  'engine',
+  'security',
+]);
 
 export const QA_BEHAVIOR_KINDS = Object.freeze([
   'assertion',
@@ -52,6 +65,7 @@ const CTM_PARTITION_SET = new Set(QA_CTM_PARTITIONS);
 const RISK_LEVEL_SET = new Set(QA_RISK_LEVELS);
 const SEVERITY_SET = new Set(QA_CRITICAL_JOURNEY_SEVERITIES);
 const LENS_ID_SET = new Set(QA_TREE_LENS_IDS);
+const TREE_SURFACE_SET = new Set(QA_TREE_SURFACES);
 
 const FORBIDDEN_HOOK_KEYS = new Set([
   'command',
@@ -80,6 +94,8 @@ const MODULE_ALLOWED_KEYS = new Set([
   'id',
   'name',
   'description',
+  'domain',
+  'surface',
   'risk',
   'codePaths',
   'routes',
@@ -91,9 +107,13 @@ const FEATURE_ALLOWED_KEYS = new Set([
   'id',
   'name',
   'description',
+  'surface',
   'route',
   'routes',
   'codePaths',
+  'steps',
+  'expected',
+  'testRefs',
   'risk',
   'behaviors',
 ]);
@@ -102,12 +122,16 @@ const BEHAVIOR_ALLOWED_KEYS = new Set([
   'id',
   'title',
   'description',
+  'surface',
   'kind',
   'partition',
   'severity',
   'risk',
   'route',
   'lenses',
+  'steps',
+  'expected',
+  'testRefs',
 ]);
 
 function isPlainObject(val) {
@@ -175,6 +199,78 @@ function validateSlugId(raw, label, errors) {
     return '';
   }
   return raw.trim();
+}
+
+function validateOptionalSlugId(raw, label, errors) {
+  if (raw === undefined || raw === null || raw === '') return '';
+  return validateSlugId(raw, label, errors);
+}
+
+function validateOptionalSurface(raw, label, errors) {
+  return validateEnumField(raw, TREE_SURFACE_SET, QA_TREE_SURFACES, '', label, errors);
+}
+
+function validateStepsArray(raw, label, errors) {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    checkForbiddenHooksInValue(raw, label, errors);
+    errors.push(`${label} must be an array of concise Given/When/Then step strings.`);
+    return [];
+  }
+  if (raw.length > QA_TREE_LIMITS.maxStepsPerNode) {
+    errors.push(
+      `${label} exceeds maximum of ${QA_TREE_LIMITS.maxStepsPerNode} steps (got ${raw.length}).`
+    );
+  }
+  const out = [];
+  const limit = Math.min(raw.length, QA_TREE_LIMITS.maxStepsPerNode + 5);
+  for (let i = 0; i < limit; i++) {
+    const clean = validateSingleLineText(
+      raw[i],
+      `${label}[${i}]`,
+      { required: true, maxLength: QA_TREE_LIMITS.maxStepLength },
+      errors
+    );
+    if (clean) out.push(clean);
+  }
+  return out;
+}
+
+function validateTestRefsArray(raw, label, errors) {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) {
+    checkForbiddenHooksInValue(raw, label, errors);
+    errors.push(`${label} must be an array of repo-relative test file paths.`);
+    return [];
+  }
+  if (raw.length > QA_TREE_LIMITS.maxTestRefsPerNode) {
+    errors.push(
+      `${label} exceeds maximum of ${QA_TREE_LIMITS.maxTestRefsPerNode} testRefs (got ${raw.length}).`
+    );
+  }
+  const out = [];
+  const seen = new Set();
+  const limit = Math.min(raw.length, QA_TREE_LIMITS.maxTestRefsPerNode + 10);
+  for (let i = 0; i < limit; i++) {
+    const item = raw[i];
+    if (isPlainObject(item)) {
+      checkForbiddenHooksInValue(item, `${label}[${i}]`, errors);
+    }
+    const res = normalizeTreeCodePath(item, `${label}[${i}]`);
+    if (!res.ok) {
+      errors.push(res.error);
+      continue;
+    }
+    if (res.value === '.') {
+      errors.push(`${label}[${i}] must reference a specific test file, not ".".`);
+      continue;
+    }
+    if (!seen.has(res.value)) {
+      seen.add(res.value);
+      out.push(res.value);
+    }
+  }
+  return out;
 }
 
 function validateEnumField(raw, allowedSet, allowedList, defaultVal, label, errors) {
@@ -383,17 +479,30 @@ function validateBehavior(rawBehavior, label, seenIds, errors) {
     route = validateRouteString(rawBehavior.route, `${label}.route`, errors);
   }
   const lenses = validateLensesArray(rawBehavior.lenses, `${label}.lenses`, errors);
+  const surface = validateOptionalSurface(rawBehavior.surface, `${label}.surface`, errors);
+  const steps = validateStepsArray(rawBehavior.steps, `${label}.steps`, errors);
+  const expected = validateSingleLineText(
+    rawBehavior.expected,
+    `${label}.expected`,
+    { required: false, maxLength: QA_TREE_LIMITS.maxExpectedLength },
+    errors
+  );
+  const testRefs = validateTestRefsArray(rawBehavior.testRefs, `${label}.testRefs`, errors);
 
   return {
     id,
     title,
     ...(description ? { description } : {}),
+    ...(surface ? { surface } : {}),
     kind,
     partition,
     severity,
     risk,
     ...(route ? { route } : {}),
     ...(lenses.length > 0 ? { lenses } : {}),
+    ...(steps.length > 0 ? { steps } : {}),
+    ...(expected ? { expected } : {}),
+    ...(testRefs.length > 0 ? { testRefs } : {}),
   };
 }
 
@@ -440,6 +549,15 @@ function validateFeature(rawFeature, label, seenIds, errors) {
   }
   const routes = validateRoutesArray(rawFeature.routes, `${label}.routes`, errors);
   const codePaths = validateCodePathsArray(rawFeature.codePaths, `${label}.codePaths`, errors);
+  const surface = validateOptionalSurface(rawFeature.surface, `${label}.surface`, errors);
+  const steps = validateStepsArray(rawFeature.steps, `${label}.steps`, errors);
+  const expected = validateSingleLineText(
+    rawFeature.expected,
+    `${label}.expected`,
+    { required: false, maxLength: QA_TREE_LIMITS.maxExpectedLength },
+    errors
+  );
+  const testRefs = validateTestRefsArray(rawFeature.testRefs, `${label}.testRefs`, errors);
 
   const behaviors = [];
   if (rawFeature.behaviors !== undefined) {
@@ -470,9 +588,13 @@ function validateFeature(rawFeature, label, seenIds, errors) {
     id,
     name,
     ...(description ? { description } : {}),
+    ...(surface ? { surface } : {}),
     ...(route ? { route } : {}),
     ...(routes.length > 0 ? { routes } : {}),
     ...(codePaths.length > 0 ? { codePaths } : {}),
+    ...(steps.length > 0 ? { steps } : {}),
+    ...(expected ? { expected } : {}),
+    ...(testRefs.length > 0 ? { testRefs } : {}),
     risk,
     behaviors,
   };
@@ -518,6 +640,8 @@ function validateModule(rawMod, label, seenIds, errors) {
   const codePaths = validateCodePathsArray(rawMod.codePaths, `${label}.codePaths`, errors);
   const routes = validateRoutesArray(rawMod.routes, `${label}.routes`, errors);
   const lenses = validateLensesArray(rawMod.lenses, `${label}.lenses`, errors);
+  const domain = validateOptionalSlugId(rawMod.domain, `${label}.domain`, errors);
+  const surface = validateOptionalSurface(rawMod.surface, `${label}.surface`, errors);
 
   const features = [];
   if (rawMod.features !== undefined) {
@@ -548,6 +672,8 @@ function validateModule(rawMod, label, seenIds, errors) {
     id,
     name,
     ...(description ? { description } : {}),
+    ...(domain ? { domain } : {}),
+    ...(surface ? { surface } : {}),
     risk,
     codePaths,
     routes,
@@ -796,6 +922,37 @@ function checkCodePathOnDisk(realRoot, codePath, fsImpl) {
   return { ok: true };
 }
 
+function checkTestRefOnDisk(realRoot, testRef, fsImpl) {
+  const norm = normalizeTreeCodePath(testRef, 'testRef');
+  if (!norm.ok) {
+    return { ok: false, reason: 'invalid_path', detail: norm.error };
+  }
+  if (norm.value === '.') {
+    return { ok: false, reason: 'not_a_file', detail: 'Test ref must reference a file, not ".".' };
+  }
+  const baseCheck = checkCodePathOnDisk(realRoot, norm.value, fsImpl);
+  if (!baseCheck.ok) return baseCheck;
+
+  try {
+    const realTarget = fsImpl.realpathSync(path.resolve(realRoot, norm.value));
+    const st = fsImpl.statSync(realTarget);
+    if (!st.isFile()) {
+      return {
+        ok: false,
+        reason: 'not_a_file',
+        detail: `Test ref is not a regular file: "${norm.value}"`,
+      };
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      reason: err && err.code === 'ENOENT' ? 'missing' : 'unreadable',
+      detail: err?.message || `Test ref cannot be inspected: "${norm.value}"`,
+    };
+  }
+  return { ok: true };
+}
+
 function buildCompiledArtifacts(rawModules, { synthesized = false, schemaVersion = 2 } = {}) {
   const byNodeId = {};
   const counts = {
@@ -831,14 +988,18 @@ function buildCompiledArtifacts(rawModules, { synthesized = false, schemaVersion
         }
       }
       const featCodePaths = Array.isArray(feat.codePaths) ? [...feat.codePaths] : [];
+      const featSurface = feat.surface || mod.surface || '';
 
       const compiledBehaviors = [];
       for (const beh of Array.isArray(feat.behaviors) ? feat.behaviors : []) {
         const behNodeId = `${mod.id}/${feat.id}/${beh.id}`;
         const kind = beh.kind || 'assertion';
         const effectiveRoute = beh.route || featRoutes[0] || modRoutes[0] || '';
+        const effectiveSurface = beh.surface || featSurface || '';
         const compiledBeh = {
           ...beh,
+          ...(Array.isArray(beh.steps) ? { steps: [...beh.steps] } : {}),
+          ...(Array.isArray(beh.testRefs) ? { testRefs: [...beh.testRefs] } : {}),
           kind,
           partition: beh.partition || 'happy',
           severity: beh.severity || 'blocker',
@@ -849,6 +1010,7 @@ function buildCompiledArtifacts(rawModules, { synthesized = false, schemaVersion
           featureId: feat.id,
           behaviorId: beh.id,
           ...(effectiveRoute ? { effectiveRoute } : {}),
+          ...(effectiveSurface ? { effectiveSurface } : {}),
         };
         compiledBehaviors.push(compiledBeh);
         byNodeId[behNodeId] = compiledBeh;
@@ -862,6 +1024,8 @@ function buildCompiledArtifacts(rawModules, { synthesized = false, schemaVersion
 
       const compiledFeat = {
         ...feat,
+        ...(Array.isArray(feat.steps) ? { steps: [...feat.steps] } : {}),
+        ...(Array.isArray(feat.testRefs) ? { testRefs: [...feat.testRefs] } : {}),
         risk: feat.risk || 'medium',
         routes: featRoutes,
         codePaths: featCodePaths,
@@ -869,6 +1033,7 @@ function buildCompiledArtifacts(rawModules, { synthesized = false, schemaVersion
         level: 2,
         moduleId: mod.id,
         featureId: feat.id,
+        ...(featSurface ? { effectiveSurface: featSurface } : {}),
         behaviors: compiledBehaviors,
       };
       compiledFeatures.push(compiledFeat);
@@ -923,6 +1088,7 @@ export function compileFunctionalityTree(
 
   const compiled = buildCompiledArtifacts(rawModules, { synthesized, schemaVersion });
   const danglingCodePaths = [];
+  const danglingTestRefs = [];
 
   if (verifyCodePaths && repoRoot) {
     let realRoot = null;
@@ -966,6 +1132,35 @@ export function compileFunctionalityTree(
               });
             }
           }
+          for (const tr of feat.testRefs || []) {
+            const check = checkTestRefOnDisk(realRoot, tr, fsImpl);
+            if (!check.ok) {
+              danglingTestRefs.push({
+                nodeId: feat.nodeId,
+                moduleId: mod.id,
+                featureId: feat.id,
+                testRef: tr,
+                reason: check.reason,
+                detail: check.detail,
+              });
+            }
+          }
+          for (const beh of feat.behaviors || []) {
+            for (const tr of beh.testRefs || []) {
+              const check = checkTestRefOnDisk(realRoot, tr, fsImpl);
+              if (!check.ok) {
+                danglingTestRefs.push({
+                  nodeId: beh.nodeId,
+                  moduleId: mod.id,
+                  featureId: feat.id,
+                  behaviorId: beh.id,
+                  testRef: tr,
+                  reason: check.reason,
+                  detail: check.detail,
+                });
+              }
+            }
+          }
         }
       }
     }
@@ -974,6 +1169,7 @@ export function compileFunctionalityTree(
   return {
     ...compiled,
     danglingCodePaths,
+    danglingTestRefs,
   };
 }
 
@@ -1251,27 +1447,80 @@ export function computeTreeStaleness({
 }
 
 /**
- * Filter a raw or compiled Functionality Tree down to a requested subset of L1 `moduleIds`
- * for module-scoped bug hunts and focused QA runs.
+ * Filter a raw or compiled Functionality Tree down to a requested subset of L1 `moduleId`
+ * and/or L2 `moduleId/featureId` scopes for focused QA runs and targeted bug hunts.
  */
-export function filterTreeByModuleIds(tree, moduleIds = []) {
+export function filterTreeByScopes(tree, scopes = []) {
   const requested = [];
   const requestedSet = new Set();
-  const iterable = moduleIds instanceof Set ? [...moduleIds] : Array.isArray(moduleIds) ? moduleIds : [];
-  for (const rawId of iterable) {
-    if (typeof rawId !== 'string') continue;
-    const clean = rawId.trim();
+  const iterable = scopes instanceof Set ? [...scopes] : Array.isArray(scopes) ? scopes : [];
+  for (const rawScope of iterable) {
+    if (typeof rawScope !== 'string') continue;
+    const clean = rawScope.trim();
     if (clean && !requestedSet.has(clean)) {
       requestedSet.add(clean);
       requested.push(clean);
     }
   }
 
+  const wholeModules = new Set();
+  const featuresByModule = new Map();
+  for (const scope of requested) {
+    if (!scope.includes('/')) {
+      wholeModules.add(scope);
+      continue;
+    }
+    const parts = scope.split('/');
+    if (parts.length !== 2 || !parts[0] || !parts[1]) continue;
+    const [modId, featId] = parts;
+    if (!featuresByModule.has(modId)) {
+      featuresByModule.set(modId, new Set());
+    }
+    featuresByModule.get(modId).add(featId);
+  }
+
   const allModules = Array.isArray(tree?.modules) ? tree.modules : [];
-  const filteredModules = allModules.filter((m) => requestedSet.has(m.id));
-  const matchedSet = new Set(filteredModules.map((m) => m.id));
+  const filteredModules = [];
+  const matchedScopes = new Set();
+  const matchedModuleSet = new Set();
+
+  for (const mod of allModules) {
+    const modFeats = Array.isArray(mod.features) ? mod.features : [];
+    const reqFeatSet = featuresByModule.get(mod.id);
+
+    if (wholeModules.has(mod.id)) {
+      filteredModules.push(mod);
+      matchedScopes.add(mod.id);
+      matchedModuleSet.add(mod.id);
+      if (reqFeatSet) {
+        for (const feat of modFeats) {
+          if (reqFeatSet.has(feat.id)) {
+            matchedScopes.add(`${mod.id}/${feat.id}`);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (reqFeatSet && reqFeatSet.size > 0) {
+      const matchedFeats = modFeats.filter((f) => reqFeatSet.has(f.id));
+      if (matchedFeats.length > 0) {
+        for (const feat of matchedFeats) {
+          matchedScopes.add(`${mod.id}/${feat.id}`);
+        }
+        filteredModules.push({
+          ...mod,
+          features: matchedFeats,
+        });
+        matchedModuleSet.add(mod.id);
+      }
+    }
+  }
+
+  const filteredScopes = requested.filter((s) => matchedScopes.has(s));
+  const missingScopes = requested.filter((s) => !matchedScopes.has(s));
   const filteredModuleIds = filteredModules.map((m) => m.id);
-  const missingModuleIds = requested.filter((id) => !matchedSet.has(id));
+  const missingModuleIds = requested.filter((s) => !s.includes('/') && !matchedScopes.has(s));
 
   const isCompiled =
     isPlainObject(tree) && (isPlainObject(tree.byNodeId) || isPlainObject(tree.counts));
@@ -1279,6 +1528,8 @@ export function filterTreeByModuleIds(tree, moduleIds = []) {
   if (!isCompiled) {
     return {
       modules: filteredModules,
+      filteredScopes,
+      missingScopes,
       filteredModuleIds,
       missingModuleIds,
     };
@@ -1289,14 +1540,37 @@ export function filterTreeByModuleIds(tree, moduleIds = []) {
     schemaVersion: tree.schemaVersion || 2,
   });
 
+  const keepDangling = (d) => {
+    if (!d.moduleId) return true;
+    if (d.nodeId && recomputed.byNodeId[d.nodeId]) return true;
+    return !d.featureId && matchedModuleSet.has(d.moduleId);
+  };
+
   const danglingCodePaths = Array.isArray(tree.danglingCodePaths)
-    ? tree.danglingCodePaths.filter((d) => !d.moduleId || matchedSet.has(d.moduleId))
+    ? tree.danglingCodePaths.filter(keepDangling)
+    : [];
+  const danglingTestRefs = Array.isArray(tree.danglingTestRefs)
+    ? tree.danglingTestRefs.filter(keepDangling)
     : [];
 
   return {
     ...recomputed,
     danglingCodePaths,
+    danglingTestRefs,
+    filteredScopes,
+    missingScopes,
     filteredModuleIds,
     missingModuleIds,
   };
+}
+
+/**
+ * Filter a raw or compiled Functionality Tree down to a requested subset of L1 `moduleIds`
+ * for module-scoped bug hunts and focused QA runs.
+ * Backwards-compatible wrapper around `filterTreeByScopes()`.
+ */
+export function filterTreeByModuleIds(tree, moduleIds = []) {
+  const res = filterTreeByScopes(tree, moduleIds);
+  const { filteredScopes: _fs, missingScopes: _ms, ...compat } = res;
+  return compat;
 }

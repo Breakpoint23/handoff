@@ -531,13 +531,16 @@ test('FEAT-097: bootQaSandbox boots Handoff v2 .handoff/qa.json end-to-end with 
   assert.equal(fs.existsSync(sandbox.tempDir), false);
 });
 
-test('FEAT-097: Handoff v2 .handoff/qa.json validates as schema v2 with zero dangling codePaths', () => {
+test('FEAT-097 / FEAT-103: Handoff v2 .handoff/qa.json validates as schema v2 with zero dangling codePaths/testRefs and deepened domain TIA', async () => {
+  const { computeTreeCompleteness } = await import('../src/core/qa/tree-discovery.js');
   const loaded = loadQaManifest(REPO_ROOT, { checkFilesExist: true });
   assert.equal(loaded.exists, true);
   assert.equal(loaded.ok, true, `Manifest errors: ${(loaded.errors || []).join('; ')}`);
   assert.equal(loaded.manifest.schemaVersion, 2);
   assert.equal(loaded.manifest.runtime.adapter, 'node-http');
   assert.equal(loaded.manifest.runtime.entry, 'src/core/qa/sandbox-entry.js');
+  assert.ok(loaded.manifest.plugins.includes('smoke'));
+  assert.ok(loaded.manifest.plugins.includes('browser'));
 
   const compiled = compileFunctionalityTree(loaded.manifest, {
     repoRoot: REPO_ROOT,
@@ -545,66 +548,72 @@ test('FEAT-097: Handoff v2 .handoff/qa.json validates as schema v2 with zero dan
   });
   assert.equal(compiled.synthesized, false);
   assert.deepEqual(compiled.danglingCodePaths, []);
-  assert.equal(compiled.counts.modules, 9);
+  assert.deepEqual(compiled.danglingTestRefs, []);
+  assert.ok(compiled.counts.modules >= 20, `Expected deepened domain modules, got ${compiled.counts.modules}`);
+
   const moduleIds = compiled.modules.map((m) => m.id);
   for (const expectedId of [
-    'auth-2fa',
-    'board-proposals',
-    'harnesses-settings',
-    'chat-sse',
-    'runners-activity',
-    'web-terminal',
+    'ui-shell-navigation',
+    'ui-chat-workbench',
+    'ui-canvas-previews',
+    'ui-qa-workbench',
+    'ui-settings-themes-quota',
+    'ui-web-terminal',
+    'api-auth-2fa',
+    'api-board-items',
+    'api-proposals-repos',
+    'api-harnesses-quota',
+    'api-chat-sse',
+    'api-runners-pairing',
+    'api-terminal-relay',
+    'api-agent-bus',
+    'api-qa-workbench',
     'security-hardening',
-    'agent-bus',
-    'qa-workbench',
+    'security-permission-validators',
+    'engine-orchestrator-recovery',
+    'engine-runner-transports',
+    'engine-harnesses',
+    'engine-git-delivery-ops',
+    'engine-qa-core',
+    'cli-handoff',
+    'mcp-servers',
   ]) {
     assert.ok(moduleIds.includes(expectedId), `Expected module "${expectedId}" in .handoff/qa.json`);
   }
 
-  const boardModule = compiled.modules.find((m) => m.id === 'board-proposals');
-  assert.ok(boardModule.features.some((f) => f.id === 'project-item-lifecycle'));
-  assert.ok(boardModule.features.some((f) => f.id === 'repo-discovery-import'));
-  assert.ok(boardModule.codePaths.includes('public/index.html'));
-  assert.ok(boardModule.codePaths.includes('src/routes/repos.js'));
-  assert.ok(boardModule.codePaths.includes('src/db'));
+  const completeness = computeTreeCompleteness({
+    repoRoot: REPO_ROOT,
+    tree: compiled,
+  });
+  assert.equal(completeness.completenessPct, 100);
+  assert.equal(completeness.blindSpotCount, 0);
+  assert.deepEqual(completeness.shallowCatchAllModules, []);
 
-  const harnessesModule = compiled.modules.find((m) => m.id === 'harnesses-settings');
-  assert.ok(harnessesModule.features.some((f) => f.id === 'harnesses-and-quota'));
-  assert.ok(harnessesModule.features.some((f) => f.id === 'settings-policy-controls'));
-  assert.ok(harnessesModule.codePaths.includes('src/core/harnesses'));
-  assert.ok(harnessesModule.codePaths.includes('src/core/quota.js'));
-  assert.ok(harnessesModule.codePaths.includes('src/core/model-policy.js'));
-
-  const runnersModule = compiled.modules.find((m) => m.id === 'runners-activity');
-  assert.ok(runnersModule.features.some((f) => f.id === 'runner-pairing'));
-  assert.ok(runnersModule.codePaths.includes('src/routes/pairing.js'));
-  assert.ok(runnersModule.codePaths.includes('bin/handoff.js'));
-
-  const qaModule = compiled.modules.find((m) => m.id === 'qa-workbench');
-  assert.ok(qaModule.codePaths.includes('src/core/qa/tree-discovery.js'));
-  assert.ok(qaModule.codePaths.includes('src/core/qa/qa-db-store.js'));
-  assert.ok(qaModule.codePaths.includes('src/core/qa/plugins'));
-
-  // FEAT-100: Deterministic TIA mapping across newly reconciled source, UI, and CLI paths
+  // Deterministic TIA mapping across deepened Frontend UI, Backend API, Security, Engine, CLI & MCP modules
   const representativePaths = [
-    ['src/core/qr-svg.js', 'auth-2fa'],
-    ['src/db/migrate.js', 'board-proposals'],
-    ['src/core/project-agent.js', 'board-proposals'],
-    ['public/js/modules/themes.js', 'board-proposals'],
-    ['public/vendor/mermaid/mermaid.esm.min.mjs', 'board-proposals'],
-    ['src/core/harnesses/catalog.js', 'harnesses-settings'],
-    ['src/core/quota.js', 'harnesses-settings'],
-    ['public/js/modules/harness-picker.js', 'harnesses-settings'],
-    ['public/js/modules/chat-pane.js', 'chat-sse'],
-    ['src/core/acp-client.js', 'runners-activity'],
-    ['bin/handoff.js', 'runners-activity'],
-    ['src/core/pty-bridge.js', 'web-terminal'],
-    ['public/vendor/xterm.mjs', 'web-terminal'],
-    ['src/core/permissions/shell-parser.js', 'security-hardening'],
-    ['src/core/mcp-server.js', 'agent-bus'],
-    ['bin/handoff-mcp.js', 'agent-bus'],
-    ['src/core/qa/plugins/http-fuzzer.js', 'qa-workbench'],
-    ['bin/handoff-qa-mcp.js', 'qa-workbench'],
+    ['src/core/qr-svg.js', 'api-auth-2fa'],
+    ['src/db/migrate.js', 'api-board-items'],
+    ['src/core/project-agent.js', 'api-board-items'],
+    ['src/routes/repos.js', 'api-proposals-repos'],
+    ['public/js/modules/themes.js', 'ui-settings-themes-quota'],
+    ['public/js/modules/qa-tree-visuals.js', 'ui-qa-workbench'],
+    ['public/js/modules/chat-pane.js', 'ui-chat-workbench'],
+    ['public/js/modules/visual-preview.js', 'ui-canvas-previews'],
+    ['public/js/modules/terminal-ui.js', 'ui-web-terminal'],
+    ['src/core/harnesses/catalog.js', 'engine-harnesses'],
+    ['src/core/quota.js', 'api-harnesses-quota'],
+    ['public/js/modules/harness-picker.js', 'ui-settings-themes-quota'],
+    ['src/core/acp-client.js', 'engine-runner-transports'],
+    ['src/core/cross-harness-orchestrator.js', 'engine-orchestrator-recovery'],
+    ['src/core/git-delivery.js', 'engine-git-delivery-ops'],
+    ['bin/handoff.js', 'cli-handoff'],
+    ['src/core/pty-bridge.js', 'api-terminal-relay'],
+    ['src/core/permissions/shell-parser.js', 'security-permission-validators'],
+    ['src/core/mcp-server.js', 'mcp-servers'],
+    ['bin/handoff-mcp.js', 'mcp-servers'],
+    ['src/core/qa/plugins/http-fuzzer.js', 'engine-qa-core'],
+    ['bin/handoff-qa-mcp.js', 'mcp-servers'],
+    ['src/routes/qa.js', 'api-qa-workbench'],
   ];
   const tia = matchDiffPathsToTreeModules(
     loaded.manifest.tree,

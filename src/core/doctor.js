@@ -16,6 +16,7 @@ import {
 } from './git-hygiene.js';
 import { QA_MANIFEST_REL_PATH, loadQaManifest } from './qa/manifest.js';
 import { compileFunctionalityTree } from './qa/functionality-tree.js';
+import { computeTreeCompleteness } from './qa/tree-discovery.js';
 import { resolvePythonExecutable } from './qa/adapters.js';
 import { discoverQaBrowser } from './qa/browser-setup.js';
 import { buildQaCoverageMatrix, buildQaCoverageSummary } from './qa/coverage.js';
@@ -1203,6 +1204,7 @@ export async function runQaDoctor({
         /\.py$/i.test(manifestRes.manifest?.runtime?.entry || '')));
 
   let compiledTree = null;
+  let treeCompleteness = null;
   if (!manifestRes.exists) {
     checks.push({
       id: 'manifest',
@@ -1233,6 +1235,15 @@ export async function runQaDoctor({
     if (!compiledTree.synthesized) {
       const c = compiledTree.counts;
       parts.push(`tree=${c.modules}m/${c.features}f/${c.behaviors}b`);
+      try {
+        treeCompleteness = computeTreeCompleteness({
+          repoRoot: targetCwd,
+          tree: compiledTree,
+          fsImpl,
+        });
+      } catch {
+        treeCompleteness = null;
+      }
     }
     checks.push({
       id: 'manifest',
@@ -1242,21 +1253,59 @@ export async function runQaDoctor({
       hint: '',
     });
 
-    if (compiledTree.danglingCodePaths.length > 0) {
-      const preview = compiledTree.danglingCodePaths
-        .slice(0, 3)
-        .map((d) => `${d.nodeId || 'tree'}:${d.codePath} (${d.reason})`)
-        .join(', ');
-      const extra =
-        compiledTree.danglingCodePaths.length > 3
-          ? `, +${compiledTree.danglingCodePaths.length - 3} more`
-          : '';
+    const danglingCodePaths = Array.isArray(compiledTree.danglingCodePaths)
+      ? compiledTree.danglingCodePaths
+      : [];
+    const danglingTestRefs = Array.isArray(compiledTree.danglingTestRefs)
+      ? compiledTree.danglingTestRefs
+      : [];
+    if (danglingCodePaths.length > 0 || danglingTestRefs.length > 0) {
+      const detailParts = [];
+      if (danglingCodePaths.length > 0) {
+        const preview = danglingCodePaths
+          .slice(0, 3)
+          .map((d) => `${d.nodeId || 'tree'}:${d.codePath} (${d.reason})`)
+          .join(', ');
+        const extra =
+          danglingCodePaths.length > 3
+            ? `, +${danglingCodePaths.length - 3} more`
+            : '';
+        detailParts.push(`${danglingCodePaths.length} dangling codePath(s): ${preview}${extra}`);
+      }
+      if (danglingTestRefs.length > 0) {
+        const preview = danglingTestRefs
+          .slice(0, 3)
+          .map((d) => `${d.nodeId || 'tree'}:${d.testRef} (${d.reason})`)
+          .join(', ');
+        const extra =
+          danglingTestRefs.length > 3
+            ? `, +${danglingTestRefs.length - 3} more`
+            : '';
+        detailParts.push(`${danglingTestRefs.length} dangling testRef(s): ${preview}${extra}`);
+      }
       checks.push({
         id: 'functionality_tree',
         label: 'Functionality Tree Paths',
         status: 'warn',
-        detail: `${compiledTree.danglingCodePaths.length} dangling codePath(s): ${preview}${extra}`,
-        hint: 'Update or remove missing/escaped codePaths in .handoff/qa.json tree.modules so TIA staleness and diff-scoping stay accurate.',
+        detail: detailParts.join('; '),
+        hint: 'Update or remove missing/escaped codePaths or testRefs in .handoff/qa.json tree.modules so TIA staleness and test coverage links stay accurate.',
+      });
+    }
+
+    if (treeCompleteness && treeCompleteness.blindSpotCount > 0) {
+      const t = treeCompleteness.totals || {};
+      const blindParts = [];
+      if (t.unmappedFiles > 0) blindParts.push(`${t.unmappedFiles} unmapped file(s)`);
+      if (t.uncoveredRoutes > 0) blindParts.push(`${t.uncoveredRoutes} uncovered route(s)`);
+      if (t.uncoveredUiSurfaces > 0) blindParts.push(`${t.uncoveredUiSurfaces} uncovered UI surface(s)`);
+      if (t.uncoveredCliAndMcp > 0) blindParts.push(`${t.uncoveredCliAndMcp} uncovered CLI/MCP item(s)`);
+      if (t.shallowCatchAllModules > 0) blindParts.push(`${t.shallowCatchAllModules} shallow/catch-all module(s)`);
+      checks.push({
+        id: 'tree_completeness',
+        label: 'Tree Completeness',
+        status: 'warn',
+        detail: `${treeCompleteness.completenessPct}% (${blindParts.join(', ')})`,
+        hint: 'Run `handoff qa-seed --json` and add missing L2/L3 behaviors with explicit `surface`, `routes`, and `codePaths` to close blind spots.',
       });
     }
   }
@@ -1362,6 +1411,8 @@ export async function runQaDoctor({
           synthesized: compiledTree.synthesized,
           counts: compiledTree.counts,
           danglingCodePaths: compiledTree.danglingCodePaths,
+          danglingTestRefs: compiledTree.danglingTestRefs || [],
+          ...(treeCompleteness ? { completeness: treeCompleteness } : {}),
         }
       : null,
     coverage,
@@ -1388,6 +1439,9 @@ export function formatQaDoctorReport(report) {
     const dangling = Array.isArray(report.tree.danglingCodePaths)
       ? report.tree.danglingCodePaths
       : [];
+    const danglingTests = Array.isArray(report.tree.danglingTestRefs)
+      ? report.tree.danglingTestRefs
+      : [];
     lines.push(
       '',
       `Functionality Tree (schema v${report.tree.schemaVersion || 2}): ${c.modules} module(s), ${c.features} feature(s), ${c.behaviors} behavior(s)`
@@ -1397,6 +1451,19 @@ export function formatQaDoctorReport(report) {
       for (const item of dangling) {
         lines.push(`    • ${item.nodeId || 'tree'} -> ${item.codePath} (${item.reason})`);
       }
+    }
+    if (danglingTests.length > 0) {
+      lines.push(`  Dangling testRefs (${danglingTests.length}):`);
+      for (const item of danglingTests) {
+        lines.push(`    • ${item.nodeId || 'tree'} -> ${item.testRef} (${item.reason})`);
+      }
+    }
+    const comp = report.tree.completeness;
+    if (comp && typeof comp === 'object') {
+      const t = comp.totals || {};
+      lines.push(
+        `  Completeness: ${comp.completenessPct ?? 0}% (unmappedFiles=${t.unmappedFiles ?? 0}, uncoveredRoutes=${t.uncoveredRoutes ?? 0}, uncoveredUi=${t.uncoveredUiSurfaces ?? 0}, uncoveredCliMcp=${t.uncoveredCliAndMcp ?? 0}, shallowModules=${t.shallowCatchAllModules ?? 0})`
+      );
     }
   }
 

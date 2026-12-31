@@ -11,6 +11,10 @@ import {
   compileFunctionalityTree,
   matchDiffPathsToTreeModules,
 } from './functionality-tree.js';
+import {
+  discoverRepoFunctionalitySeed,
+  computeTreeCompleteness,
+} from './tree-discovery.js';
 
 /**
  * Host Runner QA Snapshot Collector & Change-Gated Syncer (FEAT-095).
@@ -150,6 +154,21 @@ export function collectProjectQaSnapshot({
     fsImpl,
   });
 
+  let completeness = null;
+  if (cwd && !compiled.synthesized) {
+    try {
+      const seed = discoverRepoFunctionalitySeed(cwd, { fsImpl });
+      completeness = computeTreeCompleteness({
+        repoRoot: cwd,
+        tree: compiled,
+        seed,
+        fsImpl,
+      });
+    } catch {
+      completeness = null;
+    }
+  }
+
   // Keep treeSnapshot lean (omit duplicate byNodeId map)
   const treeSnapshot = {
     schemaVersion: compiled.schemaVersion,
@@ -158,6 +177,10 @@ export function collectProjectQaSnapshot({
     plugins: Array.isArray(manifest.plugins) ? [...manifest.plugins] : [],
     counts: compiled.counts,
     modules: compiled.modules,
+    ...(Array.isArray(compiled.danglingTestRefs) && compiled.danglingTestRefs.length > 0
+      ? { danglingTestRefs: compiled.danglingTestRefs.slice(0, 100) }
+      : {}),
+    ...(completeness ? { completeness } : {}),
   };
 
   // Ancestor-checked TIA diff grouped by unique effective baseSha (zero N+1 git spawns)

@@ -12114,6 +12114,445 @@ body.terminal-resizing .drawer-workbench {
   min-width: 56px;
 }
 
+.qa-cov-fill-verified {
+  background: var(--accent);
+}
+
+.qa-tree-toolbar-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.qa-tree-toolbar-top .qa-tree-search-wrap {
+  flex: 1 1 200px;
+}
+
+.qa-tree-view-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.qa-view-toggle {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  padding: 2px;
+  gap: 2px;
+}
+
+.qa-view-toggle-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 8px;
+  border-radius: calc(var(--radius-sm) - 2px);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.qa-view-toggle-btn:hover {
+  color: var(--text);
+}
+
+.qa-view-toggle-btn.is-active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.qa-surface-pills {
+  padding-top: 2px;
+  border-top: 1px dashed var(--border);
+}
+
+.qa-surface-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+}
+
+.qa-domain-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px 4px;
+  margin-top: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--text-muted);
+  border-bottom: 1px solid var(--border);
+}
+
+.qa-domain-group-header:first-child {
+  margin-top: 0;
+}
+
+.qa-blind-spots-panel {
+  border: 1px solid var(--warn);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+  overflow: hidden;
+}
+
+.qa-blind-spots-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  background: var(--warn-soft);
+}
+
+.qa-blind-spots-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.qa-blind-spots-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.qa-blind-spots-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.qa-blind-spots-drawer {
+  padding: 12px;
+  border-top: 1px solid var(--border);
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px;
+  max-height: 320px;
+  overflow-y: auto;
+  background: var(--bg-elev);
+}
+
+.qa-blind-spot-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 9px 10px;
+}
+
+.qa-blind-spot-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.qa-blind-spot-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.qa-blind-spot-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+}
+
+.qa-blind-spot-item-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.qa-blind-spot-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--accent-text);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+.qa-blind-spot-label {
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.qa-blind-spot-btn {
+  flex-shrink: 0;
+}
+
+.qa-vmap-root {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 4px;
+}
+
+.qa-vmap-domain {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.qa-vmap-domain-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.qa-vmap-domain-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.qa-vmap-modules-row {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+  align-items: stretch;
+}
+
+.qa-vmap-module-card {
+  flex: 0 0 250px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.qa-vmap-module-card.is-selected {
+  border-color: var(--accent-border-strong);
+  box-shadow: 0 0 0 1px var(--accent-border);
+}
+
+.qa-vmap-module-head {
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  cursor: pointer;
+  border-bottom: 1px solid var(--border);
+}
+
+.qa-vmap-module-head:hover {
+  background: var(--bg-hover);
+}
+
+.qa-vmap-module-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.qa-vmap-module-name {
+  font-size: 13px;
+  line-height: 1.3;
+  word-break: break-word;
+}
+
+.qa-vmap-module-pills {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.qa-vmap-health {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.qa-vmap-bar {
+  flex: 1 1 auto;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.qa-vmap-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+}
+
+.qa-vmap-bar-fill.is-ok {
+  background: var(--feat);
+}
+
+.qa-vmap-bar-fill.is-danger {
+  background: var(--bug);
+}
+
+.qa-vmap-bar-fill.is-untested {
+  background: var(--text-muted);
+}
+
+.qa-vmap-health-label {
+  font-size: 10.5px;
+  font-family: var(--mono);
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.qa-vmap-module-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+
+.qa-vmap-features {
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.qa-vmap-feature-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 7px 8px;
+  background: var(--bg-elev);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.qa-vmap-feature-card:hover {
+  border-color: var(--border-strong);
+}
+
+.qa-vmap-feature-card.is-selected {
+  background: var(--accent-tint);
+  border-color: var(--accent-border);
+}
+
+.qa-vmap-feature-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.qa-vmap-feature-name {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.qa-vmap-hunt-feat-btn {
+  flex-shrink: 0;
+}
+
+.qa-vmap-feature-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.qa-vmap-empty-feat {
+  padding: 4px 2px;
+}
+
+.qa-inspector-head-badges {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.qa-inspector-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.qa-inline-alert-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+
+.qa-steps-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.qa-inspector-expected {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
 @media (max-width: 960px) {
   .qa-summary-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -12130,5 +12569,12 @@ body.terminal-resizing .drawer-workbench {
   .qa-tree-scroll,
   .qa-detail-body {
     max-height: none;
+  }
+  .qa-blind-spots-drawer {
+    grid-template-columns: 1fr;
+    max-height: none;
+  }
+  .qa-vmap-module-card {
+    flex: 0 0 220px;
   }
 }
