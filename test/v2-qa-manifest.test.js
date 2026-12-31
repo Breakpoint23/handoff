@@ -767,10 +767,12 @@ test('FEAT-082: runQaDoctor, doctor --qa CLI, and Project/Workspace Agent 1-line
     assert.equal(uvFailReport.ok, false);
     assert.equal(uvFailReport.checks.find((c) => c.id === 'python').status, 'fail');
     assert.equal(uvFailReport.checks.find((c) => c.id === 'browser').status, 'warn');
+    assert.equal(uvFailReport.coverage.tested.length, 0);
     assert.ok(uvFailReport.coverage.notTestable.some((x) => x.id === 'runtime-uvicorn-missing'));
     assert.ok(uvFailReport.coverage.notTestable.some((x) => x.id === 'browser-ui-chromium'));
     const uvFormatted = formatQaDoctorReport(uvFailReport);
     assert.match(uvFormatted, /setup-qa-browser/);
+    assert.match(uvFormatted, /resolve blocking runtime prerequisite above first/);
 
     // 5. CLI `handoff doctor --qa --path <dir> --json`
     scaffoldQaManifest(repoDir, { adapter: 'static-dir', dir: '.', force: true });

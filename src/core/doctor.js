@@ -1358,7 +1358,11 @@ export function formatQaDoctorReport(report) {
       `  Testable (${tested.length}):`
     );
     if (tested.length === 0) {
-      lines.push('    • None (configure .handoff/qa.json first)');
+      lines.push(
+        report.manifest?.ok
+          ? '    • None (resolve blocking runtime prerequisite above first)'
+          : '    • None (configure .handoff/qa.json first)'
+      );
     } else {
       for (const item of tested) {
         lines.push(`    • ${item.area}`);

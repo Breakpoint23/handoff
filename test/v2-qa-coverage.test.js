@@ -111,17 +111,78 @@ test('FEAT-090: classifyQaFinding and evaluateQaFindingsVerdict enforce blocker 
   );
   assert.equal(classifyQaFinding(null).tier, 'silence');
 
-  // 5. Real 500 error on API route does NOT falsely match the 401 intended behavior rule
-  const real500 = classifyQaFinding(
+  // 5. Real 500 errors, conflicting status codes, surface-only overlaps, and substring-in-word
+  //    must NEVER be falsely silenced by intendedBehaviors rules
+  const negativeBlockers = [
     {
       title: 'POST /api/items returns 500 Internal Server Error on valid payload',
       tier: 'bug',
       verified: true,
     },
-    { intendedBehaviors }
+    {
+      title: 'Protected API routes return 500 on valid session',
+      tier: 'blocker',
+      verified: true,
+    },
+    {
+      title: 'Empty search query returns 500 error in search results',
+      tier: 'blocker',
+      verified: true,
+    },
+    {
+      title: 'Protected API routes crash on valid session',
+      tier: 'blocker',
+      verified: true,
+    },
+    {
+      title: 'Protected capital routes return 14010 when unauthenticated',
+      tier: 'blocker',
+      verified: true,
+    },
+    {
+      title: 'Protected API routes return 401 and also leak 500 stack trace when unauthenticated',
+      tier: 'blocker',
+      verified: true,
+    },
+  ];
+  for (const finding of negativeBlockers) {
+    const res = classifyQaFinding(finding, { intendedBehaviors });
+    assert.equal(res.tier, 'blocker', `Expected "${finding.title}" to remain blocker`);
+    assert.equal(res.verdict, QA_VERDICTS.FAIL);
+    assert.equal(res.matchedIntendedBehavior, null);
+  }
+
+  // Non-status intended behavior rule must not silence a 5xx crash or surface-only overlap
+  const uiIntended = ['Login button stays disabled until email and password are entered'];
+  assert.equal(
+    classifyQaFinding(
+      { title: 'Login button crashes when email is entered', tier: 'blocker', verified: true },
+      { intendedBehaviors: uiIntended }
+    ).tier,
+    'blocker'
   );
-  assert.equal(real500.tier, 'blocker');
-  assert.equal(real500.matchedIntendedBehavior, null);
+  assert.equal(
+    classifyQaFinding(
+      {
+        title: 'Login button stays disabled until email and password are entered but returns 500',
+        tier: 'blocker',
+        verified: true,
+      },
+      { intendedBehaviors: uiIntended }
+    ).tier,
+    'blocker'
+  );
+  assert.equal(
+    classifyQaFinding(
+      {
+        title: 'Login button stays disabled until email and password are entered',
+        tier: 'blocker',
+        verified: true,
+      },
+      { intendedBehaviors: uiIntended }
+    ).tier,
+    'silence'
+  );
 
   // 6. Verdict aggregation
   const passOnly = evaluateQaFindingsVerdict(
@@ -273,7 +334,7 @@ test('FEAT-090: buildQaCoverageMatrix deterministically surfaces baseline sandbo
   );
   assert.equal(buildQaCoverageSummary(withBrowserAndExec).browserTested, true);
 
-  // Case 3: Missing manifest + missing browser
+  // Case 3: Missing manifest (both with missing browser AND with available browser)
   const missingManifest = buildQaCoverageMatrix({
     manifest: null,
     browser: { available: false, source: 'none' },
@@ -282,16 +343,87 @@ test('FEAT-090: buildQaCoverageMatrix deterministically surfaces baseline sandbo
   assert.ok(missingManifest.notTestable.some((x) => x.id === 'qa-contract-missing'));
   assert.ok(missingManifest.notTestable.some((x) => x.id === 'browser-ui-chromium'));
 
-  // Case 4: python-uvicorn with missing uvicorn & mcp-stdio omits browser gate
+  const missingManifestWithBrowser = buildQaCoverageMatrix({
+    manifest: null,
+    browser: { available: true, source: 'managed-dir', detail: 'Chromium ready' },
+  });
+  assert.equal(
+    missingManifestWithBrowser.tested.length,
+    0,
+    'Missing .handoff/qa.json must not claim browser UI as testable'
+  );
+  assert.ok(missingManifestWithBrowser.notTestable.some((x) => x.id === 'qa-contract-missing'));
+  assert.equal(buildQaCoverageSummary(missingManifestWithBrowser).browserTested, false);
+
+  // Case 4: Unbootable Python runtimes must not claim manifest surfaces or Chromium as testable
   const missingUvicorn = buildQaCoverageMatrix({
     manifest: {
       schemaVersion: 1,
       runtime: { adapter: 'python-uvicorn', entry: 'app:create_app', factory: true },
+      surfaces: {
+        uiRoutes: ['/', '/dashboard'],
+        apiSpecPath: 'openapi.yaml',
+        criticalJourneys: [{ name: 'Load dashboard', route: '/dashboard' }],
+      },
+      plugins: ['smoke'],
     },
     python: { available: true, executable: '.venv/bin/python', uvicornAvailable: false },
     browser: { available: true, source: 'ws-endpoint' },
   });
+  assert.equal(
+    missingUvicorn.tested.length,
+    0,
+    'Unbootable python-uvicorn must not populate tested with manifest preview surfaces or browser UI'
+  );
   assert.ok(missingUvicorn.notTestable.some((x) => x.id === 'runtime-uvicorn-missing'));
+  assert.equal(buildQaCoverageSummary(missingUvicorn).browserTested, false);
+
+  const missingPython = buildQaCoverageMatrix({
+    manifest: {
+      schemaVersion: 1,
+      runtime: { adapter: 'python-module', entry: 'my_app.web' },
+      surfaces: { uiRoutes: ['/'], criticalJourneys: ['Boot home'] },
+      plugins: ['smoke'],
+    },
+    python: { available: false, executable: 'python3' },
+    browser: { available: true, source: 'managed-dir' },
+  });
+  assert.equal(missingPython.tested.length, 0);
+  assert.ok(missingPython.notTestable.some((x) => x.id === 'runtime-python-missing'));
+
+  // Case 5: Long (>64-char) distinct declarations sharing the same prefix are never dropped by ID collision
+  const sharedPrefix = 'a'.repeat(72);
+  const longPrefixMatrix = buildQaCoverageMatrix({
+    manifest: {
+      schemaVersion: 1,
+      runtime: { adapter: 'static-dir', dir: 'public' },
+      surfaces: {
+        criticalJourneys: [`${sharedPrefix}-journey-alpha`, `${sharedPrefix}-journey-beta`],
+        stubbedCapabilities: [
+          `${sharedPrefix}-stub-alpha`,
+          `${sharedPrefix}-stub-beta`,
+          `${sharedPrefix}-stub-alpha`, // exact duplicate still deduped
+        ],
+        notTestable: [`${sharedPrefix}-blindspot-alpha`, `${sharedPrefix}-blindspot-beta`],
+      },
+    },
+    browser: { available: true, source: 'managed-dir' },
+    diffScopedOut: [`${sharedPrefix}-diff-alpha`, `${sharedPrefix}-diff-beta`],
+  });
+  const journeyAreas = longPrefixMatrix.tested
+    .filter((x) => x.area.startsWith('Critical journey:'))
+    .map((x) => x.area);
+  assert.equal(journeyAreas.length, 2);
+  assert.equal(longPrefixMatrix.stubbed.length, 2);
+  assert.notEqual(longPrefixMatrix.stubbed[0].id, longPrefixMatrix.stubbed[1].id);
+  const declaredBlindspots = longPrefixMatrix.notTestable.filter((x) => x.source === 'manifest');
+  assert.equal(declaredBlindspots.length, 2);
+  assert.notEqual(declaredBlindspots[0].id, declaredBlindspots[1].id);
+  const diffEntries = longPrefixMatrix.notTestable.filter((x) => x.source === 'diff-scope');
+  assert.equal(diffEntries.length, 2);
+  assert.notEqual(diffEntries[0].id, diffEntries[1].id);
+
+  // Case 6: mcp-stdio omits browser gate
 
   const mcpOnly = buildQaCoverageMatrix({
     manifest: {

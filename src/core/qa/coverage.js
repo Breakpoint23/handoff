@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+
 /**
  * QA Behavioral Oracle Rubric & Deterministic Coverage Matrix (FEAT-090).
  *
@@ -176,17 +178,55 @@ function normalizeSpacesLower(text) {
     .replace(/\s+/g, ' ');
 }
 
-function extractSignificantTokens(text) {
-  const matches = normalizeSpacesLower(text).match(/[a-z0-9_./:-]{3,}/g) || [];
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function containsWholePhrase(haystack, needle) {
+  if (!haystack || !needle) return false;
+  return new RegExp(`(?<![a-z0-9])${escapeRegExp(needle)}(?![a-z0-9])`).test(haystack);
+}
+
+function extractHttpStatusCodes(normText) {
+  return new Set(normText.match(/(?<![a-z0-9])[1-5]\d{2}(?![a-z0-9])/g) || []);
+}
+
+function extractNumericTokens(normText) {
+  return new Set(normText.match(/(?<![a-z0-9])\d+(?![a-z0-9])/g) || []);
+}
+
+function buildTokenSet(normText) {
+  const set = new Set();
+  const words = normText.match(/[a-z0-9]+/g) || [];
+  for (const w of words) {
+    set.add(w);
+    if (w.length >= 5 && w.endsWith('s')) {
+      set.add(w.slice(0, -1));
+    }
+  }
+  const paths = normText.match(/\/[a-z0-9_.-]+(?:\/[a-z0-9_.-]+)*/g) || [];
+  for (const p of paths) {
+    set.add(p);
+  }
+  return set;
+}
+
+function extractSignificantRuleTokens(normRule) {
   const unique = [];
   const seen = new Set();
-  for (const raw of matches) {
-    const token = raw.replace(/^[.:_-]+|[.:_-]+$/g, '');
-    if (token.length < 3) continue;
-    if (INTENDED_MATCH_STOP_WORDS.has(token)) continue;
-    if (!seen.has(token)) {
-      seen.add(token);
-      unique.push(token);
+  const words = normRule.match(/[a-z0-9]+/g) || [];
+  for (const w of words) {
+    if (w.length < 3 || INTENDED_MATCH_STOP_WORDS.has(w)) continue;
+    if (!seen.has(w)) {
+      seen.add(w);
+      unique.push(w);
+    }
+  }
+  const paths = normRule.match(/\/[a-z0-9_.-]+(?:\/[a-z0-9_.-]+)*/g) || [];
+  for (const p of paths) {
+    if (!seen.has(p)) {
+      seen.add(p);
+      unique.push(p);
     }
   }
   return unique;
@@ -198,6 +238,11 @@ function matchIntendedBehavior(findingText, intendedBehaviors) {
     return null;
   }
 
+  const findingTokens = buildTokenSet(normText);
+  const findingStatusCodes = extractHttpStatusCodes(normText);
+  const findingNumbers = extractNumericTokens(normText);
+  const findingHas5xx = [...findingStatusCodes].some((code) => code.startsWith('5'));
+
   for (const rawRule of intendedBehaviors) {
     if (typeof rawRule !== 'string') continue;
     const rule = rawRule.trim();
@@ -205,25 +250,58 @@ function matchIntendedBehavior(findingText, intendedBehaviors) {
     const normRule = normalizeSpacesLower(rule);
     if (!normRule) continue;
 
-    if (normText.includes(normRule)) {
+    // Enforce numeric & HTTP status-code invariants before phrase or token matching so
+    // a real error (e.g. HTTP 500) can never be silenced by an intended 401/200 rule.
+    const ruleStatusCodes = extractHttpStatusCodes(normRule);
+    if (ruleStatusCodes.size > 0) {
+      let statusInvariantOk = true;
+      for (const code of ruleStatusCodes) {
+        if (!findingStatusCodes.has(code)) {
+          statusInvariantOk = false;
+          break;
+        }
+      }
+      if (!statusInvariantOk) continue;
+      for (const code of findingStatusCodes) {
+        if (!ruleStatusCodes.has(code)) {
+          statusInvariantOk = false;
+          break;
+        }
+      }
+      if (!statusInvariantOk) continue;
+    } else if (findingHas5xx) {
+      continue;
+    }
+
+    const ruleNumbers = extractNumericTokens(normRule);
+    let numbersOk = true;
+    for (const num of ruleNumbers) {
+      if (!findingNumbers.has(num)) {
+        numbersOk = false;
+        break;
+      }
+    }
+    if (!numbersOk) continue;
+
+    if (normText === normRule || containsWholePhrase(normText, normRule)) {
       return rule;
     }
-    if (normText.length >= 12 && normRule.includes(normText)) {
+    if (normText.length >= 16 && containsWholePhrase(normRule, normText)) {
       return rule;
     }
 
-    const ruleTokens = extractSignificantTokens(normRule);
+    const ruleTokens = extractSignificantRuleTokens(normRule);
     if (ruleTokens.length >= 2) {
       let matched = 0;
       for (const tok of ruleTokens) {
         if (
-          normText.includes(tok) ||
-          (tok.endsWith('s') && tok.length >= 5 && normText.includes(tok.slice(0, -1)))
+          findingTokens.has(tok) ||
+          (tok.length >= 5 && tok.endsWith('s') && findingTokens.has(tok.slice(0, -1)))
         ) {
           matched += 1;
         }
       }
-      const threshold = Math.min(ruleTokens.length, Math.max(2, Math.ceil(ruleTokens.length * 0.6)));
+      const threshold = Math.min(ruleTokens.length, Math.max(2, Math.ceil(ruleTokens.length * 0.8)));
       if (matched >= threshold) {
         return rule;
       }
@@ -381,13 +459,13 @@ export function evaluateQaFindingsVerdict(findings = [], { intendedBehaviors = [
 }
 
 function slugifyId(prefix, text) {
-  const slug = String(text || '')
-    .trim()
-    .toLowerCase()
+  const normalized = String(text || '').trim().toLowerCase();
+  const slug = normalized
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
-    .slice(0, 64);
-  return `${prefix}-${slug || 'item'}`;
+    .slice(0, 48);
+  const digest = crypto.createHash('sha256').update(normalized).digest('hex').slice(0, 8);
+  return `${prefix}-${slug || 'item'}-${digest}`;
 }
 
 function addCoverageEntry(target, seen, entry) {
@@ -484,6 +562,7 @@ export function buildQaCoverageMatrix({
       (Boolean(manifest?.runtime?.module) || /\.py$/i.test(manifest?.runtime?.entry || '')));
 
   // 1. Contract & sandbox runtime capability
+  let runtimeRunnable = false;
   if (!manifest) {
     addCoverageEntry(notTestable, notTestableSeen, {
       id: 'qa-contract-missing',
@@ -511,6 +590,7 @@ export function buildQaCoverageMatrix({
       remediation: `Install uvicorn (\`${pyExec} -m pip install uvicorn\`).`,
     });
   } else if (adapter === 'mcp-stdio') {
+    runtimeRunnable = true;
     const target = manifest.runtime?.entry || manifest.runtime?.module || 'mcp-stdio';
     addCoverageEntry(tested, testedSeen, {
       id: 'runtime-mcp-stdio',
@@ -519,6 +599,7 @@ export function buildQaCoverageMatrix({
       source: 'manifest',
     });
   } else {
+    runtimeRunnable = true;
     const readinessDesc = manifest.readiness
       ? `${manifest.readiness.method} ${manifest.readiness.path}`
       : 'default readiness probe';
@@ -531,8 +612,12 @@ export function buildQaCoverageMatrix({
     });
   }
 
-  // 2. Declared manifest HTTP / API / MCP surfaces
-  if (manifest) {
+  const toolsList = cleanUniqueStrings(executedTools);
+  const hasExecutedJourneys = Array.isArray(executedJourneys) && executedJourneys.length > 0;
+  const hasExecutionEvidence = toolsList.length > 0 || hasExecutedJourneys;
+
+  // 2. Declared manifest HTTP / API / MCP surfaces (only when sandbox runtime is launchable)
+  if (manifest && runtimeRunnable) {
     const uiRoutes = cleanUniqueStrings(manifest.surfaces?.uiRoutes);
     if (uiRoutes.length > 0) {
       addCoverageEntry(tested, testedSeen, {
@@ -567,13 +652,11 @@ export function buildQaCoverageMatrix({
     }
   }
 
-  // 3. Active / declared QA plugins
+  // 3. Active / declared QA plugins (only when runtime is launchable or execution evidence exists)
   const hasExplicitPlugins = Array.isArray(activePlugins);
   const pluginList = cleanUniqueStrings(hasExplicitPlugins ? activePlugins : manifest?.plugins);
-  if (pluginList.length > 0) {
-    const isExecutionSource =
-      hasExplicitPlugins &&
-      (!manifest || Array.isArray(executedTools) || Array.isArray(executedJourneys));
+  if (pluginList.length > 0 && (runtimeRunnable || hasExecutionEvidence)) {
+    const isExecutionSource = hasExplicitPlugins && (!manifest || hasExecutionEvidence);
     addCoverageEntry(tested, testedSeen, {
       id: 'qa-plugins',
       area: `QA plugins (${pluginList.join(', ')})`,
@@ -585,7 +668,6 @@ export function buildQaCoverageMatrix({
   }
 
   // 4. Post-run executed QA MCP tools
-  const toolsList = cleanUniqueStrings(executedTools);
   if (toolsList.length > 0) {
     addCoverageEntry(tested, testedSeen, {
       id: 'qa-executed-tools',
@@ -595,8 +677,8 @@ export function buildQaCoverageMatrix({
     });
   }
 
-  // 5. Critical journeys (post-run executed journeys take precedence over manifest preview)
-  if (Array.isArray(executedJourneys) && executedJourneys.length > 0) {
+  // 5. Critical journeys (post-run executed journeys take precedence; manifest preview gated on runtimeRunnable)
+  if (hasExecutedJourneys) {
     for (const j of executedJourneys) {
       const label = formatJourneyLabel(j);
       if (!label) continue;
@@ -607,7 +689,7 @@ export function buildQaCoverageMatrix({
         source: 'execution',
       });
     }
-  } else if (Array.isArray(manifest?.surfaces?.criticalJourneys)) {
+  } else if (runtimeRunnable && Array.isArray(manifest?.surfaces?.criticalJourneys)) {
     for (const j of manifest.surfaces.criticalJourneys) {
       const label = formatJourneyLabel(j);
       if (!label) continue;
@@ -623,12 +705,14 @@ export function buildQaCoverageMatrix({
   // 6. Browser UI / visual verification gate (non-mcp-stdio projects)
   if (adapter !== 'mcp-stdio') {
     if (browser?.available === true) {
-      addCoverageEntry(tested, testedSeen, {
-        id: 'browser-ui-chromium',
-        area: 'Browser UI, DOM interactions & visual layout (headless Chromium)',
-        reason: browser.detail || `Chromium available (${browser.source || 'configured'}).`,
-        source: 'runtime',
-      });
+      if (runtimeRunnable || hasExecutionEvidence) {
+        addCoverageEntry(tested, testedSeen, {
+          id: 'browser-ui-chromium',
+          area: 'Browser UI, DOM interactions & visual layout (headless Chromium)',
+          reason: browser.detail || `Chromium available (${browser.source || 'configured'}).`,
+          source: 'runtime',
+        });
+      }
     } else {
       addCoverageEntry(notTestable, notTestableSeen, {
         id: 'browser-ui-chromium',
