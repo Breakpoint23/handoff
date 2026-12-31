@@ -358,24 +358,37 @@ export function scopeQaDiffToSurfaces({ diffPaths = [], manifest = null } = {}) 
   };
 }
 
-function formatOracleSections(manifest, { scopedRoutes = null, scopedMcpServers = null } = {}) {
+function formatOracleSections(
+  manifest,
+  {
+    scopedRoutes = null,
+    scopedMcpServers = null,
+    scopedJourneys = null,
+    scopedApiSpecPath = null,
+  } = {}
+) {
   const lines = [];
   const surfaces = manifest?.surfaces || {};
   const uiRoutes = Array.isArray(scopedRoutes) ? scopedRoutes : surfaces.uiRoutes || [];
+  const apiSpecPath = scopedApiSpecPath !== null ? scopedApiSpecPath : surfaces.apiSpecPath;
   const mcpServers = Array.isArray(scopedMcpServers) ? scopedMcpServers : manifest?.mcpServers || [];
 
   if (uiRoutes.length > 0) {
     lines.push(`- **UI Routes:** ${uiRoutes.join(', ')}`);
   }
-  if (surfaces.apiSpecPath) {
-    lines.push(`- **API Spec Path:** \`${surfaces.apiSpecPath}\``);
+  if (apiSpecPath) {
+    lines.push(`- **API Spec Path:** \`${apiSpecPath}\``);
   }
   if (mcpServers.length > 0) {
     const names = mcpServers.map((s) => `${s.name} (${s.runtime || 'node'})`).join(', ');
     lines.push(`- **MCP Servers:** ${names}`);
   }
 
-  const journeys = Array.isArray(surfaces.criticalJourneys) ? surfaces.criticalJourneys : [];
+  const journeys = Array.isArray(scopedJourneys)
+    ? scopedJourneys
+    : Array.isArray(surfaces.criticalJourneys)
+      ? surfaces.criticalJourneys
+      : [];
   if (journeys.length > 0) {
     lines.push('', '#### Critical Journeys & Behavioral Oracle Assertions');
     for (const j of journeys) {
@@ -482,6 +495,8 @@ export function buildStageQaPrompt({
   const oracleSection = formatOracleSections(manifest, {
     scopedRoutes: effectiveScope.uiRoutes,
     scopedMcpServers: effectiveScope.mcpServers,
+    scopedJourneys: effectiveScope.criticalJourneys,
+    scopedApiSpecPath: effectiveScope.apiSpecPath ?? null,
   });
   const sandboxTarget = sandbox?.url
     ? `Loopback URL: \`${sandbox.url}\` (adapter: \`${sandbox.adapter || manifest?.runtime?.adapter || 'custom'}\`)`

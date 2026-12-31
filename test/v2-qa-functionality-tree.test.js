@@ -633,16 +633,69 @@ test('FEAT-094: scopeQaDiffToSurfaces prefers v2 codePaths, falls back for v1, a
   assert.equal(v1Scoped.scopeSource, 'heuristics');
   assert.equal(v1Scoped.broadScope, false);
 
-  // Prompt rubric advertises optional moduleId/featureId/nodeId
-  const prompt = buildStageQaPrompt({
+  // Prompt rubric advertises optional moduleId/featureId/nodeId AND forwards diff-scoped journeys & apiSpecPath
+  const scopedPrompt = buildStageQaPrompt({
     item: { id: 'FEAT-094', title: 'Tree' },
     project: { name: 'Handoff', slug: 'handoff' },
     manifest: v2Manifest,
+    scope: scoped,
     sandbox: { url: 'http://127.0.0.1:41234', adapter: 'node-http' },
   });
-  assert.match(prompt, /"moduleId"/);
-  assert.match(prompt, /"featureId"/);
-  assert.match(prompt, /"nodeId"/);
+  assert.match(scopedPrompt, /"moduleId"/);
+  assert.match(scopedPrompt, /"featureId"/);
+  assert.match(scopedPrompt, /"nodeId"/);
+  assert.match(scopedPrompt, /Billing & Invoices: Invoice History/);
+  assert.doesNotMatch(scopedPrompt, /Authentication: User Login/);
+  assert.match(scopedPrompt, /API Spec Path/);
+
+  // UI-only v2 module scope omits apiSpecPath and untouched module journeys from prompt
+  const uiOnlyV2Manifest = validateQaManifest(
+    makeSampleV2Manifest({
+      tree: {
+        modules: [
+          ...makeSampleV2Manifest().tree.modules,
+          {
+            id: 'theme-ui',
+            name: 'Theme UI',
+            codePaths: ['public/styles'],
+            routes: ['/settings'],
+            lenses: ['ui-theme-console-csp'],
+            features: [
+              {
+                id: 'dark-toggle',
+                name: 'Dark Toggle',
+                route: '/settings',
+                behaviors: [
+                  {
+                    id: 'persists-theme',
+                    title: 'Dark mode persists across reload',
+                    kind: 'assertion',
+                    severity: 'inconvenience',
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    })
+  ).manifest;
+  const uiOnlyV2Scope = scopeQaDiffToSurfaces({
+    diffPaths: ['public/styles/theme.css'],
+    manifest: uiOnlyV2Manifest,
+  });
+  assert.equal(uiOnlyV2Scope.apiSpecPath, '');
+  const uiOnlyPrompt = buildStageQaPrompt({
+    item: { id: 'FEAT-094', title: 'UI Theme' },
+    project: { name: 'Handoff', slug: 'handoff' },
+    manifest: uiOnlyV2Manifest,
+    scope: uiOnlyV2Scope,
+    sandbox: { url: 'http://127.0.0.1:41234', adapter: 'node-http' },
+  });
+  assert.match(uiOnlyPrompt, /Theme UI: Dark Toggle/);
+  assert.doesNotMatch(uiOnlyPrompt, /Authentication: User Login/);
+  assert.doesNotMatch(uiOnlyPrompt, /Billing & Invoices: Invoice History/);
+  assert.doesNotMatch(uiOnlyPrompt, /API Spec Path/);
 
   // parseQaVerdict preserves repro and trimmed moduleId/featureId/nodeId
   const verdictText = `Verification complete.
@@ -862,5 +915,44 @@ def test_healthz():
     fs.rmSync(pyRepo, { recursive: true, force: true });
     fs.rmSync(mcpRepo, { recursive: true, force: true });
     fs.rmSync(staticRepo, { recursive: true, force: true });
+  }
+});
+
+test('FEAT-094: discoverRepoFunctionalitySeed handles >64-char colliding module slugs without looping and confines root metadata symlinks', () => {
+  const longSlugRepo = makeTempDir('handoff-seed-longslug-');
+  const outsideMetaDir = makeTempDir('handoff-seed-outmeta-');
+  try {
+    const longPrefix = 'enterprise_customer_analytics_reporting_pipeline_handler_module_';
+    writeFiles(longSlugRepo, {
+      [`src/${longPrefix}v1.js`]: `app.get('/api/v1/reports', () => {});\n`,
+      [`src/${longPrefix}v2.js`]: `app.get('/api/v2/reports', () => {});\n`,
+      [`src/${longPrefix}v3.js`]: `app.get('/api/v3/reports', () => {});\n`,
+    });
+
+    // Root metadata symlink escaping outside repoRoot must not be read
+    fs.writeFileSync(
+      path.join(outsideMetaDir, 'package.json'),
+      JSON.stringify({ name: 'outside-secret', dependencies: { fastify: '^5.0.0' } }),
+      'utf8'
+    );
+    fs.symlinkSync(
+      path.join(outsideMetaDir, 'package.json'),
+      path.join(longSlugRepo, 'package.json')
+    );
+
+    const seed = discoverRepoFunctionalitySeed(longSlugRepo);
+    assert.equal(seed.suggestedModules.length, 3);
+    const ids = seed.suggestedModules.map((m) => m.id);
+    assert.equal(new Set(ids).size, 3);
+    for (const id of ids) {
+      assert.ok(id.length <= 64, `Expected module id <= 64 chars, got ${id.length}: ${id}`);
+      assert.match(id, /^[a-z0-9][a-z0-9._-]{0,63}$/);
+    }
+    assert.ok(ids.some((id) => id.endsWith('-2')));
+    assert.ok(ids.some((id) => id.endsWith('-3')));
+    assert.equal(seed.stack.frameworks.includes('fastify'), false);
+  } finally {
+    fs.rmSync(longSlugRepo, { recursive: true, force: true });
+    fs.rmSync(outsideMetaDir, { recursive: true, force: true });
   }
 });

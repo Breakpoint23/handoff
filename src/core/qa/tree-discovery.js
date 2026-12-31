@@ -78,12 +78,17 @@ function toPosixRel(realRoot, fullPath) {
   return path.relative(realRoot, fullPath).split(path.sep).join('/');
 }
 
-function safeReadText(filePath, maxBytes, fsImpl) {
+function safeReadText(filePath, maxBytes, fsImpl, realRoot = null) {
   try {
-    const stat = fsImpl.statSync(filePath);
+    let targetPath = filePath;
+    if (realRoot) {
+      targetPath = fsImpl.realpathSync(filePath);
+      if (!isInsideDir(realRoot, targetPath)) return '';
+    }
+    const stat = fsImpl.statSync(targetPath);
     if (!stat.isFile()) return '';
     if (stat.size > maxBytes) {
-      const fd = fsImpl.openSync(filePath, 'r');
+      const fd = fsImpl.openSync(targetPath, 'r');
       try {
         const buf = Buffer.alloc(maxBytes);
         const bytesRead = fsImpl.readSync(fd, buf, 0, maxBytes, 0);
@@ -92,7 +97,7 @@ function safeReadText(filePath, maxBytes, fsImpl) {
         fsImpl.closeSync(fd);
       }
     }
-    return fsImpl.readFileSync(filePath, 'utf8');
+    return fsImpl.readFileSync(targetPath, 'utf8');
   } catch {
     return '';
   }
@@ -227,10 +232,15 @@ function buildSuggestedModules({
 
   const addModule = ({ id, name, codePaths = [], routes = [], lenses = [], risk = 'medium', source }) => {
     if (modules.length >= QA_TREE_LIMITS.maxModules) return;
-    let cleanId = slugifyModuleId(id, `module-${modules.length + 1}`);
+    const fallbackId = `module-${modules.length + 1}`;
+    const baseId = slugifyModuleId(id, fallbackId);
+    let cleanId = baseId;
     let suffix = 2;
     while (usedIds.has(cleanId)) {
-      cleanId = slugifyModuleId(`${id}-${suffix}`, `module-${modules.length + 1}`);
+      const suffixStr = `-${suffix}`;
+      const head =
+        baseId.slice(0, Math.max(1, 64 - suffixStr.length)).replace(/[-._]+$/, '') || 'm';
+      cleanId = slugifyModuleId(`${head}${suffixStr}`, `${fallbackId}-${suffix}`);
       suffix += 1;
     }
     usedIds.add(cleanId);
@@ -481,10 +491,13 @@ export function discoverRepoFunctionalitySeed(
 
   let pkgJson = null;
   const pkgPath = path.join(realRoot, 'package.json');
-  if (fsImpl.existsSync(pkgPath)) {
+  const rawPkgText = fsImpl.existsSync(pkgPath)
+    ? safeReadText(pkgPath, effectiveMaxBytes, fsImpl, realRoot)
+    : '';
+  if (rawPkgText) {
     languages.add('javascript');
     try {
-      pkgJson = JSON.parse(safeReadText(pkgPath, effectiveMaxBytes, fsImpl) || '{}');
+      pkgJson = JSON.parse(rawPkgText);
     } catch {
       pkgJson = null;
     }
@@ -517,7 +530,7 @@ export function discoverRepoFunctionalitySeed(
   const pyMetaText = ['pyproject.toml', 'requirements.txt', 'setup.py']
     .map((f) => {
       const full = path.join(realRoot, f);
-      return fsImpl.existsSync(full) ? safeReadText(full, effectiveMaxBytes, fsImpl) : '';
+      return fsImpl.existsSync(full) ? safeReadText(full, effectiveMaxBytes, fsImpl, realRoot) : '';
     })
     .filter(Boolean)
     .join('\n');
@@ -563,7 +576,7 @@ export function discoverRepoFunctionalitySeed(
       continue;
     }
     if (/\.(?:json|ya?ml)$/i.test(relPath) && !relPath.endsWith('package.json') && !relPath.endsWith('package-lock.json')) {
-      const sample = safeReadText(fullPath, Math.min(effectiveMaxBytes, 4096), fsImpl);
+      const sample = safeReadText(fullPath, Math.min(effectiveMaxBytes, 4096), fsImpl, realRoot);
       if (/(?:^|\n)\s*["']?(?:openapi|swagger)["']?\s*:/i.test(sample)) {
         openApiSpecs.push(relPath);
         continue;
@@ -572,7 +585,7 @@ export function discoverRepoFunctionalitySeed(
 
     // Test suites
     if (TEST_FILE_RE.test(relPath)) {
-      const content = safeReadText(fullPath, effectiveMaxBytes, fsImpl);
+      const content = safeReadText(fullPath, effectiveMaxBytes, fsImpl, realRoot);
       const headings = extractTestHeadings(relPath, content);
       testSuites.push({
         file: relPath,
@@ -588,7 +601,7 @@ export function discoverRepoFunctionalitySeed(
 
     // Source files: inspect for routes and MCP entries
     if (JS_TS_EXT_RE.test(relPath) || PYTHON_EXT_RE.test(relPath)) {
-      const content = safeReadText(fullPath, effectiveMaxBytes, fsImpl);
+      const content = safeReadText(fullPath, effectiveMaxBytes, fsImpl, realRoot);
 
       const isMcpCandidate = MCP_NAME_RE.test(relPath) || MCP_CONTENT_RE.test(content);
       if (isMcpCandidate && !seenMcpFiles.has(relPath)) {
