@@ -25,6 +25,7 @@
           "src/routes/auth-security.js",
           "src/core/auth.js",
           "src/core/totp.js",
+          "src/core/qr-svg.js",
           "public/js/modules/security-settings.js"
         ],
         "routes": [
@@ -145,22 +146,52 @@
         "codePaths": [
           "src/routes/board.js",
           "src/routes/proposals.js",
+          "src/routes/repos.js",
           "src/core/db-store.js",
           "src/core/memory-db-store.js",
-          "public/js/modules/approvals.js",
+          "src/core/repo-discovery.js",
+          "src/db",
+          "src/core/markdown.js",
+          "src/core/import-markdown.js",
+          "src/core/project-agent.js",
+          "src/core/project-provisioner.js",
           "public/index.html",
+          "public/icon.svg",
+          "public/manifest.webmanifest",
+          "public/styles.css",
           "public/js/app.js",
           "public/js/api.js",
-          "public/styles.css",
-          "src/routes/repos.js",
-          "src/core/repo-discovery.js"
+          "public/js/markdown-core.js",
+          "public/js/markdown-preview.js",
+          "public/js/modules/approvals.js",
+          "public/js/modules/onboarding.js",
+          "public/js/modules/workspace-nav.js",
+          "public/js/modules/sidebar-menu.js",
+          "public/js/modules/themes.js",
+          "public/js/modules/icons.js",
+          "public/js/modules/minimal-views.js",
+          "public/js/modules/canvas-sheet.js",
+          "public/js/modules/change-map-ui.js",
+          "public/js/modules/visual-preview.js",
+          "public/vendor/fonts",
+          "public/vendor/mermaid"
         ],
         "routes": [
           "/",
           "/api/bootstrap",
           "/api/projects",
+          "/api/projects/:slug",
+          "/api/projects/:slug/agent",
+          "/api/projects/:slug/provision",
+          "/api/projects/:slug/provisions",
           "/api/items",
+          "/api/items/:id",
+          "/api/items/:id/dispatch",
+          "/api/sessions",
+          "/api/sessions/:id",
+          "/api/sessions/:id/cancel",
           "/api/proposals",
+          "/api/proposals/create",
           "/api/proposals/:id/approve",
           "/api/proposals/:id/reject",
           "/api/proposals/dismiss-stale",
@@ -207,12 +238,60 @@
             ]
           },
           {
+            "id": "project-item-lifecycle",
+            "name": "Project Agents, Item CRUD & Sessions",
+            "description": "Canonical project agent channel hydration, operator-only item creation guardrails, and session listing.",
+            "route": "/api/projects/:slug/agent",
+            "routes": [
+              "/api/projects/:slug",
+              "/api/projects/:slug/agent",
+              "/api/projects/:slug/provision",
+              "/api/projects/:slug/provisions",
+              "/api/items/:id",
+              "/api/items/:id/dispatch",
+              "/api/sessions",
+              "/api/sessions/:id",
+              "/api/sessions/:id/cancel"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "project-agent-returns-canonical-channel",
+                "title": "GET /api/projects/demo-app/agent returns 200 with canonical AGENT-DEMO-APP item and hydrated chat state",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/projects/:slug/agent"
+              },
+              {
+                "id": "runner-token-blocked-from-creating-items",
+                "title": "POST /api/items rejects runner Bearer tokens with 403",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/items"
+              },
+              {
+                "id": "sessions-list-returns-array",
+                "title": "GET /api/sessions returns 200 with a sessions array for an authenticated operator",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/api/sessions"
+              }
+            ]
+          },
+          {
             "id": "proposal-approvals",
             "name": "Proposal Approval & Dismissal",
             "description": "Operator-only approval, rejection, and stale dismissal of agent proposals.",
             "route": "/api/proposals",
             "routes": [
               "/api/proposals",
+              "/api/proposals/create",
               "/api/proposals/:id/approve",
               "/api/proposals/:id/reject",
               "/api/proposals/dismiss-stale"
@@ -289,6 +368,101 @@
         ]
       },
       {
+        "id": "harnesses-settings",
+        "name": "Harnesses, Quota & Settings",
+        "description": "Harness and model catalog hydration, quota and usage aggregation, and operator-only model, harness, and agent-policy settings.",
+        "risk": "medium",
+        "codePaths": [
+          "src/routes/board.js",
+          "src/core/harnesses",
+          "src/core/quota.js",
+          "src/core/model-policy.js",
+          "public/js/modules/harness-picker.js",
+          "public/js/modules/model-settings.js",
+          "public/js/modules/quota-dashboard.js"
+        ],
+        "routes": [
+          "/api/harnesses",
+          "/api/quota",
+          "/api/usage/summary",
+          "/api/settings/models",
+          "/api/settings/harness",
+          "/api/settings/agent-policy"
+        ],
+        "lenses": ["api-auth-sse-fuzzer", "ui-theme-console-csp"],
+        "features": [
+          {
+            "id": "harnesses-and-quota",
+            "name": "Harnesses Catalog, Quota & Usage Summary",
+            "description": "Authenticated hydration of available AI CLI harnesses, quota snapshots, and usage summaries.",
+            "route": "/api/harnesses",
+            "routes": ["/api/harnesses", "/api/quota", "/api/usage/summary"],
+            "risk": "medium",
+            "behaviors": [
+              {
+                "id": "harnesses-catalog-returns-200",
+                "title": "GET /api/harnesses returns 200 with harness catalog, harnessSettings, and modelSettings",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/api/harnesses"
+              },
+              {
+                "id": "quota-returns-200",
+                "title": "GET /api/quota returns 200 with quota telemetry and harnessSettings",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/api/quota"
+              },
+              {
+                "id": "usage-summary-returns-200",
+                "title": "GET /api/usage/summary returns 200 with aggregated usage summary metrics",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "inconvenience",
+                "risk": "low",
+                "route": "/api/usage/summary"
+              }
+            ]
+          },
+          {
+            "id": "settings-policy-controls",
+            "name": "Model, Harness & Agent Policy Settings",
+            "description": "Operator inspection and runner-token exclusion on model, harness, and agent dispatch policy configuration.",
+            "route": "/api/settings/models",
+            "routes": [
+              "/api/settings/models",
+              "/api/settings/harness",
+              "/api/settings/agent-policy"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "operator-reads-settings-policies",
+                "title": "Authenticated operator receives 200 from GET /api/settings/models, /api/settings/harness, and /api/settings/agent-policy",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/api/settings/models"
+              },
+              {
+                "id": "runner-token-blocked-from-settings-mutations",
+                "title": "Runner Bearer tokens are rejected with 403 on PUT /api/settings/models, /api/settings/harness, and /api/settings/agent-policy",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/settings/models"
+              }
+            ]
+          }
+        ]
+      },
+      {
         "id": "chat-sse",
         "name": "Live Chat & SSE",
         "description": "Server-Sent Events hub and per-item chat message persistence and streaming.",
@@ -297,14 +471,21 @@
           "src/core/sse-hub.js",
           "src/routes/board.js",
           "public/js/modules/chat-workbench.js",
-          "public/js/modules/chat-workspace.js"
+          "public/js/modules/chat-workspace.js",
+          "public/js/modules/chat-pane.js",
+          "public/js/modules/chat-picker.js",
+          "public/js/modules/chat-scroll.js",
+          "public/js/modules/chat-activity.js",
+          "public/js/modules/chat-approvals-ui.js"
         ],
         "routes": [
           "/api/events",
           "/api/items/:id/chat",
           "/api/items/:id/messages",
           "/api/items/:id/stream",
-          "/api/items/stream"
+          "/api/items/stream",
+          "/api/items/:id/chat-preferences",
+          "/api/items/:id/reset-chat"
         ],
         "lenses": ["api-auth-sse-fuzzer", "ui-theme-console-csp"],
         "features": [
@@ -313,7 +494,7 @@
             "name": "Global & Item SSE Streams",
             "description": "Authenticated SSE channels broadcasting board, proposal, runner, and QA updates.",
             "route": "/api/events",
-            "routes": ["/api/events", "/api/items/:id/stream"],
+            "routes": ["/api/events", "/api/items/:id/stream", "/api/items/stream"],
             "risk": "medium",
             "behaviors": [
               {
@@ -324,6 +505,15 @@
                 "severity": "blocker",
                 "risk": "high",
                 "route": "/api/events"
+              },
+              {
+                "id": "multi-stream-requires-ids",
+                "title": "GET /api/items/stream without ids query parameter returns 400",
+                "kind": "assertion",
+                "partition": "boundary",
+                "severity": "inconvenience",
+                "risk": "low",
+                "route": "/api/items/stream"
               }
             ]
           },
@@ -332,7 +522,12 @@
             "name": "Item Chat History",
             "description": "Paginated conversation message retrieval and item chat hydration for board items and agent channels.",
             "route": "/api/items/:id/chat",
-            "routes": ["/api/items/:id/chat", "/api/items/:id/messages"],
+            "routes": [
+              "/api/items/:id/chat",
+              "/api/items/:id/messages",
+              "/api/items/:id/chat-preferences",
+              "/api/items/:id/reset-chat"
+            ],
             "risk": "medium",
             "behaviors": [
               {
@@ -352,6 +547,15 @@
                 "severity": "inconvenience",
                 "risk": "low",
                 "route": "/api/items/:id/chat"
+              },
+              {
+                "id": "runner-token-blocked-from-chat-preferences",
+                "title": "PUT /api/items/:id/chat-preferences rejects runner Bearer tokens with 403",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/items/:id/chat-preferences"
               }
             ]
           }
@@ -369,7 +573,27 @@
           "src/core/session-watchdog.js",
           "src/routes/pairing.js",
           "src/core/pairing.js",
-          "public/js/modules/runner-pairing.js"
+          "public/js/modules/runner-pairing.js",
+          "src/core/acp-client.js",
+          "src/core/acp-session.js",
+          "src/core/stream-parser.js",
+          "src/core/orchestrator.js",
+          "src/core/cross-harness-orchestrator.js",
+          "src/core/design-rubric.js",
+          "src/core/agent-tools-prompt.js",
+          "src/core/api-client.js",
+          "src/core/handoff-ops.js",
+          "src/core/failure-triage.js",
+          "src/core/git-delivery.js",
+          "src/core/git-hygiene.js",
+          "src/core/orphan-recovery.js",
+          "src/core/stall-recovery.js",
+          "src/core/turn-recovery.js",
+          "src/core/utility-scheduler.js",
+          "src/core/doctor.js",
+          "src/core/setup-wizard.js",
+          "public/js/modules/multi-runner-ui.js",
+          "bin/handoff.js"
         ],
         "routes": [
           "/api/runners/dashboard",
@@ -377,6 +601,14 @@
           "/api/runner/ping",
           "/api/runner/heartbeat",
           "/api/runner/claim",
+          "/api/runner/projects/claim",
+          "/api/runner/projects/:id/complete",
+          "/api/runner/sessions/:id/runtime",
+          "/api/runner/sessions/:id/status",
+          "/api/runner/sessions/:id/events",
+          "/api/runner/sessions/:id/permission-request",
+          "/api/runner/sessions/:id/permissions/:proposalId",
+          "/api/runner/sessions/:id/complete",
           "/api/runner/qa-baselines",
           "/api/runner/qa-snapshots",
           "/api/pairing/install.sh",
@@ -504,13 +736,23 @@
         "codePaths": [
           "src/core/terminal-relay.js",
           "src/core/terminal-tickets.js",
+          "src/core/pty-bridge.js",
+          "src/core/pty-helper.py",
+          "src/core/runner-terminal-client.js",
           "public/js/terminal.js",
-          "public/js/modules/terminal-ui.js"
+          "public/js/modules/terminal-ui.js",
+          "public/vendor/xterm.css",
+          "public/vendor/xterm.mjs",
+          "public/vendor/addon-fit.mjs",
+          "public/vendor/addon-search.mjs",
+          "public/vendor/addon-web-links.mjs",
+          "public/vendor/XTERM_LICENSE.txt"
         ],
         "routes": [
           "/api/auth/terminal-readiness",
           "/api/auth/terminal-ticket",
           "/api/auth/terminal-security",
+          "/api/auth/terminal-grace/revoke",
           "/api/terminal/status",
           "/api/terminal/sessions"
         ],
@@ -568,9 +810,11 @@
           "src/core/hardening.js",
           "src/core/security.js",
           "src/core/config.js",
+          "src/core/permission-policy.js",
+          "src/core/permissions",
           "src/server.js"
         ],
-        "routes": ["/api/health", "/api/config"],
+        "routes": ["/api/health", "/api/config", "/api/agent-prompt"],
         "lenses": ["api-auth-sse-fuzzer", "ui-theme-console-csp"],
         "features": [
           {
@@ -617,8 +861,18 @@
         "name": "Inter-Agent Bus",
         "description": "Cross-agent notify, ephemeral read-only ask, and policy-narrowed delegation endpoints.",
         "risk": "medium",
-        "codePaths": ["src/routes/agent-bus.js", "src/core/agent-bus.js"],
-        "routes": ["/api/agent-bus/notify", "/api/agent-bus/ask", "/api/agent-bus/delegate"],
+        "codePaths": [
+          "src/routes/agent-bus.js",
+          "src/core/agent-bus.js",
+          "src/core/mcp-server.js",
+          "bin/handoff-mcp.js"
+        ],
+        "routes": [
+          "/api/agent-bus/notify",
+          "/api/agent-bus/ask",
+          "/api/agent-bus/ask/:sessionId",
+          "/api/agent-bus/delegate"
+        ],
         "lenses": ["api-auth-sse-fuzzer"],
         "features": [
           {
@@ -669,7 +923,13 @@
           "src/core/qa/sandbox.js",
           "src/core/qa/snapshot-sync.js",
           "src/core/qa/bug-hunt-runner.js",
-          "src/core/qa/qa-db-store.js"
+          "src/core/qa/qa-db-store.js",
+          "src/core/qa/adapters.js",
+          "src/core/qa/browser-setup.js",
+          "src/core/qa/mcp-server.js",
+          "src/core/qa/prompts.js",
+          "src/core/qa/plugins",
+          "bin/handoff-qa-mcp.js"
         ],
         "routes": [
           "/api/qa/overview",
@@ -677,6 +937,7 @@
           "/api/projects/:slug/qa/bug-hunt",
           "/api/projects/:slug/qa/findings/:id/triage",
           "/api/projects/:slug/qa/comments",
+          "/api/projects/:slug/qa/comments/:id",
           "/api/projects/:slug/qa/tree/apply"
         ],
         "lenses": ["ui-theme-console-csp", "api-auth-sse-fuzzer", "fresh-first-run-explorer"],
