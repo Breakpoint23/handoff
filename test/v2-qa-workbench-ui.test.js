@@ -5,6 +5,7 @@ import path from 'node:path';
 import {
   QA_WORKBENCH_LENSES,
   QA_TREE_FILTERS,
+  isQaSession,
   normalizeQaOnboardingBadge,
   computeProjectQaRollup,
   computeQaNavBadgeCount,
@@ -14,6 +15,12 @@ import {
   renderQaOverviewHtml,
   renderProjectQaWorkbenchHtml,
 } from '../public/js/modules/qa-workbench.js';
+import {
+  createQaWorkbenchState,
+  resolveQaStreamItemIds,
+  shouldIncludeQaLiveMessage,
+  createQaWorkbenchController,
+} from '../public/js/modules/qa-workbench-controller.js';
 
 function makeSampleTreeSnapshot() {
   return {
@@ -625,4 +632,198 @@ test('FEAT-096 static wiring checks: index.html QA nav, api.js QA endpoints, and
   }
 
   assert.equal(/<[^>]*\son[a-z]+\s*=\s*['"]/i.test(qaJs), false, 'qa-workbench.js must have zero inline on* handlers');
+});
+
+test('FEAT-096 review fix: unmapped/root-level comments stay visible when a tree node is selected', () => {
+  const html = renderProjectQaWorkbenchHtml({
+    projectQa: {
+      project: { slug: 'handoff', name: 'Handoff' },
+      onboardingStatus: 'ready',
+      state: {
+        manifest_present: true,
+        manifest_valid: true,
+        schema_version: 2,
+        tree_snapshot: makeSampleTreeSnapshot(),
+      },
+      comments: [
+        { id: 'c-node', node_id: 'auth', node_path: 'auth', status: 'open', comment: 'Auth module note' },
+        { id: 'c-root', node_id: '', node_path: 'root', status: 'open', comment: 'Root intended guardrail' },
+        { id: 'c-orphan', node_id: 'deleted-mod', node_path: 'deleted-mod', status: 'open', comment: 'Orphan node note' },
+      ],
+    },
+    uiState: {
+      selectedNodeId: 'auth',
+      focusedNodeId: 'auth',
+      expandedIds: new Set(['auth']),
+      rightTab: 'inspector',
+    },
+  });
+
+  assert.ok(html.includes('Auth module note'));
+  assert.ok(html.includes('Project-Level &amp; Unmapped Comments (2)'));
+  assert.ok(html.includes('Root intended guardrail'));
+  assert.ok(html.includes('Orphan node note'));
+  assert.ok(html.includes('data-qa-delete-comment="c-root"'));
+  assert.ok(html.includes('data-qa-delete-comment="c-orphan"'));
+});
+
+test('FEAT-096 review fix: QA stream subscribes to stage-qa ticket items + AGENT-<SLUG> and filters out non-QA agent messages', async () => {
+  assert.equal(isQaSession({ metadata: { qa_mode: 'bug-hunt' } }), true);
+  assert.equal(isQaSession({ metadata: { stage: 'qa' } }), true);
+  assert.equal(isQaSession({ metadata: { stage: 'implement' } }), false);
+
+  const itemIds = resolveQaStreamItemIds({
+    projectSlug: 'handoff',
+    canonicalAgentId: 'AGENT-HANDOFF',
+    activeSessions: [
+      { id: 's-qa-ticket', project: 'handoff', item_id: 'FEAT-096', status: 'running', metadata: { stage: 'qa' } },
+      { id: 's-other-proj', project: 'other', item_id: 'FEAT-100', status: 'running', metadata: { stage: 'qa' } },
+      { id: 's-non-qa', project: 'handoff', item_id: 'FEAT-097', status: 'running', metadata: { stage: 'implement' } },
+    ],
+  });
+  assert.deepEqual(itemIds, ['AGENT-HANDOFF', 'FEAT-096']);
+
+  // Non-QA AGENT message must be excluded; active QA session message must be included
+  assert.equal(
+    shouldIncludeQaLiveMessage({
+      message: { session_id: 's-advisor-chat', content: 'Regular advisor chat' },
+      activeQaSessionIds: new Set(['s-qa-1']),
+    }),
+    false
+  );
+  assert.equal(
+    shouldIncludeQaLiveMessage({
+      message: { session_id: 's-qa-1', content: 'Probing /api/health' },
+      activeQaSessionIds: new Set(['s-qa-1']),
+    }),
+    true
+  );
+
+  // Full controller verification: stream filtering, focus restoration on Enter/SSE, and single-fetch qa_updated
+  let overviewCalls = 0;
+  let projectQaCalls = 0;
+  let streamSubscriptions = [];
+  let latestStreamHandlers = null;
+  let focusedIds = [];
+
+  const treeItemEl = {
+    dataset: { qaNodeId: 'auth' },
+    matches: (sel) => sel === '[role="treeitem"][data-qa-node-id]',
+    focus: () => focusedIds.push('auth'),
+  };
+  const listeners = new Map();
+  const mockContainer = {
+    innerHTML: '',
+    ownerDocument: { activeElement: treeItemEl },
+    contains: (el) => el === treeItemEl,
+    querySelector: () => null,
+    querySelectorAll: (sel) => (sel === '[role="treeitem"][data-qa-node-id]' ? [treeItemEl] : []),
+    addEventListener: (ev, fn) => listeners.set(ev, fn),
+  };
+
+  const appState = {
+    view: 'qa',
+    project: 'handoff',
+    projects: [{ slug: 'handoff', name: 'Handoff' }],
+    config: { features: { qaPlugins: true } },
+    runners: {
+      onlineRunners: 1,
+      active: [
+        { id: 's-stage-qa', project: 'handoff', item_id: 'FEAT-096', status: 'running', metadata: { stage: 'qa' } },
+      ],
+    },
+    qa: createQaWorkbenchState(),
+  };
+
+  const projectQaPayload = {
+    project: { slug: 'handoff', name: 'Handoff' },
+    qaPluginsEnabled: true,
+    onboardingStatus: 'ready',
+    state: {
+      manifest_present: true,
+      manifest_valid: true,
+      schema_version: 2,
+      tree_snapshot: makeSampleTreeSnapshot(),
+    },
+    staleness: { summary: { total: 2, stale: 0, fresh: 2 }, modulesById: {} },
+    runs: [],
+    findings: [],
+    comments: [],
+  };
+
+  const controller = createQaWorkbenchController({
+    api: {
+      getQaOverview: async () => {
+        overviewCalls += 1;
+        return { ok: true, qaPluginsEnabled: true, projects: [] };
+      },
+      getProjectQa: async () => {
+        projectQaCalls += 1;
+        return projectQaPayload;
+      },
+    },
+    connectMultiItemStream: (ids, handlers) => {
+      streamSubscriptions.push(ids);
+      latestStreamHandlers = handlers;
+      return { close: () => {}, isClosed: () => false, reconnect: () => {} };
+    },
+    canonicalAgentIdForProject: (s) => `AGENT-${s.toUpperCase()}`,
+    getState: () => appState,
+    getContainer: () => mockContainer,
+  });
+
+  await controller.refreshView({ slug: 'handoff' });
+  assert.deepEqual(streamSubscriptions[0], ['AGENT-HANDOFF', 'FEAT-096']);
+  assert.equal(overviewCalls, 1);
+  assert.equal(projectQaCalls, 1);
+
+  // Incoming non-QA message on AGENT-HANDOFF must NOT enter liveFeed
+  latestStreamHandlers.message({
+    message: { session_id: 'unrelated-advisor', sender_name: 'agy', content: 'Private advisor reply' },
+  });
+  assert.equal((appState.qa.liveFeedByProject.handoff || []).length, 0);
+
+  // Incoming live stage-qa message on FEAT-096 MUST enter liveFeed
+  latestStreamHandlers.message({
+    message: { session_id: 's-stage-qa', sender_name: 'qa-verifier', content: 'Running qa_http_probe' },
+  });
+  assert.equal(appState.qa.liveFeedByProject.handoff.length, 1);
+  assert.ok(appState.qa.liveFeedByProject.handoff[0].text.includes('Running qa_http_probe'));
+
+  // W3C APG focus preserved across background SSE re-render when a treeitem has focus
+  focusedIds = [];
+  controller.render();
+  assert.deepEqual(focusedIds, ['auth']);
+
+  // Enter key on focused treeitem preserves focus after re-render
+  focusedIds = [];
+  const keydownHandler = listeners.get('keydown');
+  assert.equal(typeof keydownHandler, 'function');
+  keydownHandler({
+    key: 'Enter',
+    preventDefault: () => {},
+    target: {
+      closest: (sel) => (sel.includes('treeitem') ? treeItemEl : null),
+    },
+  });
+  assert.deepEqual(focusedIds, ['auth']);
+
+  // handleQaUpdated performs a single overview+project fetch without flipping loading=true
+  overviewCalls = 0;
+  projectQaCalls = 0;
+  let loadingFlipped = false;
+  let origLoading = appState.qa.loading;
+  Object.defineProperty(appState.qa, 'loading', {
+    get: () => origLoading,
+    set: (v) => {
+      if (v) loadingFlipped = true;
+      origLoading = v;
+    },
+    configurable: true,
+  });
+  controller.handleQaUpdated({ projectSlug: 'handoff', reason: 'comment_created' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(overviewCalls, 1, 'qa_updated must not trigger duplicate getQaOverview() calls');
+  assert.equal(projectQaCalls, 1);
+  assert.equal(loadingFlipped, false, 'silent SSE refresh must not flash loading=true when cached');
 });

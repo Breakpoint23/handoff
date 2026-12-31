@@ -56,19 +56,25 @@ function formatShortTime(iso) {
   return `${Math.floor(diffSec / 86400)}d ago`;
 }
 
-function isLiveQaSession(session) {
+export function isQaSession(session) {
   if (!session || typeof session !== 'object') return false;
-  if (!LIVE_SESSION_STATUSES.has(String(session.status || ''))) return false;
   const meta = session.metadata && typeof session.metadata === 'object' ? session.metadata : {};
   const orch = meta.orchestration && typeof meta.orchestration === 'object' ? meta.orchestration : {};
   return Boolean(
     meta.qa_mode === 'bug-hunt' ||
       meta.qa_mode === 'stage-qa' ||
       meta.stage === 'qa' ||
+      meta.reverify_finding_id ||
       orch.qaMode === 'bug_hunt' ||
       orch.qaMode === 'stage_qa' ||
-      orch.mode === 'bug_hunt'
+      orch.mode === 'bug_hunt' ||
+      orch.qaVerdict
   );
+}
+
+function isLiveQaSession(session) {
+  if (!isQaSession(session)) return false;
+  return LIVE_SESSION_STATUSES.has(String(session.status || ''));
 }
 
 /**
@@ -1063,16 +1069,59 @@ function renderTreeNodeHtml(node, { selectedNodeId, focusedNodeId, expandedIds, 
   `;
 }
 
-function renderInspectorPaneHtml({ selectedNode, comments, projectSlug }) {
+function renderCommentCardsHtml(list) {
+  return `<div class="qa-comments-list">
+    ${list
+      .map((c) => {
+        const st = String(c.status || 'open');
+        const pillClass =
+          st === 'applying' ? 'qa-pill-warn' : st === 'applied' ? 'qa-pill-ok' : 'qa-pill-accent';
+        const linkHtml =
+          st === 'applying' && c.apply_item_id
+            ? `<button type="button" class="btn btn-ghost btn-xs" data-qa-open-item="${escapeHtml(c.apply_item_id)}">Open ${escapeHtml(c.apply_item_id)}</button>`
+            : '';
+        const deleteHtml =
+          st === 'applying'
+            ? '<span class="muted small" title="Locked while applying">Locked</span>'
+            : `<button type="button" class="icon-btn qa-comment-delete-btn" data-qa-delete-comment="${escapeHtml(c.id)}" title="Delete comment" aria-label="Delete comment">${renderIcon('x', { size: 12 })}</button>`;
+        const pathCue = c.node_path ? `<code class="qa-inline-code">${escapeHtml(c.node_path)}</code>` : '';
+        return `
+          <div class="qa-comment-card qa-comment-status-${escapeHtml(st)}" data-qa-comment-id="${escapeHtml(c.id)}">
+            <div class="qa-comment-head">
+              <span class="qa-pill ${pillClass}">${escapeHtml(st)}</span>
+              ${pathCue}
+              <span class="muted small">${escapeHtml(formatShortTime(c.created_at))}</span>
+              <div class="qa-comment-head-actions">
+                ${linkHtml}
+                ${deleteHtml}
+              </div>
+            </div>
+            <div class="qa-comment-body">${escapeHtml(c.comment)}</div>
+          </div>
+        `;
+      })
+      .join('')}
+  </div>`;
+}
+
+function renderInspectorPaneHtml({ selectedNode, comments, byNodeId = null, projectSlug }) {
   const targetNodeId = selectedNode ? selectedNode.nodeId : '';
   const targetLabel = selectedNode ? selectedNode.name : 'Project Tree Root';
   const targetPath = selectedNode ? selectedNode.nodeId : 'root';
+  const allComments = Array.isArray(comments) ? comments : [];
 
-  const nodeComments = (Array.isArray(comments) ? comments : []).filter((c) => {
+  const nodeComments = allComments.filter((c) => {
     const cid = String(c?.node_id || '').trim();
-    if (!selectedNode) return !cid || cid === 'root';
+    if (!selectedNode) return !cid || cid === 'root' || (byNodeId && !byNodeId[cid]);
     return cid === selectedNode.nodeId;
   });
+
+  const unmappedComments = selectedNode
+    ? allComments.filter((c) => {
+        const cid = String(c?.node_id || '').trim();
+        return !cid || cid === 'root' || (byNodeId && !byNodeId[cid]);
+      })
+    : [];
 
   const codePathsHtml =
     selectedNode && selectedNode.codePaths.length > 0
@@ -1136,37 +1185,16 @@ function renderInspectorPaneHtml({ selectedNode, comments, projectSlug }) {
 
   const commentsListHtml =
     nodeComments.length > 0
-      ? `<div class="qa-comments-list">
-          ${nodeComments
-            .map((c) => {
-              const st = String(c.status || 'open');
-              const pillClass =
-                st === 'applying' ? 'qa-pill-warn' : st === 'applied' ? 'qa-pill-ok' : 'qa-pill-accent';
-              const linkHtml =
-                st === 'applying' && c.apply_item_id
-                  ? `<button type="button" class="btn btn-ghost btn-xs" data-qa-open-item="${escapeHtml(c.apply_item_id)}">Open ${escapeHtml(c.apply_item_id)}</button>`
-                  : '';
-              const deleteHtml =
-                st === 'applying'
-                  ? '<span class="muted small" title="Locked while applying">Locked</span>'
-                  : `<button type="button" class="icon-btn qa-comment-delete-btn" data-qa-delete-comment="${escapeHtml(c.id)}" title="Delete comment" aria-label="Delete comment">${renderIcon('x', { size: 12 })}</button>`;
-              return `
-                <div class="qa-comment-card qa-comment-status-${escapeHtml(st)}" data-qa-comment-id="${escapeHtml(c.id)}">
-                  <div class="qa-comment-head">
-                    <span class="qa-pill ${pillClass}">${escapeHtml(st)}</span>
-                    <span class="muted small">${escapeHtml(formatShortTime(c.created_at))}</span>
-                    <div class="qa-comment-head-actions">
-                      ${linkHtml}
-                      ${deleteHtml}
-                    </div>
-                  </div>
-                  <div class="qa-comment-body">${escapeHtml(c.comment)}</div>
-                </div>
-              `;
-            })
-            .join('')}
-        </div>`
+      ? renderCommentCardsHtml(nodeComments)
       : '<p class="muted small">No pinned comments on this node yet. Add a note to bundle into a tree PR.</p>';
+
+  const unmappedCommentsHtml =
+    unmappedComments.length > 0
+      ? `<div class="qa-inspector-section">
+          <div class="qa-inspector-heading">${renderIcon('message-square', { size: 13 })} Project-Level &amp; Unmapped Comments (${unmappedComments.length})</div>
+          ${renderCommentCardsHtml(unmappedComments)}
+        </div>`
+      : '';
 
   return `
     <div class="qa-inspector-pane">
@@ -1225,6 +1253,7 @@ function renderInspectorPaneHtml({ selectedNode, comments, projectSlug }) {
           </div>
         </form>
       </div>
+      ${unmappedCommentsHtml}
     </div>
   `;
 }
@@ -1651,6 +1680,7 @@ export function renderProjectQaWorkbenchHtml({
     rightPaneHtml = renderInspectorPaneHtml({
       selectedNode,
       comments,
+      byNodeId: treeVm.byNodeId,
       projectSlug: slug,
     });
   }
@@ -1838,7 +1868,7 @@ export function bindQaWorkbenchEvents(container, callbacks = {}) {
     const nodeId = treeItem.dataset.qaNodeId;
     if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
-      callbacks.onSelectNode?.(nodeId);
+      callbacks.onSelectNode?.(nodeId, { preserveFocus: true });
       return;
     }
     if (
