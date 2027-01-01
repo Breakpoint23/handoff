@@ -10,6 +10,7 @@ import {
   normalizeVaultPath,
 } from './markdown-graph.js';
 import { buildRepoCodeGraph } from './code-graph.js';
+import { refreshAgentWiki, resolveRepoDefaultBranchHeadSha } from './agent-wiki.js';
 
 /**
  * Leader-Gated Runner Git Vault Syncer & 1-Way `_handoff/` Projection Emitter (FEAT-116).
@@ -711,6 +712,7 @@ export async function runVaultSyncOnce({
   secretPolicy = null,
   includeKanban = null,
   cwdByProject = {},
+  projects = [],
   lastNoteShas = null,
   nowFn = () => Date.now(),
   fsImpl = fs,
@@ -779,6 +781,9 @@ export async function runVaultSyncOnce({
     conflictCopies: [],
     handoffFilesWritten: 0,
     handoffFilesRemoved: 0,
+    agentWikiRefreshedProjects: [],
+    agentWikiSkippedProjects: [],
+    agentWikiFilesWritten: [],
     notesIngested: 0,
     notesDeleted: 0,
     codeGraphsIndexed: 0,
@@ -1045,9 +1050,13 @@ export async function runVaultSyncOnce({
   }
 
   // 4. Emit 1-way `_handoff/` read-only projections
+  let exportedProjects = [];
   try {
     const exportData = await client.request('/api/runner/knowledge/handoff-export');
     if (exportData && exportData.ok !== false) {
+      if (Array.isArray(exportData.projects)) {
+        exportedProjects = exportData.projects;
+      }
       const projRes = emitHandoffProjections(vaultDir, exportData, {
         includeKanban: effectiveIncludeKanban,
         fsImpl,
@@ -1057,6 +1066,78 @@ export async function runVaultSyncOnce({
     }
   } catch (err) {
     logger?.warn?.(`[vault-sync] Failed to emit _handoff/ projections: ${err?.message || String(err)}`);
+  }
+
+  // Merge project metadata (prefer runner-supplied projects, enrich with exported DB projects)
+  const mergedProjectsMap = new Map();
+  for (const p of exportedProjects) {
+    if (p?.slug) mergedProjectsMap.set(p.slug, p);
+  }
+  for (const p of Array.isArray(projects) ? projects : []) {
+    if (p?.slug) mergedProjectsMap.set(p.slug, { ...(mergedProjectsMap.get(p.slug) || {}), ...p });
+  }
+  const mergedProjects = Array.from(mergedProjectsMap.values());
+
+  // 4b. HEAD-SHA change-gated `_agent/` wiki & repo-map refresher (strict `_agent/` path-jail + redactSecrets BEFORE git add)
+  const prevRepoHeadShas =
+    leaseRes.state?.repo_head_shas && typeof leaseRes.state.repo_head_shas === 'object'
+      ? { ...leaseRes.state.repo_head_shas }
+      : {};
+  const updatedRepoHeadShas = { ...prevRepoHeadShas };
+  const prevAgentRefresh =
+    prevRepoHeadShas._agent_refresh &&
+    typeof prevRepoHeadShas._agent_refresh === 'object' &&
+    !Array.isArray(prevRepoHeadShas._agent_refresh)
+      ? prevRepoHeadShas._agent_refresh
+      : {};
+
+  let agentWikiGraphsByProject = {};
+  let agentWikiHeadShasByProject = {};
+  const mappedRepoCount = Object.entries(cwdByProject || {}).filter(
+    ([slug, dir]) => slug && slug !== 'general' && dir && fsImpl.existsSync(dir)
+  ).length;
+
+  if (mappedRepoCount > 0) {
+    try {
+      const existingVaultNotes = Array.from(scanVaultMarkdownNotes(vaultDir, { fsImpl }).values());
+      const wikiRes = refreshAgentWiki({
+        vaultDir,
+        cwdByProject,
+        projects: mergedProjects,
+        prevRepoHeadShas: prevAgentRefresh.shas || {},
+        refreshRequests: prevAgentRefresh.requestedProjects || {},
+        vaultNotes: existingVaultNotes,
+        includeKanban: effectiveIncludeKanban,
+        nowFn,
+        fsImpl,
+        execFileSyncFn,
+      });
+      summary.agentWikiRefreshedProjects = wikiRes.refreshedProjects;
+      summary.agentWikiSkippedProjects = wikiRes.skippedProjects;
+      summary.agentWikiFilesWritten = wikiRes.writtenFiles;
+      agentWikiGraphsByProject = wikiRes.codeGraphsByProject || {};
+      agentWikiHeadShasByProject = wikiRes.headShasByProject || {};
+      updatedRepoHeadShas._agent_refresh = {
+        ...prevAgentRefresh,
+        shas: wikiRes.nextWikiShas,
+        requestedProjects: wikiRes.remainingRequests,
+        lastRefreshedAt:
+          wikiRes.refreshedProjects.length > 0
+            ? wikiRes.updatedAt
+            : prevAgentRefresh.lastRefreshedAt || null,
+        refreshedProjects: wikiRes.refreshedProjects,
+        status: 'ok',
+      };
+    } catch (err) {
+      logger?.warn?.(
+        `[vault-sync] Failed to refresh _agent/ wiki artifacts: ${err?.message || String(err)}`
+      );
+      updatedRepoHeadShas._agent_refresh = {
+        ...prevAgentRefresh,
+        status: 'error',
+        lastError: err?.message || String(err),
+      };
+    }
   }
 
   // 5. Pre-`git add` secret guard, commit & safe push (NEVER force-push)
@@ -1171,21 +1252,19 @@ export async function runVaultSyncOnce({
     }
   }
 
-  // 7. Change-gated static code-symbol graph indexing per mapped repo
-  const prevRepoHeadShas =
-    leaseRes.state?.repo_head_shas && typeof leaseRes.state.repo_head_shas === 'object'
-      ? { ...leaseRes.state.repo_head_shas }
-      : {};
-  const updatedRepoHeadShas = { ...prevRepoHeadShas };
-
+  // 7. Change-gated static code-symbol graph indexing per mapped repo (reuses code graphs built in Step 4b)
   for (const [slug, repoCwd] of Object.entries(cwdByProject || {})) {
     if (!slug || slug === 'general' || !repoCwd || !fsImpl.existsSync(repoCwd)) continue;
-    const headRes = runGit(repoCwd, ['rev-parse', 'HEAD'], gitOpts);
-    const headSha = headRes.ok ? headRes.stdout.trim() : '';
+    const projMeta = mergedProjectsMap.get(slug);
+    const defaultBranch = String(projMeta?.default_branch || 'main').trim() || 'main';
+    const headSha =
+      agentWikiHeadShasByProject[slug] ??
+      resolveRepoDefaultBranchHeadSha(repoCwd, { defaultBranch, execFileSyncFn }).headSha;
     if (headSha && prevRepoHeadShas[slug] === headSha) continue;
 
     try {
-      const graph = buildRepoCodeGraph({ repoRoot: repoCwd, project: slug, fsImpl });
+      const graph =
+        agentWikiGraphsByProject[slug] || buildRepoCodeGraph({ repoRoot: repoCwd, project: slug, fsImpl });
       await client.request('/api/runner/knowledge/code-graph', {
         method: 'POST',
         body: {
@@ -1287,6 +1366,7 @@ export function createKnowledgeVaultSyncJob({
   runnerId,
   getVaultDir = () => '',
   getCwdByProject = () => ({}),
+  getProjects = () => [],
   isEnabled = () => true,
   vaultId = 'default',
   leaseTtlSeconds = DEFAULT_VAULT_LEASE_TTL_SECONDS,
@@ -1308,6 +1388,7 @@ export function createKnowledgeVaultSyncJob({
       return { ok: true, status: 'skipped', summary: { reason: 'vault_not_configured' } };
     }
     const cwdByProject = typeof getCwdByProject === 'function' ? getCwdByProject() || {} : {};
+    const projects = typeof getProjects === 'function' ? getProjects() || [] : [];
     return runVaultSyncOnce({
       client,
       runnerId,
@@ -1317,6 +1398,7 @@ export function createKnowledgeVaultSyncJob({
       secretPolicy,
       includeKanban,
       cwdByProject,
+      projects,
       lastNoteShas,
       nowFn,
       fsImpl,

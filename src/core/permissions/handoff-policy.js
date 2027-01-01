@@ -12,7 +12,7 @@ export const HANDOFF_OPERATION_CATEGORIES = Object.freeze([
 ]);
 
 /**
- * Canonical mapping from native Handoff MCP tool names (13 tools) to their
+ * Canonical mapping from native Handoff MCP tool names (17 tools) to their
  * shared Handoff operation category & CLI-equivalent subcommand.
  * Drives both MCP `tools/list` defense-in-depth filtering and ACP permission checks.
  */
@@ -22,8 +22,15 @@ export const HANDOFF_MCP_TOOL_OPERATIONS = Object.freeze({
   handoff_status: Object.freeze({ category: 'read_only', subcommand: 'status' }),
   handoff_projects: Object.freeze({ category: 'read_only', subcommand: 'projects' }),
   handoff_proposals: Object.freeze({ category: 'read_only', subcommand: 'proposals' }),
+  handoff_graph_query: Object.freeze({ category: 'read_only', subcommand: 'graph-query' }),
+  handoff_note_read: Object.freeze({ category: 'read_only', subcommand: 'note-read' }),
+  handoff_graph_impact: Object.freeze({ category: 'read_only', subcommand: 'graph-impact' }),
   handoff_propose_create: Object.freeze({ category: 'handoff_triage', subcommand: 'propose-create' }),
   handoff_propose_update: Object.freeze({ category: 'handoff_triage', subcommand: 'propose-update' }),
+  handoff_propose_note_update: Object.freeze({
+    category: 'handoff_triage',
+    subcommand: 'propose-note-update',
+  }),
   handoff_propose_dispatch: Object.freeze({
     category: 'handoff_triage',
     subcommand: 'propose-dispatch',

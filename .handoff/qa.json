@@ -1856,6 +1856,7 @@
           "src/core/design-rubric.js",
           "src/core/agent-tools-prompt.js",
           "src/core/failure-triage.js",
+          "src/core/secret-redaction.js",
           "src/core/orphan-recovery.js",
           "src/core/stall-recovery.js",
           "src/core/turn-recovery.js",
@@ -1942,6 +1943,7 @@
             "surface": "engine",
             "codePaths": [
               "src/core/failure-triage.js",
+              "src/core/secret-redaction.js",
               "src/core/orphan-recovery.js",
               "src/core/stall-recovery.js",
               "src/core/turn-recovery.js",
@@ -1984,6 +1986,18 @@
                 "testRefs": [
                   "test/v2-failure-triage.test.js",
                   "test/v2-utility-scheduler.test.js"
+                ]
+              },
+              {
+                "id": "secret-redaction-scrubs-tokens-and-keys",
+                "title": "secret-redaction provides pure linear-time REDACT_RULES, redactSecrets, and containsSecrets shared across failure-triage, handoff-ops, vault-sync, and agent-wiki",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": [
+                  "test/v2-failure-triage.test.js",
+                  "test/v2-knowledge-mcp-wiki.test.js"
                 ]
               }
             ]
@@ -2590,10 +2604,13 @@
           {
             "id": "handoff-mcp-tools",
             "name": "Handoff Workbench MCP Tools",
-            "description": "Read, proposal, dispatch, and inter-agent bus tools exposed by bin/handoff-mcp.js and src/core/mcp-server.js.",
+            "description": "Read, proposal, dispatch, inter-agent bus, and knowledge graph tools exposed by bin/handoff-mcp.js and src/core/mcp-server.js.",
             "surface": "mcp",
             "codePaths": ["bin/handoff-mcp.js", "src/core/mcp-server.js"],
-            "testRefs": ["test/v2-mcp-server.test.js"],
+            "testRefs": [
+              "test/v2-mcp-server.test.js",
+              "test/v2-knowledge-mcp-wiki.test.js"
+            ],
             "risk": "high",
             "behaviors": [
               {
@@ -2622,6 +2639,15 @@
                 "severity": "blocker",
                 "risk": "high",
                 "testRefs": ["test/v2-mcp-server.test.js"]
+              },
+              {
+                "id": "mcp-knowledge-graph-tools",
+                "title": "MCP tools handoff_graph_query, handoff_note_read, handoff_graph_impact, and handoff_propose_note_update enforce read-only vs triage policy, human-zone checks, and redactSecrets validation",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-knowledge-mcp-wiki.test.js"]
               }
             ]
           },
@@ -2669,7 +2695,8 @@
           "src/core/knowledge/markdown-graph.js",
           "src/core/knowledge/ppr.js",
           "src/core/knowledge/vault-sync.js",
-          "src/core/knowledge/code-graph.js"
+          "src/core/knowledge/code-graph.js",
+          "src/core/knowledge/agent-wiki.js"
         ],
         "routes": [],
         "lenses": ["api-auth-sse-fuzzer"],
@@ -2767,6 +2794,26 @@
                 "severity": "blocker",
                 "risk": "high",
                 "testRefs": ["test/v2-knowledge-routes-sync-codegraph.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "knowledge-agent-wiki-refresher",
+            "name": "HEAD-SHA Change-Gated _agent/ Wiki & Repo Map Refresher",
+            "description": "Vault-owner UtilityScheduler job refreshing _agent/<slug>/repo-map.md, wiki-index.md, architecture.canvas, and _agent/cross-project.base on default-branch HEAD SHA changes or verified-merge Postgres flag with strict canonical _agent/ path-jail and redactSecrets enforcement.",
+            "surface": "engine",
+            "codePaths": ["src/core/knowledge/agent-wiki.js"],
+            "testRefs": ["test/v2-knowledge-mcp-wiki.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "agent-wiki-path-jail-redact-and-head-sha-gating",
+                "title": "refreshAgentWiki enforces canonical _agent/ path-jail (incl. symlinks), runs redactSecrets before git add, ranks modules with PageRank, and refreshes on default-branch HEAD SHA drift or verified merge flag",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-knowledge-mcp-wiki.test.js"]
               }
             ]
           }
@@ -2877,6 +2924,26 @@
                 "risk": "high",
                 "route": "/api/knowledge/query",
                 "testRefs": ["test/v2-knowledge-routes-sync-codegraph.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "knowledge-agent-wiki-refresher",
+            "name": "HEAD-SHA Change-Gated _agent/ Wiki & Repo Map Refresher",
+            "description": "Vault-owner UtilityScheduler job refreshing _agent/<slug>/repo-map.md, wiki-index.md, architecture.canvas, and _agent/cross-project.base on default-branch HEAD SHA changes or verified-merge Postgres flag with strict canonical _agent/ path-jail and redactSecrets enforcement.",
+            "surface": "engine",
+            "codePaths": ["src/core/knowledge/agent-wiki.js"],
+            "testRefs": ["test/v2-knowledge-mcp-wiki.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "agent-wiki-path-jail-redact-and-head-sha-gating",
+                "title": "refreshAgentWiki enforces canonical _agent/ path-jail (incl. symlinks), runs redactSecrets before git add, ranks modules with PageRank, and refreshes on default-branch HEAD SHA drift or verified merge flag",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-knowledge-mcp-wiki.test.js"]
               }
             ]
           }

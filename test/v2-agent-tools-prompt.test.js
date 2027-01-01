@@ -64,8 +64,12 @@ test('FEAT-060: formatHandoffToolGuidance covers advisor role for mcpEnabled=fal
   assert.match(mcpProject, /`handoff_show`/);
   assert.match(mcpProject, /`handoff_status`/);
   assert.match(mcpProject, /`handoff_proposals`/);
+  assert.match(mcpProject, /`handoff_graph_query`/);
+  assert.match(mcpProject, /`handoff_note_read`/);
+  assert.match(mcpProject, /`handoff_graph_impact`/);
   assert.match(mcpProject, /`handoff_propose_create`/);
   assert.match(mcpProject, /`handoff_propose_update`/);
+  assert.match(mcpProject, /`handoff_propose_note_update`/);
   assert.match(mcpProject, /`handoff_propose_dispatch`/);
   assert.match(mcpProject, /`handoff_notify`/);
   assert.match(mcpProject, /`handoff_ask`/);
@@ -142,8 +146,12 @@ test('FEAT-060: formatHandoffToolGuidance enforces read-only restrictions on pla
   assert.match(mcpPlan, /`handoff_show`/);
   assert.match(mcpPlan, /`handoff_status`/);
   assert.match(mcpPlan, /`handoff_proposals`/);
+  assert.match(mcpPlan, /`handoff_graph_query`/);
+  assert.match(mcpPlan, /`handoff_note_read`/);
+  assert.match(mcpPlan, /`handoff_graph_impact`/);
   assert.match(mcpPlan, /`handoff_ask`/);
   assert.match(mcpPlan, /Do NOT call `handoff_propose_create`/);
+  assert.match(mcpPlan, /`handoff_propose_note_update`/);
   assert.match(mcpPlan, /`handoff_notify` \/ `notify` and `handoff_delegate` \/ `delegate` are blocked/);
   assert.doesNotMatch(mcpPlan, /Direct Dispatch Enabled/);
   assert.doesNotMatch(mcpPlan, /init-project --name/);
@@ -180,6 +188,10 @@ test('FEAT-060: formatHandoffToolGuidance covers ticket role (work, plan, merge)
   });
   assert.match(mcpTicket, /`handoff_projects`/);
   assert.match(mcpTicket, /`handoff_proposals`/);
+  assert.match(mcpTicket, /`handoff_graph_query`/);
+  assert.match(mcpTicket, /`handoff_note_read`/);
+  assert.match(mcpTicket, /`handoff_graph_impact`/);
+  assert.match(mcpTicket, /`handoff_propose_note_update`/);
   assert.match(mcpTicket, /`handoff_propose_update`/);
   assert.match(mcpTicket, /`handoff_propose_merge`/);
   assert.match(mcpTicket, /`handoff_notify`/);
@@ -207,6 +219,10 @@ test('FEAT-060: formatHandoffToolGuidance covers ticket role (work, plan, merge)
     action: 'plan',
   });
   assert.match(mcpTicketPlan, /Read-Only Planning — MCP Preferred, CLI Fallback/);
+  assert.match(mcpTicketPlan, /`handoff_graph_query`/);
+  assert.match(mcpTicketPlan, /`handoff_note_read`/);
+  assert.match(mcpTicketPlan, /`handoff_graph_impact`/);
+  assert.match(mcpTicketPlan, /`handoff_propose_note_update`/);
   assert.match(mcpTicketPlan, /`handoff_ask`/);
   assert.match(mcpTicketPlan, /blocked during read-only planning/);
   assert.equal(mcpTicketPlan.includes('NEEDS APPROVAL:'), false);
@@ -261,6 +277,9 @@ test('FEAT-060: mcpEnabled propagates cleanly through buildProjectAgentPrompt an
   });
   assert.match(ephemeralAskMcp, /`handoff_projects`/);
   assert.match(ephemeralAskMcp, /`handoff_proposals`/);
+  assert.match(ephemeralAskMcp, /`handoff_graph_query`/);
+  assert.match(ephemeralAskMcp, /`handoff_note_read`/);
+  assert.match(ephemeralAskMcp, /`handoff_graph_impact`/);
   assert.match(ephemeralAskMcp, /EPHEMERAL READ-ONLY INTER-AGENT Q&A/);
 
   const ticketMsgMcp = buildRunnerPrompt({

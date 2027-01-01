@@ -57,6 +57,7 @@ import {
   evaluateClaimCandidate,
   buildActiveSiblingsSnapshot,
 } from './worktree-policy.js';
+import { validateHumanNoteUpdateProposal } from './handoff-ops.js';
 import {
   dbGetQaProjectBaselines,
   dbUpsertQaProjectSnapshots,
@@ -3400,37 +3401,16 @@ export class DbStore {
           if (updItemRes.rows[0]) resolvedItem = mapItemRow(updItemRes.rows[0]);
         }
       } else if (safeMode === 'note_update') {
-        const notePath = normalizeVaultPath(
-          normalizedPayload.note_path ?? normalizedPayload.notePath ?? '',
-          { strict: true }
-        );
-        const expectedRevSha = String(
-          normalizedPayload.expected_rev_sha ?? normalizedPayload.expectedRevSha ?? ''
-        ).trim();
-        const hasContent = typeof normalizedPayload.content === 'string';
-        const hasPatch =
-          typeof normalizedPayload.patch === 'string' && normalizedPayload.patch.trim().length > 0;
-        if (!hasContent && !hasPatch) {
-          const err = new Error(
-            'note_update proposal payload requires string "content" or unified diff "patch".'
-          );
-          err.status = 400;
-          err.code = 'INVALID_NOTE_UPDATE_PAYLOAD';
-          throw err;
-        }
-        const diffSummary = String(
-          normalizedPayload.diff_summary ?? normalizedPayload.diffSummary ?? ''
-        ).trim();
-        const inferred = inferVaultZoneAndProject(notePath);
+        const validated = validateHumanNoteUpdateProposal(normalizedPayload);
         normalizedPayload = {
           ...normalizedPayload,
-          note_path: notePath,
-          expected_rev_sha: expectedRevSha,
-          ...(hasContent ? { content: normalizedPayload.content } : {}),
-          ...(hasPatch ? { patch: normalizedPayload.patch } : {}),
-          ...(diffSummary ? { diff_summary: diffSummary } : {}),
-          project: String(normalizedPayload.project || inferred.project || '').trim(),
-          zone: String(normalizedPayload.zone || inferred.zone || '').trim(),
+          note_path: validated.notePath,
+          expected_rev_sha: validated.expectedRevSha,
+          ...(validated.hasContent ? { content: validated.content } : {}),
+          ...(validated.hasPatch ? { patch: validated.patch } : {}),
+          ...(validated.diffSummary ? { diff_summary: validated.diffSummary } : {}),
+          project: validated.project,
+          zone: validated.zone,
         };
         delete normalizedPayload.notePath;
         delete normalizedPayload.expectedRevSha;

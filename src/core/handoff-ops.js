@@ -8,6 +8,8 @@
  */
 
 import { getQaAgentItemId, slugify } from './markdown.js';
+import { inferVaultZoneAndProject, normalizeVaultPath } from './knowledge/markdown-graph.js';
+import { containsSecrets } from './secret-redaction.js';
 
 function cleanStr(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -332,4 +334,196 @@ export async function dispatchBugHunt(
     }
     throw err;
   }
+}
+
+function clampOptionalInt(value, min, max) {
+  if (value === undefined || value === null || String(value).trim() === '') return null;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
+
+function createOpsError(status, message, code = '') {
+  const err = new Error(message);
+  err.status = status;
+  if (code) err.code = code;
+  return err;
+}
+
+/**
+ * Query the unified Knowledge Graph with FTS + 2-hop PPR and return a
+ * token/byte-budgeted context pack (default <= 6 KB, hard max 8 KB).
+ */
+export async function queryKnowledgeGraph(api, opts = {}) {
+  const qs = new URLSearchParams();
+  const q = cleanStr(opts.q ?? opts.query);
+  const project = cleanStr(opts.project);
+  const kind = cleanStr(opts.kind).toLowerCase();
+  const seedList = cleanStringList(opts.seedIds ?? opts.seed_ids);
+  const maxDepth = clampOptionalInt(opts.maxDepth ?? opts.max_depth, 0, 3);
+  const maxNodes = clampOptionalInt(opts.maxNodes ?? opts.max_nodes, 1, 500);
+  const maxEdges = clampOptionalInt(opts.maxEdges ?? opts.max_edges, 0, 2000);
+  const limit = clampOptionalInt(opts.limit, 1, 100);
+  const maxBytes = clampOptionalInt(opts.maxBytes ?? opts.max_bytes, 256, 8192);
+
+  if (q) qs.set('q', q);
+  if (project) qs.set('project', project);
+  if (kind) qs.set('kind', kind);
+  if (seedList.length > 0) qs.set('seedIds', seedList.join(','));
+  if (maxDepth !== null) qs.set('maxDepth', String(maxDepth));
+  if (maxNodes !== null) qs.set('maxNodes', String(maxNodes));
+  if (maxEdges !== null) qs.set('maxEdges', String(maxEdges));
+  if (limit !== null) qs.set('limit', String(limit));
+  if (maxBytes !== null) qs.set('maxBytes', String(maxBytes));
+
+  const suffix = qs.toString() ? `?${qs}` : '';
+  return api.request(`/api/knowledge/query${suffix}`);
+}
+
+/**
+ * Read a specific Knowledge Vault note along with its frontmatter, rev_sha,
+ * inbound backlinks, and outbound links.
+ */
+export async function readKnowledgeNote(api, optsOrPath) {
+  const rawPath =
+    typeof optsOrPath === 'string'
+      ? optsOrPath
+      : optsOrPath?.path ?? optsOrPath?.notePath ?? optsOrPath?.note_path ?? '';
+  const notePath = normalizeVaultPath(rawPath, { strict: true });
+  return api.request(`/api/knowledge/note?path=${encodeURIComponent(notePath)}`);
+}
+
+/**
+ * Compute blast-radius impact from an item ID (FEAT-* / BUG-*), repo code path,
+ * note path, or graph node ID across imports, QA features, and ADRs.
+ */
+export async function getKnowledgeImpact(api, opts = {}) {
+  const rawTarget = cleanStr(
+    opts.target ??
+      opts.itemId ??
+      opts.item_id ??
+      opts.codePath ??
+      opts.code_path ??
+      opts.path ??
+      opts.id
+  );
+  if (!rawTarget) {
+    throw createOpsError(
+      400,
+      'target (item_id or code_path) is required for getKnowledgeImpact.',
+      'INVALID_IMPACT_TARGET'
+    );
+  }
+  const qs = new URLSearchParams();
+  qs.set('target', rawTarget);
+  const project = cleanStr(opts.project);
+  const maxDepth = clampOptionalInt(opts.maxDepth ?? opts.max_depth, 1, 3);
+  const maxNodes = clampOptionalInt(opts.maxNodes ?? opts.max_nodes, 1, 500);
+  const maxEdges = clampOptionalInt(opts.maxEdges ?? opts.max_edges, 0, 2000);
+  if (project) qs.set('project', project);
+  if (maxDepth !== null) qs.set('maxDepth', String(maxDepth));
+  if (maxNodes !== null) qs.set('maxNodes', String(maxNodes));
+  if (maxEdges !== null) qs.set('maxEdges', String(maxEdges));
+
+  return api.request(`/api/knowledge/impact?${qs}`);
+}
+
+/**
+ * Validate a proposed human-zone note update before submitting a `mode = 'note_update'`
+ * Approval Card. Rejects `_handoff/`, `_agent/`, dot-prefixed internal paths, path
+ * traversal, missing content/patch, and raw secrets matched by `redactSecrets`.
+ */
+export function validateHumanNoteUpdateProposal(opts = {}) {
+  const rawPath = opts.notePath ?? opts.note_path ?? opts.path ?? '';
+  const notePath = normalizeVaultPath(rawPath, { strict: true });
+
+  const segments = notePath.split('/');
+  if (segments.some((seg) => seg.startsWith('.'))) {
+    throw createOpsError(
+      400,
+      `Invalid vault path "${notePath}": hidden dot-prefixed directories/files are forbidden.`,
+      'INVALID_NOTE_PATH'
+    );
+  }
+
+  const rootSegment = segments[0];
+  const { zone, project: inferredProject } = inferVaultZoneAndProject(notePath);
+  if (zone === 'handoff' || rootSegment === '_handoff') {
+    throw createOpsError(
+      403,
+      `Cannot propose note_update for read-only "_handoff/" projection "${notePath}".`,
+      'FORBIDDEN_NOTE_ZONE'
+    );
+  }
+  if (zone === 'agent' || rootSegment === '_agent') {
+    throw createOpsError(
+      403,
+      `Cannot propose note_update for runner-managed "_agent/" zone "${notePath}".`,
+      'FORBIDDEN_NOTE_ZONE'
+    );
+  }
+
+  const hasContent = typeof opts.content === 'string';
+  const hasPatch = typeof opts.patch === 'string' && opts.patch.trim().length > 0;
+  if (!hasContent && !hasPatch) {
+    throw createOpsError(
+      400,
+      'note_update proposal requires string "content" or unified diff "patch".',
+      'INVALID_NOTE_UPDATE_PAYLOAD'
+    );
+  }
+
+  const diffSummary = cleanStr(opts.diffSummary ?? opts.diff_summary ?? opts.summary);
+  const title = cleanStr(opts.title);
+
+  if (
+    (hasContent && containsSecrets(opts.content)) ||
+    (hasPatch && containsSecrets(opts.patch)) ||
+    (diffSummary && containsSecrets(diffSummary)) ||
+    (title && containsSecrets(title))
+  ) {
+    throw createOpsError(
+      400,
+      'Secret material detected in note_update proposal; remove credentials or tokens before proposing a human note update.',
+      'SECRET_DETECTED'
+    );
+  }
+
+  return {
+    notePath,
+    zone,
+    project: cleanStr(opts.project) || inferredProject || '',
+    expectedRevSha: cleanStr(opts.expectedRevSha ?? opts.expected_rev_sha),
+    hasContent,
+    content: hasContent ? opts.content : undefined,
+    hasPatch,
+    patch: hasPatch ? opts.patch : undefined,
+    diffSummary,
+    title,
+  };
+}
+
+/**
+ * Submit an approval-gated `mode = 'note_update'` Approval Card proposing an edit
+ * to a human-zone Knowledge Vault note (`projects/`, `_shared/`, `_daily/`).
+ */
+export async function proposeNoteUpdate(api, opts = {}) {
+  const validated = validateHumanNoteUpdateProposal(opts);
+  const itemId = cleanStr(opts.fromItemId ?? opts.from_item_id ?? opts.itemId ?? opts.item_id) || null;
+  return api.request('/api/proposals', {
+    method: 'POST',
+    body: {
+      mode: 'note_update',
+      itemId,
+      notePath: validated.notePath,
+      expectedRevSha: validated.expectedRevSha,
+      ...(validated.hasContent ? { content: validated.content } : {}),
+      ...(validated.hasPatch ? { patch: validated.patch } : {}),
+      ...(validated.diffSummary ? { diffSummary: validated.diffSummary, summary: validated.diffSummary } : {}),
+      ...(validated.title ? { title: validated.title } : {}),
+      ...(validated.project ? { project: validated.project } : {}),
+      author: cleanStr(opts.author) || 'agent',
+      sessionId: opts.sessionId || null,
+    },
+  });
 }

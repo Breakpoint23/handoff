@@ -470,6 +470,7 @@ export async function startRunnerLoop({
               ''
           ).trim(),
         getCwdByProject: () => ({ ...latestCwdByProject }),
+        getProjects: () => latestProjects,
         isEnabled: () => !dryRun && serverFeatures?.knowledgeVault !== false,
         nowFn,
         logger,

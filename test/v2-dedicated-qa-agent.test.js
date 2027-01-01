@@ -453,6 +453,7 @@ test('FEAT-106: 4-Layer Double-Proposal Elimination (Layer 1 Prompt, Layer 2 MCP
   const deniedMcpTools = [
     'handoff_propose_create',
     'handoff_propose_update',
+    'handoff_propose_note_update',
     'handoff_propose_dispatch',
     'handoff_propose_merge',
     'handoff_dispatch',
@@ -465,6 +466,9 @@ test('FEAT-106: 4-Layer Double-Proposal Elimination (Layer 1 Prompt, Layer 2 MCP
     'handoff_show',
     'handoff_status',
     'handoff_proposals',
+    'handoff_graph_query',
+    'handoff_note_read',
+    'handoff_graph_impact',
     'handoff_ask',
   ];
   const permOptions = [
