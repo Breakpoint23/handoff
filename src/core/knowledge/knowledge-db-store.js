@@ -1003,7 +1003,8 @@ export async function dbIngestProjectCodeGraph(
     }
 
     if (replaceProject) {
-      // Remove previous code_graph & qa_tree_join edges for this project and prune stale code/qa nodes
+      // Remove previous code_graph & qa_tree_join edges for this project and prune ONLY stale
+      // indexer-owned nodes that have no remaining non-indexer edges (preserving frontmatter `documents_code` nodes).
       await client.query(
         `DELETE FROM graph_edges
          WHERE provenance IN ($1, $2)
@@ -1013,20 +1014,32 @@ export async function dbIngestProjectCodeGraph(
       const keepIds = Array.from(seenNodeIds);
       if (keepIds.length > 0) {
         await client.query(
-          `DELETE FROM graph_nodes
-           WHERE project = $1
-             AND kind = 'code'
-             AND (id LIKE 'code:' || $1 || ':%' OR id LIKE 'qa:' || $1 || ':%')
-             AND NOT (id = ANY($2::text[]))`,
-          [cleanProject, keepIds]
+          `DELETE FROM graph_nodes gn
+           WHERE gn.project = $1
+             AND gn.kind = 'code'
+             AND (gn.id LIKE 'code:' || $1 || ':%' OR gn.id LIKE 'qa:' || $1 || ':%')
+             AND gn.metadata->>'nodeType' IN ('code_file', 'symbol', 'qa_module', 'qa_feature')
+             AND NOT EXISTS (
+               SELECT 1 FROM graph_edges ge
+               WHERE (ge.src_id = gn.id OR ge.dst_id = gn.id)
+                 AND ge.provenance NOT IN ($2, $3)
+             )
+             AND NOT (gn.id = ANY($4::text[]))`,
+          [cleanProject, CODE_GRAPH_PROVENANCE, QA_TREE_JOIN_PROVENANCE, keepIds]
         );
       } else {
         await client.query(
-          `DELETE FROM graph_nodes
-           WHERE project = $1
-             AND kind = 'code'
-             AND (id LIKE 'code:' || $1 || ':%' OR id LIKE 'qa:' || $1 || ':%')`,
-          [cleanProject]
+          `DELETE FROM graph_nodes gn
+           WHERE gn.project = $1
+             AND gn.kind = 'code'
+             AND (gn.id LIKE 'code:' || $1 || ':%' OR gn.id LIKE 'qa:' || $1 || ':%')
+             AND gn.metadata->>'nodeType' IN ('code_file', 'symbol', 'qa_module', 'qa_feature')
+             AND NOT EXISTS (
+               SELECT 1 FROM graph_edges ge
+               WHERE (ge.src_id = gn.id OR ge.dst_id = gn.id)
+                 AND ge.provenance NOT IN ($2, $3)
+             )`,
+          [cleanProject, CODE_GRAPH_PROVENANCE, QA_TREE_JOIN_PROVENANCE]
         );
       }
     }

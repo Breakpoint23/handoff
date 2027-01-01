@@ -753,6 +753,7 @@ export function memIngestProjectCodeGraph(
   if (replaceProject) {
     const codePrefix = `code:${cleanProject}:`;
     const qaPrefix = `qa:${cleanProject}:`;
+    const indexerNodeTypes = new Set(['code_file', 'symbol', 'qa_module', 'qa_feature']);
     for (const [key, edge] of state.edges.entries()) {
       const srcNode = state.nodes.get(edge.src_id);
       if (
@@ -769,8 +770,21 @@ export function memIngestProjectCodeGraph(
         node.project === cleanProject &&
         node.kind === 'code' &&
         (id.startsWith(codePrefix) || id.startsWith(qaPrefix)) &&
+        indexerNodeTypes.has(node.metadata?.nodeType) &&
         !keepNodeIds.has(id)
       ) {
+        let hasExternalEdge = false;
+        for (const edge of state.edges.values()) {
+          if (
+            (edge.src_id === id || edge.dst_id === id) &&
+            edge.provenance !== CODE_GRAPH_PROVENANCE &&
+            edge.provenance !== QA_TREE_JOIN_PROVENANCE
+          ) {
+            hasExternalEdge = true;
+            break;
+          }
+        }
+        if (hasExternalEdge) continue;
         state.nodes.delete(id);
         for (const [ekey, edge] of state.edges.entries()) {
           if (edge.src_id === id || edge.dst_id === id) state.edges.delete(ekey);

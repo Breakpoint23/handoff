@@ -29,6 +29,8 @@ const DEFAULT_VAULT_LEASE_TTL_SECONDS = 90;
 export const VAULT_SYNC_JOB_ID = 'knowledge-vault-sync';
 
 const GIT_TIMEOUT_MS = 25_000;
+const INGEST_CHUNK_MAX_NOTES = 200;
+const INGEST_CHUNK_MAX_BYTES = 2 * 1024 * 1024;
 const SKIP_VAULT_DIRS = new Set(['.git', '.obsidian', '_handoff', 'node_modules', '.trash']);
 const BINARY_EXTENSIONS = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.pdf', '.zip', '.gz', '.tar', '.woff', '.woff2',
@@ -617,6 +619,35 @@ function parsePorcelainStatus(porcelainOutput) {
   };
 }
 
+function chunkNotesForIngest(
+  notesBatch,
+  { maxNotes = INGEST_CHUNK_MAX_NOTES, maxBytes = INGEST_CHUNK_MAX_BYTES } = {}
+) {
+  const list = Array.isArray(notesBatch) ? notesBatch : [];
+  if (list.length === 0) return [];
+  const chunks = [];
+  let current = [];
+  let currentBytes = 0;
+
+  for (const entry of list) {
+    const entryBytes = Buffer.byteLength(JSON.stringify(entry), 'utf8') + 2;
+    if (
+      current.length > 0 &&
+      (current.length >= maxNotes || currentBytes + entryBytes > maxBytes)
+    ) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
+    }
+    current.push(entry);
+    currentBytes += entryBytes;
+  }
+  if (current.length > 0) {
+    chunks.push(current);
+  }
+  return chunks;
+}
+
 function scanVaultMarkdownNotes(vaultDir, { fsImpl = fs } = {}) {
   const rootAbs = path.resolve(vaultDir);
   const notes = new Map(); // relPath -> { path, content, rev_sha, zone, project }
@@ -785,7 +816,11 @@ export async function runVaultSyncOnce({
         );
         // NOTE: Modern Git can exit 0 on `pull --rebase --autostash` even when autostash-pop leaves
         // unmerged (`U`) files in the index. Always inspect `--diff-filter=U` after pull!
-        const unmergedRes = runGit(vaultDir, ['diff', '--name-only', '--diff-filter=U'], gitOpts);
+        const unmergedRes = runGit(
+          vaultDir,
+          ['-c', 'core.quotepath=false', 'diff', '--name-only', '--diff-filter=U'],
+          gitOpts
+        );
         const unmergedFiles = unmergedRes.ok
           ? unmergedRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
           : [];
@@ -819,8 +854,8 @@ export async function runVaultSyncOnce({
             runGit(vaultDir, ['rebase', '--abort'], gitOpts);
             if (conflictSnapshots.length > 0) {
               runGit(vaultDir, ['fetch', 'origin', currentBranch], gitOpts);
-              // Merge remote cleanly without force-push, then preserve human local version in conflict copy
-              runGit(
+              // Merge remote cleanly without force-push; verify zero unmerged files before writing conflict copies
+              const mergeRes = runGit(
                 vaultDir,
                 [
                   '-c', 'user.name=Handoff Vault Sync',
@@ -829,22 +864,37 @@ export async function runVaultSyncOnce({
                 ],
                 gitOpts
               );
-              for (const snap of conflictSnapshots) {
-                const conflictRel = buildConflictCopyPath(snap.relPath, {
-                  nowMs: nowFn(),
-                  vaultDir,
-                  fsImpl,
-                });
-                const { absPath: conflictAbs } = resolveVaultFilePath(vaultDir, conflictRel, { fsImpl });
-                const safeContent =
-                  effectiveSecretPolicy === 'redact'
-                    ? scanVaultContentForSecrets(snap.localContent).redacted
-                    : snap.localContent;
-                fsImpl.mkdirSync(path.dirname(conflictAbs), { recursive: true });
-                fsImpl.writeFileSync(conflictAbs, safeContent, 'utf8');
-                summary.conflictCopies.push(conflictRel);
+              const postMergeUnmergedRes = runGit(
+                vaultDir,
+                ['-c', 'core.quotepath=false', 'diff', '--name-only', '--diff-filter=U'],
+                gitOpts
+              );
+              const postMergeUnmerged = postMergeUnmergedRes.ok
+                ? postMergeUnmergedRes.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+                : [];
+              if (!mergeRes.ok || postMergeUnmerged.length > 0) {
+                runGit(vaultDir, ['merge', '--abort'], gitOpts);
+                logger?.warn?.(
+                  `[vault-sync] Merge fallback after rebase conflict could not resolve cleanly (aborted): ${mergeRes.stderr.trim()}`
+                );
+              } else {
+                for (const snap of conflictSnapshots) {
+                  const conflictRel = buildConflictCopyPath(snap.relPath, {
+                    nowMs: nowFn(),
+                    vaultDir,
+                    fsImpl,
+                  });
+                  const { absPath: conflictAbs } = resolveVaultFilePath(vaultDir, conflictRel, { fsImpl });
+                  const safeContent =
+                    effectiveSecretPolicy === 'redact'
+                      ? scanVaultContentForSecrets(snap.localContent).redacted
+                      : snap.localContent;
+                  fsImpl.mkdirSync(path.dirname(conflictAbs), { recursive: true });
+                  fsImpl.writeFileSync(conflictAbs, safeContent, 'utf8');
+                  summary.conflictCopies.push(conflictRel);
+                }
+                summary.pulled = true;
               }
-              summary.pulled = true;
             }
           } else if (conflictSnapshots.length > 0) {
             // Autostash pop conflict: HEAD is already on origin/<branch>; keep human edit in note and save remote copy
@@ -1011,63 +1061,87 @@ export async function runVaultSyncOnce({
 
   // 5. Pre-`git add` secret guard, commit & safe push (NEVER force-push)
   if (isGitRepo) {
-    const statusRes = runGit(vaultDir, ['status', '--porcelain', '-uall'], gitOpts);
-    if (statusRes.ok && statusRes.stdout.trim()) {
-      const { modifiedOrUntracked, deleted } = parsePorcelainStatus(statusRes.stdout);
-      const guard = guardVaultFilesBeforeGitAdd(vaultDir, modifiedOrUntracked, {
-        secretPolicy: effectiveSecretPolicy,
-        fsImpl,
-      });
-      summary.redactedFiles.push(...guard.redactedFiles);
-      summary.blockedFiles.push(...guard.blockedFiles);
+    const mergeHeadExists = fsImpl.existsSync(path.join(vaultDir, '.git', 'MERGE_HEAD'));
+    const preStageUnmerged = runGit(
+      vaultDir,
+      ['-c', 'core.quotepath=false', 'diff', '--name-only', '--diff-filter=U'],
+      gitOpts
+    );
+    const hasUnmergedIndex =
+      mergeHeadExists || (preStageUnmerged.ok && preStageUnmerged.stdout.trim().length > 0);
 
-      if (guard.stagePaths.length > 0) {
-        runGit(vaultDir, ['add', '--', ...guard.stagePaths], gitOpts);
-      }
-      if (deleted.length > 0) {
-        runGit(vaultDir, ['add', '-u', '--', ...deleted], gitOpts);
-      }
+    if (!hasUnmergedIndex) {
+      const statusRes = runGit(
+        vaultDir,
+        ['-c', 'core.quotepath=false', 'status', '--porcelain', '-uall'],
+        gitOpts
+      );
+      if (statusRes.ok && statusRes.stdout.trim()) {
+        const { modifiedOrUntracked, deleted } = parsePorcelainStatus(statusRes.stdout);
+        const guard = guardVaultFilesBeforeGitAdd(vaultDir, modifiedOrUntracked, {
+          secretPolicy: effectiveSecretPolicy,
+          fsImpl,
+        });
+        summary.redactedFiles.push(...guard.redactedFiles);
+        summary.blockedFiles.push(...guard.blockedFiles);
 
-      const cachedDiff = runGit(vaultDir, ['diff', '--cached', '--quiet'], gitOpts);
-      if (!cachedDiff.ok) {
-        const msg = `handoff: sync vault (${guard.stagePaths.length} updated, ${deleted.length} removed)`;
-        const commitRes = runGit(
-          vaultDir,
-          [
-            '-c', 'user.name=Handoff Vault Sync',
-            '-c', 'user.email=handoff-vault@localhost',
-            'commit',
-            '-m',
-            msg,
-          ],
-          gitOpts
-        );
-        if (commitRes.ok) {
-          summary.committed = true;
-        }
-      }
-    }
-
-    if (hasOriginRemote) {
-      const aheadCheck = runGit(vaultDir, ['rev-list', '--count', `origin/${currentBranch}..HEAD`], gitOpts);
-      const hasUnpushed =
-        !aheadCheck.ok || Number(String(aheadCheck.stdout || '0').trim()) > 0;
-      if (summary.committed || hasUnpushed) {
-        let pushRes = runGit(vaultDir, ['push', 'origin', currentBranch], gitOpts);
-        if (!pushRes.ok) {
-          // Safe rebase retry once — NEVER force-push
-          const retryPull = runGit(
-            vaultDir,
-            ['pull', '--rebase', '--autostash', 'origin', currentBranch],
-            gitOpts
-          );
-          if (retryPull.ok) {
-            pushRes = runGit(vaultDir, ['push', 'origin', currentBranch], gitOpts);
-          } else {
-            runGit(vaultDir, ['rebase', '--abort'], gitOpts);
+        // Unstage any pre-staged blocked files so raw secrets can NEVER be committed
+        if (guard.blockedFiles.length > 0) {
+          const blockedPaths = guard.blockedFiles.map((f) => f.path);
+          const resetRes = runGit(vaultDir, ['reset', 'HEAD', '--', ...blockedPaths], gitOpts);
+          if (!resetRes.ok) {
+            runGit(vaultDir, ['rm', '--cached', '--ignore-unmatch', '--', ...blockedPaths], gitOpts);
           }
         }
-        summary.pushed = pushRes.ok;
+
+        if (guard.stagePaths.length > 0) {
+          runGit(vaultDir, ['add', '--', ...guard.stagePaths], gitOpts);
+        }
+        if (deleted.length > 0) {
+          runGit(vaultDir, ['add', '-u', '--', ...deleted], gitOpts);
+        }
+
+        const cachedDiff = runGit(vaultDir, ['diff', '--cached', '--quiet'], gitOpts);
+        if (!cachedDiff.ok) {
+          const msg = `handoff: sync vault (${guard.stagePaths.length} updated, ${deleted.length} removed)`;
+          const commitRes = runGit(
+            vaultDir,
+            [
+              '-c', 'user.name=Handoff Vault Sync',
+              '-c', 'user.email=handoff-vault@localhost',
+              'commit',
+              '-m',
+              msg,
+            ],
+            gitOpts
+          );
+          if (commitRes.ok) {
+            summary.committed = true;
+          }
+        }
+      }
+
+      if (hasOriginRemote) {
+        const aheadCheck = runGit(vaultDir, ['rev-list', '--count', `origin/${currentBranch}..HEAD`], gitOpts);
+        const hasUnpushed =
+          !aheadCheck.ok || Number(String(aheadCheck.stdout || '0').trim()) > 0;
+        if (summary.committed || hasUnpushed) {
+          let pushRes = runGit(vaultDir, ['push', 'origin', currentBranch], gitOpts);
+          if (!pushRes.ok) {
+            // Safe rebase retry once — NEVER force-push
+            const retryPull = runGit(
+              vaultDir,
+              ['pull', '--rebase', '--autostash', 'origin', currentBranch],
+              gitOpts
+            );
+            if (retryPull.ok) {
+              pushRes = runGit(vaultDir, ['push', 'origin', currentBranch], gitOpts);
+            } else {
+              runGit(vaultDir, ['rebase', '--abort'], gitOpts);
+            }
+          }
+          summary.pushed = pushRes.ok;
+        }
       }
     }
   }
@@ -1132,33 +1206,59 @@ export async function runVaultSyncOnce({
     }
   }
 
-  // Upload changed/deleted notes + sync state
+  // Upload changed/deleted notes in bounded count & byte chunks + sync state on final request
   const syncStatus =
     summary.blockedFiles.length > 0 || summary.pendingWritesFailed > 0 ? 'warn' : 'ok';
   const lastError =
     summary.blockedFiles.length > 0
       ? `Blocked ${summary.blockedFiles.length} file(s) containing secrets before git add.`
       : '';
+  const syncAtIso = new Date(nowFn()).toISOString();
 
   try {
-    await client.request('/api/runner/knowledge/ingest', {
-      method: 'POST',
-      body: {
-        runnerId: cleanRunnerId,
-        vaultId: cleanVaultId,
-        notes: notesBatch,
-        repoHeadShas: updatedRepoHeadShas,
-        lastSyncStatus: syncStatus,
-        lastError,
-        lastSyncAt: new Date(nowFn()).toISOString(),
-      },
-    });
+    const chunks = chunkNotesForIngest(notesBatch);
+    if (chunks.length === 0) {
+      await client.request('/api/runner/knowledge/ingest', {
+        method: 'POST',
+        body: {
+          runnerId: cleanRunnerId,
+          vaultId: cleanVaultId,
+          notes: [],
+          repoHeadShas: updatedRepoHeadShas,
+          lastSyncStatus: syncStatus,
+          lastError,
+          lastSyncAt: syncAtIso,
+        },
+      });
+    } else {
+      for (let i = 0; i < chunks.length; i += 1) {
+        const isFinal = i === chunks.length - 1;
+        await client.request('/api/runner/knowledge/ingest', {
+          method: 'POST',
+          body: {
+            runnerId: cleanRunnerId,
+            vaultId: cleanVaultId,
+            notes: chunks[i],
+            ...(isFinal
+              ? {
+                  repoHeadShas: updatedRepoHeadShas,
+                  lastSyncStatus: syncStatus,
+                  lastError,
+                  lastSyncAt: syncAtIso,
+                }
+              : {}),
+          },
+        });
+      }
+    }
     summary.notesIngested = notesBatch.filter((n) => !n.deleted).length;
     summary.notesDeleted = notesBatch.filter((n) => n.deleted).length;
+    summary.ingestChunks = chunks.length || 1;
 
     if (prevShas) {
       prevShas.clear();
       for (const [relPath, entry] of currentNotes.entries()) {
+        if (blockedPathSet.has(relPath)) continue;
         prevShas.set(relPath, entry.rev_sha);
       }
     }

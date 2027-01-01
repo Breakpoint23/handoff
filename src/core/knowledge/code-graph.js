@@ -227,9 +227,9 @@ export function extractJsModuleSymbols(source, { relPath = '' } = {}) {
     exportsList.push({ name: clean, kind });
   };
 
-  // 1. Static ESM imports: `import ... from 'x'` and side-effect `import 'x'`
+  // 1. Static ESM imports: `import ... from 'x'` (statement-bounded up to 8000 chars) and side-effect `import 'x'`
   const importFromRe =
-    /(?:^|[;\n])\s*import\s+(?:type\s+)?[\s\S]{0,600}?\bfrom\s*['"]([^'"\r\n]+)['"]/g;
+    /(?:^|[;\n])\s*import\s+(?:type\s+)?[^;'"]{1,8000}?\bfrom\s*['"]([^'"\r\n]+)['"]/g;
   let m;
   while ((m = importFromRe.exec(stripped)) !== null) {
     addImport(m[1], 'esm');
@@ -242,7 +242,7 @@ export function extractJsModuleSymbols(source, { relPath = '' } = {}) {
 
   // 2. Re-exports: `export { a, b as c } from 'x'` / `export * [as ns] from 'x'`
   const reExportNamedRe =
-    /(?:^|[;\n])\s*export\s+(?:type\s+)?\{([^}]{0,1200})\}\s*from\s*['"]([^'"\r\n]+)['"]/g;
+    /(?:^|[;\n])\s*export\s+(?:type\s+)?\{([^}]{0,8000})\}\s*from\s*['"]([^'"\r\n]+)['"]/g;
   while ((m = reExportNamedRe.exec(stripped)) !== null) {
     addImport(m[2], 'reexport');
     for (const sym of parseNamedExportList(m[1])) {
@@ -301,7 +301,7 @@ export function extractJsModuleSymbols(source, { relPath = '' } = {}) {
 
   // Local named exports: `export { a, b as c }` (not followed by `from`)
   const localNamedExportRe =
-    /(?:^|[;\n])\s*export\s+(?:type\s+)?\{([^}]{0,1200})\}(?!\s*from\b)/g;
+    /(?:^|[;\n])\s*export\s+(?:type\s+)?\{([^}]{0,8000})\}(?!\s*from\b)/g;
   while ((m = localNamedExportRe.exec(stripped)) !== null) {
     for (const sym of parseNamedExportList(m[1])) {
       addExport(sym.name, 'named');
@@ -591,10 +591,8 @@ export function buildQaCodeCoverageGraph({
 
     const covered = [];
     for (const pattern of patterns) {
-      let matchedAnyIndexed = false;
       for (const filePath of normalizedFiles) {
         if (matchesCodePathPattern(filePath, pattern)) {
-          matchedAnyIndexed = true;
           const dstId = makeCodeFileNodeId(cleanProject, filePath);
           const key = `${qaNodeId}::${dstId}::qa_covers_code`;
           if (!seenEdges.has(key)) {
@@ -610,24 +608,6 @@ export function buildQaCodeCoverageGraph({
           matchedCodePathSet.add(filePath);
           covered.push(filePath);
         }
-      }
-      // If tree_snapshot references a concrete code file path not yet in normalizedFiles (e.g. non-JS HTML/CSS),
-      // still match if it matches an indexed path; do not fabricate phantom edges for unmatched directories.
-      if (!matchedAnyIndexed && /\.[a-z0-9]+$/i.test(pattern) && normalizedFiles.includes(pattern)) {
-        const dstId = makeCodeFileNodeId(cleanProject, pattern);
-        const key = `${qaNodeId}::${dstId}::qa_covers_code`;
-        if (!seenEdges.has(key)) {
-          seenEdges.add(key);
-          qaEdges.push({
-            src_id: qaNodeId,
-            dst_id: dstId,
-            rel_type: 'qa_covers_code',
-            weight: CODE_GRAPH_EDGE_WEIGHTS.qa_covers_code,
-            provenance: QA_TREE_JOIN_PROVENANCE,
-          });
-        }
-        matchedCodePathSet.add(pattern);
-        covered.push(pattern);
       }
     }
     return covered;

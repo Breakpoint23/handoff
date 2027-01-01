@@ -976,3 +976,192 @@ test('FEAT-116 vault-sync helpers: conflict naming, secret scanning (failure-tri
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('FEAT-116 Review Regressions: chunked >500-note ingest, pre-staged secret unstaging, non-ASCII paths, merge-abort safety, frontmatter documents_code preservation & >600-char ESM imports', async () => {
+  // 1. Multi-line >600-char ESM import & >1200-char re-export extraction
+  const manySymbols = Array.from({ length: 45 }, (_, i) => `  veryLongImportedHelperSymbolName_${String(i).padStart(2, '0')}`).join(',\n');
+  const bigImportSrc = `import {\n${manySymbols}\n} from './knowledge/knowledge-db-store.js';\nexport {\n${manySymbols}\n} from './knowledge/reexported-store.js';\n`;
+  assert.ok(bigImportSrc.indexOf('from') > 1000, 'import clause should exceed 600 chars');
+  const bigExtracted = extractJsModuleSymbols(bigImportSrc, { relPath: 'src/core/db-store.js' });
+  assert.ok(bigExtracted.imports.some((i) => i.specifier === './knowledge/knowledge-db-store.js'));
+  assert.ok(bigExtracted.imports.some((i) => i.specifier === './knowledge/reexported-store.js'));
+  assert.equal(bigExtracted.exports.length, 45);
+
+  // 2. Frontmatter `documents_code` pointing to non-JS files survives `ingestProjectCodeGraph(..., { replaceProject: true })`
+  const store = new MemoryDbStore();
+  await store.createProject({ slug: 'webapp', name: 'Web App' });
+  await store.indexKnowledgeNote({
+    path: 'projects/webapp/schema-doc.md',
+    content: `---
+title: "Schema & Styles"
+documents_code:
+  - src/db/migrations/013_knowledge_graph.sql
+  - public/styles.css
+---
+# Schema & Styles
+`,
+  });
+  await store.ingestProjectCodeGraph({
+    project: 'webapp',
+    replaceProject: true,
+    nodes: [
+      {
+        id: makeCodeFileNodeId('webapp', 'src/app.js'),
+        kind: 'code',
+        project: 'webapp',
+        title: 'src/app.js',
+        path: 'src/app.js',
+        metadata: { nodeType: 'code_file' },
+      },
+    ],
+    edges: [],
+  });
+  assert.ok(
+    await store.getGraphNode(makeCodeFileNodeId('webapp', 'src/db/migrations/013_knowledge_graph.sql')),
+    'Non-JS frontmatter documents_code node must survive replaceProject code-graph refresh'
+  );
+  assert.ok(
+    await store.getGraphNode(makeCodeFileNodeId('webapp', 'public/styles.css')),
+    'CSS frontmatter documents_code node must survive replaceProject code-graph refresh'
+  );
+  const noteEdges = await store.listGraphEdgesForNode('note:projects/webapp/schema-doc.md');
+  assert.ok(
+    noteEdges.outbound.some(
+      (e) =>
+        e.rel_type === 'documents_code' &&
+        e.dst_id === makeCodeFileNodeId('webapp', 'src/db/migrations/013_knowledge_graph.sql')
+    ),
+    'documents_code edge to SQL migration must not cascade-delete'
+  );
+
+  // DbStore SQL contract checks nodeType + NOT EXISTS external edge guard on prune
+  const pruneSqls = [];
+  const fakeClient = {
+    async query(sql) {
+      pruneSqls.push(String(sql));
+      return { rows: [], rowCount: 0 };
+    },
+    release() {},
+  };
+  const dbStore = new DbStore({
+    async connect() { return fakeClient; },
+    async query(sql) { return fakeClient.query(sql); },
+  });
+  await dbStore.ingestProjectCodeGraph({
+    project: 'webapp',
+    replaceProject: true,
+    nodes: [],
+    edges: [],
+  });
+  const deleteNodeSql = pruneSqls.find((s) => /DELETE FROM graph_nodes/i.test(s));
+  assert.ok(deleteNodeSql, 'DbStore should run stale node prune query');
+  assert.match(deleteNodeSql, /metadata->>'nodeType'\s+IN\s*\('code_file',\s*'symbol',\s*'qa_module',\s*'qa_feature'\)/i);
+  assert.match(deleteNodeSql, /NOT EXISTS\s*\(\s*SELECT 1 FROM graph_edges/i);
+
+  // 3. Chunked >500-note ingest, pre-staged secret unstaging, non-ASCII filenames, and blocked-note re-ingest after cleanup
+  const workDir = makeTempDir('handoff-regressions-');
+  const bareRemote = path.join(workDir, 'remote.git');
+  const vault = path.join(workDir, 'vault');
+  const peer = path.join(workDir, 'peer');
+  const runnerToken = 'regress-runner-token-0123456789abcdef012345';
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken,
+    auth: { password: '', passwordHash: '' },
+    features: { knowledgeVault: true },
+  });
+
+  try {
+    fs.mkdirSync(bareRemote, { recursive: true });
+    git(bareRemote, ['init', '--bare', '--initial-branch=main']);
+    git(workDir, ['clone', bareRemote, peer]);
+    git(peer, ['config', 'user.name', 'Peer']);
+    git(peer, ['config', 'user.email', 'peer@example.com']);
+    fs.mkdirSync(path.join(peer, '_shared'), { recursive: true });
+    fs.writeFileSync(path.join(peer, '_shared/moddel.md'), '# ModDel\nBase line.\n', 'utf8');
+    git(peer, ['add', '.']);
+    git(peer, ['commit', '-m', 'init']);
+    git(peer, ['push', '-u', 'origin', 'main']);
+
+    git(workDir, ['clone', bareRemote, vault]);
+    git(vault, ['config', 'user.name', 'Vault']);
+    git(vault, ['config', 'user.email', 'vault@example.com']);
+
+    await store.saveKnowledgeVaultSettings({ secretPolicy: 'block', initialized: true });
+    const client = new HandoffApiClient({ serverUrl: baseUrl, runnerToken });
+    const lastNoteShas = new Map();
+
+    // Create 505 clean notes (> server's 500-note per-request cap) + 1 non-ASCII note + 1 PRE-STAGED secret note
+    fs.mkdirSync(path.join(vault, '_daily'), { recursive: true });
+    for (let i = 0; i < 505; i += 1) {
+      fs.writeFileSync(
+        path.join(vault, `_daily/note-${String(i).padStart(4, '0')}.md`),
+        `# Note ${i}\nContent ${i}\n`,
+        'utf8'
+      );
+    }
+    fs.writeFileSync(path.join(vault, '_shared/café.md'), '# Café\nUnicode filename test.\n', 'utf8');
+    const preStagedSecret = 'ghp_999988887777666655554444333322221111';
+    fs.writeFileSync(
+      path.join(vault, '_shared/prestaged-secret.md'),
+      `# PreStaged\nToken: ${preStagedSecret}\n`,
+      'utf8'
+    );
+    // Explicitly stage the secret in the Git index BEFORE vault sync runs!
+    git(vault, ['add', '_shared/prestaged-secret.md']);
+
+    const sync1 = await runVaultSyncOnce({
+      client,
+      runnerId: 'runner-reg',
+      vaultDir: vault,
+      lastNoteShas,
+    });
+    assert.equal(sync1.ok, true);
+    assert.ok(sync1.summary.ingestChunks >= 3, `Expected >= 3 chunks for >500 notes, got ${sync1.summary.ingestChunks}`);
+    assert.ok(sync1.summary.notesIngested >= 506);
+    assert.equal(sync1.summary.pushed, true);
+    assert.ok(sync1.summary.blockedFiles.some((f) => f.path === '_shared/prestaged-secret.md'));
+
+    // Pre-staged secret MUST be unstaged and NEVER committed/pushed!
+    const remotePatch = git(bareRemote, ['log', '-p', 'main']);
+    assert.equal(remotePatch.includes(preStagedSecret), false, 'Pre-staged secret must never enter Git history');
+    assert.equal(remotePatch.includes('Unicode filename test.'), true, 'Non-ASCII café.md must be committed & pushed');
+    assert.ok(await store.getKnowledgeNote('_shared/café.md'), 'Non-ASCII café.md must be ingested');
+    assert.equal(await store.getKnowledgeNote('_shared/prestaged-secret.md'), null);
+    assert.equal(lastNoteShas.has('_shared/prestaged-secret.md'), false, 'Blocked file must not be cached in lastNoteShas');
+
+    // Clean the secret from _shared/prestaged-secret.md -> next sync must now ingest & commit it!
+    fs.writeFileSync(path.join(vault, '_shared/prestaged-secret.md'), '# Clean Now\nNo secrets.\n', 'utf8');
+    const sync2 = await runVaultSyncOnce({
+      client,
+      runnerId: 'runner-reg',
+      vaultDir: vault,
+      lastNoteShas,
+    });
+    assert.equal(sync2.ok, true);
+    assert.ok(await store.getKnowledgeNote('_shared/prestaged-secret.md'), 'Cleaned note must be ingested on next sync');
+
+    // 4. Modify/delete rebase conflict where `git merge -X theirs` cannot auto-resolve must abort cleanly (no MERGE_HEAD wedge)
+    git(peer, ['pull', '--rebase', 'origin', 'main']);
+    git(peer, ['rm', '_shared/moddel.md']);
+    git(peer, ['commit', '-m', 'remote delete moddel']);
+    git(peer, ['push', 'origin', 'main']);
+
+    fs.writeFileSync(path.join(vault, '_shared/moddel.md'), '# ModDel\nLocal conflicting commit.\n', 'utf8');
+    git(vault, ['add', '_shared/moddel.md']);
+    git(vault, ['commit', '-m', 'local modify moddel']);
+
+    const sync3 = await runVaultSyncOnce({
+      client,
+      runnerId: 'runner-reg',
+      vaultDir: vault,
+      lastNoteShas,
+    });
+    assert.equal(sync3.ok, true);
+    assert.equal(sync3.summary.pulled, false, 'Unresolvable modify/delete merge must not claim pulled=true');
+    assert.equal(fs.existsSync(path.join(vault, '.git', 'MERGE_HEAD')), false, 'Vault must NOT remain wedged in MERGE_HEAD');
+    assert.equal(git(vault, ['diff', '--name-only', '--diff-filter=U']), '', 'Vault index must have zero unmerged entries');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+});

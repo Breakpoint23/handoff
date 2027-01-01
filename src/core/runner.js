@@ -292,15 +292,15 @@ export async function startRunnerLoop({
         DEFAULT_DOCTOR_INTERVAL_MS
     )
   );
-  const effectiveVaultSyncIntervalMs = Math.max(
-    1000,
-    Number(
-      vaultSyncIntervalMs ||
-        config.runner?.vaultSyncIntervalMs ||
-        process.env.HANDOFF_VAULT_SYNC_INTERVAL_MS ||
-        DEFAULT_VAULT_SYNC_INTERVAL_MS
-    )
+  const rawVaultSyncIntervalMs = Number(
+    vaultSyncIntervalMs ??
+      config.runner?.vaultSyncIntervalMs ??
+      process.env.HANDOFF_VAULT_SYNC_INTERVAL_MS
   );
+  const effectiveVaultSyncIntervalMs =
+    Number.isFinite(rawVaultSyncIntervalMs) && rawVaultSyncIntervalMs > 0
+      ? Math.max(1000, Math.floor(rawVaultSyncIntervalMs))
+      : DEFAULT_VAULT_SYNC_INTERVAL_MS;
   const effectiveAutoTriageCooldownMs = parseNonNegativeNumber(
     autoTriageCooldownMs !== undefined
       ? autoTriageCooldownMs
