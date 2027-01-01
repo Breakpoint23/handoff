@@ -304,3 +304,127 @@ test('renderMarkdown preserves ordered list numbering across nested bullets, bla
   const looseHtml = renderMarkdown('1. Alpha\n\n2. Beta\n\n3. Gamma');
   assert.equal((looseHtml.match(/<ol\b[^>]*>/g) || []).length, 1);
 });
+
+test('renderMarkdown parses CommonMark §4.5 fenced code blocks without inline-backtick inversion (BUG-023)', () => {
+  // 1. Inline triple-backtick mentions in prose & list items must NOT invert subsequent fenced blocks
+  const md = [
+    'Describe a fenced ```` ```clarify ```` block in prose, or mention ```json``` inline.',
+    '',
+    '- List item referencing ```` ```clarify ```` and ```` ```bash ```` fences.',
+    '',
+    '```json```',
+    '',
+    '```json',
+    '{"ok": true, "mode": "strict"}',
+    '```',
+    '',
+    '```bash',
+    'npm test',
+    '```',
+  ].join('\n');
+
+  const html = renderMarkdown(md);
+  assert.ok(html.includes('<code>```clarify</code>'), `Expected inline clarify code span:\n${html}`);
+  assert.ok(html.includes('<p><code>json</code></p>'), `Expected line-start inline code span:\n${html}`);
+  assert.equal((html.match(/class="md-code-block"/g) || []).length, 2, `Expected exactly 2 code blocks:\n${html}`);
+  assert.ok(html.includes('<div class="md-code-block" data-lang="json">'));
+  assert.ok(html.includes('<div class="md-code-block" data-lang="bash">'));
+  assert.ok(html.includes('&quot;mode&quot;'));
+  assert.ok(html.includes('npm test'));
+
+  // 2. 4-backtick outer fence containing inner 3-backtick lines renders as a single block
+  const nestedBacktickMd = [
+    '````markdown',
+    'Example fence:',
+    '```json',
+    '{"nested": true}',
+    '```',
+    '````',
+  ].join('\n');
+
+  const nestedBacktickHtml = renderMarkdown(nestedBacktickMd);
+  assert.equal((nestedBacktickHtml.match(/class="md-code-block"/g) || []).length, 1);
+  assert.ok(nestedBacktickHtml.includes('data-lang="markdown"'));
+  assert.ok(nestedBacktickHtml.includes('```json'));
+  assert.ok(nestedBacktickHtml.includes('{&quot;nested&quot;: true}'));
+
+  // 3. Tilde fences (~~~ and ~~~~ with inner ~~~ / ``` and backtick in info string)
+  const tildeMd = [
+    '~~~js',
+    'const a = 1;',
+    '```',
+    '~~~',
+    '',
+    '~~~~md `quoted`',
+    '~~~',
+    'inner tilde',
+    '~~~',
+    '~~~~',
+  ].join('\n');
+
+  const tildeHtml = renderMarkdown(tildeMd);
+  assert.equal((tildeHtml.match(/class="md-code-block"/g) || []).length, 2);
+  assert.ok(tildeHtml.includes('data-lang="js"'));
+  assert.ok(tildeHtml.includes('data-lang="md"'));
+  assert.ok(tildeHtml.includes('inner tilde'));
+
+  // 4. List-nested fenced blocks (tight and loose with blank lines) stay inside <li> and strip fence indent
+  const listNestedMd = [
+    '1. Tight code block:',
+    '   ```js',
+    '   const tight = 1;',
+    '     const indented = 2;',
+    '   ```',
+    '2. Loose code block:',
+    '',
+    '   ```js',
+    '   const loose = 3;',
+    '   ```',
+    '',
+    '3. Final step',
+  ].join('\n');
+
+  const listNestedHtml = renderMarkdown(listNestedMd);
+  assert.equal((listNestedHtml.match(/<ol\b[^>]*>/g) || []).length, 1, `Expected 1 <ol>:\n${listNestedHtml}`);
+  assert.equal((listNestedHtml.match(/class="md-code-block"/g) || []).length, 2);
+  assert.ok(!listNestedHtml.includes('<ol start="3">'));
+  assert.ok(listNestedHtml.includes('const</span> tight'));
+  assert.ok(listNestedHtml.includes('\n  <span class="md-tok-keyword">const</span> indented'));
+
+  // 5. Unclosed streaming fence at EOF preserves preceding content and escapes HTML safely
+  const streamingMd = [
+    '## Streaming Reply',
+    '',
+    'Preceding paragraph stays intact.',
+    '',
+    '```js',
+    'const partial = "<script>alert(1)</script>";',
+  ].join('\n');
+
+  const streamingHtml = renderMarkdown(streamingMd);
+  assert.ok(streamingHtml.includes('<h2>Streaming Reply</h2>'));
+  assert.ok(streamingHtml.includes('<p>Preceding paragraph stays intact.</p>'));
+  assert.ok(streamingHtml.includes('<div class="md-code-block" data-lang="js">'));
+  assert.ok(!streamingHtml.includes('<script>'));
+  assert.ok(streamingHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
+});
+
+test('renderMarkdown supports CommonMark §6.1 multi-backtick inline code spans (BUG-023)', () => {
+  const md = [
+    'Literal backtick: ``foo ` bar`` and single tick: `` ` ``.',
+    'All-space spans: ` ` and `  `.',
+    'Unmatched run: ``unmatched `valid` text.',
+    'Protected tokens: ``**not bold** BUG-023 file:///tmp/demo.js`` and **real bold**.',
+  ].join('\r\n');
+
+  const html = renderMarkdown(md);
+  assert.ok(html.includes('<code>foo ` bar</code>'), html);
+  assert.ok(html.includes('<code>`</code>'), html);
+  assert.ok(html.includes('<code> </code>'), html);
+  assert.ok(html.includes('<code>  </code>'), html);
+  assert.ok(html.includes('``unmatched <code>valid</code> text.'), html);
+  assert.ok(html.includes('<code>**not bold** BUG-023 file:///tmp/demo.js</code>'), html);
+  assert.ok(html.includes('<strong>real bold</strong>'), html);
+  assert.ok(!html.includes('data-md-open-item="BUG-023"'), html);
+  assert.ok(!html.includes('data-file-path="/tmp/demo.js"'), html);
+});

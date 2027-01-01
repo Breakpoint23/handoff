@@ -637,3 +637,57 @@ test('visual-preview resolves light and dark polarity across all curated themes 
   assert.equal(gruvDarkRes.theme, 'dark');
   assert.equal(initThemes[initThemes.length - 1], 'dark');
 });
+
+test('renderMarkdown preserves json, mermaid, flow-diff, and ui-preview blocks after inline triple-backtick mentions (BUG-023)', () => {
+  const md = [
+    'Use a ```` ```clarify ```` fence for follow-ups, ```` ```flow-diff ```` for diffs, and ```` ```ui-preview ```` for mockups.',
+    '',
+    '- Step 1: emit ```` ```mermaid ```` or ```json``` metadata.',
+    '',
+    '```json',
+    '{"status": "ok"}',
+    '```',
+    '',
+    '```mermaid',
+    'graph TD',
+    '  A[Prompt] --> B[Preview]',
+    '```',
+    '',
+    '```flow-diff',
+    '{"nodes":[{"id":"n1","label":"Parser","kind":"process","status":"changed"}]}',
+    '```',
+    '',
+    '```ui-preview',
+    '<div class="card">Rendered Card</div>',
+    '```',
+  ].join('\n');
+
+  const html = renderMarkdown(md);
+  assert.ok(html.includes('<code>```clarify</code>'), html);
+  assert.ok(html.includes('<code>```flow-diff</code>'), html);
+  assert.ok(html.includes('<code>```ui-preview</code>'), html);
+  assert.ok(html.includes('<code>```mermaid</code>'), html);
+  assert.ok(html.includes('<code>json</code>'), html);
+  assert.ok(html.includes('<div class="md-code-block" data-lang="json">'), html);
+  assert.ok(html.includes('md-mermaid-block'), html);
+  assert.ok(html.includes('md-flow-diff-block'), html);
+  assert.ok(html.includes('md-ui-preview-block'), html);
+  // Strictly CSP-compliant: zero inline event handlers
+  assert.ok(!/\son[a-z]+\s*=/i.test(html));
+
+  // Unclosed streaming visual block at EOF must not corrupt preceding visual blocks
+  const streamingVisualMd = [
+    '```mermaid',
+    'graph LR',
+    '  Start --> Done',
+    '```',
+    '',
+    '```ui-preview',
+    '<div class="partial">Streaming...',
+  ].join('\n');
+
+  const streamingHtml = renderMarkdown(streamingVisualMd);
+  assert.ok(streamingHtml.includes('md-mermaid-block'), streamingHtml);
+  assert.ok(streamingHtml.includes('md-ui-preview-block'), streamingHtml);
+  assert.ok(!/\son[a-z]+\s*=/i.test(streamingHtml));
+});
