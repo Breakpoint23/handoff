@@ -98,6 +98,7 @@ test('FEAT-063: resolveSecurityProfile, getDefaultConfig, and sanitizeConfigForC
     autoTriage: true,
     qaPlugins: true,
     orphanAutoResumeReadOnly: true,
+    parallelWorktrees: true,
   });
 
   const stdCfg = getDefaultConfig({ env: {} });
@@ -127,6 +128,7 @@ test('FEAT-063: resolveSecurityProfile, getDefaultConfig, and sanitizeConfigForC
     autoTriage: false,
     qaPlugins: false,
     orphanAutoResumeReadOnly: false,
+    parallelWorktrees: false,
   });
 
   // Granular HANDOFF_FEATURE_* overrides in hardened profile
@@ -503,6 +505,7 @@ test('FEAT-063: Hardened server enforces all 7 fail-closed kill-switches across 
       autoTriage: false,
       qaPlugins: false,
       orphanAutoResumeReadOnly: false,
+      parallelWorktrees: false,
     });
     assert.equal(boot.agentPolicy.defaultDispatchPolicy, 'approval');
     assert.equal(boot.agentPolicy.byProject.alpha, 'approval');

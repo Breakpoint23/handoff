@@ -26,10 +26,15 @@ import {
 import { resolveAcpQaTarget } from './qa/bug-hunt-runner.js';
 import { serializeQaFindingTelemetry } from './qa/workbench.js';
 import {
+  ITEM_AGENT_TYPE,
   DEFAULT_DELIVERY_POLICY,
   normalizeDeliveryPolicy,
   normalizeBatchItems,
 } from './markdown.js';
+import {
+  formatActiveSiblingsBlock,
+  formatWorktreeBranchGuard,
+} from './agent-bus.js';
 import {
   hasExistingPlan,
   normalizeOrchestrationConfig,
@@ -1275,6 +1280,31 @@ function formatPlanReviewFooter({
   return `> **Plan Review (\`${verdict || 'UNKNOWN'}\`):** Reviewed read-only by \`${reviewerLabel}\`.`;
 }
 
+function appendWorkerWorktreeContext(
+  basePrompt,
+  { item, session, activeSiblings = [], cliPath = '' } = {}
+) {
+  let out = String(basePrompt || '');
+  if (item?.type === ITEM_AGENT_TYPE) return out;
+  const resolvedCli = String(cliPath || '').trim() || 'bin/handoff.js';
+  const cliRef = /\s/.test(resolvedCli) ? `"${resolvedCli}"` : resolvedCli;
+
+  const siblingsText = formatActiveSiblingsBlock(activeSiblings, {
+    projectSlug: item?.project,
+    cliRef,
+  });
+  if (siblingsText && !out.includes('## Active Parallel Siblings')) {
+    out = out ? `${out}\n\n${siblingsText}` : siblingsText;
+  }
+
+  const guardText = formatWorktreeBranchGuard(session);
+  if (guardText && !out.includes('## Worktree Branch Guard')) {
+    out = out ? `${out}\n\n${guardText}` : guardText;
+  }
+
+  return out;
+}
+
 /**
  * Execute a ticket or Workspace/Project Agent action=plan pipeline with an Independent Plan Reviewer:
  * Stage 1 (Planner / Deep Researcher & Planner) -> Stage 2 (Independent Plan Reviewer, fresh read-only)
@@ -1286,6 +1316,8 @@ export async function runPlanWithReview({
   reviewTarget = null,
   planPrompt = '',
   planScope = '',
+  activeSiblings = [],
+  cliPath = '',
   session,
   item,
   project,
@@ -1359,11 +1391,15 @@ export async function runPlanWithReview({
     logger,
   });
 
+  const effectivePlanPrompt = isAgentPlan
+    ? planPrompt
+    : appendWorkerWorktreeContext(planPrompt, { item, session, activeSiblings, cliPath });
+
   const planRun = await executePlanAndReviewStages({
     runStage,
     plannerTarget: resolvedPlanner,
     reviewTarget: resolvedReview,
-    planPrompt,
+    planPrompt: effectivePlanPrompt,
     planScope: effectivePlanScope,
     item,
     project,
@@ -1496,6 +1532,7 @@ export async function runQuickWorkWithReview({
   implementTarget = null,
   reviewTarget = null,
   implementPrompt = '',
+  activeSiblings = [],
   maxReviewCycles = 1,
   session,
   item,
@@ -1579,11 +1616,15 @@ export async function runQuickWorkWithReview({
   let stoppedForApproval = false;
 
   // ---- Stage 1: Implement (local feature-branch commit only) ----
+  const effectiveImplementPrompt = appendWorkerWorktreeContext(
+    implementPrompt || session?.user_message || item?.body || '',
+    { item, session, activeSiblings, cliPath }
+  );
   const implRes = await runStage({
     stageKey: 'stage-implement',
     role: 'Implementer',
     target: resolvedImplement,
-    prompt: implementPrompt || session?.user_message || item?.body || '',
+    prompt: effectiveImplementPrompt,
     stageMode: mode,
     stageSandbox: sandbox,
     stageResumeId: resumeChatId,
@@ -1834,6 +1875,7 @@ export async function runCrossHarnessOrchestration({
   project,
   recentMessages = [],
   unreadAgentNotes = [],
+  activeSiblings = [],
   cwd,
   logsDir,
   env = {},
@@ -1966,6 +2008,7 @@ export async function runCrossHarnessOrchestration({
       session,
       recentMessages,
       unreadAgentNotes,
+      activeSiblings,
       cliPath,
     });
     const planRun = await executePlanAndReviewStages({
@@ -2025,6 +2068,7 @@ export async function runCrossHarnessOrchestration({
     session,
     recentMessages,
     unreadAgentNotes,
+    activeSiblings,
     planBrief,
     cliPath,
     harnessId: implement.harness,

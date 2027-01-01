@@ -382,6 +382,7 @@ export function createRunnerApiHandlers({
         askOnly: Boolean(body.askOnly),
         excludeAsk: Boolean(body.excludeAsk),
         forceApproval: !isFeatureEnabled(effectiveCfg, 'directDispatch'),
+        parallelWorktreesEnabled: isFeatureEnabled(effectiveCfg, 'parallelWorktrees'),
       });
       if (!claimed) {
         sendJson(res, 200, { claimed: null });
@@ -471,7 +472,12 @@ export function createRunnerApiHandlers({
         metadata: body.metadata,
       });
       hub?.emitItem(session.item_id, 'session_update', { session });
-      if (body.externalSessionId || body.external_session_id || body.agyConversationId) {
+      if (
+        body.externalSessionId ||
+        body.external_session_id ||
+        body.agyConversationId ||
+        String(body.metadata?.worktree_branch || '').trim()
+      ) {
         hub?.emitGlobal('item_updated', { itemId: session.item_id });
       }
       sendJson(res, 200, { session });

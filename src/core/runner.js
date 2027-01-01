@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn as nodeSpawn } from 'node:child_process';
@@ -25,6 +26,11 @@ import {
   listPrunableBranches,
   pruneOldRunnerLogs,
 } from './git-hygiene.js';
+import {
+  prepareTicketWorktree,
+  removeDetachedWorktree,
+  releaseBranchWorktreeForMerge,
+} from './worktree-manager.js';
 import { runDoctor } from './doctor.js';
 import {
   DEFAULT_DOCTOR_INTERVAL_MS,
@@ -168,6 +174,9 @@ export async function startRunnerLoop({
   checkReadinessFn = null,
   verifyMergeFn = null,
   cleanupMergedBranchFn = cleanupMergedSourceBranch,
+  prepareWorktreeFn = prepareTicketWorktree,
+  removeDetachedWorktreeFn = removeDetachedWorktree,
+  releaseBranchWorktreeFn = releaseBranchWorktreeForMerge,
   pruneLogsFn = pruneOldRunnerLogs,
   listPrunableBranchesFn = listPrunableBranches,
   runDoctorFn = runDoctor,
@@ -308,6 +317,7 @@ export async function startRunnerLoop({
   const startedAt = new Date().toISOString();
   let latestCwdByProject = { ...liveProjectPaths };
   let latestProjects = [];
+  let serverProfile = 'standard';
   let serverFeatures = null;
   let terminalDisabledByServer = false;
   let latestProjectsDir = searchRoot || getDefaultProjectsDir(config);
@@ -712,6 +722,9 @@ export async function startRunnerLoop({
             maxDelayMs: 1500,
           })
         : await doHeartbeat();
+      if (res && typeof res.serverProfile === 'string' && res.serverProfile.trim()) {
+        serverProfile = res.serverProfile.trim().toLowerCase();
+      }
       if (res && res.serverFeatures && typeof res.serverFeatures === 'object') {
         serverFeatures = { ...res.serverFeatures };
         if (serverFeatures.terminal === false && !terminalDisabledByServer) {
@@ -1049,6 +1062,8 @@ export async function startRunnerLoop({
       project,
       recentMessages,
       unreadAgentNotes = [],
+      activeSiblings = [],
+      worktreeSettings = null,
       projectContext = null,
       dispatchPolicy = 'approval',
       harnessSettings = null,
@@ -1070,16 +1085,39 @@ export async function startRunnerLoop({
     // Ticket Plan mode is prompt-driven (same execution permissions as Work/Orchestrate, differing in prompt & Plan card output);
     // hard read-only sandboxing applies to Project/Workspace Agent Advisor mode, ephemeral asks, or explicitly sandboxed runs.
     const isReadOnlySession = isAgentReadOnly || Boolean(session.sandbox) || isEphemeralAsk;
+    const isWorktreeSession =
+      !isAgent &&
+      !isEphemeralAsk &&
+      String(session?.metadata?.worktree_mode || '').trim().toLowerCase() === 'worktree';
+    const isDetachedWorktree =
+      isWorktreeSession &&
+      (session?.metadata?.worktree_detached === true ||
+        String(session?.metadata?.worktree_detached || '').trim().toLowerCase() === 'true' ||
+        session.action === 'plan');
+    const isMergeSession = !isAgent && session.action === 'merge';
     const cliPath = path.join(TOOL_ROOT, 'bin/handoff.js');
     const liveCfg = getLiveConfig();
-    const cwd =
-      session.cwd ||
+    const mainRepoCwd =
       cwdByProject[item.project] ||
       resolveProjectPath(item.project, project, liveCfg, searchRoot)?.path ||
-      (isWorkspaceAgent ? findCommonWorkspaceRoot(cwdByProject, TOOL_ROOT) : process.cwd());
+      (isWorkspaceAgent ? findCommonWorkspaceRoot(cwdByProject, TOOL_ROOT) : '');
+    const effectiveWorktreeRoot = String(
+      worktreeSettings?.worktreeRoot ||
+        liveCfg?.runner?.worktreeRoot ||
+        config?.runner?.worktreeRoot ||
+        ''
+    ).trim();
+    const isHardenedProfile =
+      serverProfile === 'hardened' ||
+      String(liveCfg?.profile || '').trim().toLowerCase() === 'hardened' ||
+      String(process.env.HANDOFF_PROFILE || '').trim().toLowerCase() === 'hardened';
 
-    const gitSnapshot = isAgent && !isWorkspaceAgent ? collectLocalGitSnapshot(cwd) : null;
-    const workspaceSnapshots = isWorkspaceAgent ? collectWorkspaceGitSnapshots(cwdByProject) : [];
+    let cwd = isMergeSession
+      ? mainRepoCwd || session.cwd || process.cwd()
+      : isWorktreeSession
+        ? ''
+        : session.cwd || mainRepoCwd || process.cwd();
+    let preparedWorktree = null;
 
     const sessionHarness = normalizeHarnessId(
       session.harness || configuredDefaultHarness,
@@ -1106,6 +1144,12 @@ export async function startRunnerLoop({
       : Array.isArray(unreadAgentNotes)
         ? unreadAgentNotes
         : [];
+    const effectiveActiveSiblings =
+      isAgent || isEphemeralAsk
+        ? []
+        : Array.isArray(activeSiblings)
+          ? activeSiblings
+          : [];
 
     const workspaceDefaultHarness = normalizeHarnessId(
       harnessSettings?.defaultHarness || configuredDefaultHarness,
@@ -1194,30 +1238,10 @@ export async function startRunnerLoop({
         targetAdapter.transports.includes('acp'));
     const sessionUsesAcp = isAcpTarget(sessionTransport, adapter);
 
-    const prompt = buildRunnerPrompt({
-      item,
-      project,
-      session,
-      recentMessages,
-      unreadAgentNotes: effectiveUnreadNotes,
-      projectContext,
-      gitSnapshot,
-      workspaceSnapshots,
-      dispatchPolicy,
-      cliPath,
-      researchModel: effectiveResearchModel,
-      reviewModel: effectiveReviewModel,
-      resumeChatId,
-      mcpEnabled: sessionUsesAcp,
-    });
-
-    const logFile = path.join(logsDir, `${session.id}.log`);
-    logger.log(
-      `[runner] Executing ${item.id} (${item.project} · ${session.action} · ${sessionHarness}/${sessionTransport}${sessionModel ? ` · ${sessionModel}` : ''}${sessionEffort ? ` · effort=${sessionEffort}` : ''}${sessionSandbox ? ', sandbox' : ''}) in ${cwd}`
-    );
-
     if (dryRun) {
-      logger.log(`[runner][dry-run] Would execute: ${sessionCommand} (${sessionHarness}) in ${cwd}`);
+      logger.log(
+        `[runner][dry-run] Would execute: ${sessionCommand} (${sessionHarness}) in ${cwd || mainRepoCwd || process.cwd()}`
+      );
       return;
     }
 
@@ -1234,6 +1258,179 @@ export async function startRunnerLoop({
       });
       return;
     }
+
+    const mergeTargetBranch =
+      String(session?.metadata?.target_branch || project?.default_branch || 'main').trim() || 'main';
+    const mergeSourceBranch = String(
+      session?.metadata?.source_branch || item?.code_branch || ''
+    ).trim();
+    const mergeCodePr = String(session?.metadata?.code_pr || item?.code_pr || '').trim();
+
+    try {
+    if (isWorktreeSession) {
+      try {
+        if (!mainRepoCwd) {
+          const missingErr = new Error(
+            `Cannot prepare worktree for ${item.id}: mainRepoCwd is not mapped for project "${item.project}".`
+          );
+          missingErr.code = 'WORKTREE_INVALID_MAIN_REPO';
+          throw missingErr;
+        }
+        const wtBranch = isDetachedWorktree
+          ? String(
+              session?.metadata?.worktree_ref ||
+                session?.metadata?.source_branch ||
+                item?.code_branch ||
+                ''
+            ).trim()
+          : String(
+              session?.metadata?.worktree_branch ||
+                session?.metadata?.source_branch ||
+                item?.code_branch ||
+                ''
+            ).trim();
+        preparedWorktree = await prepareWorktreeFn({
+          mainRepoCwd,
+          projectsDir: liveCfg.projectsDir,
+          worktreeRoot: effectiveWorktreeRoot,
+          projectSlug: item.project,
+          itemId: item.id,
+          sessionId: session.id,
+          branch: wtBranch,
+          baseBranch: mergeTargetBranch,
+          detached: isDetachedWorktree,
+          hardenedProfile: isHardenedProfile,
+        });
+        if (!preparedWorktree?.worktreePath) {
+          const emptyErr = new Error(
+            `Worktree manager did not return a valid worktreePath for ${item.id}.`
+          );
+          emptyErr.code = 'WORKTREE_PREPARE_FAILED';
+          throw emptyErr;
+        }
+        cwd = preparedWorktree.worktreePath;
+        const resolvedWorktreeBranch = isDetachedWorktree
+          ? ''
+          : String(preparedWorktree.branch || wtBranch).trim();
+        const resolvedMainRepoCwd = preparedWorktree.mainRepoCwd || mainRepoCwd;
+        session.cwd = cwd;
+        session.metadata = {
+          ...(session.metadata && typeof session.metadata === 'object' ? session.metadata : {}),
+          worktree_path: cwd,
+          worktree_branch: resolvedWorktreeBranch,
+          main_repo_cwd: resolvedMainRepoCwd,
+        };
+        await client.request(`/api/runner/sessions/${session.id}/runtime`, {
+          method: 'POST',
+          body: {
+            cwd,
+            metadata: {
+              worktree_path: cwd,
+              worktree_branch: resolvedWorktreeBranch,
+              main_repo_cwd: resolvedMainRepoCwd,
+            },
+          },
+        });
+      } catch (err) {
+        logger.error(
+          `[runner] Worktree preparation failed for ${item.id} (${session.id.slice(0, 8)}): ${err?.message || String(err)}`
+        );
+        await requestWithRetry(
+          () =>
+            client.request(`/api/runner/sessions/${session.id}/complete`, {
+              method: 'POST',
+              body: {
+                status: 'failed',
+                exitCode: 1,
+                harness: sessionHarness,
+                finalMessage: `Worktree preparation failed (no fallback to main repository): ${err?.message || String(err)}${err?.code ? ` [${err.code}]` : ''}`,
+                metadata: {
+                  worktree_error: {
+                    code: err?.code || 'WORKTREE_PREPARE_FAILED',
+                    message: err?.message || String(err),
+                  },
+                },
+                author: sessionHarness,
+              },
+            }),
+          completeRetryOptions
+        );
+        return;
+      }
+    } else if (
+      isMergeSession &&
+      mergeSourceBranch &&
+      mainRepoCwd &&
+      typeof releaseBranchWorktreeFn === 'function' &&
+      (releaseBranchWorktreeFn !== releaseBranchWorktreeForMerge ||
+        fs.existsSync(path.join(mainRepoCwd, '.git')))
+    ) {
+      try {
+        const releaseRes = await releaseBranchWorktreeFn({
+          mainRepoCwd,
+          branch: mergeSourceBranch,
+          projectsDir: liveCfg.projectsDir,
+          worktreeRoot: effectiveWorktreeRoot,
+        });
+        if (releaseRes?.released) {
+          logger.log(
+            `[runner] Released linked worktree for merge branch "${mergeSourceBranch}" (${releaseRes.worktreePath || 'pruned'}) before checkout in ${mainRepoCwd}`
+          );
+        }
+      } catch (err) {
+        logger.error(
+          `[runner] Pre-merge worktree release failed for ${item.id} (${mergeSourceBranch}): ${err?.message || String(err)}`
+        );
+        await requestWithRetry(
+          () =>
+            client.request(`/api/runner/sessions/${session.id}/complete`, {
+              method: 'POST',
+              body: {
+                status: 'failed',
+                exitCode: 1,
+                harness: sessionHarness,
+                finalMessage: `Pre-merge worktree release failed for branch "${mergeSourceBranch}": ${err?.message || String(err)}${err?.code ? ` [${err.code}]` : ''}`,
+                metadata: {
+                  worktree_error: {
+                    code: err?.code || 'WORKTREE_MERGE_RELEASE_FAILED',
+                    message: err?.message || String(err),
+                    branch: mergeSourceBranch,
+                  },
+                },
+                author: sessionHarness,
+              },
+            }),
+          completeRetryOptions
+        );
+        return;
+      }
+    }
+
+    const gitSnapshot = isAgent && !isWorkspaceAgent ? collectLocalGitSnapshot(cwd) : null;
+    const workspaceSnapshots = isWorkspaceAgent ? collectWorkspaceGitSnapshots(cwdByProject) : [];
+
+    const prompt = buildRunnerPrompt({
+      item,
+      project,
+      session,
+      recentMessages,
+      unreadAgentNotes: effectiveUnreadNotes,
+      activeSiblings: effectiveActiveSiblings,
+      projectContext,
+      gitSnapshot,
+      workspaceSnapshots,
+      dispatchPolicy,
+      cliPath,
+      researchModel: effectiveResearchModel,
+      reviewModel: effectiveReviewModel,
+      resumeChatId,
+      mcpEnabled: sessionUsesAcp,
+    });
+
+    const logFile = path.join(logsDir, `${session.id}.log`);
+    logger.log(
+      `[runner] Executing ${item.id} (${item.project} · ${session.action} · ${sessionHarness}/${sessionTransport}${sessionModel ? ` · ${sessionModel}` : ''}${sessionEffort ? ` · effort=${sessionEffort}` : ''}${sessionSandbox ? ', sandbox' : ''}) in ${cwd}`
+    );
 
     // Batch streaming events so deltas flow smoothly (~250ms) without hammering Postgres
     let pendingEvents = [];
@@ -1403,12 +1600,6 @@ export async function startRunnerLoop({
       }
     };
 
-    const mergeTargetBranch =
-      String(session?.metadata?.target_branch || project?.default_branch || 'main').trim() || 'main';
-    const mergeSourceBranch = String(
-      session?.metadata?.source_branch || item?.code_branch || ''
-    ).trim();
-    const mergeCodePr = String(session?.metadata?.code_pr || item?.code_pr || '').trim();
     const sessionMergeContext =
       session.action === 'merge' && !isAgent
         ? {
@@ -1646,7 +1837,6 @@ export async function startRunnerLoop({
     let wasCancelled = false;
     let stallRecoveryMeta = null;
     let recoveryMeta = null;
-    try {
       try {
         if (
           useCrossHarnessOrchestrator &&
@@ -1660,6 +1850,7 @@ export async function startRunnerLoop({
             project,
             recentMessages,
             unreadAgentNotes: effectiveUnreadNotes,
+            activeSiblings: effectiveActiveSiblings,
             cwd,
             logsDir,
             env: runEnv,
@@ -1710,6 +1901,8 @@ export async function startRunnerLoop({
             reviewTarget: orchestrationPipeline.stages.review,
             planPrompt: prompt,
             planScope: isAgentPlan ? 'agent' : 'ticket',
+            activeSiblings: isAgentPlan ? [] : effectiveActiveSiblings,
+            cliPath,
             session,
             item,
             project,
@@ -1753,6 +1946,7 @@ export async function startRunnerLoop({
             },
             reviewTarget: orchestrationPipeline.stages.review,
             implementPrompt: prompt,
+            activeSiblings: effectiveActiveSiblings,
             maxReviewCycles: orchestrationPipeline.maxReviewCycles,
             session,
             item,
@@ -2209,6 +2403,26 @@ export async function startRunnerLoop({
             });
 
       if (mergeVerification?.verified) {
+        if (
+          mergeSourceBranch &&
+          mainRepoCwd &&
+          typeof releaseBranchWorktreeFn === 'function' &&
+          (releaseBranchWorktreeFn !== releaseBranchWorktreeForMerge ||
+            fs.existsSync(path.join(mainRepoCwd, '.git')))
+        ) {
+          try {
+            await releaseBranchWorktreeFn({
+              mainRepoCwd,
+              branch: mergeSourceBranch,
+              projectsDir: liveCfg.projectsDir,
+              worktreeRoot: effectiveWorktreeRoot,
+            });
+          } catch (err) {
+            logger.error(
+              `[runner] Post-merge worktree release failed for "${mergeSourceBranch}" (non-fatal): ${err?.message || String(err)}`
+            );
+          }
+        }
         if (typeof cleanupMergedBranchFn === 'function' && mergeSourceBranch) {
           try {
             const cleanupRes = await cleanupMergedBranchFn({
@@ -2443,6 +2657,23 @@ export async function startRunnerLoop({
       }
     }
     } finally {
+      if (isDetachedWorktree && preparedWorktree?.worktreePath && typeof removeDetachedWorktreeFn === 'function') {
+        try {
+          await removeDetachedWorktreeFn({
+            mainRepoCwd: preparedWorktree.mainRepoCwd || mainRepoCwd,
+            worktreePath: preparedWorktree.worktreePath,
+            projectsDir: liveCfg.projectsDir,
+            worktreeRoot: effectiveWorktreeRoot,
+          });
+          logger.log(
+            `[runner] Removed detached plan worktree for ${item.id}: ${preparedWorktree.worktreePath}`
+          );
+        } catch (err) {
+          logger.error(
+            `[runner] Failed to remove detached plan worktree for ${item.id} (${preparedWorktree.worktreePath}): ${err?.message || String(err)}`
+          );
+        }
+      }
       completingSessionIds.delete(session.id);
       claimedSessionIds.delete(session.id);
     }

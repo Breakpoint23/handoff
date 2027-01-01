@@ -649,6 +649,12 @@ test('FEAT-050 DbStore SQL contract: all ephemeral ask chat_id guards, bidirecti
       if (normalized === 'BEGIN' || normalized === 'COMMIT' || normalized === 'ROLLBACK') {
         return { rows: [] };
       }
+      if (/^SELECT pg_advisory_xact_lock\(/i.test(normalized)) {
+        return { rows: [{ pg_advisory_xact_lock: '' }] };
+      }
+      if (/^SELECT value FROM app_settings WHERE key = \$1$/i.test(normalized)) {
+        return { rows: [] };
+      }
       if (/^SELECT \* FROM agent_sessions WHERE id = \$1/i.test(normalized)) {
         return { rows: [{ ...ephemeralSessRow }] };
       }

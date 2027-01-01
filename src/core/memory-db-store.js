@@ -39,6 +39,14 @@ import {
   resolveEffectiveEffort,
   resolveOrchestratorSubagentModels,
 } from './model-policy.js';
+import {
+  WORKTREE_SETTINGS_KEY,
+  normalizeWorktreeSettings,
+  mergeWorktreeSettings,
+  normalizeBranchKey,
+  evaluateClaimCandidate,
+  buildActiveSiblingsSnapshot,
+} from './worktree-policy.js';
 import { computeTreeStaleness } from './qa/functionality-tree.js';
 import {
   QA_FINDING_STATUSES,
@@ -1232,13 +1240,15 @@ export class MemoryDbStore {
     askOnly = false,
     excludeAsk = false,
     forceApproval = false,
+    parallelWorktreesEnabled = true,
   }) {
+    const worktreeSettings = await this.getWorktreeSettings();
     const all = Array.from(this.sessions.values()).sort((a, b) =>
       a.created_at.localeCompare(b.created_at)
     );
-    const activeSessions = all.filter(
-      (s) => !s.parent_session_id && ['running', 'waiting_approval'].includes(s.status)
-    );
+    const activeEntries = all
+      .filter((s) => !s.parent_session_id && ['running', 'waiting_approval'].includes(s.status))
+      .map((s) => ({ session: s, item: this.items.get(s.item_id) || null }));
     const cleanHarnesses = Array.isArray(harnesses)
       ? harnesses.map((h) => normalizeHarnessId(h)).filter(Boolean)
       : null;
@@ -1247,47 +1257,59 @@ export class MemoryDbStore {
       Boolean(it?.type === ITEM_AGENT_TYPE && sess.sandbox === true && sess.metadata?.ephemeral === true);
 
     const cleanRunnerId = String(runnerId || '').trim();
-    const candidate = all.find((s) => {
-      if (s.status !== 'queued' || s.parent_session_id || s.cancel_requested) return false;
-      if (s.target_runner_id && s.target_runner_id !== cleanRunnerId) return false;
-      if (projects && projects.length && !projects.includes(s.project)) return false;
+    let candidate = null;
+    let candidateDecision = null;
+    for (const s of all) {
+      if (s.status !== 'queued' || s.parent_session_id || s.cancel_requested) continue;
+      if (s.target_runner_id && s.target_runner_id !== cleanRunnerId) continue;
+      if (projects && projects.length && !projects.includes(s.project)) continue;
       if (cleanHarnesses && cleanHarnesses.length && !cleanHarnesses.includes(s.harness || DEFAULT_HARNESS_ID)) {
-        return false;
+        continue;
       }
-      const item = this.items.get(s.item_id);
+      const item = this.items.get(s.item_id) || null;
       const candidateIsEphemeralAsk = isEphemeralReadOnlyAsk(s, item);
-      if (askOnly && !candidateIsEphemeralAsk) return false;
-      if (excludeAsk && candidateIsEphemeralAsk) return false;
+      if (askOnly && !candidateIsEphemeralAsk) continue;
+      if (excludeAsk && candidateIsEphemeralAsk) continue;
 
-      if (!candidateIsEphemeralAsk) {
-        const blockedSameItem = activeSessions.some((a) => {
-          if (a.item_id !== s.item_id) return false;
-          const aItem = this.items.get(a.item_id);
-          return !isEphemeralReadOnlyAsk(a, aItem);
-        });
-        if (blockedSameItem) return false;
-      }
-
-      const isReadOnlyAgent = item?.type === ITEM_AGENT_TYPE && Boolean(s.sandbox);
-      if (isReadOnlyAgent) return true;
-      const blockedByMutation = activeSessions.some((a) => {
-        if (a.project !== s.project) return false;
-        const aItem = this.items.get(a.item_id);
-        return !(aItem?.type === ITEM_AGENT_TYPE && Boolean(a.sandbox));
+      const project = this.projects.get(s.project) || null;
+      const decision = evaluateClaimCandidate({
+        candidate: s,
+        item,
+        project,
+        activeSessions: activeEntries,
+        worktreeSettings,
+        parallelWorktreesEnabled: Boolean(parallelWorktreesEnabled),
       });
-      return !blockedByMutation;
-    });
+      if (decision.eligible) {
+        candidate = s;
+        candidateDecision = decision;
+        break;
+      }
+    }
 
     if (!candidate) return null;
     candidate.status = 'running';
     candidate.runner_id = runnerId;
     candidate.cwd = cwdByProject[candidate.project] || '';
     candidate.started_at = new Date().toISOString();
+    if (candidateDecision?.metadataPatch) {
+      candidate.metadata = {
+        ...(candidate.metadata && typeof candidate.metadata === 'object' ? candidate.metadata : {}),
+        ...candidateDecision.metadataPatch,
+      };
+    }
 
     const item = await this.getItem(candidate.item_id);
     const project = await this.getProject(candidate.project);
     const isAgent = item?.type === ITEM_AGENT_TYPE;
     const isEphemeral = candidate.metadata?.ephemeral === true;
+    const activeSiblings = buildActiveSiblingsSnapshot({
+      activeSessions: activeEntries,
+      claimedProject: candidate.project,
+      claimedItemId: candidate.item_id,
+      claimedIsAgent: isAgent,
+      claimedIsEphemeral: isEphemeral,
+    });
     const harnessSettings = await this.getHarnessSettings();
     const modelSettings = await this.getModelSettings();
 
@@ -1370,6 +1392,8 @@ export class MemoryDbStore {
       project,
       recentMessages: recentMessages.slice(-20),
       unreadAgentNotes,
+      activeSiblings,
+      worktreeSettings,
       projectContext: isAgent ? await this.getAgentContextSnapshot(item.project, candidate.id) : null,
       dispatchPolicy: isAgent
         ? await this.getEffectiveDispatchPolicy(item.project, { forceApproval })
@@ -1418,6 +1442,23 @@ export class MemoryDbStore {
     if (resolvedEffort) s.reasoning_effort = resolvedEffort;
     if (cwd) s.cwd = cwd;
     if (metadata) s.metadata = { ...(s.metadata || {}), ...metadata };
+
+    const nextMeta = s.metadata || {};
+    const reportedWorktreeBranch = normalizeBranchKey(metadata?.worktree_branch || '');
+    const isWritableWorktree =
+      !isEphemeral &&
+      String(nextMeta.worktree_mode || '').trim().toLowerCase() === 'worktree' &&
+      nextMeta.worktree_detached !== true &&
+      String(nextMeta.worktree_detached || '').trim().toLowerCase() !== 'true' &&
+      ['orchestrate', 'work', 'message'].includes(String(s.action || '').trim().toLowerCase());
+    if (isWritableWorktree && reportedWorktreeBranch) {
+      const item = this.items.get(s.item_id);
+      if (item && !String(item.code_branch || '').trim()) {
+        item.code_branch = reportedWorktreeBranch;
+        item.updated_at = new Date().toISOString();
+      }
+    }
+
     return s;
   }
 
@@ -2979,6 +3020,18 @@ export class MemoryDbStore {
       defaultHarness: harnessSettings.defaultHarness,
     });
     await this.setSetting('model_settings', next);
+    return next;
+  }
+
+  async getWorktreeSettings() {
+    const raw = (await this.getSetting(WORKTREE_SETTINGS_KEY, null)) || {};
+    return normalizeWorktreeSettings(raw);
+  }
+
+  async saveWorktreeSettings(patch = {}) {
+    const current = await this.getWorktreeSettings();
+    const next = mergeWorktreeSettings(current, patch);
+    await this.setSetting(WORKTREE_SETTINGS_KEY, next);
     return next;
   }
 

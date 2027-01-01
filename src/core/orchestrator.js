@@ -10,8 +10,22 @@ import { getDesignRubric } from './design-rubric.js';
 import {
   formatUnreadAgentNotesBlock,
   formatInterAgentBusGuidance,
+  formatActiveSiblingsBlock,
+  formatWorktreeBranchGuard,
   isBusMessageKind,
 } from './agent-bus.js';
+
+function getWritableWorktreeBranch(session) {
+  const meta = session?.metadata && typeof session.metadata === 'object' ? session.metadata : {};
+  if (String(meta.worktree_mode || '').trim().toLowerCase() !== 'worktree') return '';
+  if (
+    meta.worktree_detached === true ||
+    String(meta.worktree_detached || '').trim().toLowerCase() === 'true'
+  ) {
+    return '';
+  }
+  return String(meta.worktree_branch || meta.source_branch || '').trim();
+}
 
 function normalizeStageSpec(raw, fallbackEnabled = true) {
   if (!raw || typeof raw !== 'object') {
@@ -97,6 +111,7 @@ export function buildOrchestratorPrompt({
   session,
   recentMessages = [],
   unreadAgentNotes = [],
+  activeSiblings = [],
   cliPath,
   researchModel = 'flash',
   reviewModel = 'flash',
@@ -131,6 +146,17 @@ export function buildOrchestratorPrompt({
   const planAlreadyPresent = hasExistingPlan(item.body, recentMessages);
   const unreadNotesText = formatUnreadAgentNotesBlock(unreadAgentNotes);
   const unreadNotesBlock = unreadNotesText ? `\n\n${unreadNotesText}` : '';
+  const activeSiblingsText = formatActiveSiblingsBlock(activeSiblings, {
+    projectSlug: item?.project,
+    cliRef,
+  });
+  const activeSiblingsBlock = activeSiblingsText ? `\n\n${activeSiblingsText}` : '';
+  const worktreeGuardText = formatWorktreeBranchGuard(session);
+  const worktreeGuardBlock = worktreeGuardText ? `\n\n${worktreeGuardText}` : '';
+  const writableWorktreeBranch = getWritableWorktreeBranch(session);
+  const stage2BranchStep = writableWorktreeBranch
+    ? `1. Stay on your pre-checked-out isolated worktree branch \`${writableWorktreeBranch}\` off \`${targetBranch}\` (do NOT switch branches or run \`git checkout -b\`). Never commit directly to \`${targetBranch}\`, \`main\`, or \`master\`.`
+    : `1. Create or switch to a clean feature/fix branch off \`${targetBranch}\` (e.g. \`${sourceBranch || `${item.type === 'bug' ? 'fix' : 'feat'}/${item.id.toLowerCase()}`}\`). Never commit directly to \`${targetBranch}\`, \`main\`, or \`master\`.`;
   const chatIdFlag = effectiveChatId ? ` --chat-id ${effectiveChatId}` : '';
   const batchFlag = batchItems.length > 0 ? ` --batch-items ${batchItems.join(',')}` : '';
 
@@ -175,7 +201,7 @@ User Instruction:
 ${userMsg}
 
 Item Description:
-${item.body || '(no description)'}${unreadNotesBlock}
+${item.body || '(no description)'}${unreadNotesBlock}${activeSiblingsBlock}${worktreeGuardBlock}
 
 ---
 
@@ -184,7 +210,7 @@ ${item.body || '(no description)'}${unreadNotesBlock}
 ${stage1Instructions}
 
 ### Stage 2 — Implementation (Branch-Isolated, Local Commit Only)
-1. Create or switch to a clean feature/fix branch off \`${targetBranch}\` (e.g. \`${sourceBranch || `${item.type === 'bug' ? 'fix' : 'feat'}/${item.id.toLowerCase()}`}\`). Never commit directly to \`${targetBranch}\`, \`main\`, or \`master\`.
+${stage2BranchStep}
 2. Implement the solution cleanly:
    - If the task is cohesive, implement it directly in this coordinator session to maximize prompt-cache reuse.
    - Only fan out parallel \`self\` sub-agents (\`invoke_subagent\` with \`Workspace: "branch"\` or \`run_workflow\`) if the work genuinely splits into independent modules, then integrate their results cleanly on your feature branch.
@@ -268,6 +294,7 @@ export function buildOrchestratePlanStagePrompt({
   session,
   recentMessages = [],
   unreadAgentNotes = [],
+  activeSiblings = [],
   cliPath,
 }) {
   const resolvedCli = cliPath || path.join(TOOL_ROOT, 'bin/handoff.js');
@@ -282,6 +309,13 @@ export function buildOrchestratePlanStagePrompt({
     : '';
   const unreadNotesText = formatUnreadAgentNotesBlock(unreadAgentNotes);
   const unreadNotesBlock = unreadNotesText ? `\n\n${unreadNotesText}` : '';
+  const activeSiblingsText = formatActiveSiblingsBlock(activeSiblings, {
+    projectSlug: item?.project,
+    cliRef,
+  });
+  const activeSiblingsBlock = activeSiblingsText ? `\n\n${activeSiblingsText}` : '';
+  const worktreeGuardText = formatWorktreeBranchGuard(session);
+  const worktreeGuardBlock = worktreeGuardText ? `\n\n${worktreeGuardText}` : '';
 
   return `You are the **Implementation Planner** (Stage 1 of Handoff Unified Orchestration, session: ${session?.id || 'local'}) for item ${item.id}.
 This stage is strictly **READ-ONLY** — do NOT edit files, create branches, commit changes, or run mutating/proposal/dispatch handoff CLI commands (read-only \`handoff ask\` is allowed only on genuine ambiguity).
@@ -292,7 +326,7 @@ User Instruction:
 ${ctx.userMsg}
 
 Item Description:
-${item.body || '(no description)'}${historyBlock}${unreadNotesBlock}
+${item.body || '(no description)'}${historyBlock}${unreadNotesBlock}${activeSiblingsBlock}${worktreeGuardBlock}
 
 ---
 
@@ -359,6 +393,7 @@ export function buildImplementStagePrompt({
   session,
   recentMessages = [],
   unreadAgentNotes = [],
+  activeSiblings = [],
   planBrief = '',
   exploreBrief = '',
   cliPath,
@@ -394,6 +429,17 @@ export function buildImplementStagePrompt({
   const briefSection = effectiveBrief ? `\n\n---\n\n${briefHeading}\n${effectiveBrief}` : '';
   const unreadNotesText = formatUnreadAgentNotesBlock(unreadAgentNotes);
   const unreadNotesBlock = unreadNotesText ? `\n\n${unreadNotesText}` : '';
+  const activeSiblingsText = formatActiveSiblingsBlock(activeSiblings, {
+    projectSlug: item?.project,
+    cliRef,
+  });
+  const activeSiblingsBlock = activeSiblingsText ? `\n\n${activeSiblingsText}` : '';
+  const worktreeGuardText = formatWorktreeBranchGuard(session);
+  const worktreeGuardBlock = worktreeGuardText ? `\n\n${worktreeGuardText}` : '';
+  const writableWorktreeBranch = getWritableWorktreeBranch(session);
+  const branchStep1 = writableWorktreeBranch
+    ? `1. Stay on your pre-checked-out isolated worktree branch \`${writableWorktreeBranch}\` off \`${ctx.targetBranch}\` (do NOT switch branches or run \`git checkout -b\`). Never commit directly to \`${ctx.targetBranch}\`, \`main\`, or \`master\`.`
+    : `1. Create or switch to a clean feature/fix branch off \`${ctx.targetBranch}\` (e.g. \`${suggestedBranch}\`). Never commit directly to \`${ctx.targetBranch}\`, \`main\`, or \`master\`.`;
 
   let deliverySteps = '';
   if (hasDeliveryStage) {
@@ -422,12 +468,12 @@ User Instruction:
 ${ctx.userMsg}
 
 Item Description:
-${item.body || '(no description)'}${historyBlock}${unreadNotesBlock}${briefSection}
+${item.body || '(no description)'}${historyBlock}${unreadNotesBlock}${activeSiblingsBlock}${worktreeGuardBlock}${briefSection}
 
 ---
 
 ### Implementation Instructions
-1. Create or switch to a clean feature/fix branch off \`${ctx.targetBranch}\` (e.g. \`${suggestedBranch}\`). Never commit directly to \`${ctx.targetBranch}\`, \`main\`, or \`master\`.
+${branchStep1}
 2. Implement the solution cleanly, keeping modules small and cohesive, and add/update tests.
 3. Run the repository's tests, syntax checks, and builds and confirm they pass.
 ${deliverySteps}${reviewNotice}
@@ -455,6 +501,7 @@ export function buildQuickWorkImplementPrompt({
   session,
   recentMessages = [],
   unreadAgentNotes = [],
+  activeSiblings = [],
   cliPath,
   harnessId = 'agy',
   resumeChatId = '',
@@ -484,6 +531,17 @@ export function buildQuickWorkImplementPrompt({
     : '';
   const unreadNotesText = formatUnreadAgentNotesBlock(unreadAgentNotes);
   const unreadNotesBlock = unreadNotesText ? `\n\n${unreadNotesText}` : '';
+  const activeSiblingsText = formatActiveSiblingsBlock(activeSiblings, {
+    projectSlug: item?.project,
+    cliRef,
+  });
+  const activeSiblingsBlock = activeSiblingsText ? `\n\n${activeSiblingsText}` : '';
+  const worktreeGuardText = formatWorktreeBranchGuard(session);
+  const worktreeGuardBlock = worktreeGuardText ? `\n\n${worktreeGuardText}` : '';
+  const writableWorktreeBranch = getWritableWorktreeBranch(session);
+  const branchStep1 = writableWorktreeBranch
+    ? `1. Stay on your pre-checked-out isolated worktree branch \`${writableWorktreeBranch}\` off \`${ctx.targetBranch}\` (do NOT switch branches or run \`git checkout -b\`). Never commit directly to \`${ctx.targetBranch}\`, \`main\`, or \`master\`.`
+    : `1. Create or switch to a clean feature/fix branch off \`${ctx.targetBranch}\` (e.g. \`${suggestedBranch}\`). Never commit directly to \`${ctx.targetBranch}\`, \`main\`, or \`master\`.`;
 
   return `You were dispatched by Handoff (session: ${session?.id || 'local'}) for item ${item.id}.
 
@@ -493,11 +551,11 @@ User Message:
 ${ctx.userMsg}
 
 Item Description:
-${item.body || '(no description)'}${historyBlock}${unreadNotesBlock}
+${item.body || '(no description)'}${historyBlock}${unreadNotesBlock}${activeSiblingsBlock}${worktreeGuardBlock}
 
 Action requested: QUICK WORK (LOCAL FEATURE-BRANCH COMMIT ONLY — MANUAL DELIVERY)
 Implement the bug fix or feature described in this Handoff item (following any approved plan in the chat history):
-1. Create or switch to a clean feature/fix branch off \`${ctx.targetBranch}\` (e.g. \`${suggestedBranch}\`). Never commit directly to \`${ctx.targetBranch}\`, \`main\`, or \`master\`.
+${branchStep1}
 2. Implement the solution cleanly and run relevant tests, syntax checks, and builds to verify your changes.
 3. Commit your verified changes **locally** on your feature/fix branch and leave the working tree clean (\`git status --porcelain\` empty).
 4. **Do NOT run \`git push\`, do NOT open a Pull Request (\`gh pr create\`), and do NOT call \`propose-merge\`.** Quick Work keeps remote delivery manual — stop after your local commit and report the branch name, commit SHA, and test results.${reviewStep}

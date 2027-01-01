@@ -13,6 +13,8 @@ import { buildProjectAgentPrompt } from './project-agent.js';
 import {
   formatUnreadAgentNotesBlock,
   formatInterAgentBusGuidance,
+  formatActiveSiblingsBlock,
+  formatWorktreeBranchGuard,
 } from './agent-bus.js';
 
 function resolveCliRef(cliRef) {
@@ -267,6 +269,7 @@ export function buildRunnerPrompt({
   session,
   recentMessages = [],
   unreadAgentNotes = [],
+  activeSiblings = [],
   projectContext = null,
   gitSnapshot = null,
   workspaceSnapshots = [],
@@ -302,6 +305,7 @@ export function buildRunnerPrompt({
       session,
       recentMessages,
       unreadAgentNotes,
+      activeSiblings,
       cliPath,
       researchModel,
       reviewModel,
@@ -320,6 +324,7 @@ export function buildRunnerPrompt({
       session,
       recentMessages,
       unreadAgentNotes,
+      activeSiblings,
       cliPath,
       harnessId: harnessName,
       resumeChatId: effectiveChatId,
@@ -422,6 +427,17 @@ ${getDesignRubric('implement')}`;
 
   const unreadNotesText = formatUnreadAgentNotesBlock(unreadAgentNotes);
   const unreadNotesBlock = unreadNotesText ? `\n\n${unreadNotesText}` : '';
+  const allowWorkerWorktreeContext = action === 'plan' || action === 'message';
+  const activeSiblingsText = allowWorkerWorktreeContext
+    ? formatActiveSiblingsBlock(activeSiblings, {
+        projectSlug: item?.project,
+        cliRef,
+        mcpEnabled: Boolean(mcpEnabled),
+      })
+    : '';
+  const activeSiblingsBlock = activeSiblingsText ? `\n\n${activeSiblingsText}` : '';
+  const worktreeGuardText = allowWorkerWorktreeContext ? formatWorktreeBranchGuard(session) : '';
+  const worktreeGuardBlock = worktreeGuardText ? `\n\n${worktreeGuardText}` : '';
   const toolGuidanceBlock = formatHandoffToolGuidance({
     cliRef,
     mcpEnabled: Boolean(mcpEnabled),
@@ -445,7 +461,7 @@ User Message:
 ${userMsg}
 
 Item Description:
-${item.body || '(no description)'}${historyBlock}${unreadNotesBlock}
+${item.body || '(no description)'}${historyBlock}${unreadNotesBlock}${activeSiblingsBlock}${worktreeGuardBlock}
 
 ${actionInstructions}${toolGuidanceBlock ? `\n\n${toolGuidanceBlock}` : ''}`;
 }
