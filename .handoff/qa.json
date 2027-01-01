@@ -2077,6 +2077,7 @@
         "codePaths": [
           "src/core/git-delivery.js",
           "src/core/git-hygiene.js",
+          "src/core/worktree-manager.js",
           "src/core/doctor.js",
           "src/core/setup-wizard.js"
         ],
@@ -2115,6 +2116,39 @@
                 "severity": "blocker",
                 "risk": "high",
                 "testRefs": ["test/v2-git-hygiene.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "git-worktree-manager",
+            "name": "Branch-Keyed Git Worktrees & Safe Bootstrap",
+            "description": "Branch-keyed writable worktrees, detached read-only plan snapshots, .worktreeinclude & lockfile-verified node_modules bootstrap, pre-merge worktree release, and branch-aware orphan pruning.",
+            "surface": "engine",
+            "codePaths": [
+              "src/core/worktree-manager.js"
+            ],
+            "testRefs": [
+              "test/v2-worktree-manager.test.js"
+            ],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "worktree-branch-keyed-isolation-and-reuse",
+                "title": "prepareTicketWorktree isolates parallel branches, reuses stacked branch worktrees, supports concurrent detached plan snapshots, and refuses main-repo collisions",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-worktree-manager.test.js"]
+              },
+              {
+                "id": "worktree-safe-bootstrap-and-release",
+                "title": "applyWorktreeInclude, linkNodeModulesIfLockfileMatches, releaseBranchWorktreeForMerge, and pruneOrphanedWorktrees enforce path confinement, hardened fail-closed guards, and non-destructive cleanup",
+                "kind": "assertion",
+                "partition": "boundary",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-worktree-manager.test.js"]
               }
             ]
           },

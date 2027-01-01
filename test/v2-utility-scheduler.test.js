@@ -305,6 +305,83 @@ test('createGitHygieneJob wraps pruneOldRunnerLogs and read-only listPrunableBra
   assert.equal(dryRes.summary.dryRun, true);
 });
 
+test('FEAT-091: createGitHygieneJob wires pruneOrphanedWorktrees with active sessions, branches, open stacked branches, and dryRun', async () => {
+  const calls = [];
+  const jobFn = createGitHygieneJob({
+    logsDir: '/tmp/fake-logs',
+    worktreeRoot: '/workspace/.handoff-worktrees',
+    getActiveSessionIds: () => ['f33c8270-2d9e-4b3a-b886-7ae5c47f08f5'],
+    getActiveBranches: () => ['feat/in-flight'],
+    getOpenItemBranches: () => ['feat/stacked-batch'],
+    getRepoEntries: () => [
+      { slug: 'general', cwd: '/workspace' },
+      { slug: 'handoff', cwd: '/workspace/handoff', targetBranch: 'v2' },
+    ],
+    pruneLogsFn: () => ({ ok: true, scanned: 0, deleted: [], freedBytes: 0 }),
+    listPrunableBranchesFn: async () => ({ ok: true, prunable: [] }),
+    pruneWorktreesFn: async (opts) => {
+      calls.push(opts);
+      return {
+        ok: true,
+        removed: [{ worktreePath: '/workspace/.handoff-worktrees/handoff/plan-feat-1-deadbeef1234' }],
+        wouldRemove: [],
+        skippedDirty: [{ worktreePath: '/workspace/.handoff-worktrees/handoff/branch-dirty-12345678' }],
+      };
+    },
+    logger: { log() {}, error() {} },
+  });
+
+  const res = await jobFn();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], {
+    mainRepoCwd: '/workspace/handoff',
+    worktreeRoot: '/workspace/.handoff-worktrees',
+    projectSlug: 'handoff',
+    targetBranch: 'v2',
+    activeSessionIds: ['f33c8270-2d9e-4b3a-b886-7ae5c47f08f5'],
+    activeBranches: ['feat/in-flight'],
+    openItemBranches: ['feat/stacked-batch'],
+    dryRun: false,
+  });
+  assert.equal(res.ok, true);
+  assert.equal(res.status, 'warn');
+  assert.equal(res.summary.worktreesRemoved, 1);
+  assert.equal(res.summary.worktreesWouldRemove, 0);
+  assert.equal(res.summary.worktreesSkippedDirty, 1);
+
+  // dryRun=true still forwards activeSessionIds & dryRun=true to pruneWorktreesFn
+  const dryCalls = [];
+  const dryJob = createGitHygieneJob({
+    logsDir: '/tmp/fake-logs',
+    worktreeRoot: '/workspace/.handoff-worktrees',
+    dryRun: true,
+    getActiveSessionIds: () => ['sess-plan-active'],
+    getOpenItemBranches: () => ['feat/stacked-batch'],
+    getRepoEntries: () => [{ slug: 'handoff', cwd: '/workspace/handoff', targetBranch: 'v2' }],
+    listPrunableBranchesFn: async () => ({ ok: true, prunable: [] }),
+    pruneWorktreesFn: async (opts) => {
+      dryCalls.push(opts);
+      return {
+        ok: true,
+        removed: [],
+        wouldRemove: [{ worktreePath: '/workspace/.handoff-worktrees/handoff/branch-old-12345678' }],
+        skippedDirty: [],
+      };
+    },
+    logger: { log() {}, error() {} },
+  });
+
+  const dryRes = await dryJob();
+  assert.equal(dryCalls.length, 1);
+  assert.equal(dryCalls[0].dryRun, true);
+  assert.deepEqual(dryCalls[0].activeSessionIds, ['sess-plan-active']);
+  assert.deepEqual(dryCalls[0].openItemBranches, ['feat/stacked-batch']);
+  assert.equal(dryRes.status, 'ok');
+  assert.equal(dryRes.summary.worktreesRemoved, 0);
+  assert.equal(dryRes.summary.worktreesWouldRemove, 1);
+  assert.equal(dryRes.summary.worktreesSkippedDirty, 0);
+});
+
 test('createRunnerDoctorJob directly reuses runDoctor with skipSsh=true and produces compact summary', async () => {
   const doctorCalls = [];
   const fakeFetch = async () => ({ ok: true });

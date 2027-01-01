@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import {
   SUPPORTED_QA_ADAPTERS,
   isDeniedQaEnvVar,
@@ -33,52 +34,35 @@ function isInsideDir(realRoot, targetPath) {
   return targetPath === realRoot || targetPath.startsWith(realRoot + path.sep);
 }
 
-/**
- * Safely resolve the Python interpreter for a repository.
- * Auto-detects repo-local `.venv/bin/python` (or `python3`) while confining `.venv` and `.venv/bin`
- * inside `repoRoot` via `realpathSync` (allowing the Python binary itself to symlink to system Python,
- * as standard Python venvs do). Falls back to `python3`.
- */
-export function resolvePythonExecutable(repoRoot, { fsImpl = fs } = {}) {
-  if (!repoRoot || typeof repoRoot !== 'string' || !fsImpl.existsSync(repoRoot)) {
-    return { executable: 'python3', source: 'system', venvDir: '', venvBinDir: '' };
-  }
-
-  let realRoot;
-  try {
-    realRoot = fsImpl.realpathSync(path.resolve(repoRoot));
-  } catch {
-    return { executable: 'python3', source: 'system', venvDir: '', venvBinDir: '' };
-  }
-
+function resolveConfinedVenv(realRoot, { fsImpl = fs, source = 'repo-venv' } = {}) {
   const venvPath = path.join(realRoot, '.venv');
   if (!fsImpl.existsSync(venvPath)) {
-    return { executable: 'python3', source: 'system', venvDir: '', venvBinDir: '' };
+    return null;
   }
 
   let realVenv;
   try {
     realVenv = fsImpl.realpathSync(venvPath);
   } catch {
-    return { executable: 'python3', source: 'system', venvDir: '', venvBinDir: '' };
+    return null;
   }
   if (!isInsideDir(realRoot, realVenv)) {
-    return { executable: 'python3', source: 'system', venvDir: '', venvBinDir: '' };
+    return null;
   }
 
   const venvBinPath = path.join(realVenv, 'bin');
   if (!fsImpl.existsSync(venvBinPath)) {
-    return { executable: 'python3', source: 'system', venvDir: '', venvBinDir: '' };
+    return null;
   }
 
   let realVenvBin;
   try {
     realVenvBin = fsImpl.realpathSync(venvBinPath);
   } catch {
-    return { executable: 'python3', source: 'system', venvDir: '', venvBinDir: '' };
+    return null;
   }
   if (!isInsideDir(realRoot, realVenvBin)) {
-    return { executable: 'python3', source: 'system', venvDir: '', venvBinDir: '' };
+    return null;
   }
 
   for (const binName of ['python', 'python3']) {
@@ -92,12 +76,83 @@ export function resolvePythonExecutable(repoRoot, { fsImpl = fs } = {}) {
       }
       return {
         executable: candidate,
-        source: 'repo-venv',
+        source,
         venvDir: realVenv,
         venvBinDir: realVenvBin,
       };
     } catch {
-      // Try next candidate or fall back to system python3
+      // Try next candidate or fall back
+    }
+  }
+
+  return null;
+}
+
+function resolveVerifiedGitCommonDir(realDir, { fsImpl = fs, execFileSyncFn = execFileSync } = {}) {
+  if (!realDir || typeof execFileSyncFn !== 'function') return '';
+  try {
+    const raw = String(
+      execFileSyncFn('git', ['-C', realDir, 'rev-parse', '--git-common-dir'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 3000,
+      }) || ''
+    ).trim();
+    if (!raw) return '';
+    return fsImpl.realpathSync(path.resolve(realDir, raw));
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Safely resolve the Python interpreter for a repository.
+ * Auto-detects repo-local `.venv/bin/python` (or `python3`) while confining `.venv` and `.venv/bin`
+ * inside `repoRoot` via `realpathSync` (allowing the Python binary itself to symlink to system Python,
+ * as standard Python venvs do).
+ * When running inside a linked Git worktree without its own `.venv`, optionally checks `fallbackVenvRoot`
+ * ONLY after verifying both roots share the exact same canonical `git rev-parse --git-common-dir`,
+ * enforcing the same `realpathSync` confinement inside `fallbackVenvRoot`. Falls back to `python3`.
+ */
+export function resolvePythonExecutable(
+  repoRoot,
+  { fsImpl = fs, fallbackVenvRoot = '', execFileSyncFn = execFileSync } = {}
+) {
+  if (!repoRoot || typeof repoRoot !== 'string' || !fsImpl.existsSync(repoRoot)) {
+    return { executable: 'python3', source: 'system', venvDir: '', venvBinDir: '' };
+  }
+
+  let realRoot;
+  try {
+    realRoot = fsImpl.realpathSync(path.resolve(repoRoot));
+  } catch {
+    return { executable: 'python3', source: 'system', venvDir: '', venvBinDir: '' };
+  }
+
+  const localVenv = resolveConfinedVenv(realRoot, { fsImpl, source: 'repo-venv' });
+  if (localVenv) {
+    return localVenv;
+  }
+
+  if (fallbackVenvRoot && typeof fallbackVenvRoot === 'string' && fsImpl.existsSync(fallbackVenvRoot)) {
+    let realFallback = '';
+    try {
+      realFallback = fsImpl.realpathSync(path.resolve(fallbackVenvRoot));
+    } catch {
+      realFallback = '';
+    }
+    if (realFallback && realFallback !== realRoot) {
+      const rootCommonDir = resolveVerifiedGitCommonDir(realRoot, { fsImpl, execFileSyncFn });
+      const fallbackCommonDir = resolveVerifiedGitCommonDir(realFallback, { fsImpl, execFileSyncFn });
+      if (rootCommonDir && fallbackCommonDir && rootCommonDir === fallbackCommonDir) {
+        const fallbackVenv = resolveConfinedVenv(realFallback, {
+          fsImpl,
+          source: 'worktree-fallback-venv',
+        });
+        if (fallbackVenv) {
+          return fallbackVenv;
+        }
+      }
     }
   }
 
@@ -175,11 +230,13 @@ export function buildSanitizedQaEnv({
 export function buildAdapterLaunchSpec({
   manifest,
   repoRoot,
+  fallbackVenvRoot = '',
   port = 0,
   host = '127.0.0.1',
   tempDir = '',
   hostEnv = process.env,
   fsImpl = fs,
+  execFileSyncFn = execFileSync,
   checkFilesExist = true,
 }) {
   if (!repoRoot || typeof repoRoot !== 'string') {
@@ -237,7 +294,7 @@ export function buildAdapterLaunchSpec({
   }
 
   if (adapter === 'python-uvicorn') {
-    const py = resolvePythonExecutable(realRoot, { fsImpl });
+    const py = resolvePythonExecutable(realRoot, { fsImpl, fallbackVenvRoot, execFileSyncFn });
     const args = ['-m', 'uvicorn', m.runtime.entry];
     if (m.runtime.factory === true) {
       args.push('--factory');
@@ -271,7 +328,7 @@ export function buildAdapterLaunchSpec({
   }
 
   if (adapter === 'python-module') {
-    const py = resolvePythonExecutable(realRoot, { fsImpl });
+    const py = resolvePythonExecutable(realRoot, { fsImpl, fallbackVenvRoot, execFileSyncFn });
     const args = ['-m', m.runtime.entry, '--host', loopbackHost, '--port', String(port)];
 
     const env = buildSanitizedQaEnv({
@@ -307,7 +364,7 @@ export function buildAdapterLaunchSpec({
     let venvBinDir = '';
 
     if (m.runtime.module) {
-      const py = resolvePythonExecutable(realRoot, { fsImpl });
+      const py = resolvePythonExecutable(realRoot, { fsImpl, fallbackVenvRoot, execFileSyncFn });
       command = py.executable;
       args = ['-m', m.runtime.module];
       pythonSource = py.source;
@@ -323,7 +380,7 @@ export function buildAdapterLaunchSpec({
       if (!confined.ok) throw new Error(confined.error);
 
       if (/\.py$/i.test(confined.resolvedPath)) {
-        const py = resolvePythonExecutable(realRoot, { fsImpl });
+        const py = resolvePythonExecutable(realRoot, { fsImpl, fallbackVenvRoot, execFileSyncFn });
         command = py.executable;
         args = [confined.resolvedPath];
         pythonSource = py.source;

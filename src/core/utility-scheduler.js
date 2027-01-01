@@ -6,6 +6,7 @@ import {
   pruneOldRunnerLogs,
   listPrunableBranches,
 } from './git-hygiene.js';
+import { pruneOrphanedWorktrees } from './worktree-manager.js';
 import { runDoctor } from './doctor.js';
 
 /**
@@ -243,19 +244,25 @@ export function createUtilityScheduler({
 }
 
 /**
- * Built-in zero-token utility job wrapping `src/core/git-hygiene.js`:
- * prunes old per-session runner logs (when `!dryRun`) and performs a read-only
- * count of safely prunable merged branches across mapped local repositories.
+ * Built-in zero-token utility job wrapping `src/core/git-hygiene.js` and
+ * `src/core/worktree-manager.js`:
+ * prunes old per-session runner logs (when `!dryRun`), performs a read-only
+ * count of safely prunable merged branches across mapped local repositories,
+ * and sweeps stale/orphaned managed worktrees when configured.
  */
 export function createGitHygieneJob({
   logsDir,
   maxAgeDays = DEFAULT_LOG_RETENTION_DAYS,
   maxFiles = DEFAULT_LOG_MAX_FILES,
+  worktreeRoot = '',
   getActiveSessionIds = () => [],
+  getActiveBranches = () => [],
+  getOpenItemBranches = () => [],
   getRepoEntries = () => [],
   dryRun = false,
   pruneLogsFn = pruneOldRunnerLogs,
   listPrunableBranchesFn = listPrunableBranches,
+  pruneWorktreesFn = pruneOrphanedWorktrees,
   logger = console,
 } = {}) {
   return async function runGitHygieneJob() {
@@ -263,8 +270,10 @@ export function createGitHygieneJob({
     let freedBytes = 0;
     let logsScanned = 0;
 
+    const rawActiveIds = typeof getActiveSessionIds === 'function' ? getActiveSessionIds() : [];
+    const activeIds = Array.isArray(rawActiveIds) ? rawActiveIds : [];
+
     if (!dryRun && typeof pruneLogsFn === 'function') {
-      const activeIds = Array.isArray(getActiveSessionIds()) ? getActiveSessionIds() : [];
       const res = await pruneLogsFn({
         logsDir,
         maxAgeDays,
@@ -285,51 +294,102 @@ export function createGitHygieneJob({
     let reposChecked = 0;
     let prunableBranches = 0;
     let reposWithPrunableBranches = 0;
+    let worktreeSwept = false;
+    let worktreesRemoved = 0;
+    let worktreesWouldRemove = 0;
+    let worktreesSkippedDirty = 0;
 
-    if (typeof listPrunableBranchesFn === 'function') {
-      const rawEntries = typeof getRepoEntries === 'function' ? getRepoEntries() : [];
-      const seenPaths = new Set();
-      for (const entry of Array.isArray(rawEntries) ? rawEntries : []) {
-        const cwd = String(entry?.cwd || '').trim();
-        const slug = String(entry?.slug || '').trim();
-        if (!cwd || slug === 'general' || seenPaths.has(cwd)) continue;
-        seenPaths.add(cwd);
+    const rawEntries = typeof getRepoEntries === 'function' ? getRepoEntries() : [];
+    const seenPaths = new Set();
 
+    for (const entry of Array.isArray(rawEntries) ? rawEntries : []) {
+      const cwd = String(entry?.cwd || '').trim();
+      const slug = String(entry?.slug || '').trim();
+      if (!cwd || slug === 'general' || seenPaths.has(cwd)) continue;
+      seenPaths.add(cwd);
+
+      if (typeof listPrunableBranchesFn === 'function') {
         // Skip spawning git on non-repo directories when using the default real git inspector
-        if (listPrunableBranchesFn === listPrunableBranches && !fs.existsSync(path.join(cwd, '.git'))) {
-          continue;
-        }
-        try {
-          const branchRes = await listPrunableBranchesFn({
-            cwd,
-            targetBranch: entry?.targetBranch || '',
-          });
-          if (branchRes?.ok) {
-            reposChecked += 1;
-            const count = Array.isArray(branchRes.prunable) ? branchRes.prunable.length : 0;
-            if (count > 0) {
-              prunableBranches += count;
-              reposWithPrunableBranches += 1;
+        if (listPrunableBranchesFn !== listPrunableBranches || fs.existsSync(path.join(cwd, '.git'))) {
+          try {
+            const branchRes = await listPrunableBranchesFn({
+              cwd,
+              targetBranch: entry?.targetBranch || '',
+            });
+            if (branchRes?.ok) {
+              reposChecked += 1;
+              const count = Array.isArray(branchRes.prunable) ? branchRes.prunable.length : 0;
+              if (count > 0) {
+                prunableBranches += count;
+                reposWithPrunableBranches += 1;
+              }
             }
+          } catch {
+            // Non-fatal read-only repo hygiene inspection
           }
-        } catch {
-          // Non-fatal read-only repo hygiene inspection
+        }
+      }
+
+      const effectiveWorktreeRoot = String(entry?.worktreeRoot || worktreeRoot || '').trim();
+      const shouldSweepWorktrees =
+        typeof pruneWorktreesFn === 'function' &&
+        (Boolean(effectiveWorktreeRoot) || pruneWorktreesFn !== pruneOrphanedWorktrees);
+
+      if (shouldSweepWorktrees) {
+        if (pruneWorktreesFn !== pruneOrphanedWorktrees || fs.existsSync(path.join(cwd, '.git'))) {
+          try {
+            const rawActiveBranches =
+              typeof getActiveBranches === 'function' ? getActiveBranches(entry) : [];
+            const rawOpenBranches =
+              typeof getOpenItemBranches === 'function' ? getOpenItemBranches(entry) : [];
+            const wtRes = await pruneWorktreesFn({
+              mainRepoCwd: cwd,
+              worktreeRoot: effectiveWorktreeRoot,
+              projectSlug: slug,
+              targetBranch: entry?.targetBranch || '',
+              activeSessionIds: activeIds,
+              activeBranches: Array.isArray(rawActiveBranches) ? rawActiveBranches : [],
+              openItemBranches: Array.isArray(rawOpenBranches) ? rawOpenBranches : [],
+              dryRun: Boolean(dryRun),
+            });
+            worktreeSwept = true;
+            const removedCount = Array.isArray(wtRes?.removed) ? wtRes.removed.length : 0;
+            const wouldRemoveCount = Array.isArray(wtRes?.wouldRemove) ? wtRes.wouldRemove.length : 0;
+            const dirtyCount = Array.isArray(wtRes?.skippedDirty) ? wtRes.skippedDirty.length : 0;
+            worktreesRemoved += removedCount;
+            worktreesWouldRemove += wouldRemoveCount;
+            worktreesSkippedDirty += dirtyCount;
+            if (removedCount > 0) {
+              logger?.log?.(
+                `[runner] Pruned ${removedCount} orphaned worktree(s) for ${slug || cwd}`
+              );
+            }
+          } catch {
+            // Non-fatal orphan worktree sweep
+          }
         }
       }
     }
 
+    const summary = {
+      dryRun: Boolean(dryRun),
+      logsScanned,
+      logsDeleted,
+      freedBytes,
+      reposChecked,
+      prunableBranches,
+      reposWithPrunableBranches,
+    };
+    if (worktreeSwept) {
+      summary.worktreesRemoved = worktreesRemoved;
+      summary.worktreesWouldRemove = worktreesWouldRemove;
+      summary.worktreesSkippedDirty = worktreesSkippedDirty;
+    }
+
     return {
       ok: true,
-      status: prunableBranches > 0 ? 'warn' : 'ok',
-      summary: {
-        dryRun: Boolean(dryRun),
-        logsScanned,
-        logsDeleted,
-        freedBytes,
-        reposChecked,
-        prunableBranches,
-        reposWithPrunableBranches,
-      },
+      status: prunableBranches > 0 || worktreesSkippedDirty > 0 ? 'warn' : 'ok',
+      summary,
     };
   };
 }
