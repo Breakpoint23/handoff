@@ -1,5 +1,78 @@
 import { requireOperatorSession } from '../core/security.js';
 import { isFeatureEnabled } from '../core/hardening.js';
+import { isEphemeralAskSession } from '../core/agent-bus.js';
+import { ITEM_AGENT_TYPE } from '../core/markdown.js';
+
+function collectProposalSessionIds(body, headers) {
+  const sessionIds = new Set();
+  const addCandidate = (value) => {
+    if (typeof value !== 'string') return;
+    const trimmed = value.trim();
+    if (trimmed) sessionIds.add(trimmed);
+  };
+
+  addCandidate(body?.sessionId);
+  addCandidate(body?.session_id);
+
+  const rawHeader = headers?.['x-handoff-session-id'];
+  const headerValues = Array.isArray(rawHeader) ? rawHeader : [rawHeader];
+  for (const entry of headerValues) {
+    if (typeof entry !== 'string') continue;
+    for (const part of entry.split(',')) {
+      addCandidate(part);
+    }
+  }
+  return sessionIds;
+}
+
+async function checkProposalSessionGuard({ store, body, headers }) {
+  if (typeof store?.getSession !== 'function') return null;
+  const candidateSessionIds = collectProposalSessionIds(body, headers);
+  if (candidateSessionIds.size === 0) return null;
+
+  const requestedMode = body?.mode || 'update';
+
+  for (const sid of candidateSessionIds) {
+    let session = null;
+    try {
+      session = await store.getSession(sid);
+    } catch (err) {
+      if (err?.code !== '22P02') throw err;
+    }
+    if (!session) continue;
+
+    if (isEphemeralAskSession(session)) {
+      return {
+        status: 403,
+        body: {
+          error:
+            'Proposal creation is blocked inside ephemeral read-only ask sessions (confused-deputy guard).',
+          code: 'BUS_ASK_PROPOSAL_BLOCKED',
+        },
+      };
+    }
+
+    const sessionAction = String(session.action || '').trim().toLowerCase();
+    if (sessionAction === 'plan' && requestedMode !== 'plan') {
+      const sourceItem =
+        session.item_id && typeof store.getItem === 'function'
+          ? await store.getItem(session.item_id)
+          : null;
+      if (sourceItem?.type === ITEM_AGENT_TYPE) {
+        return {
+          status: 403,
+          body: {
+            error:
+              'Non-plan proposal creation is blocked during Research & Plan (read-only) mode. Output your plan in Markdown first.',
+            code: 'BUS_PLAN_PROPOSAL_BLOCKED',
+          },
+        };
+      }
+    }
+  }
+
+  return null;
+}
 
 /**
  * DB-Native Proposals HTTP routes (list, create, dismiss-stale, approve, reject).
@@ -35,6 +108,15 @@ export function createProposalHandlers({
       (pathname === '/api/proposals' || pathname === '/api/proposals/create')
     ) {
       const body = await readJsonBody(req);
+      const guardRejection = await checkProposalSessionGuard({
+        store,
+        body,
+        headers: req.headers,
+      });
+      if (guardRejection) {
+        sendJson(res, guardRejection.status, guardRejection.body);
+        return true;
+      }
       const payload = body.payload || {
         project: body.project,
         type: body.type,
