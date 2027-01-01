@@ -484,20 +484,40 @@ export async function startRunnerLoop({
     }
   }
 
+  const isMockedAgentTransport = Boolean(spawnFn || acpSpawnFn !== spawnAcpAgent);
+
   async function refreshHarnessDetection() {
     try {
-      const detected = detectHarnessesFn
-        ? await detectHarnessesFn({
-            registry,
-            overrides: harnessOverrides,
-            defaultHarness: configuredDefaultHarness,
-            modelCachePath,
-          })
-        : await registry.detectAll({
-            overrides: harnessOverrides,
-            defaultHarness: configuredDefaultHarness,
-            modelCachePath,
-          });
+      let detected;
+      if (detectHarnessesFn) {
+        detected = await detectHarnessesFn({
+          registry,
+          overrides: harnessOverrides,
+          defaultHarness: configuredDefaultHarness,
+          modelCachePath,
+        });
+      } else if (!harnessRegistry && isMockedAgentTransport) {
+        // Test harnesses injecting mocked spawnFn / acpSpawnFn without detectHarnessesFn
+        // must not spawn live external harness CLIs (e.g. `agy`, `claude`, `codex`), which
+        // can add 5+ seconds of startup latency and time out short test polling loops.
+        const staticCatalog = registry.getStaticCatalog().map((h) =>
+          h.id === configuredDefaultHarness
+            ? { ...h, installed: true, authenticated: true }
+            : h
+        );
+        detected = {
+          defaultHarness: configuredDefaultHarness,
+          harnesses: staticCatalog,
+          installedIds: [configuredDefaultHarness],
+          probedAt: new Date().toISOString(),
+        };
+      } else {
+        detected = await registry.detectAll({
+          overrides: harnessOverrides,
+          defaultHarness: configuredDefaultHarness,
+          modelCachePath,
+        });
+      }
       const harnessesList = Array.isArray(detected?.harnesses)
         ? detected.harnesses
         : registry.getStaticCatalog();
@@ -594,7 +614,7 @@ export async function startRunnerLoop({
       };
       if (probeQuotasFn) {
         quotaProbeCache = await probeQuotasFn(args);
-      } else if (spawnFn || acpSpawnFn !== spawnAcpAgent) {
+      } else if (isMockedAgentTransport) {
         // Test harnesses injecting mocked spawnFn / acpSpawnFn without probeQuotasFn
         // must not execute live external quota CLI/HTTP probes (e.g. `agy usage --json`).
         quotaProbeCache = {
@@ -2894,10 +2914,14 @@ export async function startRunnerLoop({
     await utilityScheduler.runJob('git-hygiene', { reason: 'startup' });
   }
 
-  try {
-    ghStatusCache = await detectGhFn();
-  } catch {
+  if (detectGhFn === detectGhCli && isMockedAgentTransport) {
     ghStatusCache = { installed: false, authenticated: false, version: '' };
+  } else {
+    try {
+      ghStatusCache = await detectGhFn();
+    } catch {
+      ghStatusCache = { installed: false, authenticated: false, version: '' };
+    }
   }
 
   await refreshHarnessDetection();
