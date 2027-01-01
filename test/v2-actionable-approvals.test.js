@@ -7,6 +7,13 @@ import { fileURLToPath } from 'node:url';
 import { DbStore, applyPayloadToItem } from '../src/core/db-store.js';
 import { MemoryDbStore, startTestServer } from './helpers/memory-db-store.js';
 import {
+  DEFAULT_PIPELINE_PROFILE,
+  VALID_PIPELINE_PROFILES,
+  normalizePipelineProfile,
+  isAgentTargetId,
+  renderPipelineProfileOptionsHtml,
+  getPlanReviewHealth,
+  renderPlanReviewWarningHtml,
   formatAcpOptionLabel,
   getDispatchButtonLabel,
   isAgentPlanProposal,
@@ -1876,4 +1883,107 @@ test('FEAT-112: pipelineProfile validates with HTTP 400 and flows end-to-end acr
   assert.equal(dbApproved.proposal.payload.resolution.overridden, true);
   const insertSess = queries.find((q) => q.sql.includes('INSERT INTO agent_sessions'));
   assert.equal(JSON.parse(insertSess.params[11]).pipeline_profile, 'thorough');
+});
+
+test('FEAT-113: Dispatch Card profile selector (fast/standard/thorough), plan review health helper, resolved profile label, and app.js forwarding wiring', () => {
+  assert.deepEqual(VALID_PIPELINE_PROFILES, ['fast', 'standard', 'thorough']);
+  assert.equal(DEFAULT_PIPELINE_PROFILE, 'standard');
+  assert.equal(normalizePipelineProfile('FAST'), 'fast');
+  assert.equal(normalizePipelineProfile('invalid'), 'standard');
+  assert.equal(isAgentTargetId('AGENT-HANDOFF'), true);
+  assert.equal(isAgentTargetId('FEAT-113'), false);
+  const profileOptsHtml = renderPipelineProfileOptionsHtml({ selected: 'fast' });
+  assert.ok(profileOptsHtml.includes('<option value="fast" selected>Fast</option>'));
+  assert.ok(profileOptsHtml.includes('<option value="standard">Standard</option>'));
+  assert.ok(profileOptsHtml.includes('<option value="thorough">Thorough</option>'));
+
+  // 1. Ticket dispatch card renders compact fast | standard | thorough selector defaulting to standard
+  const defaultTicketDispatch = {
+    id: 'prop-disp-default',
+    mode: 'dispatch',
+    status: 'pending',
+    payload: { target_item_id: 'FEAT-113', action: 'orchestrate' },
+  };
+  const defaultBtns = renderProposalActionButtonsHtml(defaultTicketDispatch);
+  assert.ok(defaultBtns.includes('data-dispatch-profile="prop-disp-default"'));
+  assert.ok(defaultBtns.includes('<option value="fast">Fast</option>'));
+  assert.ok(defaultBtns.includes('<option value="standard" selected>Standard</option>'));
+  assert.ok(defaultBtns.includes('<option value="thorough">Thorough</option>'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(defaultBtns));
+  assert.ok(!/\sstyle\s*=/i.test(defaultBtns));
+
+  // Explicit payload.pipeline_profile preselects the matching option
+  const thoroughDispatch = {
+    id: 'prop-disp-thorough',
+    mode: 'dispatch',
+    status: 'pending',
+    payload: { target_item_id: 'FEAT-113', action: 'orchestrate', pipeline_profile: 'thorough' },
+  };
+  const thoroughBtns = renderProposalActionButtonsHtml(thoroughDispatch);
+  assert.ok(thoroughBtns.includes('<option value="thorough" selected>Thorough</option>'));
+
+  // 2. Agent channel dispatch card omits [data-dispatch-profile]
+  const agentDispatch = {
+    id: 'prop-disp-agent',
+    mode: 'dispatch',
+    status: 'pending',
+    payload: { target_item_id: 'AGENT-HANDOFF', action: 'message', pipeline_profile: 'fast' },
+  };
+  const agentBtns = renderProposalActionButtonsHtml(agentDispatch);
+  assert.equal(agentBtns.includes('data-dispatch-profile='), false);
+
+  // 3. Resolved dispatch status label includes profile
+  const resolvedLabel = formatProposalStatusLabel({
+    mode: 'dispatch',
+    status: 'approved',
+    payload: {
+      resolution: {
+        action: 'orchestrate',
+        pipeline_profile: 'thorough',
+        harness: 'agy',
+        overridden: true,
+      },
+    },
+  });
+  assert.equal(resolvedLabel, 'approved · orchestrate · profile:thorough · agy (overridden)');
+
+  // 4. getPlanReviewHealth & renderPlanReviewWarningHtml
+  assert.equal(getPlanReviewHealth({ mode: 'plan', payload: { unreviewed_plan: true } }).status, 'unreviewed');
+  assert.equal(
+    getPlanReviewHealth(
+      { mode: 'plan', payload: {} },
+      { metadata: { orchestration: { reviewerVerdict: 'CHANGES_REQUESTED' } } }
+    ).status,
+    'changes_requested'
+  );
+  // Latest footer wins when an initial CHANGES_REQUESTED is superseded by APPROVE after revision
+  assert.equal(
+    getPlanReviewHealth({
+      mode: 'plan',
+      payload: {
+        append_note:
+          '> **Plan Review (`CHANGES_REQUESTED`):** fix A\n\n> **Plan Review (`APPROVE` after revision):** Verified.',
+      },
+    }).status,
+    'approved'
+  );
+  assert.equal(
+    renderPlanReviewWarningHtml({ mode: 'plan', payload: { plan_review_verdict: 'APPROVE' } }),
+    ''
+  );
+  assert.ok(
+    renderPlanReviewWarningHtml({ mode: 'plan', payload: { unreviewed_plan: true } }, null, {
+      compact: true,
+    }).includes('plan-review-pill is-unreviewed')
+  );
+
+  // 5. Static wiring verification in index.html & app.js
+  const indexHtml = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8');
+  const appJs = fs.readFileSync(path.join(ROOT, 'public/js/app.js'), 'utf8');
+  assert.ok(indexHtml.includes('id="chatPipelineProfileSelect"'));
+  assert.ok(indexHtml.includes('data-pane-role="profileSelect"'));
+  assert.ok(appJs.includes('data-dispatch-profile='));
+  assert.ok(appJs.includes('approveOpts.pipelineProfile = normalizePipelineProfile('));
+  assert.ok(appJs.includes('pipelineProfile: selectedPipelineProfile'));
+  assert.ok(appJs.includes('syncChatPipelineProfileSelect'));
 });

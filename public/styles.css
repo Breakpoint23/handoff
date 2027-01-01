@@ -13810,3 +13810,215 @@ body.terminal-resizing .drawer-workbench {
     grid-template-columns: 1fr;
   }
 }
+
+/* ---- FEAT-113: Decision Ledger Badges, Plan Review Warnings & Pipeline Profile Selector ---- */
+.decision-ledger-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  line-height: 1.5;
+  vertical-align: middle;
+  white-space: nowrap;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text);
+}
+
+.decision-ledger-pill strong {
+  font-weight: 800;
+}
+
+.decision-ledger-pill.is-user-decided {
+  background: var(--feat-soft);
+  border-color: rgba(16, 185, 129, 0.42);
+  color: #6ee7b7;
+}
+
+.decision-ledger-pill.is-agent-proposed {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.decision-ledger-pill.is-unresolved-defaulted {
+  background: var(--warn-soft);
+  border-color: rgba(245, 158, 11, 0.48);
+  color: #fde68a;
+}
+
+[data-theme-mode="light"] .decision-ledger-pill.is-user-decided {
+  color: #065f46;
+  border-color: rgba(4, 120, 87, 0.36);
+}
+
+[data-theme-mode="light"] .decision-ledger-pill.is-agent-proposed {
+  color: var(--accent-text);
+  border-color: var(--accent-border);
+}
+
+[data-theme-mode="light"] .decision-ledger-pill.is-unresolved-defaulted {
+  color: #92400e;
+  border-color: rgba(180, 83, 9, 0.42);
+}
+
+.approval-plan-ledger-pills,
+.proposal-plan-ledger-pills {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.proposal-plan-ledger-pills {
+  margin-top: 4px;
+}
+
+.plan-review-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.plan-review-pill.is-unreviewed {
+  background: var(--warn-soft);
+  border: 1px solid rgba(245, 158, 11, 0.52);
+  color: #fde68a;
+}
+
+.plan-review-pill.is-changes-requested {
+  background: var(--bug-soft);
+  border: 1px solid rgba(239, 68, 68, 0.5);
+  color: #fca5a5;
+}
+
+[data-theme-mode="light"] .plan-review-pill.is-unreviewed {
+  color: #92400e;
+  border-color: rgba(180, 83, 9, 0.45);
+}
+
+[data-theme-mode="light"] .plan-review-pill.is-changes-requested {
+  color: #991b1b;
+  border-color: rgba(220, 38, 38, 0.45);
+}
+
+.plan-review-warning-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 10px;
+  margin: 6px 0;
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.plan-review-warning-banner.is-unreviewed {
+  background: var(--warn-soft);
+  border: 1px solid rgba(245, 158, 11, 0.48);
+  border-left: 3px solid var(--warn);
+  color: #fde68a;
+}
+
+.plan-review-warning-banner.is-changes-requested {
+  background: var(--bug-soft);
+  border: 1px solid rgba(239, 68, 68, 0.48);
+  border-left: 3px solid var(--danger);
+  color: #fecaca;
+}
+
+.plan-review-warning-icon {
+  flex-shrink: 0;
+  margin-top: 1px;
+  line-height: 1;
+}
+
+.plan-review-warning-banner.is-unreviewed .plan-review-warning-icon {
+  color: var(--warn);
+}
+
+.plan-review-warning-banner.is-changes-requested .plan-review-warning-icon {
+  color: var(--danger);
+}
+
+.plan-review-warning-copy {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+}
+
+[data-theme-mode="light"] .plan-review-warning-banner.is-unreviewed {
+  color: #92400e;
+  border-color: rgba(217, 119, 6, 0.45);
+}
+
+[data-theme-mode="light"] .plan-review-warning-banner.is-changes-requested {
+  color: #991b1b;
+  border-color: rgba(220, 38, 38, 0.42);
+}
+
+.chat-approval-card.is-plan-warning.status-pending,
+.proposal-card.is-plan-warning {
+  border-color: rgba(245, 158, 11, 0.55);
+}
+
+.chat-approval-card.is-plan-changes-requested.status-pending {
+  border-color: rgba(239, 68, 68, 0.55);
+}
+
+[data-theme-mode="light"] .chat-approval-card.is-plan-warning.status-pending,
+[data-theme-mode="light"] .proposal-card.is-plan-warning {
+  border-color: rgba(180, 83, 9, 0.45);
+}
+
+[data-theme-mode="light"] .chat-approval-card.is-plan-changes-requested.status-pending {
+  border-color: rgba(220, 38, 38, 0.45);
+}
+
+.composer-profile-select {
+  appearance: auto;
+  padding: 0 8px 0 10px;
+  max-width: 112px;
+  color: var(--text);
+}
+
+.composer-profile-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+[data-theme-mode="light"] .composer-profile-select {
+  background: var(--bg-elev);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.dispatch-profile-select {
+  max-width: 108px;
+}
+
+[data-theme-mode="light"] .dispatch-profile-select {
+  background: var(--bg-elev);
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.approval-meta-pill.is-profile {
+  border-color: var(--accent-border);
+  background: var(--accent-tint);
+  color: var(--accent-text);
+  font-family: var(--mono);
+}

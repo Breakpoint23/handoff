@@ -94,6 +94,9 @@ import {
   isTerminalToggleShortcut,
 } from './terminal.js';
 import {
+  DEFAULT_PIPELINE_PROFILE,
+  normalizePipelineProfile,
+  renderPlanReviewWarningHtml,
   isAcpPermissionProposal,
   isClarifyProposal,
   getDispatchButtonLabel,
@@ -152,6 +155,8 @@ import {
   renderOnboardingViewHtml,
 } from './modules/onboarding.js';
 import {
+  renderDecisionLedgerSummaryPillsHtml,
+  decorateDecisionLedgerHtml,
   renderCompactApprovalCardHtml,
   orderPendingProposals,
   renderPendingApprovalsStripHtml,
@@ -386,6 +391,7 @@ const state = {
   streamingAfterTool: false,
   liveThought: null,
   chatAction: 'orchestrate',
+  chatPipelineProfile: DEFAULT_PIPELINE_PROFILE,
   chatHarness: 'agy',
   chatModel: '',
   chatEffort: '',
@@ -1289,6 +1295,27 @@ function closeComposerPopovers() {
   setChatHarnessPopoverOpen(false);
 }
 
+function syncChatPipelineProfileSelect({ resetFromItem = false } = {}) {
+  const sel = $('chatPipelineProfileSelect');
+  const isAgent = isAgentChannel(state.activeItem);
+  if (resetFromItem) {
+    state.chatPipelineProfile = normalizePipelineProfile(
+      state.activeItem?.pipeline_profile ?? state.activeItem?.pipelineProfile,
+      DEFAULT_PIPELINE_PROFILE
+    );
+  } else {
+    state.chatPipelineProfile = normalizePipelineProfile(
+      state.chatPipelineProfile,
+      DEFAULT_PIPELINE_PROFILE
+    );
+  }
+  if (!sel) return;
+  sel.classList.toggle('hidden', isAgent);
+  if (!isAgent) {
+    sel.value = state.chatPipelineProfile;
+  }
+}
+
 function setChatAction(action) {
   const isAgent = isAgentChannel(state.activeItem);
   const allowHandsOn = isFeatureEnabled('handsOnAgents');
@@ -1330,6 +1357,7 @@ function setChatAction(action) {
   if (state.activeItemId) {
     syncChatHarnessPicker({ resetSelection: false });
   }
+  syncChatPipelineProfileSelect();
   setChatModePopoverOpen(false);
 }
 
@@ -2637,6 +2665,7 @@ function renderProposalsView() {
     const isAcp = isAcpPermissionProposal(p);
     const isClarify = isClarifyProposal(p);
     const isMerge = p.mode === 'merge';
+    const isPlan = p.mode === 'plan';
     const modeLabel = isAcp
       ? 'permission'
       : isClarify
@@ -2645,6 +2674,13 @@ function renderProposalsView() {
           ? 'merge approval'
           : p.mode;
     const mergeMetaHtml = isMerge ? renderMergeProposalMetaHtml(p) : '';
+    const planWarningHtml = isPlan ? renderPlanReviewWarningHtml(p) : '';
+    const planLedgerPillsHtml = isPlan ? renderDecisionLedgerSummaryPillsHtml(p) : '';
+    const summaryRenderedHtml = p.summary
+      ? isPlan
+        ? decorateDecisionLedgerHtml(renderMarkdown(p.summary))
+        : renderMarkdown(p.summary)
+      : '';
     const diffsHtml = (p.itemDiffs || [])
       .map((d) => {
         const rows = (d.changes || [])
@@ -2666,13 +2702,14 @@ function renderProposalsView() {
       );
 
     return `
-      <article class="proposal-card is-jumpable ${isBlocker ? 'is-blocker' : 'is-suggestion'} ${isMerge ? 'is-merge-proposal' : ''} ${isStale ? 'is-stale' : ''}" data-proposal-id="${escapeHtml(p.id)}" data-review-target-item="${escapeHtml(targetThreadId)}">
+      <article class="proposal-card is-jumpable ${isBlocker ? 'is-blocker' : 'is-suggestion'} ${isMerge ? 'is-merge-proposal' : ''} ${planWarningHtml ? 'is-plan-warning' : ''} ${isStale ? 'is-stale' : ''}" data-proposal-id="${escapeHtml(p.id)}" data-review-target-item="${escapeHtml(targetThreadId)}">
         <div class="proposal-header">
           <div>
             <span class="item-id-chip">${escapeHtml(p.item_id || 'NEW')}</span>
             <span class="type-pill ${isBlocker ? 'is-blocker' : ''} ${isMerge ? 'is-merge' : ''}">${escapeHtml(modeLabel)}</span>
             ${isStale ? '<span class="stale-chip">Stale</span>' : ''}
             <strong>${escapeHtml(p.title)}</strong>
+            ${planLedgerPillsHtml ? `<div class="proposal-plan-ledger-pills">${planLedgerPillsHtml}</div>` : ''}
             <div class="muted small">by ${escapeHtml(p.author)} · ${formatRelative(p.created_at)}</div>
           </div>
           <div class="proposal-actions">
@@ -2683,8 +2720,9 @@ function renderProposalsView() {
             })}
           </div>
         </div>
+        ${planWarningHtml}
         ${mergeMetaHtml}
-        ${p.summary ? `<div class="md-preview">${renderMarkdown(p.summary)}</div>` : ''}
+        ${summaryRenderedHtml ? `<div class="md-preview">${summaryRenderedHtml}</div>` : ''}
         ${diffsHtml}
       </article>
     `;
@@ -3567,12 +3605,19 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
       const propId = btn.dataset.approveDispatch;
       const note = readApprovalNote(propId);
       const selectEl = container.querySelector(`[data-dispatch-override="${CSS.escape(propId)}"]`);
+      const profileEl = container.querySelector(`[data-dispatch-profile="${CSS.escape(propId)}"]`);
       const harnessEl = container.querySelector(`[data-dispatch-harness="${CSS.escape(propId)}"]`);
       const modelEl = container.querySelector(`[data-dispatch-model="${CSS.escape(propId)}"]`);
       const effortEl = container.querySelector(`[data-dispatch-effort="${CSS.escape(propId)}"]`);
       const overrideAction = selectEl ? selectEl.value : '';
       const approveOpts = { overrideAction };
       if (note) approveOpts.note = note;
+      if (profileEl && profileEl.value) {
+        approveOpts.pipelineProfile = normalizePipelineProfile(
+          profileEl.value,
+          DEFAULT_PIPELINE_PROFILE
+        );
+      }
       if (harnessEl) approveOpts.harness = harnessEl.value || '';
       if (modelEl) approveOpts.model = modelEl.value || '';
       if (effortEl) approveOpts.effort = effortEl.value || '';
@@ -3581,10 +3626,17 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
         const res = await api.approveProposal(propId, approveOpts);
         const targetId = res?.targetItem?.id || 'item';
         const act = res?.dispatchedSession?.action || overrideAction || 'orchestrate';
+        const dispProfile = res?.dispatchedSession?.metadata?.pipeline_profile || '';
         const dispHarness = res?.dispatchedSession?.harness || '';
         const dispModel = res?.dispatchedSession?.model || '';
         const dispEffort = res?.dispatchedSession?.reasoning_effort || '';
-        const metaTag = [actionLabel(act), dispHarness, dispModel, dispEffort ? `effort:${dispEffort}` : '']
+        const metaTag = [
+          actionLabel(act),
+          dispProfile ? `profile:${dispProfile}` : '',
+          dispHarness,
+          dispModel,
+          dispEffort ? `effort:${dispEffort}` : '',
+        ]
           .filter(Boolean)
           .join(' · ');
         showToast(`Dispatched ${targetId} (${metaTag})`, 'success');
@@ -3636,6 +3688,12 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
           opts.harness = state.chatHarness || '';
           opts.model = state.chatModel || '';
           opts.effort = state.chatEffort || '';
+          if (!isAgentChannel(state.activeItem)) {
+            opts.pipelineProfile = normalizePipelineProfile(
+              $('chatPipelineProfileSelect')?.value || state.chatPipelineProfile,
+              DEFAULT_PIPELINE_PROFILE
+            );
+          }
         }
         await api.approveProposal(propId, opts);
         showToast('Plan approved — Run Pipeline dispatched!', 'success');
@@ -5465,6 +5523,10 @@ async function handleQuotaFailover({ harness, model = '', retry = false } = {}) 
           harness,
           model: state.chatModel,
           effort: state.chatEffort || '',
+          pipelineProfile: normalizePipelineProfile(
+            $('chatPipelineProfileSelect')?.value || state.chatPipelineProfile,
+            DEFAULT_PIPELINE_PROFILE
+          ),
           persistPreferences: true,
           codeBranch: $('drawerCodeBranch')?.value?.trim() || undefined,
           codePr: $('drawerCodePr')?.value?.trim() || undefined,
@@ -5592,6 +5654,7 @@ function populateDrawerFields(item) {
   renderDrawerHeaderSummary(item);
 
   if (isAgent) {
+    syncChatPipelineProfileSelect({ resetFromItem: state.chatSelectionInitializedFor !== item.id });
     setChatAction(state.chatAction);
     renderAgentOverviewPane(item);
     syncChatHarnessPicker({ resetSelection: state.chatSelectionInitializedFor !== item.id });
@@ -5631,6 +5694,7 @@ function populateDrawerFields(item) {
   $('drawerBodyPreview').innerHTML = renderMarkdown(item.body || '');
   hydrateVisualPreviews($('drawerBodyPreview')).catch(() => {});
   $('drawerUpdatedMeta').textContent = `Updated ${formatRelative(item.updated_at)}`;
+  syncChatPipelineProfileSelect({ resetFromItem: state.chatSelectionInitializedFor !== item.id });
   setChatAction(state.chatAction);
   renderDrawerSessionHistory();
   syncChatHarnessPicker({ resetSelection: state.chatSelectionInitializedFor !== item.id });
@@ -6028,6 +6092,10 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
     state.lastThreadByScope = writeLastThreadForScope(cached.project, itemId);
   }
   state.chatAction = getDefaultChatAction(isInitiallyAgent);
+  state.chatPipelineProfile = normalizePipelineProfile(
+    cached?.pipeline_profile ?? cached?.pipelineProfile,
+    DEFAULT_PIPELINE_PROFILE
+  );
   state.chatSelectionInitializedFor = null;
   state.activeChat = {
     messages: [],
@@ -6124,6 +6192,8 @@ function closeItemDrawer() {
   state.chatModel = '';
   state.chatEffort = '';
   state.chatTargetRunnerId = '';
+  state.chatPipelineProfile = DEFAULT_PIPELINE_PROFILE;
+  syncChatPipelineProfileSelect();
   state.streamingText = '';
   state.streamingAfterTool = false;
   state.liveThought = null;
@@ -7478,6 +7548,13 @@ function bindEvents() {
     syncChatRunnerRouting({ resetSelection: false });
   });
 
+  $('chatPipelineProfileSelect')?.addEventListener('change', (e) => {
+    state.chatPipelineProfile = normalizePipelineProfile(
+      e.target.value,
+      DEFAULT_PIPELINE_PROFILE
+    );
+  });
+
   $('chatHarnessSelect')?.addEventListener('change', (e) => {
     state.chatHarness = e.target.value || 'agy';
     state.chatModel = '';
@@ -7875,6 +7952,15 @@ function bindEvents() {
         $('chatModelSelect')?.value ?? (state.agentFastModel ? getFastModelForHarness(state.harnesses, selectedHarness) : state.chatModel || '');
       const selectedEffort = state.chatEffort || '';
       const selectedTargetRunner = $('chatTargetRunnerSelect')?.value || state.chatTargetRunnerId || '';
+      const selectedPipelineProfile = !isAgent
+        ? normalizePipelineProfile(
+            $('chatPipelineProfileSelect')?.value || state.chatPipelineProfile,
+            DEFAULT_PIPELINE_PROFILE
+          )
+        : '';
+      if (!isAgent) {
+        state.chatPipelineProfile = selectedPipelineProfile;
+      }
       const drawerChatVal = $('drawerChatId')?.value?.trim() || '';
       const chatIdOverride =
         drawerChatVal !== (state.activeItem?.chat_id || '') ? drawerChatVal : undefined;
@@ -7901,6 +7987,7 @@ function bindEvents() {
             harness: selectedHarness,
             model: selectedModel,
             effort: selectedEffort,
+            pipelineProfile: selectedPipelineProfile,
             ...(shouldPersistPrefs ? { persistPreferences: true } : {}),
             ...(selectedTargetRunner ? { targetRunnerId: selectedTargetRunner } : {}),
             codeBranch: $('drawerCodeBranch').value.trim() || undefined,

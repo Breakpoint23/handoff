@@ -23,6 +23,155 @@ const DEFAULT_STALE_HOURS = 24;
 const CLOSED_STATUSES = new Set(['done', 'wont_fix']);
 const AUTO_SUPERSEDE_MODES = new Set(['plan', 'approval']);
 
+export const VALID_PIPELINE_PROFILES = ['fast', 'standard', 'thorough'];
+export const DEFAULT_PIPELINE_PROFILE = 'standard';
+
+const PIPELINE_PROFILE_OPTIONS = [
+  { value: 'fast', label: 'Fast' },
+  { value: 'standard', label: 'Standard' },
+  { value: 'thorough', label: 'Thorough' },
+];
+
+const PLAN_REVIEW_FOOTER_RE =
+  /Plan\s+Review\s*\(\s*`?(UNREVIEWED|CHANGES_REQUESTED|APPROVE|APPROVED)`?(?:[^)\n]*)\)/gi;
+
+export function normalizePipelineProfile(raw, fallback = DEFAULT_PIPELINE_PROFILE) {
+  const clean = String(raw || '').trim().toLowerCase();
+  if (VALID_PIPELINE_PROFILES.includes(clean)) return clean;
+  return fallback;
+}
+
+export function isAgentTargetId(id) {
+  return /^AGENT-/i.test(String(id || '').trim());
+}
+
+export function renderPipelineProfileOptionsHtml({
+  selected = DEFAULT_PIPELINE_PROFILE,
+  escapeHtml: esc = escapeHtml,
+} = {}) {
+  const active = normalizePipelineProfile(selected, DEFAULT_PIPELINE_PROFILE);
+  return PIPELINE_PROFILE_OPTIONS.map(
+    (opt) =>
+      `<option value="${esc(opt.value)}"${opt.value === active ? ' selected' : ''}>${esc(opt.label)}</option>`
+  ).join('');
+}
+
+export function getPlanReviewHealth(prop, msg = null) {
+  if (!prop && !msg) {
+    return { status: 'none', label: '', detail: '' };
+  }
+  const payload = prop?.payload || msg?.metadata?.payload || {};
+  const orch = msg?.metadata?.orchestration || payload.orchestration || {};
+
+  if (
+    payload.unreviewed_plan === true ||
+    payload.unreviewedPlan === true ||
+    orch.unreviewedPlan === true ||
+    orch.unreviewed_plan === true
+  ) {
+    return {
+      status: 'unreviewed',
+      label: 'UNREVIEWED',
+      detail: 'Independent plan review did not complete — review carefully before approving.',
+    };
+  }
+
+  const structuredVerdicts = [
+    payload.plan_review_verdict,
+    payload.planReviewVerdict,
+    payload.reviewer_verdict,
+    payload.reviewerVerdict,
+    payload.review_status,
+    payload.reviewStatus,
+    orch.planReviewVerdict,
+    orch.plan_review_verdict,
+    orch.reviewerVerdict,
+    orch.reviewer_verdict,
+  ];
+  for (const rawVerdict of structuredVerdicts) {
+    const clean = String(rawVerdict || '').trim().toUpperCase();
+    if (!clean) continue;
+    if (clean === 'UNREVIEWED') {
+      return {
+        status: 'unreviewed',
+        label: 'UNREVIEWED',
+        detail: 'Independent plan review did not complete — review carefully before approving.',
+      };
+    }
+    if (clean === 'CHANGES_REQUESTED') {
+      return {
+        status: 'changes_requested',
+        label: 'CHANGES_REQUESTED',
+        detail: 'Independent plan reviewer requested changes that remain unresolved.',
+      };
+    }
+    if (clean === 'APPROVE' || clean === 'APPROVED') {
+      return { status: 'approved', label: 'APPROVE', detail: '' };
+    }
+  }
+
+  const seenCandidates = new Set();
+  const candidates = [
+    payload.plan,
+    payload.append_note,
+    payload.appendNote,
+    payload.body,
+    prop?.summary,
+    msg?.content,
+  ];
+  let sawUnreviewed = false;
+  let sawChangesRequested = false;
+  let sawApproved = false;
+
+  for (const raw of candidates) {
+    const text = String(raw || '').trim();
+    if (!text || seenCandidates.has(text)) continue;
+    seenCandidates.add(text);
+    PLAN_REVIEW_FOOTER_RE.lastIndex = 0;
+    let match = null;
+    let lastVerdict = '';
+    while ((match = PLAN_REVIEW_FOOTER_RE.exec(text)) !== null) {
+      lastVerdict = String(match[1] || '').toUpperCase();
+    }
+    if (lastVerdict === 'UNREVIEWED') sawUnreviewed = true;
+    else if (lastVerdict === 'CHANGES_REQUESTED') sawChangesRequested = true;
+    else if (lastVerdict === 'APPROVE' || lastVerdict === 'APPROVED') sawApproved = true;
+  }
+
+  if (sawUnreviewed) {
+    return {
+      status: 'unreviewed',
+      label: 'UNREVIEWED',
+      detail: 'Independent plan review did not complete — review carefully before approving.',
+    };
+  }
+  if (sawChangesRequested) {
+    return {
+      status: 'changes_requested',
+      label: 'CHANGES_REQUESTED',
+      detail: 'Independent plan reviewer requested changes that remain unresolved.',
+    };
+  }
+  if (sawApproved) {
+    return { status: 'approved', label: 'APPROVE', detail: '' };
+  }
+  return { status: 'none', label: '', detail: '' };
+}
+
+export function renderPlanReviewWarningHtml(prop, msg = null, { compact = false } = {}) {
+  const health = getPlanReviewHealth(prop, msg);
+  if (health.status !== 'unreviewed' && health.status !== 'changes_requested') {
+    return '';
+  }
+  const statusClass = health.status === 'unreviewed' ? 'is-unreviewed' : 'is-changes-requested';
+  if (compact) {
+    return `<span class="plan-review-pill ${statusClass}" title="${escapeHtml(health.detail)}">${renderIcon('alert-triangle', { size: 11 })} ${escapeHtml(health.label)}</span>`;
+  }
+  const heading =
+    health.status === 'unreviewed' ? 'UNREVIEWED Plan' : 'Unresolved CHANGES_REQUESTED';
+  return `<div class="plan-review-warning-banner ${statusClass}" role="alert"><span class="plan-review-warning-icon" aria-hidden="true">${renderIcon('alert-triangle', { size: 14 })}</span><div class="plan-review-warning-copy"><strong>${escapeHtml(heading)}</strong> <span>${escapeHtml(health.detail)}</span></div></div>`;
+}
+
 export function isAcpPermissionProposal(prop) {
   return prop?.payload?.kind === 'acp_permission';
 }
@@ -286,7 +435,12 @@ export function renderProposalActionButtonsHtml(
 
   if (prop.mode === 'dispatch') {
     const targetId = String(payload.target_item_id || '').trim();
+    const isAgentTarget = isAgentTargetId(targetId);
     const reqAction = payload.action || 'orchestrate';
+    const reqProfile = normalizePipelineProfile(
+      payload.pipeline_profile ?? payload.pipelineProfile,
+      DEFAULT_PIPELINE_PROFILE
+    );
     const reqHarness = String(payload.harness || '').trim();
     const reqModel = String(payload.model || '').trim();
     const reqEffort = String(payload.effort || payload.reasoning_effort || '').trim();
@@ -315,6 +469,13 @@ export function renderProposalActionButtonsHtml(
         </optgroup>
       </select>
     `;
+    const profileSelectHtml = isAgentTarget
+      ? ''
+      : `
+      <select class="select-sm dispatch-override-select dispatch-profile-select" data-dispatch-profile="${propId}" aria-label="Override pipeline profile" title="Ticket pipeline profile (fast / standard / thorough)">
+        ${renderPipelineProfileOptionsHtml({ selected: reqProfile, escapeHtml })}
+      </select>
+    `;
     const harnessSelectHtml = `
       <select class="select-sm dispatch-override-select dispatch-harness-select" data-dispatch-harness="${propId}" data-requested-harness="${escapeHtml(reqHarness)}" data-requested-model="${escapeHtml(reqModel)}" aria-label="Override dispatch harness" title="Override harness before running">
         ${renderDispatchHarnessOptionsHtml(harnessesCatalog, { selected: reqHarness, escapeHtml })}
@@ -338,7 +499,7 @@ export function renderProposalActionButtonsHtml(
     const targetBtn = targetId
       ? `<button type="button" class="btn btn-ghost ${sizeClass}" data-open-item="${escapeHtml(targetId)}">Open ${escapeHtml(targetId)}</button>`
       : '';
-    return `${selectHtml}${harnessSelectHtml}${modelSelectHtml}${effortSelectHtml}<button type="button" class="btn btn-primary ${sizeClass}" data-approve-dispatch="${propId}" data-dispatch-target="${escapeHtml(targetId)}">${escapeHtml(runLabel)}</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-dismiss="${propId}">Dismiss</button>${targetBtn}`;
+    return `${selectHtml}${profileSelectHtml}${harnessSelectHtml}${modelSelectHtml}${effortSelectHtml}<button type="button" class="btn btn-primary ${sizeClass}" data-approve-dispatch="${propId}" data-dispatch-target="${escapeHtml(targetId)}">${escapeHtml(runLabel)}</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-dismiss="${propId}">Dismiss</button>${targetBtn}`;
   }
 
   if (prop.mode === 'plan') {
@@ -421,6 +582,7 @@ export function formatProposalStatusLabel(prop, msg = null) {
   }
   if (mode === 'dispatch' && resolution?.action) {
     const parts = [status, resolution.action];
+    if (resolution.pipeline_profile) parts.push(`profile:${resolution.pipeline_profile}`);
     if (resolution.harness) parts.push(resolution.harness);
     if (resolution.model) parts.push(resolution.model);
     if (resolution.effort) parts.push(`effort:${resolution.effort}`);

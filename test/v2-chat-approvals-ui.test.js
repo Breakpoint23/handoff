@@ -5,6 +5,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  getPlanMarkdownSource,
+  extractDecisionLedgerCounts,
+  renderDecisionLedgerSummaryPillsHtml,
+  decorateDecisionLedgerHtml,
   getApprovalModeMeta,
   buildCompactApprovalMetaPillsHtml,
   renderCompactApprovalCardHtml,
@@ -1225,4 +1229,201 @@ test('FEAT-047: bindMarkdownEvents forwards onJumpToDiffFile and bindChangeMapEv
   assert.equal(rowBackend.open, true);
 
   assert.equal(jumpToChangeMapFile(cmContainer, 'src/nonexistent.js'), false);
+});
+
+test('FEAT-113: Plan cards render CSP-safe Decision Ledger badges, UNREVIEWED & CHANGES_REQUESTED warnings, and handle >800-char runner append_note shape without duplication', () => {
+  const longPreamble = 'Plan section details. '.repeat(45); // > 900 chars so summary truncates before ledger & footer
+  const fullPlanMarkdown = [
+    '## Section 0 — Brief',
+    longPreamble,
+    '## Decision Ledger',
+    '| Decision | Status |',
+    '|---|---|',
+    '| Profile default | `USER-DECIDED` |',
+    '| Badge palette | `AGENT-PROPOSED` |',
+    '| Split layout | UNRESOLVED-DEFAULTED |',
+    '| Extra choice | `USER-DECIDED` |',
+    '',
+    '```js',
+    '// Code block tags must NOT be counted: USER-DECIDED AGENT-PROPOSED UNRESOLVED-DEFAULTED',
+    '```',
+    '',
+    '~~~txt',
+    'Tilde fenced code block tag USER-DECIDED must also be ignored',
+    '~~~',
+    '',
+    'Partial token MY-USER-DECIDED-X must be ignored.',
+    '',
+    '> **Plan Review (`CHANGES_REQUESTED` after revision):** Post-revision re-review by `codex / gpt-5` still noted remaining items after 1 revision cycle.',
+  ].join('\n');
+
+  const runnerPlanProp = makeProposal({
+    id: 'prop-plan-runner-113',
+    item_id: 'FEAT-113',
+    mode: 'plan',
+    title: 'Proposed Plan for FEAT-113',
+    summary: fullPlanMarkdown.slice(0, 800),
+    payload: {
+      append_note: `#### Proposed Plan\n\n${fullPlanMarkdown}`,
+    },
+  });
+  const linkedMsg = {
+    id: 501,
+    kind: 'approval_request',
+    content: fullPlanMarkdown.slice(0, 800),
+    created_at: runnerPlanProp.created_at,
+  };
+
+  // Single source of truth picks full payload.append_note over truncated summary
+  const source = getPlanMarkdownSource(runnerPlanProp, linkedMsg);
+  assert.ok(source.includes('UNRESOLVED-DEFAULTED'));
+  assert.ok(source.includes('CHANGES_REQUESTED'));
+
+  // Exact ledger counts (fenced code & partial identifier excluded, no double-counting)
+  const counts = extractDecisionLedgerCounts(source);
+  assert.deepEqual(counts, {
+    userDecided: 2,
+    agentProposed: 1,
+    unresolvedDefaulted: 1,
+    total: 4,
+  });
+
+  const ledgerSummaryHtml = renderDecisionLedgerSummaryPillsHtml(runnerPlanProp, linkedMsg);
+  assert.ok(ledgerSummaryHtml.includes('decision-ledger-pill is-user-decided'));
+  assert.ok(ledgerSummaryHtml.includes('USER-DECIDED <strong>2</strong>'));
+  assert.ok(ledgerSummaryHtml.includes('decision-ledger-pill is-agent-proposed'));
+  assert.ok(ledgerSummaryHtml.includes('AGENT-PROPOSED <strong>1</strong>'));
+  assert.ok(ledgerSummaryHtml.includes('decision-ledger-pill is-unresolved-defaulted'));
+  assert.ok(ledgerSummaryHtml.includes('UNRESOLVED-DEFAULTED <strong>1</strong>'));
+
+  // Compact pending card surfaces CHANGES_REQUESTED warning + ledger badges, strictly CSP-safe
+  const compactHtml = renderCompactApprovalCardHtml(runnerPlanProp, linkedMsg);
+  assert.ok(compactHtml.includes('is-plan-warning'));
+  assert.ok(compactHtml.includes('is-plan-changes-requested'));
+  assert.ok(compactHtml.includes('plan-review-pill is-changes-requested'));
+  assert.ok(compactHtml.includes('plan-review-warning-banner is-changes-requested'));
+  assert.ok(compactHtml.includes('role="alert"'));
+  assert.ok(compactHtml.includes('decision-ledger-pill is-user-decided'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(compactHtml));
+  assert.ok(!/\sstyle\s*=/i.test(compactHtml));
+
+  // Detail modal renders full plan with decorated ledger badges, warning banner, and zero duplicate truncated Summary section
+  const modal = renderApprovalDetailModalHtml({
+    prop: runnerPlanProp,
+    msg: linkedMsg,
+    renderMarkdown,
+  });
+  assert.ok(modal.bodyHtml.includes('plan-review-warning-banner is-changes-requested'));
+  assert.ok(modal.bodyHtml.includes('approval-plan-ledger-pills'));
+  assert.ok(modal.bodyHtml.includes('decision-ledger-pill is-user-decided'));
+  assert.ok(modal.bodyHtml.includes('decision-ledger-pill is-agent-proposed'));
+  assert.ok(modal.bodyHtml.includes('decision-ledger-pill is-unresolved-defaulted'));
+  assert.ok(modal.bodyHtml.includes('MY-USER-DECIDED-X'));
+  assert.equal(
+    modal.bodyHtml.includes('<div class="approval-detail-section-label">Summary</div>'),
+    false,
+    'Truncated 800-char summary must not duplicate full append_note plan section'
+  );
+  assert.equal(
+    modal.bodyHtml.includes('<div class="approval-detail-section-label">Details</div>'),
+    false,
+    'Truncated msg.content already inside append_note must not render a duplicate Details section'
+  );
+  assert.ok(!/\son[a-z]+\s*=/i.test(modal.bodyHtml));
+
+  // UNREVIEWED plan via structured payload.unreviewed_plan: true AND via footer text
+  const unreviewedStructured = makeProposal({
+    id: 'prop-plan-unrev-1',
+    mode: 'plan',
+    title: 'Unreviewed Plan',
+    summary: 'Short plan with `USER-DECIDED` tag.',
+    payload: { unreviewed_plan: true },
+  });
+  const unrevCard = renderCompactApprovalCardHtml(unreviewedStructured);
+  assert.ok(unrevCard.includes('is-plan-warning'));
+  assert.ok(unrevCard.includes('is-plan-unreviewed'));
+  assert.ok(unrevCard.includes('plan-review-pill is-unreviewed'));
+  assert.ok(unrevCard.includes('plan-review-warning-banner is-unreviewed'));
+  assert.ok(unrevCard.includes('UNREVIEWED'));
+
+  const unrevFooter = makeProposal({
+    id: 'prop-plan-unrev-2',
+    mode: 'plan',
+    title: 'Unreviewed Footer Plan',
+    summary: 'Plan summary',
+    payload: {
+      append_note: '#### Proposed Plan\n\n> **Plan Review (`UNREVIEWED`):** Warning — reviewer timed out.',
+    },
+  });
+  const unrevFooterModal = renderApprovalDetailModalHtml({ prop: unrevFooter, renderMarkdown });
+  assert.ok(unrevFooterModal.bodyHtml.includes('plan-review-warning-banner is-unreviewed'));
+
+  // decorateDecisionLedgerHtml skips <pre>, visual-preview source, HTML attributes, multi-token <code>, partial identifiers, and lowercase
+  const rawHtml = [
+    '<p>Status: <code>USER-DECIDED</code> and [AGENT-PROPOSED] and UNRESOLVED-DEFAULTED</p>',
+    '<p>Ignore MY-USER-DECIDED-X, USER-DECIDED_2, and user-decided</p>',
+    '<p><span title="USER-DECIDED" data-tag="AGENT-PROPOSED">Safe attr</span></p>',
+    '<p><code>const tag = "USER-DECIDED";</code></p>',
+    '<pre class="md-visual-source hidden">graph TD; A[USER-DECIDED] --> B[AGENT-PROPOSED]</pre>',
+    '<pre><code>UNRESOLVED-DEFAULTED</code></pre>',
+  ].join('\n');
+  const decorated = decorateDecisionLedgerHtml(rawHtml);
+  assert.equal((decorated.match(/decision-ledger-pill is-user-decided/g) || []).length, 1);
+  assert.equal((decorated.match(/decision-ledger-pill is-agent-proposed/g) || []).length, 1);
+  assert.equal((decorated.match(/decision-ledger-pill is-unresolved-defaulted/g) || []).length, 1);
+  assert.ok(decorated.includes('title="USER-DECIDED" data-tag="AGENT-PROPOSED"'));
+  assert.ok(decorated.includes('<code>const tag = "USER-DECIDED";</code>'));
+  assert.ok(
+    decorated.includes(
+      '<pre class="md-visual-source hidden">graph TD; A[USER-DECIDED] --> B[AGENT-PROPOSED]</pre>'
+    )
+  );
+  assert.ok(decorated.includes('<pre><code>UNRESOLVED-DEFAULTED</code></pre>'));
+  assert.ok(decorated.includes('Ignore MY-USER-DECIDED-X, USER-DECIDED_2, and user-decided'));
+
+  // getApprovalRenderKey invalidates on review health, ledger counts, append_note length, and pipeline_profile changes
+  const cleanPlan = makeProposal({
+    id: 'prop-plan-key',
+    mode: 'plan',
+    summary: 'Base plan',
+    payload: { append_note: 'Base plan' },
+  });
+  const keyClean = getApprovalRenderKey(cleanPlan);
+  const keyUnrev = getApprovalRenderKey({
+    ...cleanPlan,
+    payload: { append_note: 'Base plan', unreviewed_plan: true },
+  });
+  const keyLedger = getApprovalRenderKey({
+    ...cleanPlan,
+    payload: { append_note: 'Base plan USER-DECIDED' },
+  });
+  assert.notEqual(keyClean, keyUnrev);
+  assert.notEqual(keyClean, keyLedger);
+
+  const dispProp = makeProposal({
+    id: 'prop-disp-key',
+    mode: 'dispatch',
+    payload: { target_item_id: 'FEAT-113', action: 'orchestrate', pipeline_profile: 'fast' },
+  });
+  assert.notEqual(
+    getApprovalRenderKey(dispProp),
+    getApprovalRenderKey({ ...dispProp, payload: { ...dispProp.payload, pipeline_profile: 'thorough' } })
+  );
+
+  // Dispatch detail & compact pills render Profile for tickets and omit for AGENT-* targets
+  const ticketDispDetail = renderDispatchDetailHtml(dispProp, { renderMarkdown });
+  assert.ok(ticketDispDetail.includes('Profile'));
+  assert.ok(ticketDispDetail.includes('<code>fast</code>'));
+  const ticketDispPills = buildCompactApprovalMetaPillsHtml(dispProp);
+  assert.ok(ticketDispPills.includes('profile:fast'));
+
+  const agentDispProp = makeProposal({
+    id: 'prop-disp-agent',
+    mode: 'dispatch',
+    payload: { target_item_id: 'AGENT-HANDOFF', action: 'message', pipeline_profile: 'fast' },
+  });
+  const agentDispDetail = renderDispatchDetailHtml(agentDispProp, { renderMarkdown });
+  assert.equal(agentDispDetail.includes('>Profile<'), false);
+  const agentDispPills = buildCompactApprovalMetaPillsHtml(agentDispProp);
+  assert.equal(agentDispPills.includes('profile:'), false);
 });

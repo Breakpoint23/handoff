@@ -40,6 +40,10 @@ import {
   renderDrawerHeaderSummaryHtml,
 } from './chat-workbench.js';
 import {
+  DEFAULT_PIPELINE_PROFILE,
+  normalizePipelineProfile,
+} from './approvals.js';
+import {
   renderCompactApprovalCardHtml,
   renderPendingApprovalsStripHtml,
   getApprovalRenderKey,
@@ -254,6 +258,7 @@ export function createChatPaneController({
     streamingAfterTool: false,
     liveThought: null,
     chatAction: 'orchestrate',
+    chatPipelineProfile: DEFAULT_PIPELINE_PROFILE,
     sending: false,
   };
 
@@ -304,6 +309,20 @@ export function createChatPaneController({
     els.modePill.classList.toggle('popover-open', next);
   };
 
+  const syncProfileSelect = () => {
+    const sel = els.profileSelect;
+    const isAgent = isAgentItem(paneState.item, paneState.itemId);
+    paneState.chatPipelineProfile = normalizePipelineProfile(
+      paneState.chatPipelineProfile,
+      DEFAULT_PIPELINE_PROFILE
+    );
+    if (!sel) return;
+    sel.classList?.toggle?.('hidden', isAgent);
+    if (!isAgent) {
+      sel.value = paneState.chatPipelineProfile;
+    }
+  };
+
   const setChatAction = (action) => {
     const isAgent = isAgentItem(paneState.item, paneState.itemId);
     const allowHandsOn = getCtx().features?.handsOnAgents !== false;
@@ -342,6 +361,7 @@ export function createChatPaneController({
         allowHandsOn,
       });
     }
+    syncProfileSelect();
     setModePopoverOpen(false);
   };
 
@@ -869,6 +889,7 @@ export function createChatPaneController({
       proposals: paneState.proposals,
       hasMoreMessages: paneState.hasMoreMessages,
       chatAction: paneState.chatAction,
+      chatPipelineProfile: paneState.chatPipelineProfile,
     };
 
     const cached = findCachedItem(cleanId);
@@ -885,6 +906,10 @@ export function createChatPaneController({
     paneState.streamingText = '';
     paneState.streamingAfterTool = false;
     paneState.liveThought = null;
+    paneState.chatPipelineProfile = normalizePipelineProfile(
+      cached?.pipeline_profile ?? cached?.pipelineProfile,
+      DEFAULT_PIPELINE_PROFILE
+    );
     resetActivityExpandState(expandState);
 
     if (els.timeline) {
@@ -916,6 +941,10 @@ export function createChatPaneController({
       paneState.proposals = data.proposals || [];
       paneState.hasMoreMessages = totalMessages > mergedMessages.length;
       paneState.loadingEarlier = false;
+      paneState.chatPipelineProfile = normalizePipelineProfile(
+        paneState.item?.pipeline_profile ?? paneState.item?.pipelineProfile,
+        paneState.chatPipelineProfile
+      );
       setChatAction(getDefaultChatAction(isAgentItem(paneState.item, cleanId)));
       renderChat({ forceScroll });
       onChatUpdated?.();
@@ -930,6 +959,7 @@ export function createChatPaneController({
       paneState.proposals = snapshot.proposals;
       paneState.hasMoreMessages = snapshot.hasMoreMessages;
       paneState.chatAction = snapshot.chatAction;
+      paneState.chatPipelineProfile = snapshot.chatPipelineProfile;
       paneState.streamingText = '';
       paneState.streamingAfterTool = false;
       paneState.liveThought = null;
@@ -941,6 +971,7 @@ export function createChatPaneController({
         setChatAction(snapshot.chatAction);
         renderChat({ preserveScroll: true });
       } else {
+        syncProfileSelect();
         showPicker();
       }
       showToast(err?.message || 'Unable to open split chat thread', 'error');
@@ -1126,6 +1157,15 @@ export function createChatPaneController({
     const effort = paneState.item?.chat_effort || '';
     const allowHandsOn = ctx.features?.handsOnAgents !== false;
     const normalizedAction = normalizeChatAction(paneState.chatAction, isAgent, { allowHandsOn });
+    const pipelineProfile = !isAgent
+      ? normalizePipelineProfile(
+          els.profileSelect?.value || paneState.chatPipelineProfile,
+          DEFAULT_PIPELINE_PROFILE
+        )
+      : '';
+    if (!isAgent) {
+      paneState.chatPipelineProfile = pipelineProfile;
+    }
     const payload = isAgent
       ? {
           action: normalizedAction,
@@ -1139,6 +1179,7 @@ export function createChatPaneController({
           action: normalizedAction,
           content: text,
           harness,
+          pipelineProfile,
           ...(model ? { model } : {}),
           ...(effort ? { effort } : {}),
         };
@@ -1234,6 +1275,7 @@ export function createChatPaneController({
       modePill: queryRole(root, 'modePill'),
       modePillIcon: queryRole(root, 'modePillIcon'),
       modePillLabel: queryRole(root, 'modePillLabel'),
+      profileSelect: queryRole(root, 'profileSelect'),
       input: queryRole(root, 'input'),
       stopBtn: queryRole(root, 'stopBtn'),
       sendBtn: queryRole(root, 'sendBtn'),
@@ -1410,6 +1452,13 @@ export function createChatPaneController({
       els.input?.focus?.();
     });
 
+    els.profileSelect?.addEventListener?.('change', (e) => {
+      paneState.chatPipelineProfile = normalizePipelineProfile(
+        e?.target?.value ?? els.profileSelect?.value,
+        DEFAULT_PIPELINE_PROFILE
+      );
+    });
+
     els.sendBtn?.addEventListener?.('click', () => {
       sendMessage();
     });
@@ -1450,6 +1499,7 @@ export function createChatPaneController({
       doc.addEventListener('click', docClickHandler);
     }
 
+    syncProfileSelect();
     syncViewVisibility();
     renderHeader();
     return true;
@@ -1484,6 +1534,7 @@ export function createChatPaneController({
     paneState.streamingText = '';
     paneState.streamingAfterTool = false;
     paneState.liveThought = null;
+    paneState.chatPipelineProfile = DEFAULT_PIPELINE_PROFILE;
     paneState.sending = false;
     els = {};
     mounted = false;
