@@ -11623,12 +11623,20 @@ body.terminal-resizing .drawer-workbench {
   display: flex;
   flex-direction: column;
   min-width: 0;
+}
+
+.qa-tree-pane {
+  overflow: visible;
+}
+
+.qa-detail-pane {
   overflow: hidden;
 }
 
 .qa-tree-toolbar {
   padding: 10px 12px;
   border-bottom: 1px solid var(--border);
+  border-radius: var(--radius) var(--radius) 0 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -12643,9 +12651,10 @@ body.terminal-resizing .drawer-workbench {
 .qa-filter-popover-panel {
   position: absolute;
   top: calc(100% + 6px);
-  right: 0;
+  left: 0;
+  right: auto;
   z-index: 20;
-  min-width: 280px;
+  width: min(320px, calc(100vw - 48px));
   max-width: 360px;
   padding: 10px 12px;
   border-radius: var(--radius);

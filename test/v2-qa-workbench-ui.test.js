@@ -1949,3 +1949,114 @@ test('FEAT-108 controller: defaults to Findings when open findings > 0, submits 
   dispatchClick({}, '[data-qa-clear-surface]');
   assert.equal(appState.qa.surfaceFilter, 'all');
 });
+
+
+test('FEAT-108 review fix: Tree Filter Popover anchors left with overflow visible on .qa-tree-pane (never clipped off-left or bottom)', () => {
+  const stylesCss = fs.readFileSync(path.resolve('public/styles.css'), 'utf8');
+
+  // .qa-tree-pane must keep overflow: visible so the filter popover is not clipped on wrapped rows or short trees
+  assert.match(stylesCss, /\.qa-tree-pane\s*\{[^}]*overflow:\s*visible;/);
+  // .qa-tree-toolbar preserves rounded top corners now that .qa-tree-pane is overflow: visible
+  assert.match(stylesCss, /\.qa-tree-toolbar\s*\{[^}]*border-radius:/);
+  // .qa-filter-popover-panel anchors to left: 0; right: auto (not right: 0) with responsive width
+  const panelBlock = stylesCss.match(/\.qa-filter-popover-panel\s*\{[^}]*\}/);
+  assert.ok(panelBlock, '.qa-filter-popover-panel CSS rule must exist');
+  assert.match(panelBlock[0], /left:\s*0;/);
+  assert.match(panelBlock[0], /right:\s*auto;/);
+  assert.equal(/right:\s*0;/.test(panelBlock[0]), false, '.qa-filter-popover-panel must not anchor to right: 0');
+});
+
+test('FEAT-108 review fix: QA-<SLUG> live Idle/Running status pill re-renders on runners.active and session_update across all 3 tabs', async () => {
+  let latestStreamHandlers = null;
+  let runnersChangedCalls = 0;
+  const mockContainer = {
+    innerHTML: '',
+    ownerDocument: { activeElement: null },
+    contains: () => false,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  };
+
+  const appState = {
+    view: 'qa',
+    project: 'handoff',
+    projects: [{ slug: 'handoff', name: 'Handoff' }],
+    config: { features: { qaPlugins: true } },
+    runners: { onlineRunners: 1, active: [] },
+    qa: createQaWorkbenchState(),
+  };
+
+  const controller = createQaWorkbenchController({
+    api: {
+      getQaOverview: async () => ({ ok: true, qaPluginsEnabled: true, projects: [] }),
+      getProjectQa: async () => ({
+        project: { slug: 'handoff', name: 'Handoff' },
+        qaPluginsEnabled: true,
+        onboardingStatus: 'ready',
+        qaAgentItemId: 'QA-HANDOFF',
+        qaMessages: [],
+        state: {
+          manifest_present: true,
+          manifest_valid: true,
+          schema_version: 2,
+          tree_snapshot: makeSampleTreeSnapshot(),
+        },
+        staleness: { summary: { total: 2, stale: 0, fresh: 2 }, modulesById: {} },
+        runs: [],
+        findings: [{ id: 'f-open', tier: 'blocker', status: 'open', title: 'Open blocker' }],
+        comments: [],
+      }),
+    },
+    connectMultiItemStream: (_ids, handlers) => {
+      latestStreamHandlers = handlers;
+      return { close: () => {}, isClosed: () => false, reconnect: () => {} };
+    },
+    getState: () => appState,
+    getContainer: () => mockContainer,
+    onRunnersChanged: async () => {
+      runnersChangedCalls += 1;
+    },
+  });
+
+  // Initial load with open finding starts on Findings & Tickets tab in Idle state
+  await controller.refreshView({ slug: 'handoff' });
+  assert.equal(appState.qa.activeTab, 'findings');
+  assert.ok(mockContainer.innerHTML.includes('<span>Idle</span>'));
+  assert.equal(mockContainer.innerHTML.includes('qa-status-pill is-running'), false);
+
+  // 1. runners.active updates (simulating refreshRunners() calling syncStream()) while on Findings tab -> Idle -> Running
+  appState.runners.active = [
+    { id: 'sess-qa-1', project: 'handoff', item_id: 'QA-HANDOFF', status: 'running', metadata: { qa_mode: 'bug-hunt' } },
+  ];
+  controller.syncStream();
+  assert.ok(mockContainer.innerHTML.includes('qa-status-pill is-running'), 'Header pill must flip to Running on Findings tab');
+  assert.ok(mockContainer.innerHTML.includes('<span>Running</span>'));
+
+  // 2. runners.active clears on completion -> Running -> Idle
+  appState.runners.active = [];
+  controller.syncStream();
+  assert.equal(mockContainer.innerHTML.includes('qa-status-pill is-running'), false, 'Header pill must flip back to Idle when runners.active clears');
+  assert.ok(mockContainer.innerHTML.includes('<span>Idle</span>'));
+
+  // 3. Switch to Tree tab and verify SSE session_update flips Idle -> Running -> Idle even if runners.active lags behind
+  appState.qa.activeTab = 'tree';
+  controller.render();
+  assert.ok(mockContainer.innerHTML.includes('<span>Idle</span>'));
+
+  latestStreamHandlers.session_update({
+    session: { id: 'sess-qa-2', project: 'handoff', item_id: 'QA-HANDOFF', status: 'running', metadata: { qa_mode: 'bug-hunt' } },
+  });
+  assert.ok(mockContainer.innerHTML.includes('qa-status-pill is-running'), 'SSE session_update running must update header pill on Tree tab');
+
+  // Even if stale runners.active still contains sess-qa-2 when completed SSE arrives, header flips immediately to Idle
+  appState.runners.active = [
+    { id: 'sess-qa-2', project: 'handoff', item_id: 'QA-HANDOFF', status: 'running', metadata: { qa_mode: 'bug-hunt' } },
+  ];
+  latestStreamHandlers.session_update({
+    session: { id: 'sess-qa-2', project: 'handoff', item_id: 'QA-HANDOFF', status: 'completed', metadata: { qa_mode: 'bug-hunt' } },
+  });
+  assert.equal(mockContainer.innerHTML.includes('qa-status-pill is-running'), false, 'Terminal SSE session_update must flip header pill to Idle immediately');
+  assert.ok(mockContainer.innerHTML.includes('<span>Idle</span>'));
+  assert.ok(runnersChangedCalls >= 1, 'Terminal SSE session_update should trigger runner refresh');
+});

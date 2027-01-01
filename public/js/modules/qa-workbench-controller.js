@@ -137,7 +137,10 @@ export function createQaWorkbenchController({
 } = {}) {
   let qaStream = null;
   let qaStreamKey = '';
+  let lastRenderedLiveStateKey = '';
   const activeQaSessionIdsByProject = new Map(); // slug -> Set<sessionId>
+  const seenInRunnersActiveIds = new Set();
+  const terminalQaSessionIds = new Set();
 
   function getQaState() {
     return getState().qa;
@@ -160,8 +163,34 @@ export function createQaWorkbenchController({
       set = new Set();
       activeQaSessionIdsByProject.set(cleanSlug, set);
     }
-    if (isActive) set.add(cleanId);
-    else set.delete(cleanId);
+    if (isActive) {
+      set.add(cleanId);
+      terminalQaSessionIds.delete(cleanId);
+    } else {
+      set.delete(cleanId);
+      terminalQaSessionIds.add(cleanId);
+      if (terminalQaSessionIds.size > 100) {
+        const oldest = terminalQaSessionIds.values().next().value;
+        if (oldest !== undefined) terminalQaSessionIds.delete(oldest);
+      }
+    }
+  }
+
+  function isProjectQaLiveRunning(slug, appState = getState()) {
+    const cleanSlug = String(slug || '').trim();
+    if (!cleanSlug || cleanSlug === 'all' || cleanSlug === 'general') return false;
+    const tracked = activeQaSessionIdsByProject.get(cleanSlug);
+    if (tracked && tracked.size > 0) return true;
+    const activeSessions = Array.isArray(appState?.runners?.active) ? appState.runners.active : [];
+    return activeSessions.some((sess) => {
+      if (!sess || !isQaSession(sess)) return false;
+      if (!LIVE_SESSION_STATUSES.has(String(sess.status || ''))) return false;
+      const sessProj = String(sess.project || '').trim();
+      if (sessProj && sessProj !== cleanSlug) return false;
+      const sessId = String(sess.id || '').trim();
+      if (sessId && terminalQaSessionIds.has(sessId)) return false;
+      return true;
+    });
   }
 
   function getActiveQaSessionIdSet(slug) {
@@ -190,6 +219,7 @@ export function createQaWorkbenchController({
       qaStream = null;
     }
     qaStreamKey = '';
+    lastRenderedLiveStateKey = '';
   }
 
   function reconnectStreamIfClosed() {
@@ -200,6 +230,7 @@ export function createQaWorkbenchController({
 
   function resetProjectSelection() {
     const qa = getQaState();
+    lastRenderedLiveStateKey = '';
     qa.tabInitForProject = '';
     qa.findingsSegment = 'open';
     qa.selectedFindingId = '';
@@ -246,12 +277,37 @@ export function createQaWorkbenchController({
     }
   }
 
-  function syncStream() {
+  function syncStream({ syncRender = true } = {}) {
     const appState = getState();
     const slug = appState.project;
     if (appState.view !== 'qa' || !slug || slug === 'all' || slug === 'general') {
       disconnectStream();
       return;
+    }
+
+    // Reconcile tracked/terminal QA session sets against fresh runners.active snapshot
+    const activeIds = new Set(
+      (Array.isArray(appState.runners?.active) ? appState.runners.active : [])
+        .map((s) => String(s?.id || '').trim())
+        .filter(Boolean)
+    );
+    for (const id of activeIds) seenInRunnersActiveIds.add(id);
+    for (const id of [...terminalQaSessionIds]) {
+      if (!activeIds.has(id)) terminalQaSessionIds.delete(id);
+    }
+    const trackedForSlug = activeQaSessionIdsByProject.get(slug);
+    if (trackedForSlug) {
+      for (const id of [...trackedForSlug]) {
+        if (seenInRunnersActiveIds.has(id) && !activeIds.has(id)) {
+          trackedForSlug.delete(id);
+          seenInRunnersActiveIds.delete(id);
+        }
+      }
+    }
+    if (seenInRunnersActiveIds.size > 200) {
+      for (const id of [...seenInRunnersActiveIds]) {
+        if (!activeIds.has(id)) seenInRunnersActiveIds.delete(id);
+      }
     }
 
     const dedicatedQaId = getDedicatedQaChannelId(slug);
@@ -261,79 +317,94 @@ export function createQaWorkbenchController({
       activeSessions: appState.runners?.active || [],
     });
     const nextKey = `${slug}:${itemIds.join(',')}`;
-    if (qaStreamKey === nextKey && qaStream && !qaStream.isClosed?.()) {
-      return;
-    }
+    const streamNeedsConnect = qaStreamKey !== nextKey || !qaStream || Boolean(qaStream.isClosed?.());
 
-    disconnectStream();
-    qaStreamKey = nextKey;
-    qaStream = connectMultiItemStream(itemIds, {
-      onReconnect: () => {
-        const cur = getState();
-        if (cur.view === 'qa' && cur.project === slug) {
-          refreshView({ slug, silent: true }).catch(() => {});
-        }
-      },
-      session_update: ({ session }) => {
-        if (!session || !isQaSession(session)) return;
-        const sessProj = String(session.project || '').trim();
-        if (sessProj && sessProj !== slug) return;
-
-        const isLive = LIVE_SESSION_STATUSES.has(String(session.status || ''));
-        trackQaSessionId(slug, session.id, isLive);
-
-        const meta = session.metadata && typeof session.metadata === 'object' ? session.metadata : {};
-        const verdict = meta.orchestration?.qaVerdict ? ` (${meta.orchestration.qaVerdict})` : '';
-        const modeTag =
-          meta.qa_mode === 'stage-qa' || meta.stage === 'qa' || meta.orchestration?.qaMode === 'stage_qa'
-            ? 'Stage QA'
-            : 'QA Session';
-        pushLiveFeedEntry(slug, {
-          sender: modeTag,
-          kind: session.status === 'failed' ? 'error' : 'status',
-          text: `${session.item_id ? `[${session.item_id}] ` : ''}Session ${session.status}${verdict}${session.error ? `: ${session.error}` : ''}`,
-          at: session.updated_at || new Date().toISOString(),
-        });
-
-        const cur = getState();
-        if (cur.view === 'qa' && cur.project === slug) {
-          if (cur.qa.activeTab === 'agent') render();
-          if (['completed', 'failed', 'cancelled'].includes(session.status)) {
+    if (streamNeedsConnect) {
+      if (qaStream) {
+        qaStream.close();
+        qaStream = null;
+      }
+      qaStreamKey = nextKey;
+      qaStream = connectMultiItemStream(itemIds, {
+        onReconnect: () => {
+          const cur = getState();
+          if (cur.view === 'qa' && cur.project === slug) {
             refreshView({ slug, silent: true }).catch(() => {});
           }
-        }
-      },
-      message: ({ message }) => {
-        if (!message) return;
-        const rawContent = String(message.content || '').trim();
-        if (!rawContent) return;
-        const cur = getState();
-        const curDedicatedId = getDedicatedQaChannelId(slug);
-        const msgItemId = String(message.item_id || '').trim().toUpperCase();
+        },
+        session_update: ({ session }) => {
+          if (!session || !isQaSession(session)) return;
+          const sessProj = String(session.project || '').trim();
+          if (sessProj && sessProj !== slug) return;
 
-        const isDedicatedChannelMsg = Boolean(curDedicatedId && msgItemId === curDedicatedId);
-        if (!isDedicatedChannelMsg) {
-          const allowedStageQa = isStageQaTicketMessage({
-            message,
-            activeQaSessionIds: getActiveQaSessionIdSet(slug),
-            activeSessions: cur.runners?.active || [],
-            knownRunSessionIds: getKnownRunSessionIdSet(slug),
+          const isLive = LIVE_SESSION_STATUSES.has(String(session.status || ''));
+          trackQaSessionId(slug, session.id, isLive);
+
+          const meta = session.metadata && typeof session.metadata === 'object' ? session.metadata : {};
+          const verdict = meta.orchestration?.qaVerdict ? ` (${meta.orchestration.qaVerdict})` : '';
+          const modeTag =
+            meta.qa_mode === 'stage-qa' || meta.stage === 'qa' || meta.orchestration?.qaMode === 'stage_qa'
+              ? 'Stage QA'
+              : 'QA Session';
+          pushLiveFeedEntry(slug, {
+            sender: modeTag,
+            kind: session.status === 'failed' ? 'error' : 'status',
+            text: `${session.item_id ? `[${session.item_id}] ` : ''}Session ${session.status}${verdict}${session.error ? `: ${session.error}` : ''}`,
+            at: session.updated_at || new Date().toISOString(),
           });
-          if (!allowedStageQa) return;
-        }
 
-        pushLiveFeedEntry(slug, {
-          id: message.id,
-          sender: message.sender_name || message.sender_type || 'QA Agent',
-          kind: message.kind || 'text',
-          text: rawContent,
-          at: message.created_at || new Date().toISOString(),
-        });
-        if (cur.view === 'qa' && cur.project === slug && cur.qa.activeTab === 'agent') {
-          render();
-        }
-      },
-    });
+          const cur = getState();
+          if (cur.view === 'qa' && cur.project === slug) {
+            const nextLiveKey = `${slug}:${isProjectQaLiveRunning(slug, cur) ? '1' : '0'}`;
+            const liveStateChanged = Boolean(
+              lastRenderedLiveStateKey && nextLiveKey !== lastRenderedLiveStateKey
+            );
+            if (cur.qa.activeTab === 'agent' || liveStateChanged) render();
+            if (['completed', 'failed', 'cancelled'].includes(session.status)) {
+              refreshView({ slug, silent: true }).catch(() => {});
+              onRunnersChanged().catch(() => {});
+            }
+          }
+        },
+        message: ({ message }) => {
+          if (!message) return;
+          const rawContent = String(message.content || '').trim();
+          if (!rawContent) return;
+          const cur = getState();
+          const curDedicatedId = getDedicatedQaChannelId(slug);
+          const msgItemId = String(message.item_id || '').trim().toUpperCase();
+
+          const isDedicatedChannelMsg = Boolean(curDedicatedId && msgItemId === curDedicatedId);
+          if (!isDedicatedChannelMsg) {
+            const allowedStageQa = isStageQaTicketMessage({
+              message,
+              activeQaSessionIds: getActiveQaSessionIdSet(slug),
+              activeSessions: cur.runners?.active || [],
+              knownRunSessionIds: getKnownRunSessionIdSet(slug),
+            });
+            if (!allowedStageQa) return;
+          }
+
+          pushLiveFeedEntry(slug, {
+            id: message.id,
+            sender: message.sender_name || message.sender_type || 'QA Agent',
+            kind: message.kind || 'text',
+            text: rawContent,
+            at: message.created_at || new Date().toISOString(),
+          });
+          if (cur.view === 'qa' && cur.project === slug && cur.qa.activeTab === 'agent') {
+            render();
+          }
+        },
+      });
+    }
+
+    if (syncRender && lastRenderedLiveStateKey) {
+      const nextLiveKey = `${slug}:${isProjectQaLiveRunning(slug, appState) ? '1' : '0'}`;
+      if (nextLiveKey !== lastRenderedLiveStateKey) {
+        render();
+      }
+    }
   }
 
   async function refreshOverview() {
@@ -451,7 +522,7 @@ export function createQaWorkbenchController({
   function render({ focusNodeId = '' } = {}) {
     const container = getContainer();
     if (!container) return;
-    syncStream();
+    syncStream({ syncRender: false });
 
     const appState = getState();
     const qa = appState.qa;
@@ -495,6 +566,7 @@ export function createQaWorkbenchController({
       qa.overview?.qaPluginsEnabled !== false && appState.config?.features?.qaPlugins !== false;
 
     if (isAll) {
+      lastRenderedLiveStateKey = '';
       container.innerHTML = renderQaOverviewHtml({
         overview: qa.overview,
         runners: appState.runners,
@@ -503,6 +575,8 @@ export function createQaWorkbenchController({
         error: qa.error,
       });
     } else {
+      const liveRunning = isProjectQaLiveRunning(appState.project, appState);
+      lastRenderedLiveStateKey = `${appState.project}:${liveRunning ? '1' : '0'}`;
       const projectQa = qa.byProject[appState.project] || {
         project: (appState.projects || []).find((p) => p.slug === appState.project) || {
           slug: appState.project,
@@ -524,6 +598,7 @@ export function createQaWorkbenchController({
         uiState: {
           ...qa,
           projectSlug: appState.project,
+          isLiveRunning: liveRunning,
         },
         runners: appState.runners,
         liveFeed: qa.liveFeedByProject[appState.project] || [],

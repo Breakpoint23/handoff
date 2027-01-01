@@ -1765,9 +1765,12 @@ export function renderProjectQaWorkbenchHtml({
   const openBlockersCount = findings.filter(
     (f) => f.tier === 'blocker' && ACTIVE_FINDING_STATUSES.has(f.status)
   ).length;
-  const isLiveRunning = (Array.isArray(runners?.active) ? runners.active : []).some(
-    (sess) => isLiveQaSession(sess) && (!sess.project || sess.project === slug)
-  );
+  const isLiveRunning =
+    typeof uiState.isLiveRunning === 'boolean'
+      ? uiState.isLiveRunning
+      : (Array.isArray(runners?.active) ? runners.active : []).some(
+          (sess) => isLiveQaSession(sess) && (!sess.project || sess.project === slug)
+        );
 
   const treeVm = buildFunctionalityTreeViewModel({
     treeSnapshot: state?.tree_snapshot || null,
