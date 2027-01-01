@@ -50,6 +50,7 @@ import {
   evaluateClaimCandidate,
   buildActiveSiblingsSnapshot,
 } from './worktree-policy.js';
+import { buildQaFindingTicketSpec } from './qa/bug-report.js';
 import { computeTreeStaleness } from './qa/functionality-tree.js';
 import {
   QA_FINDING_STATUSES,
@@ -3527,6 +3528,9 @@ export class MemoryDbStore {
       );
       if (existing) {
         existing.run_id = run.id;
+        existing.last_seen_run_id = run.id;
+        existing.occurrence_count =
+          Math.max(1, Number(existing.occurrence_count || 1) || 1) + 1;
         existing.tier = f.tier;
         if (f.moduleId) existing.module_id = f.moduleId;
         if (f.featureId) existing.feature_id = f.featureId;
@@ -3534,8 +3538,14 @@ export class MemoryDbStore {
         existing.title = f.title;
         existing.tool = f.tool;
         existing.route = f.route;
-        existing.evidence = f.evidence;
-        existing.repro = f.repro;
+        if (f.evidence) existing.evidence = f.evidence;
+        if (f.repro) existing.repro = f.repro;
+        if (f.summary) existing.summary = f.summary;
+        if (f.expected) existing.expected = f.expected;
+        if (f.actual) existing.actual = f.actual;
+        if (f.impact) existing.impact = f.impact;
+        if (f.surface) existing.surface = f.surface;
+        if (f.suggestedPriority) existing.suggested_priority = f.suggestedPriority;
         if (existing.status === 'reverify_requested' || existing.status === 'resolved') {
           existing.status = 'open';
         }
@@ -3553,10 +3563,18 @@ export class MemoryDbStore {
           feature_id: f.featureId,
           node_id: f.nodeId,
           title: f.title,
+          summary: f.summary || '',
+          expected: f.expected || '',
+          actual: f.actual || '',
+          impact: f.impact || '',
+          surface: f.surface || '',
+          suggested_priority: f.suggestedPriority || '',
           tool: f.tool,
           route: f.route,
           evidence: f.evidence,
           repro: f.repro,
+          last_seen_run_id: run.id,
+          occurrence_count: 1,
           linked_item_id: null,
           triage_note: '',
           created_at: now,
@@ -3663,7 +3681,18 @@ export class MemoryDbStore {
       )
       .sort((a, b) => Date.parse(b.updated_at || 0) - Date.parse(a.updated_at || 0))
       .slice(0, safeLimit)
-      .map((f) => structuredClone(f));
+      .map((f) => {
+        const copy = structuredClone(f);
+        copy.summary = copy.summary || '';
+        copy.expected = copy.expected || '';
+        copy.actual = copy.actual || '';
+        copy.impact = copy.impact || '';
+        copy.surface = copy.surface || '';
+        copy.suggested_priority = copy.suggested_priority || '';
+        copy.last_seen_run_id = copy.last_seen_run_id || copy.run_id || null;
+        copy.occurrence_count = Math.max(1, Number(copy.occurrence_count || 1) || 1);
+        return copy;
+      });
   }
 
   async triageQaFinding(
@@ -3672,6 +3701,11 @@ export class MemoryDbStore {
     {
       action,
       note = '',
+      title,
+      priority,
+      labels,
+      dispatchNow = false,
+      dispatchAction = 'orchestrate',
       author = 'user',
       qaPluginsEnabled = true,
       harness = '',
@@ -3700,7 +3734,8 @@ export class MemoryDbStore {
       err.status = 404;
       throw err;
     }
-    const trimmedNote = String(note || '').trim().slice(0, 1000);
+    let trimmedNote =
+      typeof note === 'string' ? note.trim().slice(0, 1000) : String(note ?? '').trim().slice(0, 1000);
     const now = new Date().toISOString();
 
     let createdItem = null;
@@ -3724,33 +3759,47 @@ export class MemoryDbStore {
         comment: commentText,
       });
     } else if (cleanAction === 'create_ticket') {
+      const spec = buildQaFindingTicketSpec(finding, {
+        title,
+        priority,
+        labels,
+        note,
+        dispatchNow,
+        dispatchAction,
+      });
+      trimmedNote = spec.note;
       if (finding.linked_item_id) {
         createdItem = await this.getItem(finding.linked_item_id);
       }
       if (!createdItem) {
-        const bodyParts = [
-          `## QA Finding (${finding.tier})`,
-          finding.route ? `- **Route:** \`${finding.route}\`` : '',
-          finding.tool ? `- **Observed Tool:** \`${finding.tool}\`` : '',
-          finding.module_id ? `- **Module:** \`${finding.module_id}\`` : '',
-          finding.feature_id ? `- **Feature:** \`${finding.feature_id}\`` : '',
-          finding.node_id ? `- **Tree Node:** \`${finding.node_id}\`` : '',
-          '',
-          '### Evidence',
-          finding.evidence || '(none)',
-          finding.repro ? `\n### Reproduction Steps\n${finding.repro}` : '',
-          trimmedNote ? `\n### Triage Note\n${trimmedNote}` : '',
-        ].filter(Boolean);
         createdItem = await this.createItem({
           project: cleanSlug,
-          type: 'bug',
-          title: finding.title || `QA Finding (${finding.tier})`,
-          priority: finding.tier === 'blocker' ? 'high' : 'low',
-          status: 'todo',
-          labels: finding.tier === 'blocker' ? ['qa', 'bug-hunt'] : ['qa', 'ux-friction'],
-          body: bodyParts.join('\n'),
+          type: spec.type,
+          title: spec.title,
+          priority: spec.priority,
+          status: spec.status,
+          labels: spec.labels,
+          body: spec.body,
           author: String(author || 'user'),
         });
+        if (spec.dispatchNow) {
+          const dispatched = await this.enqueueSession({
+            itemId: createdItem.id,
+            action: spec.dispatchAction,
+            message: spec.dispatchMessage,
+            deliveryPolicy: DEFAULT_DELIVERY_POLICY,
+            harness: String(harness || '').trim(),
+            model: String(model || '').trim(),
+            reasoningEffort: String(effort || '').trim(),
+            author: String(author || 'user'),
+            metadata: {
+              qa_finding_id: finding.id,
+            },
+          });
+          createdItem = dispatched?.item || createdItem;
+          dispatchedSession = dispatched?.session || null;
+          dispatchedMessage = dispatched?.message || null;
+        }
       }
       nextStatus = 'ticket_created';
       nextLinkedItemId = createdItem.id;
@@ -3797,8 +3846,18 @@ export class MemoryDbStore {
     if (trimmedNote) finding.triage_note = trimmedNote;
     finding.updated_at = now;
 
+    const findingCopy = structuredClone(finding);
+    findingCopy.summary = findingCopy.summary || '';
+    findingCopy.expected = findingCopy.expected || '';
+    findingCopy.actual = findingCopy.actual || '';
+    findingCopy.impact = findingCopy.impact || '';
+    findingCopy.surface = findingCopy.surface || '';
+    findingCopy.suggested_priority = findingCopy.suggested_priority || '';
+    findingCopy.last_seen_run_id = findingCopy.last_seen_run_id || findingCopy.run_id || null;
+    findingCopy.occurrence_count = Math.max(1, Number(findingCopy.occurrence_count || 1) || 1);
+
     return {
-      finding: structuredClone(finding),
+      finding: findingCopy,
       item: createdItem,
       comment: createdComment,
       session: dispatchedSession,
@@ -3972,7 +4031,7 @@ export class MemoryDbStore {
     if (createProposalOnly) {
       const propRes = await this.createProposal({
         mode: 'create',
-        itemId: getAgentItemId(cleanSlug),
+        itemId: null,
         title: spec.title,
         summary: spec.title,
         author: String(author || 'user'),
@@ -3985,7 +4044,7 @@ export class MemoryDbStore {
           labels: spec.labels,
           body: spec.body,
         },
-        postChatMessage: true,
+        postChatMessage: false,
       });
       for (const c of targetComments) {
         c.status = 'applying';

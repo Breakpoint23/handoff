@@ -1517,7 +1517,8 @@
         "codePaths": [
           "src/routes/qa.js",
           "src/core/qa/qa-db-store.js",
-          "src/core/qa/workbench.js"
+          "src/core/qa/workbench.js",
+          "src/core/qa/bug-report.js"
         ],
         "routes": [
           "/api/qa/overview",

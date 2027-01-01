@@ -109,11 +109,38 @@ export function createQaHandlers({
       }
       const runsLimit = Number(urlObj.searchParams.get('runsLimit') || 20);
       const findingsLimit = Number(urlObj.searchParams.get('findingsLimit') || 100);
+      const qaMessagesLimit = Math.max(
+        1,
+        Math.min(200, Math.floor(Number(urlObj.searchParams.get('qaMessagesLimit') || 50) || 50))
+      );
       const findingStatus = urlObj.searchParams.get('status') || '';
       const findingTier = urlObj.searchParams.get('tier') || '';
       const findingModuleId = urlObj.searchParams.get('moduleId') || '';
 
-      const [state, runs, findings, comments] = await Promise.all([
+      const loadQaAgentFeed = async () => {
+        if (!slug || slug === 'general') {
+          return { qaAgentItemId: null, qaMessages: [] };
+        }
+        const qaAgent =
+          typeof store.ensureProjectQaAgent === 'function'
+            ? await store.ensureProjectQaAgent(slug)
+            : null;
+        const qaAgentItemId = qaAgent?.id || getQaAgentItemId(slug) || null;
+        if (!qaAgentItemId || typeof store.listMessages !== 'function') {
+          return { qaAgentItemId, qaMessages: [] };
+        }
+        try {
+          const qaMessages = await store.listMessages(qaAgentItemId, { limit: qaMessagesLimit });
+          return {
+            qaAgentItemId,
+            qaMessages: Array.isArray(qaMessages) ? qaMessages : [],
+          };
+        } catch {
+          return { qaAgentItemId, qaMessages: [] };
+        }
+      };
+
+      const [state, runs, findings, comments, qaFeed] = await Promise.all([
         typeof store.getQaProjectState === 'function' ? store.getQaProjectState(slug) : null,
         typeof store.listQaRuns === 'function' ? store.listQaRuns(slug, { limit: runsLimit }) : [],
         typeof store.listQaFindings === 'function'
@@ -125,6 +152,7 @@ export function createQaHandlers({
             })
           : [],
         typeof store.listQaTreeComments === 'function' ? store.listQaTreeComments(slug) : [],
+        loadQaAgentFeed(),
       ]);
 
       const staleness = state?.tree_snapshot?.modules
@@ -151,6 +179,8 @@ export function createQaHandlers({
         project,
         qaPluginsEnabled,
         onboardingStatus: computeProjectQaOnboardingStatus(state),
+        qaAgentItemId: qaFeed.qaAgentItemId,
+        qaMessages: qaFeed.qaMessages,
         state,
         staleness,
         latestRun: runs[0] || null,
@@ -321,6 +351,21 @@ export function createQaHandlers({
       const result = await store.triageQaFinding(slug, findingId, {
         action,
         note: body.note ?? body.triageNote ?? '',
+        title: body.title,
+        priority: body.priority,
+        labels: body.labels,
+        dispatchNow:
+          body.dispatchNow !== undefined
+            ? body.dispatchNow
+            : body.dispatch_now !== undefined
+              ? body.dispatch_now
+              : false,
+        dispatchAction:
+          body.dispatchAction !== undefined
+            ? body.dispatchAction
+            : body.dispatch_action !== undefined
+              ? body.dispatch_action
+              : 'orchestrate',
         author: effectiveAuth.username || 'user',
         qaPluginsEnabled,
         harness: body.harness || '',

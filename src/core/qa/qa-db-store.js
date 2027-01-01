@@ -2,10 +2,10 @@ import crypto from 'node:crypto';
 import { withTransaction } from '../../db/pool.js';
 import {
   DEFAULT_DELIVERY_POLICY,
-  getAgentItemId,
   getQaAgentItemId,
   slugify,
 } from '../markdown.js';
+import { buildQaFindingTicketSpec } from './bug-report.js';
 import { computeTreeStaleness } from './functionality-tree.js';
 import {
   QA_FINDING_STATUSES,
@@ -85,6 +85,7 @@ function mapQaRunRow(r) {
 
 function mapQaFindingRow(r) {
   if (!r) return null;
+  const rawOcc = Number(r.occurrence_count || 1);
   return {
     id: r.id,
     run_id: r.run_id,
@@ -96,10 +97,18 @@ function mapQaFindingRow(r) {
     feature_id: r.feature_id || '',
     node_id: r.node_id || '',
     title: r.title || '',
+    summary: r.summary || '',
+    expected: r.expected || '',
+    actual: r.actual || '',
+    impact: r.impact || '',
+    surface: r.surface || '',
+    suggested_priority: r.suggested_priority || '',
     tool: r.tool || '',
     route: r.route || '',
     evidence: r.evidence || '',
     repro: r.repro || '',
+    last_seen_run_id: r.last_seen_run_id || r.run_id || null,
+    occurrence_count: Number.isFinite(rawOcc) && rawOcc >= 1 ? Math.floor(rawOcc) : 1,
     linked_item_id: r.linked_item_id || null,
     triage_note: r.triage_note || '',
     created_at: toIso(r.created_at),
@@ -393,10 +402,14 @@ export async function dbRecordQaRunFromSession(pool, { session, item = null, orc
         `INSERT INTO qa_findings (
           id, run_id, project_slug, fingerprint, tier, status,
           module_id, feature_id, node_id, title, tool, route, evidence, repro,
+          summary, expected, actual, impact, surface, suggested_priority,
+          last_seen_run_id, occurrence_count,
           created_at, updated_at
-        ) VALUES ($1,$2,$3,$4,$5,'open',$6,$7,$8,$9,$10,$11,$12,$13,NOW(),NOW())
+        ) VALUES ($1,$2,$3,$4,$5,'open',$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$2,1,NOW(),NOW())
         ON CONFLICT (project_slug, fingerprint) DO UPDATE SET
           run_id = EXCLUDED.run_id,
+          last_seen_run_id = EXCLUDED.run_id,
+          occurrence_count = qa_findings.occurrence_count + 1,
           tier = EXCLUDED.tier,
           module_id = CASE WHEN EXCLUDED.module_id <> '' THEN EXCLUDED.module_id ELSE qa_findings.module_id END,
           feature_id = CASE WHEN EXCLUDED.feature_id <> '' THEN EXCLUDED.feature_id ELSE qa_findings.feature_id END,
@@ -404,8 +417,14 @@ export async function dbRecordQaRunFromSession(pool, { session, item = null, orc
           title = EXCLUDED.title,
           tool = EXCLUDED.tool,
           route = EXCLUDED.route,
-          evidence = EXCLUDED.evidence,
-          repro = EXCLUDED.repro,
+          evidence = CASE WHEN EXCLUDED.evidence <> '' THEN EXCLUDED.evidence ELSE qa_findings.evidence END,
+          repro = CASE WHEN EXCLUDED.repro <> '' THEN EXCLUDED.repro ELSE qa_findings.repro END,
+          summary = CASE WHEN EXCLUDED.summary <> '' THEN EXCLUDED.summary ELSE qa_findings.summary END,
+          expected = CASE WHEN EXCLUDED.expected <> '' THEN EXCLUDED.expected ELSE qa_findings.expected END,
+          actual = CASE WHEN EXCLUDED.actual <> '' THEN EXCLUDED.actual ELSE qa_findings.actual END,
+          impact = CASE WHEN EXCLUDED.impact <> '' THEN EXCLUDED.impact ELSE qa_findings.impact END,
+          surface = CASE WHEN EXCLUDED.surface <> '' THEN EXCLUDED.surface ELSE qa_findings.surface END,
+          suggested_priority = CASE WHEN EXCLUDED.suggested_priority <> '' THEN EXCLUDED.suggested_priority ELSE qa_findings.suggested_priority END,
           status = CASE
             WHEN qa_findings.status IN ('reverify_requested', 'resolved') THEN 'open'
             ELSE qa_findings.status
@@ -426,6 +445,12 @@ export async function dbRecordQaRunFromSession(pool, { session, item = null, orc
           f.route,
           f.evidence,
           f.repro,
+          f.summary || '',
+          f.expected || '',
+          f.actual || '',
+          f.impact || '',
+          f.surface || '',
+          f.suggestedPriority || '',
         ]
       );
       if (fRes.rows[0]) findings.push(mapQaFindingRow(fRes.rows[0]));
@@ -542,6 +567,11 @@ export async function dbTriageQaFinding(
   {
     action,
     note = '',
+    title,
+    priority,
+    labels,
+    dispatchNow = false,
+    dispatchAction = 'orchestrate',
     author = 'user',
     qaPluginsEnabled = true,
     harness = '',
@@ -572,7 +602,7 @@ export async function dbTriageQaFinding(
     const row = fRes.rows[0];
     if (!row) throw httpError(404, `QA finding "${findingId}" not found.`);
     const finding = mapQaFindingRow(row);
-    const trimmedNote = String(note || '').trim().slice(0, 1000);
+    let trimmedNote = typeof note === 'string' ? note.trim().slice(0, 1000) : String(note ?? '').trim().slice(0, 1000);
 
     let createdItem = null;
     let createdComment = null;
@@ -599,36 +629,50 @@ export async function dbTriageQaFinding(
       );
       createdComment = mapQaTreeCommentRow(cRes.rows[0]);
     } else if (cleanAction === 'create_ticket') {
+      const spec = buildQaFindingTicketSpec(finding, {
+        title,
+        priority,
+        labels,
+        note,
+        dispatchNow,
+        dispatchAction,
+      });
+      trimmedNote = spec.note;
       if (finding.linked_item_id) {
         createdItem = await store.getItem(finding.linked_item_id, client);
       }
       if (!createdItem) {
-        const bodyParts = [
-          `## QA Finding (${finding.tier})`,
-          finding.route ? `- **Route:** \`${finding.route}\`` : '',
-          finding.tool ? `- **Observed Tool:** \`${finding.tool}\`` : '',
-          finding.module_id ? `- **Module:** \`${finding.module_id}\`` : '',
-          finding.feature_id ? `- **Feature:** \`${finding.feature_id}\`` : '',
-          finding.node_id ? `- **Tree Node:** \`${finding.node_id}\`` : '',
-          '',
-          '### Evidence',
-          finding.evidence || '(none)',
-          finding.repro ? `\n### Reproduction Steps\n${finding.repro}` : '',
-          trimmedNote ? `\n### Triage Note\n${trimmedNote}` : '',
-        ].filter(Boolean);
         createdItem = await store.createItem(
           {
             project: cleanSlug,
-            type: 'bug',
-            title: finding.title || `QA Finding (${finding.tier})`,
-            priority: finding.tier === 'blocker' ? 'high' : 'low',
-            status: 'todo',
-            labels: finding.tier === 'blocker' ? ['qa', 'bug-hunt'] : ['qa', 'ux-friction'],
-            body: bodyParts.join('\n'),
+            type: spec.type,
+            title: spec.title,
+            priority: spec.priority,
+            status: spec.status,
+            labels: spec.labels,
+            body: spec.body,
             author: String(author || 'user'),
           },
           client
         );
+        if (spec.dispatchNow) {
+          const dispatched = await store._enqueueSessionWithClient(client, {
+            itemId: createdItem.id,
+            action: spec.dispatchAction,
+            message: spec.dispatchMessage,
+            deliveryPolicy: DEFAULT_DELIVERY_POLICY,
+            harness: String(harness || '').trim(),
+            model: String(model || '').trim(),
+            reasoningEffort: String(effort || '').trim(),
+            author: String(author || 'user'),
+            metadata: {
+              qa_finding_id: finding.id,
+            },
+          });
+          createdItem = dispatched?.item || createdItem;
+          dispatchedSession = dispatched?.session || null;
+          dispatchedMessage = dispatched?.message || null;
+        }
       }
       nextStatus = 'ticket_created';
       nextLinkedItemId = createdItem.id;
@@ -857,7 +901,7 @@ export async function dbApplyQaTreeChange(
       const propRes = await store.createProposal(
         {
           mode: 'create',
-          itemId: getAgentItemId(cleanSlug),
+          itemId: null,
           title: spec.title,
           summary: spec.title,
           author: String(author || 'user'),
@@ -870,7 +914,7 @@ export async function dbApplyQaTreeChange(
             labels: spec.labels,
             body: spec.body,
           },
-          postChatMessage: true,
+          postChatMessage: false,
         },
         client
       );
