@@ -1016,23 +1016,10 @@ export function createRunnerApiHandlers({
         if (
           closedProjects.size > 0 &&
           isFeatureEnabled(effectiveCfg, 'knowledgeVault') &&
-          typeof store.getKnowledgeSyncState === 'function' &&
           typeof store.updateKnowledgeSyncState === 'function'
         ) {
           try {
-            const syncState = await store.getKnowledgeSyncState('default');
-            const prevAgentRefresh =
-              syncState?.repo_head_shas?._agent_refresh &&
-              typeof syncState.repo_head_shas._agent_refresh === 'object' &&
-              !Array.isArray(syncState.repo_head_shas._agent_refresh)
-                ? syncState.repo_head_shas._agent_refresh
-                : {};
-            const requestedProjects = {
-              ...(prevAgentRefresh.requestedProjects &&
-              typeof prevAgentRefresh.requestedProjects === 'object'
-                ? prevAgentRefresh.requestedProjects
-                : {}),
-            };
+            const requestedProjects = {};
             const requestedAt = new Date(nowFn()).toISOString();
             const mergeCommitSha = String(body.autoClose?.mergeCommitSha || '').trim();
             for (const projectSlug of closedProjects) {
@@ -1045,10 +1032,7 @@ export function createRunnerApiHandlers({
             await store.updateKnowledgeSyncState({
               vaultId: 'default',
               repoHeadShas: {
-                _agent_refresh: {
-                  ...prevAgentRefresh,
-                  requestedProjects,
-                },
+                _agent_refresh: { requestedProjects },
               },
             });
           } catch (err) {

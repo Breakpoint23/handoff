@@ -593,8 +593,86 @@ export async function dbReleaseKnowledgeSyncLease(
   };
 }
 
-export async function dbUpdateKnowledgeSyncState(
-  poolOrClient,
+function isPlainObject(val) {
+  return Boolean(val && typeof val === 'object' && !Array.isArray(val));
+}
+
+/**
+ * Race-safe merge for `knowledge_sync_state.repo_head_shas` patches.
+ * Preserves concurrent project SHAs and `_agent_refresh.requestedProjects` flags:
+ * - Merges `_agent_refresh.shas` rather than replacing the map.
+ * - Merges `_agent_refresh.requestedProjects`, keeping the newer `requestedAt` per slug.
+ * - Applies `_agent_refresh.consumedRequests` (`{ [slug]: consumedRequestedAt }`) by clearing
+ *   ONLY flags whose `requestedAt <= consumedRequestedAt`, preserving concurrent newer flags.
+ */
+export function mergeKnowledgeRepoHeadShas(existingShas = {}, incomingPatch = null) {
+  const base = isPlainObject(existingShas) ? { ...existingShas } : {};
+  if (!isPlainObject(incomingPatch)) {
+    return base;
+  }
+
+  const next = { ...base };
+  for (const [key, val] of Object.entries(incomingPatch)) {
+    if (key === '_agent_refresh') continue;
+    next[key] = val;
+  }
+
+  if (isPlainObject(incomingPatch._agent_refresh)) {
+    const prevRefresh = isPlainObject(base._agent_refresh) ? base._agent_refresh : {};
+    const incRefresh = incomingPatch._agent_refresh;
+
+    const mergedShas = {
+      ...(isPlainObject(prevRefresh.shas) ? prevRefresh.shas : {}),
+      ...(isPlainObject(incRefresh.shas) ? incRefresh.shas : {}),
+    };
+
+    const mergedRequested = {
+      ...(isPlainObject(prevRefresh.requestedProjects) ? prevRefresh.requestedProjects : {}),
+    };
+
+    if (isPlainObject(incRefresh.requestedProjects)) {
+      for (const [slug, reqVal] of Object.entries(incRefresh.requestedProjects)) {
+        if (!slug) continue;
+        if (!reqVal) {
+          delete mergedRequested[slug];
+          continue;
+        }
+        const prevEntry = mergedRequested[slug];
+        const prevAt = String(prevEntry?.requestedAt || '');
+        const incAt = String(reqVal?.requestedAt || '');
+        if (!prevEntry || !prevAt || !incAt || incAt >= prevAt) {
+          mergedRequested[slug] = reqVal;
+        }
+      }
+    }
+
+    if (isPlainObject(incRefresh.consumedRequests)) {
+      for (const [slug, consumedAtRaw] of Object.entries(incRefresh.consumedRequests)) {
+        const currentEntry = mergedRequested[slug];
+        if (!currentEntry) continue;
+        const consumedAt = String(consumedAtRaw || '');
+        const currentAt = String(currentEntry?.requestedAt || '');
+        if (!consumedAt || !currentAt || currentAt <= consumedAt) {
+          delete mergedRequested[slug];
+        }
+      }
+    }
+
+    const mergedRefresh = {
+      ...prevRefresh,
+      ...incRefresh,
+      shas: mergedShas,
+      requestedProjects: mergedRequested,
+    };
+    delete mergedRefresh.consumedRequests;
+    next._agent_refresh = mergedRefresh;
+  }
+
+  return next;
+}
+
+async function dbUpdateKnowledgeSyncStateWithClient(
+  client,
   {
     vaultId = 'default',
     repoHeadShas = undefined,
@@ -604,15 +682,16 @@ export async function dbUpdateKnowledgeSyncState(
   } = {}
 ) {
   const cleanVault = String(vaultId || 'default').trim() || 'default';
-  await poolOrClient.query(
+  await client.query(
     'INSERT INTO knowledge_sync_state (vault_id) VALUES ($1) ON CONFLICT (vault_id) DO NOTHING',
     [cleanVault]
   );
-  const existing = await dbGetKnowledgeSyncState(poolOrClient, cleanVault);
-  const nextRepoHeadShas =
-    repoHeadShas && typeof repoHeadShas === 'object' && !Array.isArray(repoHeadShas)
-      ? { ...(existing?.repo_head_shas || {}), ...repoHeadShas }
-      : existing?.repo_head_shas || {};
+  const existingRes = await client.query(
+    'SELECT * FROM knowledge_sync_state WHERE vault_id = $1 FOR UPDATE',
+    [cleanVault]
+  );
+  const existing = mapKnowledgeSyncStateRow(existingRes.rows[0]);
+  const nextRepoHeadShas = mergeKnowledgeRepoHeadShas(existing?.repo_head_shas, repoHeadShas);
   const nextStatus =
     lastSyncStatus !== undefined ? String(lastSyncStatus || 'idle') : existing?.last_sync_status || 'idle';
   const nextError =
@@ -624,7 +703,7 @@ export async function dbUpdateKnowledgeSyncState(
         : null
       : existing?.last_sync_at || null;
 
-  const res = await poolOrClient.query(
+  const res = await client.query(
     `UPDATE knowledge_sync_state
      SET repo_head_shas = $2::jsonb,
          last_sync_status = $3,
@@ -636,6 +715,15 @@ export async function dbUpdateKnowledgeSyncState(
     [cleanVault, JSON.stringify(nextRepoHeadShas), nextStatus, nextError, nextSyncAt]
   );
   return mapKnowledgeSyncStateRow(res.rows[0]);
+}
+
+export async function dbUpdateKnowledgeSyncState(poolOrClient, opts = {}) {
+  if (typeof poolOrClient?.connect === 'function') {
+    return withTransaction(poolOrClient, (client) =>
+      dbUpdateKnowledgeSyncStateWithClient(client, opts)
+    );
+  }
+  return dbUpdateKnowledgeSyncStateWithClient(poolOrClient, opts);
 }
 
 export async function dbEnqueueKnowledgePendingWrite(

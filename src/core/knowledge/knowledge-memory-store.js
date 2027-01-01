@@ -20,6 +20,7 @@ import {
   QA_TREE_JOIN_PROVENANCE,
   buildQaCodeCoverageGraph,
 } from './code-graph.js';
+import { mergeKnowledgeRepoHeadShas } from './knowledge-db-store.js';
 
 /**
  * In-memory Knowledge Graph store helpers mirroring `knowledge-db-store.js` (FEAT-115).
@@ -431,7 +432,7 @@ export function memUpdateKnowledgeSyncState(
 ) {
   const row = ensureSyncRow(state, vaultId);
   if (repoHeadShas && typeof repoHeadShas === 'object' && !Array.isArray(repoHeadShas)) {
-    row.repo_head_shas = { ...(row.repo_head_shas || {}), ...clone(repoHeadShas) };
+    row.repo_head_shas = mergeKnowledgeRepoHeadShas(row.repo_head_shas, clone(repoHeadShas));
   }
   if (lastSyncStatus !== undefined) {
     row.last_sync_status = String(lastSyncStatus || 'idle');

@@ -42,6 +42,7 @@ import {
   createKnowledgeVaultSyncJob,
   runVaultSyncOnce,
 } from '../src/core/knowledge/vault-sync.js';
+import { mergeKnowledgeRepoHeadShas } from '../src/core/knowledge/knowledge-db-store.js';
 import { createUtilityScheduler } from '../src/core/utility-scheduler.js';
 import { MemoryDbStore } from './helpers/memory-db-store.js';
 
@@ -331,8 +332,18 @@ test('FEAT-117: all 4 knowledge MCP tools route via handoff-ops -> HTTP API, enf
         match: /_handoff/i,
       },
       {
+        label: '_HANDOFF uppercase zone',
+        args: { notePath: '_HANDOFF/handoff/items/FEAT-1.md', content: 'tamper' },
+        match: /_handoff/i,
+      },
+      {
         label: '_agent zone',
         args: { notePath: '_agent/handoff/repo-map.md', content: 'tamper' },
+        match: /_agent/i,
+      },
+      {
+        label: '_Agent mixed-case zone',
+        args: { notePath: '_Agent/handoff/repo-map.md', content: 'tamper' },
         match: /_agent/i,
       },
       {
@@ -623,6 +634,31 @@ test('FEAT-117: agent-wiki.js enforces strict canonical _agent/ path-jail (incl.
       (err) => err?.code === 'AGENT_WIKI_SYMLINK_ESCAPE'
     );
     assert.equal(fs.readFileSync(outsideFile, 'utf8'), 'original');
+
+    // Dangling file symlink inside `_agent/` (where existsSync returns false) MUST ALSO be rejected
+    const danglingOutsideTarget = path.join(outsideDir, 'dangling-created.md');
+    assert.equal(fs.existsSync(danglingOutsideTarget), false);
+    fs.symlinkSync(danglingOutsideTarget, path.join(vaultDir, '_agent/demo/dangling-file.md'));
+    assert.throws(
+      () => writeAgentZoneFile(vaultDir, '_agent/demo/dangling-file.md', 'escaped write'),
+      (err) => err?.code === 'AGENT_WIKI_SYMLINK_ESCAPE'
+    );
+    assert.equal(
+      fs.existsSync(danglingOutsideTarget),
+      false,
+      'Dangling file symlink must NEVER create a file outside _agent/'
+    );
+
+    // Dangling `_agent` root directory symlink MUST ALSO be rejected
+    const vaultWithDanglingRoot = path.join(tmpDir, 'vault-dangling-root');
+    const danglingOutsideDir = path.join(outsideDir, 'nonexistent-agent-dir');
+    fs.mkdirSync(vaultWithDanglingRoot, { recursive: true });
+    fs.symlinkSync(danglingOutsideDir, path.join(vaultWithDanglingRoot, '_agent'), 'dir');
+    assert.throws(
+      () => writeAgentZoneFile(vaultWithDanglingRoot, '_agent/demo/repo-map.md', 'escaped dir'),
+      (err) => err?.code === 'AGENT_WIKI_SYMLINK_ESCAPE'
+    );
+    assert.equal(fs.existsSync(danglingOutsideDir), false);
 
     // 3. writeAgentZoneFile redacts secrets via redactSecrets before touching disk
     const secretToken = 'ghp_1234567890abcdefghijklmnop123456';
@@ -926,5 +962,203 @@ test('FEAT-117: refreshAgentWiki standalone handles empty/missing repos and forc
     assert.equal(fs.existsSync(path.join(tmpDir, '_agent')), false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FEAT-117 review fixes: race-safe _agent_refresh sync-state merge prevents lost merge flags & idle ticks avoid double full-vault reads', async () => {
+  // 1. Unit test mergeKnowledgeRepoHeadShas directly for concurrent flags & newer requestedAt preservation
+  const merged = mergeKnowledgeRepoHeadShas(
+    {
+      alpha: 'sha-a1',
+      beta: 'sha-b1',
+      _agent_refresh: {
+        shas: { alpha: 'sha-a1', beta: 'sha-b1' },
+        requestedProjects: {
+          alpha: { requestedAt: '2027-01-01T21:00:00.000Z', reason: 'verified_merge' },
+          beta: { requestedAt: '2027-01-01T21:05:00.000Z', reason: 'verified_merge' },
+          gamma: { requestedAt: '2027-01-01T21:02:00.000Z', reason: 'verified_merge' },
+        },
+      },
+    },
+    {
+      _agent_refresh: {
+        shas: { alpha: 'sha-a2' },
+        consumedRequests: {
+          alpha: '2027-01-01T21:00:00.000Z', // exact match -> cleared
+          beta: '2027-01-01T21:01:00.000Z',  // older than 21:05 -> newer beta flag preserved!
+        },
+        refreshedProjects: ['alpha', 'beta'],
+        status: 'ok',
+      },
+    }
+  );
+  assert.equal(merged.alpha, 'sha-a1');
+  assert.equal(merged.beta, 'sha-b1');
+  assert.equal(merged._agent_refresh.shas.alpha, 'sha-a2');
+  assert.equal(merged._agent_refresh.shas.beta, 'sha-b1');
+  assert.equal(merged._agent_refresh.requestedProjects.alpha, undefined);
+  assert.equal(merged._agent_refresh.requestedProjects.beta.requestedAt, '2027-01-01T21:05:00.000Z');
+  assert.equal(merged._agent_refresh.requestedProjects.gamma.requestedAt, '2027-01-01T21:02:00.000Z');
+  assert.equal(merged._agent_refresh.consumedRequests, undefined);
+
+  // 2. Live server race test: concurrent verified-merge flag written AFTER lease acquisition
+  //    must survive both an idle tick and an active tick, and idle ticks must read each vault .md file once.
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-agent-wiki-race-'));
+  const vaultDir = path.join(workDir, 'vault');
+  const repoDir = path.join(workDir, 'demo-repo');
+  const store = new MemoryDbStore();
+  await store.createProject({ name: 'Demo', slug: 'demo', defaultBranch: 'main' });
+  await store.createProject({ name: 'Other', slug: 'other', defaultBranch: 'main' });
+  await store.saveKnowledgeVaultSettings({
+    vaultOwnerRunnerId: 'runner-a',
+    secretPolicy: 'redact',
+    initialized: true,
+  });
+
+  const runnerToken = 'tok-race-117';
+  const { server, baseUrl } = await startServer(store, { runnerToken });
+  try {
+    fs.mkdirSync(path.join(vaultDir, 'projects/demo'), { recursive: true });
+    fs.writeFileSync(path.join(vaultDir, 'projects/demo/doc1.md'), '# Doc 1\n', 'utf8');
+    fs.writeFileSync(path.join(vaultDir, 'projects/demo/doc2.md'), '# Doc 2\n', 'utf8');
+
+    initGitRepo(repoDir, 'main');
+    fs.mkdirSync(path.join(repoDir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, 'src/app.js'), 'export function boot() {}\n', 'utf8');
+    git(repoDir, ['add', '.']);
+    git(repoDir, ['commit', '-m', 'init']);
+
+    const baseClient = new HandoffApiClient({ serverUrl: baseUrl, runnerToken });
+
+    // Initial sync populates `_agent/demo/*` and records SHA
+    const initRes = await runVaultSyncOnce({
+      client: baseClient,
+      runnerId: 'runner-a',
+      vaultDir,
+      cwdByProject: { demo: repoDir },
+      projects: [{ slug: 'demo', name: 'Demo', default_branch: 'main' }],
+    });
+    assert.equal(initRes.ok, true);
+    assert.deepEqual(initRes.summary.agentWikiRefreshedProjects, ['demo']);
+
+    // Intercept `/api/runner/knowledge/handoff-export` (mid-tick after lease) to simulate a concurrent
+    // verified merge on another project (`other`) writing a refresh flag while an IDLE tick is in flight!
+    let injectedMidTickFlag = false;
+    const racingClient = {
+      async request(apiPath, opts) {
+        const res = await baseClient.request(apiPath, opts);
+        if (apiPath === '/api/runner/knowledge/handoff-export' && !injectedMidTickFlag) {
+          injectedMidTickFlag = true;
+          await store.updateKnowledgeSyncState({
+            vaultId: 'default',
+            repoHeadShas: {
+              _agent_refresh: {
+                requestedProjects: {
+                  other: {
+                    requestedAt: '2027-01-01T21:10:00.000Z',
+                    mergeCommitSha: 'deadbeef',
+                    reason: 'verified_merge',
+                  },
+                },
+              },
+            },
+          });
+        }
+        return res;
+      },
+    };
+
+    // Wrap fs.readFileSync to count how many times vault `.md` notes are read during an idle tick
+    const mdReadCounts = new Map();
+    const countingFs = {
+      ...fs,
+      readFileSync(filePath, ...rest) {
+        const p = String(filePath);
+        if (p.startsWith(vaultDir) && p.endsWith('.md')) {
+          mdReadCounts.set(p, (mdReadCounts.get(p) || 0) + 1);
+        }
+        return fs.readFileSync(filePath, ...rest);
+      },
+    };
+
+    const idleRes = await runVaultSyncOnce({
+      client: racingClient,
+      runnerId: 'runner-a',
+      vaultDir,
+      cwdByProject: { demo: repoDir },
+      projects: [{ slug: 'demo', name: 'Demo', default_branch: 'main' }],
+      fsImpl: countingFs,
+    });
+    assert.equal(idleRes.ok, true);
+    assert.deepEqual(idleRes.summary.agentWikiRefreshedProjects, []);
+    assert.deepEqual(idleRes.summary.agentWikiSkippedProjects, ['demo']);
+
+    // Assert every vault `.md` file was read AT MOST ONCE (zero double full-vault read/hash on idle ticks!)
+    for (const [filePath, count] of mdReadCounts.entries()) {
+      assert.equal(count, 1, `Expected single read for ${filePath} on idle tick, got ${count}`);
+    }
+
+    // Assert mid-tick `other` refresh flag survived completely untouched!
+    const stateAfterIdle = await store.getKnowledgeSyncState('default');
+    assert.equal(
+      stateAfterIdle.repo_head_shas._agent_refresh?.requestedProjects?.other?.mergeCommitSha,
+      'deadbeef',
+      'Concurrent _agent_refresh.requestedProjects flag must NOT be clobbered by idle vault-sync tick'
+    );
+
+    // Also test active tick (new commit on `demo`) + concurrent newer flag on `demo` mid-tick!
+    fs.writeFileSync(path.join(repoDir, 'src/extra.js'), 'export const extra = 1;\n', 'utf8');
+    git(repoDir, ['add', '.']);
+    git(repoDir, ['commit', '-m', 'second commit']);
+
+    let injectedDemoFlagMidActiveTick = false;
+    const activeRacingClient = {
+      async request(apiPath, opts) {
+        const res = await baseClient.request(apiPath, opts);
+        if (apiPath === '/api/runner/knowledge/handoff-export' && !injectedDemoFlagMidActiveTick) {
+          injectedDemoFlagMidActiveTick = true;
+          await store.updateKnowledgeSyncState({
+            vaultId: 'default',
+            repoHeadShas: {
+              _agent_refresh: {
+                requestedProjects: {
+                  demo: {
+                    requestedAt: '2027-01-01T21:20:00.000Z',
+                    mergeCommitSha: 'cafebabe',
+                    reason: 'verified_merge',
+                  },
+                },
+              },
+            },
+          });
+        }
+        return res;
+      },
+    };
+
+    const activeRes = await runVaultSyncOnce({
+      client: activeRacingClient,
+      runnerId: 'runner-a',
+      vaultDir,
+      cwdByProject: { demo: repoDir },
+      projects: [{ slug: 'demo', name: 'Demo', default_branch: 'main' }],
+    });
+    assert.equal(activeRes.ok, true);
+    assert.deepEqual(activeRes.summary.agentWikiRefreshedProjects, ['demo']);
+
+    const stateAfterActive = await store.getKnowledgeSyncState('default');
+    assert.equal(
+      stateAfterActive.repo_head_shas._agent_refresh?.requestedProjects?.other?.mergeCommitSha,
+      'deadbeef',
+      'Other project flag must survive active vault-sync tick'
+    );
+    assert.equal(
+      stateAfterActive.repo_head_shas._agent_refresh?.requestedProjects?.demo?.mergeCommitSha,
+      'cafebabe',
+      'Newer mid-tick demo flag must survive active vault-sync tick that did not consume it'
+    );
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(workDir, { recursive: true, force: true });
   }
 });

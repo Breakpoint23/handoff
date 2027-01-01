@@ -67,9 +67,19 @@ function deterministicCanvasId(seed) {
   return crypto.createHash('sha1').update(String(seed)).digest('hex').slice(0, 16);
 }
 
+function safeLstat(fsImpl, targetPath) {
+  if (typeof fsImpl?.lstatSync !== 'function') return null;
+  try {
+    return fsImpl.lstatSync(targetPath);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Enforce a strict canonical path-jail confining all writes strictly inside `<vaultDir>/_agent/`.
- * Rejects empty paths, traversal, dot-prefixed segments, other vault zones, and symlink escapes.
+ * Rejects empty paths, traversal, dot-prefixed segments, other vault zones, and symlink escapes
+ * (including dangling symlinks where `existsSync` returns false).
  */
 export function resolveAgentZonePath(vaultDir, rawRelPath, { fsImpl = fs } = {}) {
   const rawVault = String(vaultDir || '').trim();
@@ -103,24 +113,24 @@ export function resolveAgentZonePath(vaultDir, rawRelPath, { fsImpl = fs } = {})
   }
 
   const hasRealpath = typeof fsImpl.realpathSync === 'function';
-  const hasLstat = typeof fsImpl.lstatSync === 'function';
 
-  if (hasLstat && fsImpl.existsSync(agentRootAbs)) {
-    const agentStat = fsImpl.lstatSync(agentRootAbs);
-    if (agentStat.isSymbolicLink()) {
-      throw createJailError(
-        'AGENT_WIKI_SYMLINK_ESCAPE',
-        '"_agent" directory cannot be a symlink.'
-      );
-    }
+  // Probe `_agent` directly via lstatSync (never gated by existsSync) so dangling symlinks cannot slip past.
+  const agentLstat = safeLstat(fsImpl, agentRootAbs);
+  if (agentLstat?.isSymbolicLink?.()) {
+    throw createJailError(
+      'AGENT_WIKI_SYMLINK_ESCAPE',
+      '"_agent" directory cannot be a symlink.'
+    );
   }
 
+  let realAgentRoot = agentRootAbs;
   if (hasRealpath && fsImpl.existsSync(vaultRootAbs)) {
     const realVaultRoot = fsImpl.realpathSync(vaultRootAbs);
     const expectedRealAgentRoot = path.join(realVaultRoot, '_agent');
-    const realAgentRoot = fsImpl.existsSync(agentRootAbs)
-      ? fsImpl.realpathSync(agentRootAbs)
-      : expectedRealAgentRoot;
+    realAgentRoot =
+      agentLstat && fsImpl.existsSync(agentRootAbs)
+        ? fsImpl.realpathSync(agentRootAbs)
+        : expectedRealAgentRoot;
 
     if (realAgentRoot !== expectedRealAgentRoot) {
       throw createJailError(
@@ -128,17 +138,20 @@ export function resolveAgentZonePath(vaultDir, rawRelPath, { fsImpl = fs } = {})
         '"_agent" resolves outside canonical vault root.'
       );
     }
+  }
 
-    // Reject if the target itself or any existing ancestor inside `_agent/` is/escapes via symlink
-    let cursor = targetAbs;
-    while (cursor !== agentRootAbs && cursor !== path.dirname(cursor)) {
-      if (fsImpl.existsSync(cursor)) {
-        if (hasLstat && fsImpl.lstatSync(cursor).isSymbolicLink()) {
-          throw createJailError(
-            'AGENT_WIKI_SYMLINK_ESCAPE',
-            `Agent wiki path "${rawRelPath}" traverses or targets a symlink.`
-          );
-        }
+  // Probe the target and every ancestor under `_agent/` directly via lstatSync (catches dangling symlinks too).
+  let cursor = targetAbs;
+  while (cursor !== agentRootAbs && cursor !== path.dirname(cursor)) {
+    const cursorLstat = safeLstat(fsImpl, cursor);
+    if (cursorLstat) {
+      if (cursorLstat.isSymbolicLink?.()) {
+        throw createJailError(
+          'AGENT_WIKI_SYMLINK_ESCAPE',
+          `Agent wiki path "${rawRelPath}" traverses or targets a symlink.`
+        );
+      }
+      if (hasRealpath && fsImpl.existsSync(cursor)) {
         const realCursor = fsImpl.realpathSync(cursor);
         if (
           realCursor !== realAgentRoot &&
@@ -150,8 +163,8 @@ export function resolveAgentZonePath(vaultDir, rawRelPath, { fsImpl = fs } = {})
           );
         }
       }
-      cursor = path.dirname(cursor);
     }
+    cursor = path.dirname(cursor);
   }
 
   return { relPath: cleanRel, absPath: targetAbs };
@@ -647,6 +660,39 @@ export function renderCrossProjectBase({ includeKanban = false } = {}) {
   return redactSecrets(lines.join('\n') + '\n');
 }
 
+function listProjectHumanNotes(vaultDir, slug, { fsImpl = fs } = {}) {
+  const cleanSlug = sanitizeProjectSlug(slug);
+  if (!vaultDir || !cleanSlug) return [];
+  const projectDirAbs = path.join(path.resolve(vaultDir), 'projects', cleanSlug);
+  if (!fsImpl.existsSync(projectDirAbs)) return [];
+
+  const found = [];
+  const stack = [''];
+  while (stack.length > 0 && found.length < 200) {
+    const relSub = stack.pop();
+    const absDir = relSub ? path.join(projectDirAbs, relSub) : projectDirAbs;
+    let entries;
+    try {
+      entries = fsImpl.readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry?.name || entry.name.startsWith('.')) continue;
+      if (entry.isSymbolicLink && entry.isSymbolicLink()) continue;
+      const subPath = relSub ? `${relSub}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        stack.push(subPath);
+      } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md')) {
+        found.push({ path: `projects/${cleanSlug}/${subPath}`, title: '' });
+        if (found.length >= 200) break;
+      }
+    }
+  }
+  found.sort((a, b) => a.path.localeCompare(b.path));
+  return found;
+}
+
 /**
  * Refresh `_agent/<slug>/repo-map.md`, `_agent/<slug>/wiki-index.md`,
  * `_agent/<slug>/architecture.canvas`, and `_agent/cross-project.base`
@@ -660,7 +706,8 @@ export function refreshAgentWiki({
   prevRepoHeadShas = {},
   refreshRequests = {},
   codeGraphsByProject = {},
-  vaultNotes = [],
+  vaultNotes = null,
+  getVaultNotes = null,
   includeKanban = false,
   force = false,
   nowFn = () => Date.now(),
@@ -682,7 +729,9 @@ export function refreshAgentWiki({
   );
 
   const nextWikiShas = { ...prevShas };
+  const refreshedWikiShas = {};
   const remainingRequests = { ...pendingRequests };
+  const consumedRequests = {};
   const headShasByProject = {};
   const resolvedCodeGraphs = { ...(codeGraphsByProject || {}) };
   const refreshedProjects = [];
@@ -714,7 +763,8 @@ export function refreshAgentWiki({
       fsImpl.existsSync(path.join(vaultDir, canvasRel));
 
     const prevSha = String(prevShas[slug] || '').trim();
-    const hasRefreshFlag = Boolean(pendingRequests[slug]);
+    const requestEntry = pendingRequests[slug];
+    const hasRefreshFlag = Boolean(requestEntry);
     const shaChanged = Boolean(headSha && headSha !== prevSha);
     const shouldRefresh = Boolean(force || hasRefreshFlag || shaChanged || !artifactsExist);
 
@@ -729,6 +779,13 @@ export function refreshAgentWiki({
 
     const rankedModules = rankRepoModulesWithPageRank(codeGraph);
     const projectName = String(projMeta.name || slug).trim();
+
+    // Defer human note discovery strictly until a project actually refreshes (zero I/O on idle ticks).
+    const projectVaultNotes = Array.isArray(vaultNotes)
+      ? vaultNotes
+      : typeof getVaultNotes === 'function'
+        ? getVaultNotes(slug)
+        : listProjectHumanNotes(vaultDir, slug, { fsImpl });
 
     const outputs = [
       [
@@ -752,7 +809,7 @@ export function refreshAgentWiki({
           defaultBranch: resolvedBranch,
           codeGraph,
           rankedModules,
-          vaultNotes,
+          vaultNotes: projectVaultNotes,
           updatedAt,
         }),
       ],
@@ -776,8 +833,15 @@ export function refreshAgentWiki({
 
     if (headSha) {
       nextWikiShas[slug] = headSha;
+      refreshedWikiShas[slug] = headSha;
     }
-    delete remainingRequests[slug];
+    if (hasRefreshFlag) {
+      consumedRequests[slug] =
+        requestEntry && typeof requestEntry === 'object'
+          ? String(requestEntry.requestedAt || '')
+          : '';
+      delete remainingRequests[slug];
+    }
     refreshedProjects.push(slug);
   }
 
@@ -801,7 +865,9 @@ export function refreshAgentWiki({
     writtenFiles,
     redactedFiles,
     nextWikiShas,
+    refreshedWikiShas,
     remainingRequests,
+    consumedRequests,
     headShasByProject,
     codeGraphsByProject: resolvedCodeGraphs,
     updatedAt,

@@ -1083,7 +1083,9 @@ export async function runVaultSyncOnce({
     leaseRes.state?.repo_head_shas && typeof leaseRes.state.repo_head_shas === 'object'
       ? { ...leaseRes.state.repo_head_shas }
       : {};
-  const updatedRepoHeadShas = { ...prevRepoHeadShas };
+  // Sparse delta only: NEVER echo unchanged Step-1 keys back on /ingest so concurrent
+  // Postgres `_agent_refresh.requestedProjects` flags written mid-tick are never clobbered.
+  const repoHeadShasDelta = {};
   const prevAgentRefresh =
     prevRepoHeadShas._agent_refresh &&
     typeof prevRepoHeadShas._agent_refresh === 'object' &&
@@ -1099,14 +1101,12 @@ export async function runVaultSyncOnce({
 
   if (mappedRepoCount > 0) {
     try {
-      const existingVaultNotes = Array.from(scanVaultMarkdownNotes(vaultDir, { fsImpl }).values());
       const wikiRes = refreshAgentWiki({
         vaultDir,
         cwdByProject,
         projects: mergedProjects,
         prevRepoHeadShas: prevAgentRefresh.shas || {},
         refreshRequests: prevAgentRefresh.requestedProjects || {},
-        vaultNotes: existingVaultNotes,
         includeKanban: effectiveIncludeKanban,
         nowFn,
         fsImpl,
@@ -1117,23 +1117,21 @@ export async function runVaultSyncOnce({
       summary.agentWikiFilesWritten = wikiRes.writtenFiles;
       agentWikiGraphsByProject = wikiRes.codeGraphsByProject || {};
       agentWikiHeadShasByProject = wikiRes.headShasByProject || {};
-      updatedRepoHeadShas._agent_refresh = {
-        ...prevAgentRefresh,
-        shas: wikiRes.nextWikiShas,
-        requestedProjects: wikiRes.remainingRequests,
-        lastRefreshedAt:
-          wikiRes.refreshedProjects.length > 0
-            ? wikiRes.updatedAt
-            : prevAgentRefresh.lastRefreshedAt || null,
-        refreshedProjects: wikiRes.refreshedProjects,
-        status: 'ok',
-      };
+      const hasConsumedRequests = Object.keys(wikiRes.consumedRequests || {}).length > 0;
+      if (wikiRes.refreshedProjects.length > 0 || hasConsumedRequests) {
+        repoHeadShasDelta._agent_refresh = {
+          shas: wikiRes.refreshedWikiShas || {},
+          consumedRequests: wikiRes.consumedRequests || {},
+          lastRefreshedAt: wikiRes.updatedAt,
+          refreshedProjects: wikiRes.refreshedProjects,
+          status: 'ok',
+        };
+      }
     } catch (err) {
       logger?.warn?.(
         `[vault-sync] Failed to refresh _agent/ wiki artifacts: ${err?.message || String(err)}`
       );
-      updatedRepoHeadShas._agent_refresh = {
-        ...prevAgentRefresh,
+      repoHeadShasDelta._agent_refresh = {
         status: 'error',
         lastError: err?.message || String(err),
       };
@@ -1276,7 +1274,7 @@ export async function runVaultSyncOnce({
           replaceProject: true,
         },
       });
-      if (headSha) updatedRepoHeadShas[slug] = headSha;
+      if (headSha) repoHeadShasDelta[slug] = headSha;
       summary.codeGraphsIndexed += 1;
     } catch (err) {
       logger?.warn?.(
@@ -1294,6 +1292,8 @@ export async function runVaultSyncOnce({
       : '';
   const syncAtIso = new Date(nowFn()).toISOString();
 
+  const hasRepoHeadShasDelta = Object.keys(repoHeadShasDelta).length > 0;
+
   try {
     const chunks = chunkNotesForIngest(notesBatch);
     if (chunks.length === 0) {
@@ -1303,7 +1303,7 @@ export async function runVaultSyncOnce({
           runnerId: cleanRunnerId,
           vaultId: cleanVaultId,
           notes: [],
-          repoHeadShas: updatedRepoHeadShas,
+          ...(hasRepoHeadShasDelta ? { repoHeadShas: repoHeadShasDelta } : {}),
           lastSyncStatus: syncStatus,
           lastError,
           lastSyncAt: syncAtIso,
@@ -1320,7 +1320,7 @@ export async function runVaultSyncOnce({
             notes: chunks[i],
             ...(isFinal
               ? {
-                  repoHeadShas: updatedRepoHeadShas,
+                  ...(hasRepoHeadShasDelta ? { repoHeadShas: repoHeadShasDelta } : {}),
                   lastSyncStatus: syncStatus,
                   lastError,
                   lastSyncAt: syncAtIso,

@@ -446,16 +446,16 @@ export function validateHumanNoteUpdateProposal(opts = {}) {
     );
   }
 
-  const rootSegment = segments[0];
+  const rootSegmentLower = String(segments[0] || '').toLowerCase();
   const { zone, project: inferredProject } = inferVaultZoneAndProject(notePath);
-  if (zone === 'handoff' || rootSegment === '_handoff') {
+  if (zone === 'handoff' || rootSegmentLower === '_handoff') {
     throw createOpsError(
       403,
       `Cannot propose note_update for read-only "_handoff/" projection "${notePath}".`,
       'FORBIDDEN_NOTE_ZONE'
     );
   }
-  if (zone === 'agent' || rootSegment === '_agent') {
+  if (zone === 'agent' || rootSegmentLower === '_agent') {
     throw createOpsError(
       403,
       `Cannot propose note_update for runner-managed "_agent/" zone "${notePath}".`,
