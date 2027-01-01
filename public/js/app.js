@@ -415,7 +415,6 @@ const chatScrollController = createScrollController({
 const qaWorkbenchController = createQaWorkbenchController({
   api,
   connectMultiItemStream,
-  canonicalAgentIdForProject,
   getState: () => state,
   getContainer: () => $('mainContent'),
   onChromeChanged: () => {

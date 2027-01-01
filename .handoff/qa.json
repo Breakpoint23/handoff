@@ -356,22 +356,24 @@
       {
         "id": "ui-qa-workbench",
         "name": "QA Workbench UI & Visual Map",
-        "description": "Top-nav QA Workbench view with honest Tree Completeness % vs QA Verified %, Behavioral Blind-Spots Drawer, Dual Outline/Visual Map view, and Inspector.",
+        "description": "Top-nav QA Workbench view with 3-tab progressive disclosure (Findings & Tickets, Functionality Tree, QA Agent), unified structured Bug Report + inline Ticket Generator, dedicated QA-<SLUG> live stream, Behavioral Blind-Spots Drawer, Dual Outline/Visual Map view, and Inspector.",
         "domain": "frontend-ui",
         "surface": "ui",
         "risk": "high",
         "codePaths": [
           "public/js/modules/qa-workbench.js",
           "public/js/modules/qa-workbench-controller.js",
-          "public/js/modules/qa-tree-visuals.js"
+          "public/js/modules/qa-tree-visuals.js",
+          "public/js/modules/qa-findings-ui.js",
+          "public/js/modules/qa-agent-pane.js"
         ],
         "routes": ["/"],
         "lenses": ["ui-theme-console-csp", "fresh-first-run-explorer"],
         "features": [
           {
             "id": "qa-tree-and-honest-metrics",
-            "name": "Honest Metrics, Surface Filters & W3C APG Tree",
-            "description": "QA view displaying honest Tree Completeness % vs QA Verified %, status/surface filter chips, Expand/Collapse All, and L1/L2 actions.",
+            "name": "3-Tab QA Workbench, Honest Metrics & W3C APG Tree",
+            "description": "QA view displaying a single-row header with live QA-<SLUG> status, 3 top-level sub-tabs, compact filter popover + active chips, honest Tree Completeness % vs QA Verified %, Expand/Collapse All, and L1/L2 actions.",
             "surface": "ui",
             "route": "/",
             "codePaths": [
@@ -398,13 +400,59 @@
               },
               {
                 "id": "qa-surface-filters-and-feature-hunt",
-                "title": "qa-workbench and qa-workbench-controller support Surface filter chips, Expand/Collapse All, L2 Hunt Feature, and L1 Deepen Module",
+                "title": "qa-workbench and qa-workbench-controller support compact filter popover, removable active-filter chips, Expand/Collapse All, L2 Hunt Feature, and L1 Deepen Module",
                 "kind": "assertion",
                 "partition": "happy",
                 "severity": "blocker",
                 "risk": "medium",
                 "route": "/",
-                "expected": "Surface chips filter nodes by ui/api/cli/mcp/engine/security and action buttons emit valid API payloads.",
+                "expected": "Filter popover and active chips filter nodes by status and surface cleanly and action buttons emit valid API payloads.",
+                "testRefs": ["test/v2-qa-workbench-ui.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "qa-findings-and-ticket-generator",
+            "name": "Unified Structured Bug Report & Inline Ticket Generator",
+            "description": "Master-detail Findings & Tickets tab in qa-findings-ui with Open/Ticketed/Triaged segments, 4-section structured Bug Report, and inline editable Ticket Generator.",
+            "surface": "ui",
+            "route": "/",
+            "codePaths": ["public/js/modules/qa-findings-ui.js"],
+            "testRefs": ["test/v2-qa-workbench-ui.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "qa-findings-structured-report-and-ticket-form",
+                "title": "qa-findings-ui renders master-detail Findings & Tickets with structured Bug Report and inline editable Ticket Generator with opt-in dispatchNow",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "expected": "Operators inspect Bug Explanation & Impact, Expected vs Actual, Reproduction Steps, and Verified Tool Evidence and create or dispatch linked BUG-NNN tickets directly inside the QA tab.",
+                "testRefs": ["test/v2-qa-workbench-ui.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "qa-dedicated-agent-pane",
+            "name": "Dedicated QA Agent Stream & Run History",
+            "description": "Dedicated QA Agent tab in qa-agent-pane bound exclusively to QA-<SLUG> with collapsible module/lens scope bar, deduplicated live feed, and run-to-findings drilldown.",
+            "surface": "ui",
+            "route": "/",
+            "codePaths": ["public/js/modules/qa-agent-pane.js"],
+            "testRefs": ["test/v2-qa-workbench-ui.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "qa-agent-pane-streams-qa-channel",
+                "title": "qa-agent-pane streams live QA-<SLUG> messages without touching AGENT-<SLUG>, honors qaPlugins=false, and links run finding counts into Findings & Tickets",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "expected": "QA Agent tab subscribes strictly to QA-<SLUG> and active stage-qa items, deduplicates persisted vs SSE messages, and filters findings by run on click.",
                 "testRefs": ["test/v2-qa-workbench-ui.test.js"]
               }
             ]

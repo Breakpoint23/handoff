@@ -174,10 +174,11 @@ export const api = {
 
   // QA Workbench & Living Functionality Tree (FEAT-096)
   getQaOverview: () => request('./api/qa/overview'),
-  getProjectQa: (slug, { runsLimit, findingsLimit, status, tier, moduleId } = {}) => {
+  getProjectQa: (slug, { runsLimit, findingsLimit, qaMessagesLimit, status, tier, moduleId } = {}) => {
     const params = new URLSearchParams();
     if (runsLimit) params.set('runsLimit', String(runsLimit));
     if (findingsLimit) params.set('findingsLimit', String(findingsLimit));
+    if (qaMessagesLimit) params.set('qaMessagesLimit', String(qaMessagesLimit));
     if (status) params.set('status', String(status));
     if (tier) params.set('tier', String(tier));
     if (moduleId) params.set('moduleId', String(moduleId));

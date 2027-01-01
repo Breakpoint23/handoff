@@ -1,12 +1,13 @@
 /**
- * QA Workbench Controller Module (FEAT-096)
+ * QA Workbench Controller Module (FEAT-096 / FEAT-108)
  *
- * Encapsulates QA Workbench state, single-path data refreshes, multi-item live QA
- * SSE streaming (including `bug-hunt` on `AGENT-<SLUG>` and `stage-qa` on ticket items
- * without leaking unrelated agent chat messages), W3C APG focus preservation, and
- * delegated action handlers so `public/js/app.js` stays thin.
+ * Encapsulates QA Workbench state, single-path data refreshes, dedicated `QA-<SLUG>`
+ * + active `stage-qa` live SSE streaming (strictly isolated from `AGENT-<SLUG>`),
+ * 3-tab navigation, inline Ticket Generator state & submission, W3C APG focus
+ * preservation, and delegated action handlers so `public/js/app.js` stays thin.
  */
 
+import { getQaAgentItemId } from '../markdown-core.js';
 import {
   isQaSession,
   computeQaNavBadgeCount,
@@ -17,8 +18,14 @@ import {
   renderProjectQaWorkbenchHtml,
   bindQaWorkbenchEvents,
 } from './qa-workbench.js';
+import {
+  classifyFindingSegment,
+  filterQaFindings,
+  computeDefaultTicketDraft,
+} from './qa-findings-ui.js';
 
 const LIVE_SESSION_STATUSES = new Set(['running', 'queued', 'waiting_approval']);
+const ACTIVE_FINDING_STATUSES = new Set(['open', 'reverify_requested']);
 
 export function createQaWorkbenchState() {
   return {
@@ -26,6 +33,13 @@ export function createQaWorkbenchState() {
     byProject: {},
     loading: false,
     error: '',
+    activeTab: 'tree',
+    tabInitForProject: '',
+    findingsSegment: 'open',
+    selectedFindingId: '',
+    findingsRunFilter: '',
+    ticketDraftsByFinding: {},
+    agentScopeOpen: false,
     selectedNodeId: '',
     focusedNodeId: '',
     expandedIds: new Set(),
@@ -35,7 +49,6 @@ export function createQaWorkbenchState() {
     surfaceFilter: 'all',
     viewMode: 'outline',
     blindSpotsOpen: false,
-    rightTab: 'inspector',
     composerModules: [],
     composerLenses: [],
     composerText: '',
@@ -46,19 +59,22 @@ export function createQaWorkbenchState() {
 
 /**
  * Compute deterministic sorted unique item IDs to subscribe to for a project's live QA feed:
- * always includes `AGENT-<SLUG>` (for `bug-hunt`) plus any active `stage-qa` / QA ticket items.
+ * subscribes strictly to the dedicated `QA-<SLUG>` channel plus any active `stage-qa`
+ * ticket items for that project — never subscribing to `AGENT-<SLUG>`.
  */
 export function resolveQaStreamItemIds({
   projectSlug,
+  qaAgentItemId = '',
   activeSessions = [],
-  canonicalAgentId = '',
 } = {}) {
   const slug = String(projectSlug || '').trim();
   if (!slug || slug === 'all' || slug === 'general') return [];
 
   const ids = new Set();
-  const cleanAgent = String(canonicalAgentId || '').trim().toUpperCase();
-  if (cleanAgent) ids.add(cleanAgent);
+  const dedicatedQaId = String(qaAgentItemId || getQaAgentItemId(slug) || '')
+    .trim()
+    .toUpperCase();
+  if (dedicatedQaId) ids.add(dedicatedQaId);
 
   for (const sess of Array.isArray(activeSessions) ? activeSessions : []) {
     if (!sess || !isQaSession(sess)) continue;
@@ -66,22 +82,19 @@ export function resolveQaStreamItemIds({
     const sessProj = String(sess.project || '').trim();
     if (sessProj && sessProj !== slug) continue;
     const itemId = String(sess.item_id || '').trim().toUpperCase();
-    if (itemId) ids.add(itemId);
+    if (!itemId || itemId.startsWith('AGENT-')) continue;
+    ids.add(itemId);
   }
 
   return [...ids].sort();
 }
 
-/**
- * Decide whether an incoming SSE `message` belongs to a QA session so unrelated
- * `AGENT-<SLUG>` Advisor/Planning conversations never leak into the QA Chat feed.
- */
-export function shouldIncludeQaLiveMessage({
+function isStageQaTicketMessage({
   message,
   activeQaSessionIds = new Set(),
   activeSessions = [],
   knownRunSessionIds = new Set(),
-} = {}) {
+}) {
   if (!message || typeof message !== 'object') return false;
   const meta = message.metadata && typeof message.metadata === 'object' ? message.metadata : {};
   const orch = meta.orchestration && typeof meta.orchestration === 'object' ? meta.orchestration : {};
@@ -113,7 +126,6 @@ export function shouldIncludeQaLiveMessage({
 export function createQaWorkbenchController({
   api,
   connectMultiItemStream,
-  canonicalAgentIdForProject,
   getState,
   getContainer,
   onChromeChanged = () => {},
@@ -129,6 +141,14 @@ export function createQaWorkbenchController({
 
   function getQaState() {
     return getState().qa;
+  }
+
+  function getDedicatedQaChannelId(slug) {
+    const qa = getQaState();
+    const fromPayload = qa.byProject[slug]?.qaAgentItemId;
+    return String(fromPayload || getQaAgentItemId(slug) || '')
+      .trim()
+      .toUpperCase();
   }
 
   function trackQaSessionId(slug, sessionId, isActive) {
@@ -180,6 +200,11 @@ export function createQaWorkbenchController({
 
   function resetProjectSelection() {
     const qa = getQaState();
+    qa.tabInitForProject = '';
+    qa.findingsSegment = 'open';
+    qa.selectedFindingId = '';
+    qa.findingsRunFilter = '';
+    qa.agentScopeOpen = false;
     qa.selectedNodeId = '';
     qa.focusedNodeId = '';
     qa.expandedInitForProject = '';
@@ -195,13 +220,18 @@ export function createQaWorkbenchController({
     if (!slug) return;
     const qa = getQaState();
     const list = qa.liveFeedByProject[slug] || [];
+    const entryId = entry.id !== undefined && entry.id !== null ? String(entry.id) : '';
+    if (entryId && list.some((e) => e.id && String(e.id) === entryId)) {
+      return;
+    }
     list.push({
+      id: entryId || undefined,
       sender: entry.sender || 'QA Agent',
       kind: entry.kind || 'status',
       text: String(entry.text || '').slice(0, 600),
       at: entry.at || new Date().toISOString(),
     });
-    if (list.length > 30) list.splice(0, list.length - 30);
+    if (list.length > 40) list.splice(0, list.length - 40);
     qa.liveFeedByProject[slug] = list;
   }
 
@@ -224,10 +254,11 @@ export function createQaWorkbenchController({
       return;
     }
 
+    const dedicatedQaId = getDedicatedQaChannelId(slug);
     const itemIds = resolveQaStreamItemIds({
       projectSlug: slug,
+      qaAgentItemId: dedicatedQaId,
       activeSessions: appState.runners?.active || [],
-      canonicalAgentId: canonicalAgentIdForProject(slug),
     });
     const nextKey = `${slug}:${itemIds.join(',')}`;
     if (qaStreamKey === nextKey && qaStream && !qaStream.isClosed?.()) {
@@ -266,7 +297,7 @@ export function createQaWorkbenchController({
 
         const cur = getState();
         if (cur.view === 'qa' && cur.project === slug) {
-          if (cur.qa.rightTab === 'chat') render();
+          if (cur.qa.activeTab === 'agent') render();
           if (['completed', 'failed', 'cancelled'].includes(session.status)) {
             refreshView({ slug, silent: true }).catch(() => {});
           }
@@ -277,21 +308,28 @@ export function createQaWorkbenchController({
         const rawContent = String(message.content || '').trim();
         if (!rawContent) return;
         const cur = getState();
-        const allowed = shouldIncludeQaLiveMessage({
-          message,
-          activeQaSessionIds: getActiveQaSessionIdSet(slug),
-          activeSessions: cur.runners?.active || [],
-          knownRunSessionIds: getKnownRunSessionIdSet(slug),
-        });
-        if (!allowed) return;
+        const curDedicatedId = getDedicatedQaChannelId(slug);
+        const msgItemId = String(message.item_id || '').trim().toUpperCase();
+
+        const isDedicatedChannelMsg = Boolean(curDedicatedId && msgItemId === curDedicatedId);
+        if (!isDedicatedChannelMsg) {
+          const allowedStageQa = isStageQaTicketMessage({
+            message,
+            activeQaSessionIds: getActiveQaSessionIdSet(slug),
+            activeSessions: cur.runners?.active || [],
+            knownRunSessionIds: getKnownRunSessionIdSet(slug),
+          });
+          if (!allowedStageQa) return;
+        }
 
         pushLiveFeedEntry(slug, {
+          id: message.id,
           sender: message.sender_name || message.sender_type || 'QA Agent',
           kind: message.kind || 'text',
           text: rawContent,
           at: message.created_at || new Date().toISOString(),
         });
-        if (cur.view === 'qa' && cur.project === slug && cur.qa.rightTab === 'chat') {
+        if (cur.view === 'qa' && cur.project === slug && cur.qa.activeTab === 'agent') {
           render();
         }
       },
@@ -346,6 +384,14 @@ export function createQaWorkbenchController({
       if (overview) qa.overview = overview;
       qa.loading = false;
 
+      if (qa.tabInitForProject !== targetSlug) {
+        const openCount = (Array.isArray(projectQa?.findings) ? projectQa.findings : []).filter(
+          (f) => f && ACTIVE_FINDING_STATUSES.has(f.status)
+        ).length;
+        qa.activeTab = openCount > 0 ? 'findings' : 'tree';
+        qa.tabInitForProject = targetSlug;
+      }
+
       const mods = Array.isArray(projectQa?.state?.tree_snapshot?.modules)
         ? projectQa.state.tree_snapshot.modules
         : [];
@@ -387,7 +433,6 @@ export function createQaWorkbenchController({
     const evSlug = String(ev?.projectSlug || '').trim();
     const isAll = cur.project === 'all' || cur.project === 'general';
     if (isAll || !evSlug || evSlug === cur.project) {
-      // Single fetch path (refreshView already refreshes overview + active project without flicker)
       refreshView({ slug: cur.project, silent: true }).catch(() => {});
     } else {
       refreshOverview().catch(() => {});
@@ -422,6 +467,9 @@ export function createQaWorkbenchController({
     const preservedCommentDraft = commentInputEl ? commentInputEl.value : '';
     const preservedCommentNodeId =
       container.querySelector?.('.qa-comment-form input[name="nodeId"]')?.value ?? '';
+    const filterPopoverWasOpen = Boolean(
+      container.querySelector?.('[data-qa-filter-popover]')?.open
+    );
 
     if (activeEl && container.contains?.(activeEl)) {
       if (!restoreTreeNodeId && activeEl.matches?.('[role="treeitem"][data-qa-node-id]')) {
@@ -432,10 +480,13 @@ export function createQaWorkbenchController({
         restoreSelector = '[data-qa-composer-input]';
       } else if (activeEl.matches?.('.qa-comment-input')) {
         restoreSelector = '.qa-comment-input';
+      } else if (activeEl.matches?.('[data-qa-ticket-field]')) {
+        const field = activeEl.dataset?.qaTicketField || '';
+        if (field) restoreSelector = `[data-qa-ticket-field="${field}"]`;
       }
       if (restoreSelector) {
-        restoreStart = activeEl.selectionStart;
-        restoreEnd = activeEl.selectionEnd;
+        restoreStart = activeEl.selectionStart ?? null;
+        restoreEnd = activeEl.selectionEnd ?? null;
       }
     }
 
@@ -459,6 +510,8 @@ export function createQaWorkbenchController({
         },
         qaPluginsEnabled,
         onboardingStatus: 'unconfigured',
+        qaAgentItemId: getQaAgentItemId(appState.project),
+        qaMessages: [],
         state: null,
         staleness: null,
         latestRun: null,
@@ -480,6 +533,11 @@ export function createQaWorkbenchController({
       });
     }
 
+    if (filterPopoverWasOpen) {
+      const nextPopover = container.querySelector?.('[data-qa-filter-popover]');
+      if (nextPopover) nextPopover.open = true;
+    }
+
     if (preservedCommentDraft) {
       const nextCommentInput = container.querySelector?.('.qa-comment-input');
       const nextCommentNodeId =
@@ -499,13 +557,131 @@ export function createQaWorkbenchController({
           try {
             nextActive.setSelectionRange?.(restoreStart, restoreEnd);
           } catch {
-            // Ignore selection error
+            // Ignore selection error on non-text inputs (checkbox/select)
           }
         }
       }
     }
 
     bindQaWorkbenchEvents(container, {
+      onMainTabChange: (tab) => {
+        if (!['findings', 'tree', 'agent'].includes(tab)) return;
+        qa.activeTab = tab;
+        render();
+      },
+      onFindingsSegmentChange: (segment) => {
+        qa.findingsSegment = segment || 'open';
+        qa.selectedFindingId = '';
+        render();
+      },
+      onSelectFinding: (findingId) => {
+        qa.selectedFindingId = String(findingId || '');
+        render();
+      },
+      onClearRunFilter: () => {
+        qa.findingsRunFilter = '';
+        qa.selectedFindingId = '';
+        render();
+      },
+      onFilterRunFindings: (runId) => {
+        const cleanRunId = String(runId || '').trim();
+        qa.findingsRunFilter = cleanRunId;
+        qa.activeTab = 'findings';
+        const curSlug = getState().project;
+        const allFindings = qa.byProject[curSlug]?.findings || [];
+        let pickedSegment = 'open';
+        for (const seg of ['open', 'ticketed', 'triaged']) {
+          if (filterQaFindings(allFindings, { segment: seg, runId: cleanRunId }).length > 0) {
+            pickedSegment = seg;
+            break;
+          }
+        }
+        qa.findingsSegment = pickedSegment;
+        qa.selectedFindingId = '';
+        render();
+      },
+      onFocusFinding: (findingId) => {
+        const cleanId = String(findingId || '').trim();
+        if (!cleanId) return;
+        const curSlug = getState().project;
+        const allFindings = qa.byProject[curSlug]?.findings || [];
+        const match = allFindings.find((f) => f && f.id === cleanId);
+        qa.findingsRunFilter = '';
+        if (match) {
+          qa.findingsSegment = classifyFindingSegment(match);
+        }
+        qa.selectedFindingId = cleanId;
+        qa.activeTab = 'findings';
+        render();
+      },
+      onTicketDraftChange: (findingId, field, value) => {
+        const cleanId = String(findingId || '').trim();
+        if (!cleanId || !field) return;
+        const curSlug = getState().project;
+        const allFindings = qa.byProject[curSlug]?.findings || [];
+        const match = allFindings.find((f) => f && f.id === cleanId);
+        const existing = qa.ticketDraftsByFinding[cleanId] || computeDefaultTicketDraft(match || {});
+        qa.ticketDraftsByFinding[cleanId] = {
+          ...existing,
+          [field]: value,
+        };
+        if (field === 'dispatchNow') {
+          render();
+        }
+      },
+      onCreateFindingTicket: async ({
+        findingId,
+        title,
+        priority,
+        labels,
+        note,
+        dispatchNow,
+        dispatchAction,
+      }) => {
+        const targetSlug = getState().project;
+        if (!targetSlug || targetSlug === 'all' || targetSlug === 'general' || !findingId) return;
+        try {
+          const res = await api.triageQaFinding(targetSlug, findingId, {
+            action: 'create_ticket',
+            title,
+            priority,
+            labels,
+            note,
+            dispatchNow: Boolean(dispatchNow),
+            dispatchAction: dispatchAction === 'plan' ? 'plan' : 'orchestrate',
+          });
+          delete qa.ticketDraftsByFinding[findingId];
+          qa.findingsSegment = 'ticketed';
+          qa.selectedFindingId = findingId;
+          const itemId = res.item?.id || 'BUG';
+          showToast(
+            dispatchNow
+              ? `Created & dispatched bug ticket ${itemId}`
+              : `Created bug ticket ${itemId}`,
+            'success'
+          );
+          const tasks = [
+            onDataChanged().catch(() => {}),
+            refreshView({ slug: targetSlug, silent: true }),
+          ];
+          if (dispatchNow) tasks.push(onRunnersChanged().catch(() => {}));
+          await Promise.all(tasks);
+        } catch (err) {
+          showToast(err?.message || 'Failed to create bug ticket', 'error');
+        }
+      },
+      onClearFilter: () => {
+        qa.filter = 'all';
+        render();
+      },
+      onClearSurfaceFilter: () => {
+        qa.surfaceFilter = 'all';
+        render();
+      },
+      onToggleAgentScope: () => {
+        qa.agentScopeOpen = !qa.agentScopeOpen;
+        render();
+      },
       onRefresh: () => {
         refreshView({ silent: false })
           .then(() => showToast('QA Workbench refreshed'))
@@ -538,11 +714,12 @@ export function createQaWorkbenchController({
           const res = await api.triggerQaBugHunt(targetSlug, {});
           if (res.session?.id) trackQaSessionId(targetSlug, res.session.id, true);
           pushLiveFeedEntry(targetSlug, {
+            id: res.message?.id,
             sender: 'You',
             kind: 'status',
-            text: `Dispatched Bug Hunt sweep (${res.targetItemId || 'AGENT'})`,
+            text: `Dispatched Bug Hunt sweep (${res.targetItemId || getQaAgentItemId(targetSlug) || 'QA'})`,
           });
-          if (getState().project === targetSlug) getQaState().rightTab = 'chat';
+          if (getState().project === targetSlug) getQaState().activeTab = 'agent';
           showToast(`Bug Hunt dispatched for ${targetSlug}`, 'success');
           render();
           onRunnersChanged().catch(() => {});
@@ -560,11 +737,12 @@ export function createQaWorkbenchController({
           });
           if (res.session?.id) trackQaSessionId(targetSlug, res.session.id, true);
           pushLiveFeedEntry(targetSlug, {
+            id: res.message?.id,
             sender: 'You',
             kind: 'status',
             text: `Dispatched module-scoped Bug Hunt for module "${moduleId}"`,
           });
-          getQaState().rightTab = 'chat';
+          getQaState().activeTab = 'agent';
           showToast(`Hunting module "${moduleId}"`, 'success');
           render();
           onRunnersChanged().catch(() => {});
@@ -582,11 +760,12 @@ export function createQaWorkbenchController({
           });
           if (res.session?.id) trackQaSessionId(targetSlug, res.session.id, true);
           pushLiveFeedEntry(targetSlug, {
+            id: res.message?.id,
             sender: 'You',
             kind: 'status',
             text: `Dispatched feature-scoped Bug Hunt for "${scopeNodeId}"`,
           });
-          getQaState().rightTab = 'chat';
+          getQaState().activeTab = 'agent';
           showToast(`Hunting feature "${scopeNodeId}"`, 'success');
           render();
           onRunnersChanged().catch(() => {});
@@ -680,7 +859,7 @@ export function createQaWorkbenchController({
         }
       },
       onPrefillComment: (text) => {
-        qa.rightTab = 'inspector';
+        qa.activeTab = 'tree';
         render();
         const inputEl = getContainer()?.querySelector?.('.qa-comment-input');
         if (inputEl) {
@@ -731,7 +910,7 @@ export function createQaWorkbenchController({
       onCommentNode: (nodeId) => {
         qa.selectedNodeId = nodeId;
         qa.focusedNodeId = nodeId;
-        qa.rightTab = 'inspector';
+        qa.activeTab = 'tree';
         render();
         getContainer()?.querySelector?.('.qa-comment-input')?.focus?.();
       },
@@ -774,10 +953,6 @@ export function createQaWorkbenchController({
         }
         render({ focusNodeId: qa.focusedNodeId });
       },
-      onRightTabChange: (tab) => {
-        qa.rightTab = tab || 'inspector';
-        render();
-      },
       onJumpToNode: (nodeId) => {
         if (!nodeId) return;
         const parts = String(nodeId).split('/');
@@ -785,7 +960,7 @@ export function createQaWorkbenchController({
         if (parts.length >= 3) qa.expandedIds.add(`${parts[0]}/${parts[1]}`);
         qa.selectedNodeId = nodeId;
         qa.focusedNodeId = nodeId;
-        qa.rightTab = 'inspector';
+        qa.activeTab = 'tree';
         render({ focusNodeId: nodeId });
       },
       onOpenItem: (itemId) => {
@@ -823,11 +998,23 @@ export function createQaWorkbenchController({
           const res = await api.triageQaFinding(targetSlug, findingId, { action });
           if (res.session?.id) trackQaSessionId(targetSlug, res.session.id, true);
           if (action === 'create_ticket' && res.item?.id) {
+            qa.findingsSegment = 'ticketed';
+            qa.selectedFindingId = findingId;
             showToast(`Created bug ticket ${res.item.id}`, 'success');
           } else if (action === 'mark_intended_behavior') {
+            qa.findingsSegment = 'triaged';
+            qa.selectedFindingId = findingId;
             showToast('Marked as intended behavior & pinned tree comment', 'success');
+          } else if (action === 'dismiss') {
+            qa.findingsSegment = 'triaged';
+            qa.selectedFindingId = findingId;
+            showToast('Finding dismissed');
+          } else if (action === 'reopen') {
+            qa.findingsSegment = 'open';
+            qa.selectedFindingId = findingId;
+            showToast('Finding reopened');
           } else if (action === 'reverify') {
-            qa.rightTab = 'chat';
+            qa.activeTab = 'agent';
             showToast('Queued module re-verification sweep', 'success');
           } else {
             showToast(`Finding updated (${action})`);
@@ -870,6 +1057,7 @@ export function createQaWorkbenchController({
           });
           if (res.session?.id) trackQaSessionId(targetSlug, res.session.id, true);
           pushLiveFeedEntry(targetSlug, {
+            id: res.message?.id,
             sender: 'You',
             kind: 'text',
             text: prompt || `Run QA sweep (${qa.composerModules.join(', ') || 'all modules'})`,
