@@ -24,6 +24,7 @@ const EXPECTED_STAGES = [
   'agent_plan_review',
   'plan_revision',
   'project_agent',
+  'product_ux',
 ];
 
 function estimateTokens(text) {
@@ -31,7 +32,7 @@ function estimateTokens(text) {
   return Math.ceil(String(text || '').length / 4);
 }
 
-test('design-rubric exports all 10 concise, sandbox-safe stage blocks', () => {
+test('design-rubric exports all 11 concise, sandbox-safe stage blocks', () => {
   assert.deepEqual([...DESIGN_RUBRIC_STAGES], EXPECTED_STAGES);
 
   for (const stage of EXPECTED_STAGES) {
@@ -123,6 +124,12 @@ test('review, plan_review, and review_fix rubrics enforce two-bucket objectivity
   assert.match(planReview, /external API\/doc\/RFC citations or URLs/i);
   assert.match(planReview, /read-only web search/i);
   assert.match(planReview, /unavailability disclosure/i);
+  assert.match(planReview, /Product\/UX gaps/i);
+  assert.match(planReview, /operational I\/O/i);
+  assert.match(planReview, /unasked product assumptions/i);
+  assert.match(planReview, /user-vision drift/i);
+  assert.match(planReview, /Decision Ledger/i);
+  assert.match(planReview, /internal-only/i);
   assert.equal(planReview.includes('NEEDS APPROVAL:'), false);
 
   const agentResearchPlan = getDesignRubric('agent_research_plan');
@@ -172,7 +179,27 @@ test('review, plan_review, and review_fix rubrics enforce two-bucket objectivity
   assert.match(agentPlanReview, /AGENTS\.md/);
   assert.match(agentPlanReview, /YAGNI/i);
   assert.match(agentPlanReview, /empirical probe/i);
+  assert.match(agentPlanReview, /Product\/UX gaps/i);
+  assert.match(agentPlanReview, /Section 0/i);
+  assert.match(agentPlanReview, /operational I\/O/i);
+  assert.match(agentPlanReview, /unasked product assumptions/i);
+  assert.match(agentPlanReview, /user-vision drift/i);
+  assert.match(agentPlanReview, /Decision Ledger/i);
+  assert.match(agentPlanReview, /internal-only/i);
   assert.equal(agentPlanReview.includes('NEEDS APPROVAL:'), false);
+
+  const productUx = getDesignRubric('product_ux');
+  assert.match(productUx, /Product & UX Clarity Rubric/);
+  assert.match(productUx, /Workflow & Trigger/i);
+  assert.match(productUx, /Operational I\/O/i);
+  assert.match(productUx, /empty, loading, active, and error\/fallback/i);
+  assert.match(productUx, /User Vision Fidelity/i);
+  assert.match(productUx, /Decision Ledger/i);
+  assert.match(productUx, /USER-DECIDED/);
+  assert.match(productUx, /AGENT-PROPOSED/);
+  assert.match(productUx, /UNRESOLVED-DEFAULTED/);
+  assert.match(productUx, /Internal-Only Opt-Out/i);
+  assert.equal(productUx.includes('NEEDS APPROVAL:'), false);
 
   const reviewFix = getDesignRubric('review_fix');
   assert.match(reviewFix, /False-positive pushback/i);

@@ -17,6 +17,7 @@ export const DESIGN_RUBRIC_STAGES = Object.freeze([
   'agent_plan_review',
   'plan_revision',
   'project_agent',
+  'product_ux',
 ]);
 
 export const DESIGN_RUBRIC_BLOCKS = Object.freeze({
@@ -61,13 +62,13 @@ Fix every verified blocking finding (bugs, races, security flaws, material compl
 - **False-positive pushback:** If a review finding is factually incorrect, misreads code/invariants, conflicts with repo \`AGENTS.md\`, or requests a non-blocking style nit or tiny-input micro-optimization that adds complexity without real benefit, do NOT apply a harmful workaround — concisely cite file/line evidence explaining why you declined it, fix all legitimate blocking issues, and re-verify tests and \`git diff\`.`,
 
   plan_review: `### Objective Plan Review Rubric
-Evaluate the proposed plan read-only against the 6-point design rubric, proportional to its tier (Tier 1 local fix / Tier 2 feature / Tier 3 architecture):
-- **Blocking (\`CHANGES_REQUESTED\`)** — request revisions ONLY for concrete design flaws:
-  - Missed codebase reuse, broken state invariants, or missing schema/store parity steps.
-  - Material algorithmic/I/O risks (O(n^2), N+1, hot-path blocking), unsafe custom crypto/parsers, or repo \`AGENTS.md\` dependency/modularity violations.
-  - Over-engineering violating YAGNI when a simpler optimal option exists, missing failure modes/test plan, or unverified Tier 2/3 perf claims needing a non-mutating empirical probe.
-  - Unverified/fabricated external API/doc/RFC citations or URLs (use read-only web search to verify contested external claims), or missing web-tool unavailability disclosure.
-- **Non-blocking (\`APPROVE\`)** — do NOT block for wording tweaks, speculative future-proofing, or tiny-input micro-optimizations.`,
+Audit the plan read-only against engineering & product/UX criteria proportional to tier (Tier 1 fix / Tier 2 feature / Tier 3 arch):
+- **Blocking (\`CHANGES_REQUESTED\`)** — request revisions ONLY for concrete defects:
+  - Missed reuse, broken invariants, missing schema/store parity, O(n^2)/N+1/blocking I/O, unsafe custom crypto/parsers, or \`AGENTS.md\` violations.
+  - YAGNI over-engineering, missing failure modes/test plan, or unverified Tier 2/3 perf claims needing a non-mutating empirical probe.
+  - Unverified/fabricated external API/doc/RFC citations or URLs (verify via read-only web search), or missing web-tool unavailability disclosure.
+  - Product/UX gaps (unless internal-only): missing user-facing operational I/O, unasked product assumptions silently treated as settled, user-vision drift, or missing Decision Ledger classifications.
+- **Non-blocking (\`APPROVE\`)** — never block for wording tweaks, speculative future-proofing, or tiny-input micro-optimizations.`,
 
   agent_research_plan: `### External Research & Solution Design Rubric
 Lead with **External State-of-the-Art Research**, then ground recommendations in our repos:
@@ -82,13 +83,13 @@ Lead with **External State-of-the-Art Research**, then ground recommendations in
 - **Visual Previews (Opt-In):** For Tier 2/3 flow/UI plans, optionally include \`flow-diff\`, \`mermaid\`, or static zero-JS \`ui-preview\` (omit for Tier 1 fixes).`,
 
   agent_plan_review: `### Objective Agent Research & Plan Review Rubric
-Evaluate external research, cross-repo architecture, and Proposed Ticket Breakdown read-only against the 6-point design rubric:
-- **Blocking (\`CHANGES_REQUESTED\`)** — request revisions ONLY for concrete research, architecture, or planning defects:
-  - Unverified/fabricated external citations or URLs, stale or inaccurate versions/recency, or poor methodology fit for our stack.
-  - Unverified cross-repo impacts, missed codebase reuse, broken state/schema invariants, or repo \`AGENTS.md\` violations.
-  - Overlapping/misordered ticket boundaries, missing dependencies, wrong \`branch_only\` vs \`pr_approval\` ordering, or unverified Tier 2/3 perf claims needing a non-mutating empirical probe.
-  - YAGNI over-engineering when a simpler design or fewer tickets exist, or missing failure modes/verification steps.
-- **Non-blocking (\`APPROVE\`)** — do NOT block for wording tweaks, speculative future-proofing, or tiny-input micro-optimizations.`,
+Audit external research, product/UX brief, architecture, and Proposed Ticket Breakdown read-only:
+- **Blocking (\`CHANGES_REQUESTED\`)** — request revisions ONLY for concrete defects:
+  - Unverified/fabricated external citations or URLs, stale versions/recency, or poor methodology fit.
+  - Unverified cross-repo impacts, missed reuse, broken invariants, or \`AGENTS.md\` violations.
+  - Overlapping/misordered ticket boundaries, missing dependencies, wrong \`branch_only\` vs \`pr_approval\` ordering, YAGNI over-engineering, missing failure modes/verification, or unverified Tier 2/3 perf claims needing a non-mutating empirical probe.
+  - Product/UX gaps (unless internal-only): missing Section 0/operational I/O, unasked product assumptions silently treated as settled, user-vision drift, or missing Decision Ledger classifications.
+- **Non-blocking (\`APPROVE\`)** — never block for wording tweaks, speculative future-proofing, or tiny-input micro-optimizations.`,
 
   plan_revision: `### Plan Revision Guardrails
 Revise the plan to resolve every verified blocking finding while keeping the design surgical and YAGNI-aligned:
@@ -98,6 +99,15 @@ Revise the plan to resolve every verified blocking finding while keeping the des
 
   project_agent: `### Engineering Design Lens
 Apply proportionate rigor (**Tier 1** fix / **Tier 2** feature / **Tier 3** architecture) when advising or drafting tickets. Audit downstream callers and validators before pitching security, parser, or schema changes; favor reuse, clean invariants, \`AGENTS.md\` compliance, YAGNI, and testable failure modes. Escalate Tier 2/3 topics to read-only **Research & Plan** before \`orchestrate\`/\`work\`. For Tier 2/3 flow or UI concepts, optionally include \`flow-diff\`, \`mermaid\`, or static zero-JS \`ui-preview\` (omit for trivial Tier 1 fixes).`,
+
+  product_ux: `### Product & UX Clarity Rubric
+Anchor user-facing features in real workflows before locking architecture:
+- **Workflow & Trigger:** State daily workflow, user trigger, and what this replaces or simplifies.
+- **Operational I/O:** Specify exact inputs, actions, and outputs required to operate the feature.
+- **Key States:** Cover empty, loading, active, and error/fallback UI/system states.
+- **User Vision Fidelity:** Quote user goals verbatim and trace design choices back to them.
+- **Decision Ledger:** Tag every significant choice as \`USER-DECIDED\`, \`AGENT-PROPOSED\`, or \`UNRESOLVED-DEFAULTED\`.
+- **Internal-Only Opt-Out:** Pure internal/backend refactors with zero user-facing or operational UX surface may state a 1-line opt-out instead of fabricating UI breadboards.`,
 });
 
 /**
