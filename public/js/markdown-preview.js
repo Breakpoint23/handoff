@@ -494,6 +494,78 @@ function makeUniqueSentinel(text, base) {
   return token;
 }
 
+function replaceInlineCodeSpans(line, stash) {
+  if (!line.includes('`')) return line;
+
+  const runs = [];
+  const runsByLen = new Map();
+  for (let i = 0; i < line.length; ) {
+    if (line[i] !== '`') {
+      i += 1;
+      continue;
+    }
+    const start = i;
+    while (i < line.length && line[i] === '`') i += 1;
+    const len = i - start;
+    const runIdx = runs.length;
+    runs.push({ start, end: i, len });
+    let list = runsByLen.get(len);
+    if (!list) {
+      list = [];
+      runsByLen.set(len, list);
+    }
+    list.push(runIdx);
+  }
+  if (runs.length < 2) return line;
+
+  const nextPosByLen = new Map();
+  const out = [];
+  let pos = 0;
+
+  for (let r = 0; r < runs.length; r++) {
+    const open = runs[r];
+    if (open.start < pos) continue;
+
+    const list = runsByLen.get(open.len);
+    let ptr = nextPosByLen.get(open.len) || 0;
+    while (ptr < list.length && list[ptr] <= r) ptr += 1;
+    nextPosByLen.set(open.len, ptr);
+
+    if (ptr >= list.length) {
+      out.push(line.slice(pos, open.end));
+      pos = open.end;
+      continue;
+    }
+
+    const closeIdx = list[ptr];
+    nextPosByLen.set(open.len, ptr + 1);
+    const close = runs[closeIdx];
+
+    if (open.start > pos) {
+      out.push(line.slice(pos, open.start));
+    }
+
+    let content = line.slice(open.end, close.start);
+    if (
+      content.length >= 2 &&
+      content[0] === ' ' &&
+      content[content.length - 1] === ' ' &&
+      /[^ ]/.test(content)
+    ) {
+      content = content.slice(1, -1);
+    }
+
+    out.push(stash(`<code>${content}</code>`));
+    pos = close.end;
+    r = closeIdx;
+  }
+
+  if (pos < line.length) {
+    out.push(line.slice(pos));
+  }
+  return out.join('');
+}
+
 function renderInline(line) {
   const tokSentinel = makeUniqueSentinel(line, 'MDTOK');
   const tokens = [];
@@ -504,7 +576,7 @@ function renderInline(line) {
   };
 
   // 1. Protect inline code spans first so formatting/pills inside `...` aren't altered
-  let s = line.replace(/`([^`]+)`/g, (_, code) => stash(`<code>${code}</code>`));
+  let s = replaceInlineCodeSpans(line, stash);
 
   // 2. Render file:// markdown links as styled file-path pills and protect from further passes
   s = s.replace(/\[([^\]]+)\]\((file:\/\/[^\s)]+)\)/gi, (_, label, uri) =>
@@ -589,23 +661,112 @@ function parseListLine(line) {
   return null;
 }
 
+function parseOpeningFence(line) {
+  const match = line.match(/^([ \t]*)(`{3,}|~{3,})(.*)$/);
+  if (!match) return null;
+  const indent = match[1];
+  const fence = match[2];
+  const fenceChar = fence[0];
+  const info = match[3];
+  // CommonMark §4.5: backtick info strings cannot contain backticks
+  if (fenceChar === '`' && info.includes('`')) return null;
+  return {
+    indent,
+    indentCols: measureIndent(indent),
+    fenceChar,
+    fenceLen: fence.length,
+    info,
+  };
+}
+
+function isClosingFence(line, fenceChar, minLen) {
+  let i = 0;
+  while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i += 1;
+  let count = 0;
+  while (i < line.length && line[i] === fenceChar) {
+    count += 1;
+    i += 1;
+  }
+  if (count < minLen) return false;
+  while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i += 1;
+  return i === line.length;
+}
+
+function stripFenceIndent(line, indentCols) {
+  if (indentCols <= 0 || !line) return line;
+  let cols = 0;
+  let i = 0;
+  while (i < line.length && cols < indentCols) {
+    if (line[i] === ' ') {
+      cols += 1;
+      i += 1;
+    } else if (line[i] === '\t') {
+      if (cols + 2 > indentCols) {
+        return ` ${line.slice(i + 1)}`;
+      }
+      cols += 2;
+      i += 1;
+    } else {
+      break;
+    }
+  }
+  return line.slice(i);
+}
+
+function extractFencedCodeBlocks(normalized, codeSentinel) {
+  const rawLines = normalized.split('\n');
+  const outLines = [];
+  const codeBlocks = [];
+  let open = null;
+  let bodyLines = [];
+
+  const flushFence = () => {
+    const idx = codeBlocks.length;
+    const rawCode = bodyLines.length > 0 ? `${bodyLines.join('\n')}\n` : '';
+    codeBlocks.push(renderFencedCodeBlock(open.info, rawCode));
+    outLines.push(`${open.indent}@@${codeSentinel}_${idx}@@`);
+    open = null;
+    bodyLines = [];
+  };
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    if (!open) {
+      const opener = parseOpeningFence(line);
+      if (opener) {
+        open = opener;
+        bodyLines = [];
+        continue;
+      }
+      outLines.push(line);
+      continue;
+    }
+
+    if (isClosingFence(line, open.fenceChar, open.fenceLen)) {
+      flushFence();
+      continue;
+    }
+
+    bodyLines.push(stripFenceIndent(line, open.indentCols));
+  }
+
+  // Live streaming safety: close any trailing unclosed fence cleanly at EOF
+  if (open) {
+    flushFence();
+  }
+
+  return { text: outLines.join('\n'), codeBlocks };
+}
+
 export function renderMarkdown(md) {
   if (!md || !md.trim()) return '<p class="muted">No description yet.</p>';
 
-  const normalized = String(md).replace(/\r\n/g, '\n');
+  const normalized = String(md).replace(/\r\n?/g, '\n');
   const codeSentinel = makeUniqueSentinel(normalized, 'HCB');
 
   // Extract fenced code blocks from raw text before HTML-escaping so token & diff highlighters
   // see exact source characters and escape every emitted span safely.
-  const codeBlocks = [];
-  const withRawPlaceholders = normalized.replace(
-    /(^[ \t]*)?```([^\n]*)\n([\s\S]*?)```/gm,
-    (_, indent = '', rawLang = '', rawCode = '') => {
-      const idx = codeBlocks.length;
-      codeBlocks.push(renderFencedCodeBlock(rawLang, rawCode));
-      return `${indent}@@${codeSentinel}_${idx}@@`;
-    }
-  );
+  const { text: withRawPlaceholders, codeBlocks } = extractFencedCodeBlocks(normalized, codeSentinel);
 
   const escaped = escapeHtml(withRawPlaceholders);
   const lines = escaped.split('\n');
@@ -647,13 +808,13 @@ export function renderMarkdown(md) {
     blockquoteMode = 'callout';
   };
 
-  const placeholderPrefix = `@@${codeSentinel}_`;
+  const placeholderLineRe = new RegExp(`^@@${codeSentinel}_\\d+@@$`);
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const trimmed = line.trim();
 
-    if (trimmed.startsWith(placeholderPrefix)) {
+    if (placeholderLineRe.test(trimmed)) {
       closeBlockquote();
       const top = listStack[listStack.length - 1];
       if (top && top.hasOpenLi && measureIndent(line) > top.indent) {
@@ -673,8 +834,12 @@ export function renderMarkdown(md) {
         let nextIdx = i + 1;
         while (nextIdx < lines.length && !lines[nextIdx].trim()) nextIdx++;
         const nextLine = nextIdx < lines.length ? lines[nextIdx] : '';
+        const top = listStack[listStack.length - 1];
         const nextList = nextLine ? parseListLine(nextLine) : null;
-        if (!nextList) {
+        const nextIsIndentedContinuation = Boolean(
+          nextLine && top && top.hasOpenLi && measureIndent(nextLine) > top.indent
+        );
+        if (!nextList && !nextIsIndentedContinuation) {
           closeList();
         }
       }
