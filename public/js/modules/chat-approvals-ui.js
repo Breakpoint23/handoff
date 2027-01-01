@@ -170,23 +170,6 @@ export function getApprovalModeMeta(prop) {
       isBlocker: false,
     };
   }
-  if (isClarifyProposal(prop)) {
-    const round = getClarifyRound(prop);
-    const spec = getClarifySpec(prop);
-    const questions = Array.isArray(spec?.questions) ? spec.questions : [];
-    const hasVisual = questions.some((q) => q?.kind === 'visual');
-    pills.push(`<span class="approval-meta-pill is-code">Round ${round}</span>`);
-    if (questions.length > 0) {
-      pills.push(
-        `<span class="approval-meta-pill">${questions.length} question${questions.length === 1 ? '' : 's'}</span>`
-      );
-    }
-    if (hasVisual) {
-      pills.push('<span class="approval-meta-pill">Visual choices</span>');
-    }
-    return pills.join('');
-  }
-
   if (mode === 'approval') {
     return {
       key: 'approval',

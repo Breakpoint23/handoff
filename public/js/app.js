@@ -4000,6 +4000,10 @@ function syncClarifyCardDom(prop) {
   if (submitBtn) {
     submitBtn.disabled = progress.answered === 0;
   }
+  const acceptRecBtn = footerEl?.querySelector('[data-clarify-accept-recommended]');
+  if (acceptRecBtn) {
+    acceptRecBtn.disabled = !progress.hasRecommended;
+  }
 }
 
 function isClarifyExpandedOverlayOpen() {
@@ -4023,7 +4027,10 @@ function handleClarifyCanvasSelectOption(btn, { inOverlay = false } = {}) {
   if (!propId || !qId || !optId) return;
 
   const prop = findClarifyProposalById(propId);
-  if (!prop) return;
+  if (!prop || prop.status !== 'pending') {
+    if (inOverlay) closeClarifyExpandedOverlay();
+    return;
+  }
 
   applyClarifyOptionSelect(prop, qId, optId);
   syncClarifyCardDom(prop);
@@ -4075,6 +4082,22 @@ function openClarifyExpandedOverlay(artifact) {
         handleClarifyCanvasSelectOption(selectBtn, { inOverlay: true });
       }
     });
+    const overlayBody = overlay.querySelector('.vp-expand-body');
+    if (overlayBody) {
+      bindMarkdownEvents(overlayBody, {
+        onOpenItem: (targetItemId) => openItemDrawer(targetItemId, 'chat'),
+        onJumpToDiffFile: jumpFromFlowDiffToChangeMap,
+        onCopy: (ok, info) =>
+          showToast(
+            ok
+              ? info?.kind === 'file'
+                ? 'File path copied'
+                : 'Code copied'
+              : 'Unable to copy',
+            ok ? 'info' : 'error'
+          ),
+      });
+    }
     document.body.appendChild(overlay);
   }
 
