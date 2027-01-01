@@ -513,10 +513,12 @@ export function packContextBudget({
     const scoreStr = Number.isFinite(Number(entry.score)) ? Number(entry.score).toFixed(4) : '0.0000';
     const header = `### ${title}${notePath ? ` (${notePath})` : ''} [score: ${scoreStr}]\n`;
 
-    let bodyText = String(note.body ?? note.body_excerpt ?? '').trim();
-    if (!includeFrontmatter && bodyText.startsWith('---\n')) {
-      const endIdx = bodyText.indexOf('\n---\n', 4);
-      if (endIdx !== -1) bodyText = bodyText.slice(endIdx + 5).trim();
+    let bodyText = String(note.body ?? note.body_excerpt ?? '').replace(/\r\n/g, '\n').trim();
+    if (!includeFrontmatter && /^---[ \t]*\n/.test(bodyText)) {
+      const fmCloseMatch = bodyText.slice(4).match(/\n(?:---|\.\.\.)[ \t]*(?:\n|$)/);
+      if (fmCloseMatch && fmCloseMatch.index !== undefined) {
+        bodyText = bodyText.slice(4 + fmCloseMatch.index + fmCloseMatch[0].length).trim();
+      }
     }
 
     const prefixBytes = chunks.length > 0 ? sepBytes : 0;

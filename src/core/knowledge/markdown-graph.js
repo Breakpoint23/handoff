@@ -46,6 +46,7 @@ export const RELATION_DEFAULT_WEIGHTS = Object.freeze({
   tagged: 0.6,
 });
 
+const UNSAFE_YAML_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const ITEM_ID_EXACT_RE = /^(FEAT|BUG)-\d+$/i;
 const ITEM_MENTION_RE = /\b(FEAT|BUG)-(\d+)\b/gi;
 const EMBED_RE = /!\[\[([^\]\r\n]+)\]\]/g;
@@ -244,6 +245,10 @@ function parseYamlBlockLines(lines, startIdx = 0, baseIndent = 0) {
     const key = kvMatch[1];
     const rawVal = stripInlineYamlComment(kvMatch[2]).trim();
     i += 1;
+    const isUnsafeKey = UNSAFE_YAML_KEYS.has(key);
+    const assignKey = (val) => {
+      if (!isUnsafeKey) obj[key] = val;
+    };
 
     if (rawVal === '|' || rawVal === '>') {
       // Block scalar
@@ -263,14 +268,16 @@ function parseYamlBlockLines(lines, startIdx = 0, baseIndent = 0) {
         scalarLines.push(nextLine.slice(Math.min(blockIndent, nextIndent)));
         i += 1;
       }
-      obj[key] = folded
-        ? scalarLines.join(' ').replace(/\s+/g, ' ').trim()
-        : scalarLines.join('\n').trimEnd();
+      assignKey(
+        folded
+          ? scalarLines.join(' ').replace(/\s+/g, ' ').trim()
+          : scalarLines.join('\n').trimEnd()
+      );
       continue;
     }
 
     if (rawVal !== '') {
-      obj[key] = parseYamlScalar(rawVal);
+      assignKey(parseYamlScalar(rawVal));
       continue;
     }
 
@@ -282,7 +289,7 @@ function parseYamlBlockLines(lines, startIdx = 0, baseIndent = 0) {
       lookIdx += 1;
     }
     if (lookIdx >= lines.length) {
-      obj[key] = '';
+      assignKey('');
       continue;
     }
 
@@ -310,7 +317,7 @@ function parseYamlBlockLines(lines, startIdx = 0, baseIndent = 0) {
           break;
         }
       }
-      obj[key] = arr;
+      assignKey(arr);
     } else if (nextIndent === indent && /^-\s+/.test(nextTrimmed)) {
       // Dash-aligned YAML sequence (indent == key indent)
       const arr = [];
@@ -327,13 +334,13 @@ function parseYamlBlockLines(lines, startIdx = 0, baseIndent = 0) {
         arr.push(parseYamlScalar(curTrimmed.replace(/^-\s+/, '')));
         i += 1;
       }
-      obj[key] = arr;
+      assignKey(arr);
     } else if (nextIndent > indent && /^[A-Za-z0-9_.-]+\s*:/.test(nextTrimmed)) {
       const nested = parseYamlBlockLines(lines, lookIdx, nextIndent);
-      obj[key] = nested.value;
+      assignKey(nested.value);
       i = nested.nextIndex;
     } else {
-      obj[key] = '';
+      assignKey('');
     }
   }
 
@@ -826,16 +833,33 @@ export function applyUnifiedPatch(originalText, patchText) {
       continue;
     }
     const oldStart = Math.max(1, Number(header[1]));
+    const oldCount = header[2] !== undefined ? Number(header[2]) : 1;
+    const newCount = header[4] !== undefined ? Number(header[4]) : 1;
     const hunkLines = [];
+    let seenOld = 0;
+    let seenNew = 0;
     idx += 1;
     while (idx < patchLines.length && !patchLines[idx].startsWith('@@')) {
       const line = patchLines[idx];
-      if (line.startsWith(' ') || line.startsWith('-') || line.startsWith('+')) {
+      if (line.startsWith(' ')) {
         hunkLines.push(line);
+        seenOld += 1;
+        seenNew += 1;
+      } else if (line.startsWith('-')) {
+        hunkLines.push(line);
+        seenOld += 1;
+      } else if (line.startsWith('+')) {
+        hunkLines.push(line);
+        seenNew += 1;
       } else if (line === '\\ No newline at end of file') {
         // ignore marker
       } else if (line === '') {
-        // trailing blank line at EOF of patch
+        // Empty line inside hunk bounds represents a blank context line (editors often strip trailing space)
+        if (seenOld < oldCount && seenNew < newCount) {
+          hunkLines.push(' ');
+          seenOld += 1;
+          seenNew += 1;
+        }
       } else {
         break;
       }

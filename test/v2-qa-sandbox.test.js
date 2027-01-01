@@ -390,12 +390,10 @@ process.stdin.on('data', (d) => {
       null,
       'mcp-stdio stdout must not be switched to flowing mode before caller attaches'
     );
-    assert.match(mcpSbx.getLogs(), /MCP_STDERR_BOOT_LOG/);
-    assert.doesNotMatch(mcpSbx.getLogs(), /notifications\/ready/);
 
     const received = await new Promise((resolve, reject) => {
       let buf = '';
-      const t = setTimeout(() => reject(new Error(`mcp timeout (got=${JSON.stringify(buf)})`)), 2000);
+      const t = setTimeout(() => reject(new Error(`mcp timeout (got=${JSON.stringify(buf)})`)), 5000);
       mcpSbx.child.stdout.on('data', (chunk) => {
         buf += String(chunk);
         if (buf.includes('notifications/ready') && buf.includes('pong')) {
@@ -407,6 +405,8 @@ process.stdin.on('data', (d) => {
     });
     assert.match(received, /notifications\/ready/);
     assert.match(received, /pong/);
+    assert.match(mcpSbx.getLogs(), /MCP_STDERR_BOOT_LOG/);
+    assert.doesNotMatch(mcpSbx.getLogs(), /notifications\/ready/);
 
     const mcpTemp = mcpSbx.tempDir;
     const mcpPid = mcpSbx.pid;

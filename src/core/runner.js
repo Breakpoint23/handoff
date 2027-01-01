@@ -554,9 +554,19 @@ export async function startRunnerLoop({
         runtimeSignals: runtimeQuotaSignals,
         intervalMs: quotaIntervalMs,
       };
-      quotaProbeCache = probeQuotasFn
-        ? await probeQuotasFn(args)
-        : await probeAllHarnessQuotas(args);
+      if (probeQuotasFn) {
+        quotaProbeCache = await probeQuotasFn(args);
+      } else if (spawnFn || acpSpawnFn !== spawnAcpAgent) {
+        // Test harnesses injecting mocked spawnFn / acpSpawnFn without probeQuotasFn
+        // must not execute live external quota CLI/HTTP probes (e.g. `agy usage --json`).
+        quotaProbeCache = {
+          checkedAt: new Date().toISOString(),
+          intervalMs: quotaIntervalMs,
+          harnesses: {},
+        };
+      } else {
+        quotaProbeCache = await probeAllHarnessQuotas(args);
+      }
     } catch (err) {
       logger.error(`[runner] Quota probe failed: ${err.message}`);
     }

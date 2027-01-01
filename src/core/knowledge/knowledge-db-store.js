@@ -287,8 +287,8 @@ export async function dbUpsertGraphNode(poolOrClient, rawNode, { stubOnly = fals
   return mapGraphNodeRow(existing.rows[0]);
 }
 
-export async function dbReplaceGraphEdgesForSource(
-  poolOrClient,
+async function dbReplaceGraphEdgesForSourceWithClient(
+  client,
   srcId,
   edges = [],
   { targetNodes = [], provenance = null } = {}
@@ -296,43 +296,83 @@ export async function dbReplaceGraphEdgesForSource(
   const cleanSrc = String(srcId || '').trim();
   if (!cleanSrc) throw httpError(400, 'srcId is required.');
 
+  const validTargets = [];
   for (const target of targetNodes || []) {
-    if (target?.id) {
-      await dbUpsertGraphNode(poolOrClient, target, { stubOnly: true });
-    }
+    if (target?.id) validTargets.push(normalizeNodeInput(target));
+  }
+  if (validTargets.length > 0) {
+    await client.query(
+      `INSERT INTO graph_nodes (
+         id, kind, project, title, path, content_sha, body_excerpt, metadata, created_at, updated_at
+       )
+       SELECT t.id, t.kind, t.project, t.title, t.path, t.content_sha, t.body_excerpt, t.metadata::jsonb, NOW(), NOW()
+       FROM UNNEST(
+         $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[]
+       ) AS t(id, kind, project, title, path, content_sha, body_excerpt, metadata)
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        validTargets.map((n) => n.id),
+        validTargets.map((n) => n.kind),
+        validTargets.map((n) => n.project),
+        validTargets.map((n) => n.title),
+        validTargets.map((n) => n.path),
+        validTargets.map((n) => n.content_sha),
+        validTargets.map((n) => n.body_excerpt),
+        validTargets.map((n) => JSON.stringify(n.metadata)),
+      ]
+    );
   }
 
   if (provenance) {
-    await poolOrClient.query(
+    await client.query(
       'DELETE FROM graph_edges WHERE src_id = $1 AND provenance = $2',
       [cleanSrc, String(provenance)]
     );
   } else {
-    await poolOrClient.query('DELETE FROM graph_edges WHERE src_id = $1', [cleanSrc]);
+    await client.query('DELETE FROM graph_edges WHERE src_id = $1', [cleanSrc]);
   }
 
-  const inserted = [];
+  const dedupedEdges = new Map();
   for (const edge of edges || []) {
     if (!edge) continue;
     const dstId = String(edge.dst_id ?? edge.dstId ?? '').trim();
     const relType = String(edge.rel_type ?? edge.relType ?? '').trim();
     if (!dstId || !relType || dstId === cleanSrc) continue;
-    const weight = Number.isFinite(Number(edge.weight)) && Number(edge.weight) >= 0
-      ? Number(edge.weight)
-      : 1.0;
+    const weight =
+      Number.isFinite(Number(edge.weight)) && Number(edge.weight) >= 0 ? Number(edge.weight) : 1.0;
     const prov = String(edge.provenance || provenance || 'parser').trim() || 'parser';
-    const res = await poolOrClient.query(
-      `INSERT INTO graph_edges (src_id, dst_id, rel_type, weight, provenance, created_at)
-       VALUES ($1,$2,$3,$4,$5,NOW())
-       ON CONFLICT (src_id, dst_id, rel_type) DO UPDATE SET
-         weight = EXCLUDED.weight,
-         provenance = EXCLUDED.provenance
-       RETURNING *`,
-      [cleanSrc, dstId, relType, weight, prov]
-    );
-    if (res.rows[0]) inserted.push(mapGraphEdgeRow(res.rows[0]));
+    dedupedEdges.set(`${dstId}::${relType}`, { dst_id: dstId, rel_type: relType, weight, provenance: prov });
   }
-  return inserted;
+
+  const edgeList = Array.from(dedupedEdges.values());
+  if (edgeList.length === 0) return [];
+
+  const res = await client.query(
+    `INSERT INTO graph_edges (src_id, dst_id, rel_type, weight, provenance, created_at)
+     SELECT $1, e.dst_id, e.rel_type, e.weight, e.provenance, NOW()
+     FROM UNNEST($2::text[], $3::text[], $4::double precision[], $5::text[])
+       AS e(dst_id, rel_type, weight, provenance)
+     JOIN graph_nodes src_n ON src_n.id = $1
+     JOIN graph_nodes dst_n ON dst_n.id = e.dst_id
+     ON CONFLICT (src_id, dst_id, rel_type) DO UPDATE SET
+       weight = EXCLUDED.weight,
+       provenance = EXCLUDED.provenance
+     RETURNING *`,
+    [
+      cleanSrc,
+      edgeList.map((e) => e.dst_id),
+      edgeList.map((e) => e.rel_type),
+      edgeList.map((e) => e.weight),
+      edgeList.map((e) => e.provenance),
+    ]
+  );
+  return res.rows.map(mapGraphEdgeRow);
+}
+
+export async function dbReplaceGraphEdgesForSource(pool, srcId, edges = [], opts = {}) {
+  return withTransaction(pool, (client) =>
+    dbReplaceGraphEdgesForSourceWithClient(client, srcId, edges, opts)
+  );
 }
 
 async function dbIndexKnowledgeNoteWithClient(
@@ -346,7 +386,7 @@ async function dbIndexKnowledgeNoteWithClient(
 
   const note = await dbUpsertKnowledgeNote(client, projection.note);
   const node = await dbUpsertGraphNode(client, projection.node);
-  const edges = await dbReplaceGraphEdgesForSource(client, node.id, projection.edges, {
+  const edges = await dbReplaceGraphEdgesForSourceWithClient(client, node.id, projection.edges, {
     targetNodes: projection.targetNodes,
   });
 

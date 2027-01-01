@@ -199,11 +199,28 @@ test('FEAT-115: path normalization, vault zone inference, frontmatter edge cases
   assert.equal(noFm.hasFrontmatter, false);
   assert.deepEqual(noFm.frontmatter, {});
 
+  // Prototype-pollution keys in YAML frontmatter are ignored safely
+  const unsafeFm = parseYamlFrontmatter(
+    '---\ntitle: Safe\n__proto__:\n  polluted: true\nconstructor: evil\nprototype: bad\n---\nBody'
+  );
+  assert.equal(unsafeFm.frontmatter.title, 'Safe');
+  assert.equal(Object.prototype.hasOwnProperty.call(unsafeFm.frontmatter, '__proto__'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(unsafeFm.frontmatter, 'constructor'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(unsafeFm.frontmatter, 'prototype'), false);
+  assert.equal(({}).polluted, undefined);
+
   const patched = applyUnifiedPatch(
     'line 1\nline 2\nline 3\n',
     '@@ -1,3 +1,4 @@\n line 1\n-line 2\n+line 2 updated\n+line 2b\n line 3\n'
   );
   assert.equal(patched, 'line 1\nline 2 updated\nline 2b\nline 3\n');
+
+  // Empty line inside hunk bounds is preserved as blank context line
+  const patchedBlank = applyUnifiedPatch(
+    'para 1\n\npara 2\n',
+    '@@ -1,3 +1,3 @@\n para 1\n\n-para 2\n+para 2 edited\n'
+  );
+  assert.equal(patchedBlank, 'para 1\n\npara 2 edited\n');
 
   assert.throws(
     () =>
@@ -277,14 +294,16 @@ test('FEAT-115: cycle-safe k-hop subgraph bounds, weighted PPR ranking, and byte
     'Higher-weight edge neighbor B must outrank lower-weight edge neighbor LOW'
   );
 
-  // Context packer strictly enforces byte budget (4-8 KB ceiling, UTF-8 safe)
+  // Context packer strictly enforces byte budget (4-8 KB ceiling, UTF-8 safe) and strips LF + CRLF frontmatter
   const notesById = new Map();
   for (const s of ppr.scores) {
     notesById.set(s.id, {
       id: s.id,
       title: `Note ${s.id}`,
       path: `_shared/${s.id}.md`,
-      body: `---\ntitle: Note ${s.id}\n---\n` + `Content block for ${s.id} — café 🚀 `.repeat(60),
+      body:
+        (s.id === 'A' ? `---\r\ntitle: Note ${s.id}\r\n---\r\n` : `---\ntitle: Note ${s.id}\n---\n`) +
+        `Content block for ${s.id} — café 🚀 `.repeat(60),
     });
   }
   const packed = packContextBudget({
@@ -574,7 +593,7 @@ Updated vault note body with [[_shared/glossary]].`;
         mode: 'note_update',
         note_path: 'projects/handoff/vault-spec.md',
         expected_rev_sha: noteNow.rev_sha,
-        patch: `@@ -1,4 +1,4 @@\n ---\n title: "Vault Spec v2"\n implements: ${ticket.id}\n ---\n-Updated vault note body with [[_shared/glossary]].\n+Patched vault note body with [[_shared/glossary]].`,
+        patch: `@@ -1,5 +1,5 @@\n ---\n title: "Vault Spec v2"\n implements: ${ticket.id}\n ---\n-Updated vault note body with [[_shared/glossary]].\n+Patched vault note body with [[_shared/glossary]].`,
         diff_summary: 'Patch body line',
       }),
     });
@@ -659,6 +678,9 @@ test('FEAT-115: DbStore SQL contract handles mode=note_update before item_id fal
         return { rows: [currentNoteRow] };
       }
       if (normalizedSql.startsWith('INSERT INTO graph_nodes')) {
+        if (normalizedSql.includes('FROM UNNEST')) {
+          return { rows: [] };
+        }
         return {
           rows: [
             {
@@ -677,6 +699,22 @@ test('FEAT-115: DbStore SQL contract handles mode=note_update before item_id fal
         };
       }
       if (normalizedSql.startsWith('INSERT INTO graph_edges')) {
+        if (normalizedSql.includes('FROM UNNEST')) {
+          const dstIds = params[1] || [];
+          const relTypes = params[2] || [];
+          const weights = params[3] || [];
+          const provs = params[4] || [];
+          return {
+            rows: dstIds.map((dstId, idx) => ({
+              src_id: params[0],
+              dst_id: dstId,
+              rel_type: relTypes[idx],
+              weight: weights[idx],
+              provenance: provs[idx],
+              created_at: new Date(),
+            })),
+          };
+        }
         return {
           rows: [
             {
@@ -819,6 +857,20 @@ test('FEAT-115: DbStore SQL contract handles mode=note_update before item_id fal
   );
   assert.ok(queries.some((q) => q.sql.includes('SELECT * FROM knowledge_notes WHERE path = $1 FOR UPDATE')));
   assert.ok(queries.some((q) => q.sql.startsWith('INSERT INTO knowledge_pending_writes')));
+  assert.ok(
+    queries.some((q) => q.sql.startsWith('INSERT INTO graph_edges') && q.sql.includes('FROM UNNEST')),
+    'graph_edges replacement must batch via UNNEST and join graph_nodes'
+  );
+
+  // 2b. Standalone replaceGraphEdgesForSource runs inside a transaction
+  queries.length = 0;
+  await dbStore.replaceGraphEdgesForSource(
+    'note:projects/handoff/doc.md',
+    [{ dst_id: 'item:FEAT-115', rel_type: 'implements', weight: 1.5 }],
+    { targetNodes: [{ id: 'item:FEAT-115', kind: 'item', title: 'FEAT-115' }] }
+  );
+  assert.equal(queries[0].sql, 'BEGIN');
+  assert.equal(queries[queries.length - 1].sql, 'COMMIT');
 
   // 3. FTS search uses explicit 'english'::regconfig & neighborhood uses WITH RECURSIVE ... CYCLE
   queries.length = 0;
