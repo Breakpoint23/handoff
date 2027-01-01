@@ -46,6 +46,7 @@ test('FEAT-060: formatHandoffToolGuidance covers advisor role for mcpEnabled=fal
   assert.match(cliProject, /propose-dispatch/);
   assert.match(cliProject, /Do NOT call `handoff dispatch` directly/);
   assert.match(cliProject, /Unified 4-Mode Ticket Workflow/);
+  assert.match(cliProject, /Parallel Worktrees vs\. Stacked Single-Branch Batches/);
   assert.match(cliProject, /### Inter-Agent Bus \(Cross-Project Coordination\)/);
   assert.doesNotMatch(cliProject, /handoff_projects/);
   assert.doesNotMatch(cliProject, /init-project --name/);
@@ -68,6 +69,7 @@ test('FEAT-060: formatHandoffToolGuidance covers advisor role for mcpEnabled=fal
   assert.match(mcpProject, /`handoff_propose_dispatch`/);
   assert.match(mcpProject, /`handoff_notify`/);
   assert.match(mcpProject, /`handoff_ask`/);
+  assert.match(mcpProject, /Parallel Worktrees vs\. Stacked Single-Branch Batches/);
   assert.match(mcpProject, /`handoff_delegate`/);
   assert.match(mcpProject, /Do NOT call `handoff_dispatch` or `handoff dispatch` directly/);
   assert.match(mcpProject, /node \/opt\/handoff\/bin\/handoff\.js propose-dispatch/);
@@ -107,6 +109,7 @@ test('FEAT-060: formatHandoffToolGuidance covers direct role for mcpEnabled=fals
   });
   assert.match(mcpDirect, /Direct Dispatch Enabled/);
   assert.match(mcpDirect, /`handoff_dispatch`/);
+  assert.match(mcpDirect, /Parallel Worktrees vs\. Stacked Single-Branch Batches/);
   assert.match(mcpDirect, /`handoff_propose_dispatch`/);
   assert.match(mcpDirect, /CLI fallback: `node \/opt\/handoff\/bin\/handoff\.js dispatch/);
 });

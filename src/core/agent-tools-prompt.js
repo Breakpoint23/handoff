@@ -35,6 +35,17 @@ const TICKET_MODES_GUIDE = `   - **Unified 4-Mode Ticket Workflow & Two-Level Pl
      - \`message\` (**Chat**): Follow-up discussion in the linked ticket thread.
      - \`merge\` (**Merge (Manual)**, secondary fallback): Normally triggered automatically by approving a Merge Approval card.`;
 
+function formatParallelVsStackedGuidance({ cliRef, mcpEnabled }) {
+  const askRef = mcpEnabled
+    ? `\`handoff_ask\` (CLI fallback: \`node ${cliRef} ask <AGENT-ID> '<question>'\`)`
+    : `\`node ${cliRef} ask <AGENT-ID> '<question>'\``;
+  const prPolicy = mcpEnabled ? '`deliveryPolicy: "pr_approval"`' : '`--delivery-policy pr_approval`';
+  const branchPolicy = mcpEnabled ? '`deliveryPolicy: "branch_only"`' : '`--delivery-policy branch_only`';
+  return `   - **Parallel Worktrees vs. Stacked Single-Branch Batches:**
+     - **Parallel Worktrees** (when opted in on the project): use separate branches with ${prPolicy} for unrelated tickets touching disjoint files and without competing \`src/db/migrations/NNN_*.sql\` numbers; escalate any sibling contract/file clash hub-and-spoke via ${askRef}.
+     - **Stacked Single-Branch Batches:** use one shared \`code_branch\` with ${branchPolicy} on intermediate tickets and \`pr_approval\` (plus \`--batch-items\`) on the final ticket for dependent tickets, overlapping files, shared contracts, or ordered SQL migrations.`;
+}
+
 function formatTicketBlockerRule({ cliRef, mcpEnabled, itemId, chatIdFlag, authorTag }) {
   const cliCmd = `node ${cliRef} propose-update ${itemId} --mode approval --status in_progress${chatIdFlag ? ` ${chatIdFlag}` : ''} --append-note 'NEEDS APPROVAL: <exact question, trade-offs, and recommended option>' --author ${authorTag}`;
   if (mcpEnabled) {
@@ -182,11 +193,17 @@ ${blockerRule}`;
    - Queue provisioning on the VPS runner remotely: node ${ref} init-project --name '<Project Name>' --private --remote --json`
     : '';
 
+  const parallelVsStackedGuide = formatParallelVsStackedGuidance({
+    cliRef: ref,
+    mcpEnabled: Boolean(mcpEnabled),
+  });
+
   if (mcpEnabled) {
     const mcpDispatchInstructions =
       effectiveDispatchPolicy === 'direct'
         ? `3. **Dispatching Item Agents (Direct Dispatch Enabled — User Can Override/Stop Anytime):**
 ${TICKET_MODES_GUIDE}
+${parallelVsStackedGuide}
    - Default to \`action: "orchestrate"\` (\`--action orchestrate\`, Run Pipeline) for implementation or \`action: "plan"\` (\`--action plan\`, Plan First) when upfront design alignment is needed:
      - MCP: \`handoff_dispatch\` (\`itemId\`, \`action: "orchestrate"|"plan"|"work"|"message"|"merge"\`, optional \`deliveryPolicy: "pr_approval"|"branch_only"\`, \`message\`)
      - CLI fallback: \`node ${ref} dispatch <ITEM-ID> --action orchestrate|plan|work|message|merge [--delivery-policy pr_approval|branch_only] --message '<clear instructions>'\`
@@ -194,6 +211,7 @@ ${TICKET_MODES_GUIDE}
    - For risky, expensive, or ambiguous dispatches (like \`merge\` or unrequested implementation), prefer proposing a Dispatch Card via \`handoff_propose_dispatch\` (CLI fallback: \`node ${ref} propose-dispatch <ITEM-ID> --action orchestrate|plan|work|message|merge [--delivery-policy pr_approval|branch_only] --from-item ${itemId} --message '<why & instructions>' --author agent:project\`).`
         : `3. **Dispatching Item Agents (Ask via Dispatch Card — Default):**
 ${TICKET_MODES_GUIDE}
+${parallelVsStackedGuide}
    - You have dispatching power via **Dispatch Cards** that appear right in this chat so the user can approve, override the action (e.g., switch between \`orchestrate\` Run Pipeline and \`plan\` Plan First), or dismiss before anything runs. Default to \`action: "orchestrate"\` (\`--action orchestrate\`, Run Pipeline) or \`action: "plan"\` (\`--action plan\`, Plan First) rather than legacy unreviewed \`work\`:
      - MCP: \`handoff_propose_dispatch\` (\`targetItemId\`, \`action: "orchestrate"|"plan"|"work"|"message"|"merge"\`, optional \`deliveryPolicy: "pr_approval"|"branch_only"\`, \`fromItemId: "${itemId}"\`, \`message\`, \`author: "agent:project"\`)
      - CLI fallback: \`node ${ref} propose-dispatch <ITEM-ID> --action orchestrate|plan|work|message|merge [--delivery-policy pr_approval|branch_only] --from-item ${itemId} --message '<concise rationale & instructions>' --author agent:project\`
@@ -226,6 +244,7 @@ ${mcpDispatchInstructions}${workspaceInitSection}
     effectiveDispatchPolicy === 'direct'
       ? `3. **Dispatching Item Agents (Direct Dispatch Enabled — User Can Override/Stop Anytime):**
 ${TICKET_MODES_GUIDE}
+${parallelVsStackedGuide}
    - Default to \`--action orchestrate\` (Run Pipeline) for implementation or \`--action plan\` (Plan First) when upfront design alignment is needed:
      node ${ref} dispatch <ITEM-ID> --action orchestrate|plan|work|message|merge [--delivery-policy pr_approval|branch_only] --message '<clear instructions>'
    - For multi-ticket batches on a shared/stacked branch, pass \`--delivery-policy branch_only\` on intermediate tickets and keep the default \`pr_approval\` on the final ticket so a single PR and Merge Approval card is raised at batch completion.
@@ -233,6 +252,7 @@ ${TICKET_MODES_GUIDE}
      node ${ref} propose-dispatch <ITEM-ID> --action orchestrate|plan|work|message|merge [--delivery-policy pr_approval|branch_only] --from-item ${itemId} --message '<why & instructions>' --author agent:project`
       : `3. **Dispatching Item Agents (Ask via Dispatch Card — Default):**
 ${TICKET_MODES_GUIDE}
+${parallelVsStackedGuide}
    - You have dispatching power via **Dispatch Cards** that appear right in this chat so the user can approve, override the action (e.g., switch between \`orchestrate\` Run Pipeline and \`plan\` Plan First), or dismiss before anything runs. Default to \`--action orchestrate\` (Run Pipeline) or \`--action plan\` (Plan First) rather than legacy unreviewed \`work\`:
      node ${ref} propose-dispatch <ITEM-ID> --action orchestrate|plan|work|message|merge [--delivery-policy pr_approval|branch_only] --from-item ${itemId} --message '<concise rationale & instructions>' --author agent:project
    - For multi-ticket batches on a shared/stacked branch, pass \`--delivery-policy branch_only\` on intermediate tickets and keep the default \`pr_approval\` on the final ticket so a single PR and Merge Approval card is raised at batch completion.

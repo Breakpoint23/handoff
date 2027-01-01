@@ -14,6 +14,8 @@ import {
   inspectLogsHygiene,
   inspectLegacyDataDir,
 } from './git-hygiene.js';
+import { inspectRepoWorktrees } from './worktree-manager.js';
+import { normalizeWorktreeSettings } from './worktree-policy.js';
 import { QA_MANIFEST_REL_PATH, loadQaManifest } from './qa/manifest.js';
 import { compileFunctionalityTree } from './qa/functionality-tree.js';
 import { computeTreeCompleteness } from './qa/tree-discovery.js';
@@ -303,6 +305,96 @@ export async function runDoctor({
     }
   }
 
+  // 5b. Fetch remote worktree settings, runner dashboard, and open items before repo scan
+  let remoteWorktreeSettings = null;
+  let remoteParallelWorktreesEnabled = null;
+  let remoteMaxRunnerConcurrency = 0;
+  let remoteOnlineRunnerCount = 0;
+  let remoteDashboard = null;
+  let remoteItems = [];
+  if (serverReachable) {
+    const authHeaders = {};
+    if (cfg.runnerToken) authHeaders.Authorization = `Bearer ${cfg.runnerToken}`;
+    const safeFetchJson = async (urlPath) => {
+      try {
+        const res = await fetchWithTimeout(
+          fetchFn,
+          `${serverUrl}${urlPath}`,
+          { method: 'GET', headers: authHeaders },
+          timeoutMs
+        );
+        if (!res.ok) return null;
+        return await res.json().catch(() => null);
+      } catch {
+        return null;
+      }
+    };
+    const [wtData, dashData, itemsData] = await Promise.all([
+      safeFetchJson('/api/settings/worktrees'),
+      safeFetchJson('/api/runners/dashboard'),
+      safeFetchJson('/api/items'),
+    ]);
+    if (wtData && typeof wtData === 'object') {
+      if (wtData.worktreeSettings && typeof wtData.worktreeSettings === 'object') {
+        remoteWorktreeSettings = wtData.worktreeSettings;
+      }
+      if (typeof wtData.parallelWorktreesEnabled === 'boolean') {
+        remoteParallelWorktreesEnabled = wtData.parallelWorktreesEnabled;
+      }
+      if (Number.isFinite(Number(wtData.maxRunnerConcurrency))) {
+        remoteMaxRunnerConcurrency = Math.max(0, Math.floor(Number(wtData.maxRunnerConcurrency)));
+      }
+      if (Number.isFinite(Number(wtData.onlineRunnerCount))) {
+        remoteOnlineRunnerCount = Math.max(0, Math.floor(Number(wtData.onlineRunnerCount)));
+      }
+    }
+    if (dashData && typeof dashData === 'object') {
+      remoteDashboard =
+        dashData.runners && typeof dashData.runners === 'object' && !Array.isArray(dashData.runners)
+          ? dashData.runners
+          : dashData;
+    }
+    if (itemsData && Array.isArray(itemsData.items)) {
+      remoteItems = itemsData.items;
+    }
+  }
+
+  const activeSessionIdsByProject = new Map();
+  const activeBranchesByProject = new Map();
+  const openItemBranchesByProject = new Map();
+  const openItemBranchById = new Map();
+  const addToProjectSet = (map, slug, value) => {
+    const cleanSlug = String(slug || '').trim();
+    const cleanVal = String(value || '').trim();
+    if (!cleanSlug || !cleanVal) return;
+    if (!map.has(cleanSlug)) map.set(cleanSlug, new Set());
+    map.get(cleanSlug).add(cleanVal);
+  };
+  for (const item of remoteItems) {
+    const itemStatus = String(item?.status || '').trim().toLowerCase();
+    if (itemStatus === 'done' || itemStatus === 'wont_fix') continue;
+    const branch = String(item?.code_branch || '').trim();
+    if (branch) {
+      addToProjectSet(openItemBranchesByProject, item?.project, branch);
+      if (item?.id) openItemBranchById.set(String(item.id), branch);
+    }
+  }
+  const activeAndQueuedSessions = [
+    ...(Array.isArray(remoteDashboard?.active) ? remoteDashboard.active : []),
+    ...(Array.isArray(remoteDashboard?.queued) ? remoteDashboard.queued : []),
+  ];
+  for (const sess of activeAndQueuedSessions) {
+    const projSlug = String(sess?.project || sess?.project_slug || '').trim();
+    if (!projSlug) continue;
+    if (sess?.id) addToProjectSet(activeSessionIdsByProject, projSlug, sess.id);
+    const meta = sess?.metadata && typeof sess.metadata === 'object' ? sess.metadata : {};
+    if (meta.worktree_branch) addToProjectSet(activeBranchesByProject, projSlug, meta.worktree_branch);
+    if (meta.source_branch) addToProjectSet(activeBranchesByProject, projSlug, meta.source_branch);
+    if (sess?.item_id && openItemBranchById.has(String(sess.item_id))) {
+      addToProjectSet(activeBranchesByProject, projSlug, openItemBranchById.get(String(sess.item_id)));
+    }
+  }
+
   // 6. Git CLI & author identity
   const gitVer = await execFn('git', ['--version'], { timeoutMs, env });
   if (gitVer.code !== 0) {
@@ -485,6 +577,13 @@ export async function runDoctor({
   }
 
   const repos = [];
+  const effectiveWorktreeRoot = String(
+    remoteWorktreeSettings?.worktreeRoot || cfg.runner?.worktreeRoot || ''
+  ).trim();
+  const worktreesByRepo = [];
+  let totalActiveWorktrees = 0;
+  let totalStaleWorktrees = 0;
+  let totalDirtyOrphanWorktrees = 0;
   for (const entry of repoEntriesMap.values()) {
     if (!entry.path) {
       repos.push({
@@ -527,7 +626,7 @@ export async function runDoctor({
       continue;
     }
 
-    const [branchRes, statusRes, remoteRes, prunableRes] = await Promise.all([
+    const [branchRes, statusRes, remoteRes, prunableRes, worktreeInspect] = await Promise.all([
       execFn('git', ['-C', entry.path, 'rev-parse', '--abbrev-ref', 'HEAD'], { timeoutMs, env }),
       execFn('git', ['-C', entry.path, 'status', '--porcelain'], { timeoutMs, env }),
       execFn('git', ['-C', entry.path, 'remote', 'get-url', 'origin'], { timeoutMs, env }),
@@ -538,7 +637,39 @@ export async function runDoctor({
         timeoutMs,
         env,
       }).catch(() => ({ ok: false, prunable: [] })),
+      inspectRepoWorktrees({
+        mainRepoCwd: entry.path,
+        projectsDir: cfg.projectsDir || '',
+        worktreeRoot: effectiveWorktreeRoot,
+        projectSlug: entry.slug,
+        targetBranch: entry.project?.default_branch || '',
+        activeSessionIds: Array.from(activeSessionIdsByProject.get(entry.slug) || []),
+        activeBranches: Array.from(activeBranchesByProject.get(entry.slug) || []),
+        openItemBranches: Array.from(openItemBranchesByProject.get(entry.slug) || []),
+        execFn,
+        fsImpl,
+        timeoutMs,
+        env,
+      }),
     ]);
+
+    totalActiveWorktrees += worktreeInspect.activeCount;
+    totalStaleWorktrees += worktreeInspect.staleCount;
+    totalDirtyOrphanWorktrees += worktreeInspect.dirtyOrphanCount;
+    if (
+      worktreeInspect.activeCount > 0 ||
+      worktreeInspect.staleCount > 0 ||
+      worktreeInspect.dirtyOrphanCount > 0
+    ) {
+      worktreesByRepo.push({
+        slug: entry.slug,
+        path: entry.path,
+        activeCount: worktreeInspect.activeCount,
+        staleCount: worktreeInspect.staleCount,
+        dirtyOrphanCount: worktreeInspect.dirtyOrphanCount,
+        linkedWorktrees: worktreeInspect.linkedWorktrees,
+      });
+    }
 
     const branch = branchRes.code === 0 ? branchRes.stdout.trim() : 'unknown';
     const dirtyCount =
@@ -648,6 +779,85 @@ export async function runDoctor({
     hint: hygieneHints.join(' | '),
   });
 
+  // 12. Parallel Git Worktrees (active/stale linked worktrees + runner concurrency mismatch)
+  const normalizedWorktreeSettings = normalizeWorktreeSettings(remoteWorktreeSettings || {});
+  const dashRunners = Array.isArray(remoteDashboard?.runners) ? remoteDashboard.runners : [];
+  const dashOnlineRunners = dashRunners.filter((r) => Boolean(r?.is_online));
+  const dashMaxConcurrency =
+    dashOnlineRunners.length > 0
+      ? Math.max(
+          ...dashOnlineRunners.map((r) => {
+            const parsed = Number(r?.max_concurrency);
+            return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : 1;
+          })
+        )
+      : 0;
+  const localRunnerConcurrency = Math.max(
+    1,
+    Math.floor(Number(cfg.runner?.maxConcurrency || 2)) || 2
+  );
+  const effectiveRunnerConcurrency =
+    remoteOnlineRunnerCount > 0 && remoteMaxRunnerConcurrency > 0
+      ? remoteMaxRunnerConcurrency
+      : dashMaxConcurrency > 0
+        ? dashMaxConcurrency
+        : localRunnerConcurrency;
+
+  const worktreeMismatches = [];
+  for (const [slug, policy] of Object.entries(normalizedWorktreeSettings.byProject || {})) {
+    if (policy?.enabled === true && policy.maxParallel >= 2 && policy.maxParallel > effectiveRunnerConcurrency) {
+      worktreeMismatches.push({
+        project: slug,
+        maxParallel: policy.maxParallel,
+        runnerConcurrency: effectiveRunnerConcurrency,
+      });
+    }
+  }
+
+  const worktreeDetailParts = [
+    `${totalActiveWorktrees} active, ${totalStaleWorktrees} stale${
+      totalDirtyOrphanWorktrees > 0 ? `, ${totalDirtyOrphanWorktrees} dirty orphan(s)` : ''
+    } linked worktree(s)`,
+  ];
+  if (remoteParallelWorktreesEnabled === false) {
+    worktreeDetailParts.push('server kill-switch disabled');
+  }
+  if (worktreeMismatches.length > 0) {
+    worktreeDetailParts.push(`${worktreeMismatches.length} concurrency mismatch(es)`);
+  }
+
+  const worktreeHints = [];
+  if (totalStaleWorktrees > 0) {
+    worktreeHints.push(
+      `${totalStaleWorktrees} stale linked worktree(s) can be cleaned automatically by the runner or removed via \`git worktree remove <path>\`.`
+    );
+  }
+  if (totalDirtyOrphanWorktrees > 0) {
+    worktreeHints.push(
+      `${totalDirtyOrphanWorktrees} dirty orphaned worktree(s) were preserved; inspect and commit/stash changes before manual removal.`
+    );
+  }
+  if (worktreeMismatches.length > 0) {
+    const needed = Math.max(...worktreeMismatches.map((m) => m.maxParallel));
+    const pairs = worktreeMismatches
+      .map((m) => `${m.project}: maxParallel=${m.maxParallel} > runner=${m.runnerConcurrency}`)
+      .join(', ');
+    worktreeHints.push(
+      `Project maxParallel exceeds runner concurrency (${pairs}). Set HANDOFF_CONCURRENCY or --concurrency >= ${needed} on your host runner.`
+    );
+  }
+
+  checks.push({
+    id: 'worktrees',
+    label: 'Parallel Worktrees',
+    status:
+      totalStaleWorktrees > 0 || totalDirtyOrphanWorktrees > 0 || worktreeMismatches.length > 0
+        ? 'warn'
+        : 'pass',
+    detail: worktreeDetailParts.join(' · '),
+    hint: worktreeHints.join(' | '),
+  });
+
   const summary = {
     pass: checks.filter((c) => c.status === 'pass').length,
     warn: checks.filter((c) => c.status === 'warn').length,
@@ -670,6 +880,13 @@ export async function runDoctor({
       totalStaleMergedBranches,
       logs: logsHygiene,
       legacyDataDir,
+    },
+    worktrees: {
+      activeCount: totalActiveWorktrees,
+      staleCount: totalStaleWorktrees,
+      dirtyOrphanCount: totalDirtyOrphanWorktrees,
+      mismatches: worktreeMismatches,
+      byRepo: worktreesByRepo,
     },
   };
 }
@@ -719,6 +936,28 @@ export function formatDoctorReport(report) {
       if (r.hint) {
         lines.push(`      ↳ ${r.hint}`);
       }
+    }
+  }
+
+  const wt = report.worktrees;
+  if (
+    wt &&
+    (wt.activeCount > 0 ||
+      wt.staleCount > 0 ||
+      wt.dirtyOrphanCount > 0 ||
+      (Array.isArray(wt.mismatches) && wt.mismatches.length > 0))
+  ) {
+    lines.push('', 'Parallel Worktrees:');
+    for (const entry of wt.byRepo || []) {
+      const entryStatus = entry.staleCount > 0 || entry.dirtyOrphanCount > 0 ? 'warn' : 'pass';
+      lines.push(
+        `  [${statusIcon(entryStatus)}] ${entry.slug.padEnd(16)} ${entry.activeCount} active, ${entry.staleCount} stale${entry.dirtyOrphanCount > 0 ? `, ${entry.dirtyOrphanCount} dirty orphan(s)` : ''}`
+      );
+    }
+    for (const m of wt.mismatches || []) {
+      lines.push(
+        `  [!] ${m.project.padEnd(16)} maxParallel=${m.maxParallel} exceeds runner concurrency=${m.runnerConcurrency}`
+      );
     }
   }
 

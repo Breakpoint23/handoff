@@ -1540,3 +1540,41 @@ export async function pruneOrphanedWorktrees({
     prunedMetadata,
   };
 }
+
+/**
+ * Read-only worktree inspection wrapper for `handoff doctor` (FEAT-093).
+ * Runs a single `pruneOrphanedWorktrees({ dryRun: true })` pass and classifies
+ * managed linked worktrees into active/preserved, stale/prunable, and dirty orphans.
+ */
+export async function inspectRepoWorktrees(opts = {}) {
+  try {
+    const res = await pruneOrphanedWorktrees({ ...opts, dryRun: true });
+    const preserved = Array.isArray(res?.preserved) ? res.preserved : [];
+    const wouldRemove = Array.isArray(res?.wouldRemove) ? res.wouldRemove : [];
+    const skippedDirty = Array.isArray(res?.skippedDirty) ? res.skippedDirty : [];
+    const errors = Array.isArray(res?.errors) ? res.errors : [];
+    return {
+      ok: Boolean(res?.ok),
+      activeCount: preserved.length,
+      staleCount: wouldRemove.length,
+      dirtyOrphanCount: skippedDirty.length,
+      linkedWorktrees: [...preserved, ...wouldRemove, ...skippedDirty],
+      preserved,
+      wouldRemove,
+      skippedDirty,
+      errors,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      activeCount: 0,
+      staleCount: 0,
+      dirtyOrphanCount: 0,
+      linkedWorktrees: [],
+      preserved: [],
+      wouldRemove: [],
+      skippedDirty: [],
+      errors: [{ reason: 'inspect_failed', error: err?.message || String(err) }],
+    };
+  }
+}

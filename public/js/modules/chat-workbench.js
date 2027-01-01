@@ -5,6 +5,7 @@
  */
 
 import { renderIcon } from './icons.js';
+import { renderWorktreeSessionBadgeHtml } from './worktree-ui.js';
 
 export const INSPECTOR_STORAGE_KEY = 'handoff_drawer_inspector_open';
 export const CHAT_TRACE_MODE_STORAGE_KEY = 'handoff_chat_trace_mode';
@@ -384,6 +385,8 @@ export function renderSessionHistoryHtml(
       if (durText) metaParts.push(durText);
       if (timeText) metaParts.push(timeText);
 
+      const worktreeBadgeHtml = renderWorktreeSessionBadgeHtml(s, { escapeHtml });
+
       return `
         <div class="session-history-row status-${statusKey}">
           <div class="session-history-top">
@@ -392,6 +395,7 @@ export function renderSessionHistoryHtml(
             <span class="model-effort-badge" title="${escapeHtml(`${harness}${model ? ` · ${model}` : ''}${effort ? ` · effort=${effort}` : ''}`)}">
               ${escapeHtml(harness)} · ${escapeHtml(modelShort)}${effort ? ` <span class="effort-pill">${escapeHtml(effort)}</span>` : ''}
             </span>
+            ${worktreeBadgeHtml}
             <span class="muted small session-history-status">${escapeHtml(s.status || '')}</span>
           </div>
           ${
@@ -731,6 +735,10 @@ export function renderDrawerHeaderSummaryHtml({
     parts.push(
       `<span class="drawer-summary-item drawer-summary-live status-${liveStatusKey}" title="${escapeHtml(liveTitle)}"><span class="drawer-live-dot status-${liveStatusKey}" aria-hidden="true"></span>${escapeHtml(liveLabel)}</span>`
     );
+    const worktreeBadgeHtml = renderWorktreeSessionBadgeHtml(activeCoord, { escapeHtml });
+    if (worktreeBadgeHtml) {
+      parts.push(worktreeBadgeHtml);
+    }
   }
 
   if (baseBranchItem) {

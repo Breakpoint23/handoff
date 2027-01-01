@@ -132,6 +132,9 @@ export const api = {
   getModelSettings: () => request('./api/settings/models'),
   updateModelSettings: (data) =>
     request('./api/settings/models', { method: 'PUT', body: data }),
+  getWorktreeSettings: () => request('./api/settings/worktrees'),
+  updateWorktreeSettings: (data) =>
+    request('./api/settings/worktrees', { method: 'PUT', body: data }),
 
   // DB-Native Proposals
   listProposals: (status = 'pending') =>

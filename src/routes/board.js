@@ -6,6 +6,7 @@ import {
   normalizeModelSettings,
   extractRunnerModelDefaults,
 } from '../core/model-policy.js';
+import { normalizeWorktreeSettings } from '../core/worktree-policy.js';
 import { requireOperatorSession } from '../core/security.js';
 import { getClientIp } from '../core/auth.js';
 import { isFeatureEnabled, sendFeatureDisabled } from '../core/hardening.js';
@@ -60,6 +61,7 @@ export function createBoardHandlers({
         agentPolicy,
         harnessSettings,
         modelSettings,
+        worktreeSettings,
         proposals,
         dashboard,
       ] = await Promise.all([
@@ -75,6 +77,9 @@ export function createBoardHandlers({
         typeof store.getModelSettings === 'function'
           ? store.getModelSettings()
           : normalizeModelSettings({}),
+        typeof store.getWorktreeSettings === 'function'
+          ? store.getWorktreeSettings()
+          : normalizeWorktreeSettings({}),
         store.listProposals({ status: 'pending' }),
         store.getRunnerDashboard(),
       ]);
@@ -119,6 +124,7 @@ export function createBoardHandlers({
         agentPolicy: coerceAgentPolicy(agentPolicy, isFeatureEnabled(effectiveCfg, 'directDispatch')),
         harnessSettings,
         modelSettings,
+        worktreeSettings,
         harnesses,
         quota,
         proposalsCount: proposals.length,

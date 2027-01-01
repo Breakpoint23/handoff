@@ -460,7 +460,8 @@
           "public/js/modules/quota-dashboard.js",
           "public/js/modules/security-settings.js",
           "public/js/modules/multi-runner-ui.js",
-          "public/js/modules/runner-pairing.js"
+          "public/js/modules/runner-pairing.js",
+          "public/js/modules/worktree-ui.js"
         ],
         "routes": ["/"],
         "lenses": ["ui-theme-console-csp"],
@@ -517,11 +518,13 @@
               "public/js/modules/quota-dashboard.js",
               "public/js/modules/security-settings.js",
               "public/js/modules/multi-runner-ui.js",
-              "public/js/modules/runner-pairing.js"
+              "public/js/modules/runner-pairing.js",
+              "public/js/modules/worktree-ui.js"
             ],
             "testRefs": [
               "test/v2-live-agy-models-ui.test.js",
-              "test/v2-quota-usage.test.js"
+              "test/v2-quota-usage.test.js",
+              "test/v2-worktrees-api-ui-doctor.test.js"
             ],
             "risk": "medium",
             "behaviors": [
@@ -546,6 +549,17 @@
                 "route": "/",
                 "expected": "Quota telemetry, runner status badges, and one-time pairing wizard render cleanly.",
                 "testRefs": ["test/v2-quota-usage.test.js"]
+              },
+              {
+                "id": "worktree-ui-controls-and-session-badge",
+                "title": "worktree-ui renders per-project Parallel Worktrees toggle, Max Parallel 1-4 warnings, and escaped worktree session badges",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "inconvenience",
+                "risk": "medium",
+                "route": "/",
+                "expected": "Worktree config warnings surface hardened kill-switch and runner concurrency mismatches, and active worktree sessions show a compact badge with escaped tooltip.",
+                "testRefs": ["test/v2-worktrees-api-ui-doctor.test.js"]
               }
             ]
           }
@@ -1189,6 +1203,7 @@
         "codePaths": [
           "src/routes/runner-api.js",
           "src/routes/pairing.js",
+          "src/routes/worktrees.js",
           "src/core/pairing.js",
           "src/core/runner-control.js"
         ],
@@ -1196,6 +1211,7 @@
           "/api/runner/",
           "/api/runners/dashboard",
           "/api/runners/:id/restart",
+          "/api/settings/worktrees",
           "/api/runner/ping",
           "/api/runner/heartbeat",
           "/api/runner/claim",
@@ -1261,14 +1277,31 @@
           },
           {
             "id": "runners-dashboard",
-            "name": "Runners Dashboard & Restart Control",
-            "description": "Operator view of online runners, active sessions, and remote restart guardrails.",
+            "name": "Runners Dashboard, Worktree Settings & Restart Control",
+            "description": "Operator view of online runners, active sessions, per-project worktree settings API, and remote restart guardrails.",
             "surface": "api",
             "route": "/api/runners/dashboard",
-            "routes": ["/api/runners/dashboard", "/api/runners/:id/restart"],
-            "testRefs": ["test/v2-runner-restart.test.js"],
+            "routes": ["/api/runners/dashboard", "/api/runners/:id/restart", "/api/settings/worktrees"],
+            "codePaths": [
+              "src/routes/runner-api.js",
+              "src/routes/worktrees.js"
+            ],
+            "testRefs": [
+              "test/v2-runner-restart.test.js",
+              "test/v2-worktrees-api-ui-doctor.test.js"
+            ],
             "risk": "high",
             "behaviors": [
+              {
+                "id": "worktree-settings-api-auth-and-validation",
+                "title": "GET/PUT /api/settings/worktrees enforces auth, operator-only writes, strict validation/clamping, hardened kill-switch, and online runner concurrency reporting",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/settings/worktrees",
+                "testRefs": ["test/v2-worktrees-api-ui-doctor.test.js"]
+              },
               {
                 "id": "dashboard-returns-runner-state",
                 "title": "GET /api/runners/dashboard returns structured runner list and active session summary",
