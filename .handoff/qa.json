@@ -1850,6 +1850,7 @@
           "src/core/orchestrator.js",
           "src/core/cross-harness-orchestrator.js",
           "src/core/clarify-contract.js",
+          "src/core/plan-contract.js",
           "src/core/design-rubric.js",
           "src/core/agent-tools-prompt.js",
           "src/core/failure-triage.js",

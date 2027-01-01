@@ -39,6 +39,17 @@ function normalizeStageSpec(raw, fallbackEnabled = true) {
   };
 }
 
+function parseBooleanFlag(value, fallback = false) {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'string') {
+    const norm = value.trim().toLowerCase();
+    if (norm === 'true' || norm === '1' || norm === 'yes') return true;
+    if (norm === 'false' || norm === '0' || norm === 'no') return false;
+  }
+  if (typeof value === 'number') return value !== 0;
+  return fallback;
+}
+
 /**
  * Normalize orchestration configuration from workspace settings, runner config, or session metadata.
  */
@@ -52,11 +63,17 @@ export function normalizeOrchestrationConfig(raw = null) {
   const maxReviewCycles = Number.isFinite(parsedCycles)
     ? Math.max(0, Math.min(2, Math.floor(parsedCycles)))
     : 1;
+  const rawAllowUnreviewed = src.allowUnreviewedPlan ?? src.allow_unreviewed_plan;
+  const allowUnreviewedPlan =
+    rawAllowUnreviewed !== undefined && rawAllowUnreviewed !== null && rawAllowUnreviewed !== ''
+      ? parseBooleanFlag(rawAllowUnreviewed, false)
+      : false;
   const stages = src.stages && typeof src.stages === 'object' ? src.stages : {};
 
   return {
     engine,
     maxReviewCycles,
+    allowUnreviewedPlan,
     stages: {
       explore: normalizeStageSpec(stages.explore || src.explore, true),
       implement: normalizeStageSpec(stages.implement || src.implement, true),
@@ -649,7 +666,7 @@ export function buildReviewFixStagePrompt({
 
 The Independent Code Reviewer returned **CHANGES_REQUESTED** with the following findings:
 
-${String(reviewOutput || '(no review output)').slice(0, 3500)}
+${truncateHeadTail(reviewOutput || '(no review output)', 12000)}
 
 ---
 
@@ -739,6 +756,31 @@ export function truncateHeadTail(text, maxChars, { tailRatio = 0.35 } = {}) {
   return `${raw.slice(0, headChars)}${marker}${raw.slice(raw.length - tailChars)}`;
 }
 
+const PLAN_REVIEW_MAX_CHARS = 48000;
+
+function extractMarkdownHeadingOutline(text, { maxHeadings = 80, maxChars = 4000 } = {}) {
+  const lines = String(text ?? '').split(/\r?\n/);
+  const headings = [];
+  let inFence = false;
+  for (const line of lines) {
+    if (/^\s*(`{3,}|~{3,})/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    const match = line.match(/^\s*(#{1,4})\s+(.+?)\s*$/);
+    if (match) {
+      const level = match[1].length;
+      const indent = '  '.repeat(Math.max(0, level - 1));
+      headings.push(`${indent}- ${match[1]} ${match[2]}`);
+      if (headings.length >= maxHeadings) break;
+    }
+  }
+  if (headings.length === 0) return '';
+  const joined = headings.join('\n');
+  return joined.length > maxChars ? `${joined.slice(0, maxChars - 1)}…` : joined;
+}
+
 /**
  * Stage 2 (Independent Plan Review) prompt for ticket action=plan, orchestrate Stage 1b,
  * and Workspace/Project Agent Research & Plan (planScope='agent').
@@ -753,7 +795,16 @@ export function buildPlanReviewStagePrompt({
 }) {
   const ctx = buildSharedItemContext({ item, project, session });
   const isAgentPlan = planScope ? planScope === 'agent' : item?.type === 'agent';
-  const planSnippet = truncateHeadTail(proposedPlan || '(no plan output)', 24000);
+  const rawPlan = String(proposedPlan || '(no plan output)');
+  let planSnippet = rawPlan;
+  if (rawPlan.length > PLAN_REVIEW_MAX_CHARS) {
+    const outline = extractMarkdownHeadingOutline(rawPlan);
+    const outlineBlock = outline
+      ? `#### Full Plan Heading Outline (Middle-Section Visibility)\n${outline}\n\n`
+      : '';
+    const bodyBudget = Math.max(1000, PLAN_REVIEW_MAX_CHARS - outlineBlock.length);
+    planSnippet = `${outlineBlock}${truncateHeadTail(rawPlan, bodyBudget, { tailRatio: 0.4 })}`;
+  }
 
   if (isAgentPlan) {
     return `You are the **Independent Plan Reviewer** (Stage 2 of Handoff Agent Research & Plan Review, session: ${session?.id || 'local'}) for ${item.id}.
@@ -839,7 +890,7 @@ This stage remains strictly **READ-ONLY** — do NOT edit files, create branches
 
 The Independent Plan Reviewer returned **CHANGES_REQUESTED** with the following findings:
 
-${String(planReviewOutput || '(no review output)').slice(0, 4000)}${originalPlanSection}
+${truncateHeadTail(planReviewOutput || '(no review output)', 12000)}${originalPlanSection}
 
 ---
 
@@ -857,7 +908,7 @@ This stage remains strictly **READ-ONLY** — do NOT edit files, create branches
 
 The Independent Plan Reviewer returned **CHANGES_REQUESTED** with the following findings:
 
-${String(planReviewOutput || '(no review output)').slice(0, 4000)}${originalPlanSection}
+${truncateHeadTail(planReviewOutput || '(no review output)', 12000)}${originalPlanSection}
 
 ---
 

@@ -520,7 +520,8 @@ test('Runner-driven cross-harness orchestration executes Explore (gemini) -> Imp
           ok: true,
           code: 0,
           externalSessionId: 'claude-plan-1',
-          response: '### Implementation Plan\n- Target file: src/validator.js\n- Test cmd: npm test',
+          response:
+            '### Implementation Plan\n- Target file: src/validator.js (add empty-string and schema guards).\n- Update test/validator.test.js with edge-case coverage.\n- Verification: run `npm test` and syntax checks.',
           usage: { input_tokens: 500, output_tokens: 100, total_tokens: 600 },
           numTurns: 1,
           durationMs: 100,
@@ -581,6 +582,19 @@ test('Runner-driven cross-harness orchestration executes Explore (gemini) -> Imp
           durationMs: 150,
         };
       }
+      if (stage === 'stage-review-2') {
+        assert.equal(opts.harness, 'codex');
+        assert.ok(opts.args.includes('read-only'), 'Post-fix re-review stage must run read-only sandbox');
+        return {
+          ok: true,
+          code: 0,
+          externalSessionId: 'codex-rev-2',
+          response: 'VERDICT: APPROVE\n- Empty string guard verified in src/validator.js.',
+          usage: { input_tokens: 300, output_tokens: 100, total_tokens: 400 },
+          numTurns: 1,
+          durationMs: 90,
+        };
+      }
       if (stage === 'stage-deliver') {
         assert.equal(opts.harness, 'claude');
         assert.ok(opts.args.includes('--resume'));
@@ -615,7 +629,7 @@ test('Runner-driven cross-harness orchestration executes Explore (gemini) -> Imp
       logger: { log() {}, error() {} },
     });
 
-    // Verify all 6 unified pipeline stages executed in order across harnesses!
+    // Verify all 7 unified pipeline stages (including post-fix stage-review-2) executed in order across harnesses!
     assert.deepEqual(
       stageCalls.map((c) => `${c.stageEnv}:${c.harness}`),
       [
@@ -624,6 +638,7 @@ test('Runner-driven cross-harness orchestration executes Explore (gemini) -> Imp
         'stage-implement:claude',
         'stage-review:codex',
         'stage-implement-fix-1:claude',
+        'stage-review-2:codex',
         'stage-deliver:claude',
       ]
     );
@@ -631,21 +646,22 @@ test('Runner-driven cross-harness orchestration executes Explore (gemini) -> Imp
     const completed = await store.getSession(orchSession.id);
     assert.equal(completed.status, 'completed');
     assert.equal(completed.external_session_id, 'claude-impl-99');
-    // Total tokens aggregated across all 6 stages (600 + 250 + 2500 + 950 + 1200 + 400 = 5900)
-    assert.equal(completed.usage.total_tokens, 5900);
-    assert.equal(completed.metadata.orchestration.reviewerVerdict, 'CHANGES_REQUESTED');
-    assert.equal(completed.metadata.orchestration.stages.length, 6);
+    // Total tokens aggregated across all 7 stages (600 + 250 + 2500 + 950 + 1200 + 400 + 400 = 6300)
+    assert.equal(completed.usage.total_tokens, 6300);
+    assert.equal(completed.metadata.orchestration.reviewerVerdict, 'APPROVE');
+    assert.equal(completed.metadata.orchestration.stages.length, 7);
 
     // Subagent child sessions recorded per stage with distinct harnesses
     const childSessions = (await store.listSessions({ itemId: item.id })).filter(
       (s) => s.parent_session_id === orchSession.id
     );
-    assert.equal(childSessions.length, 6);
+    assert.equal(childSessions.length, 7);
     assert.ok(childSessions.some((s) => s.harness === 'claude' && s.role === 'Planner'));
     assert.ok(childSessions.some((s) => s.harness === 'codex' && s.role === 'Independent Plan Reviewer'));
     assert.ok(childSessions.some((s) => s.harness === 'claude' && s.role === 'Implementer'));
     assert.ok(childSessions.some((s) => s.harness === 'codex' && s.role === 'Independent Code Reviewer'));
     assert.ok(childSessions.some((s) => s.harness === 'claude' && s.role === 'Review Fixer'));
+    assert.ok(childSessions.some((s) => s.harness === 'codex' && s.role === 'Independent Code Reviewer (Cycle 2)'));
     assert.ok(childSessions.some((s) => s.harness === 'claude' && s.role === 'Delivery'));
   } finally {
     await new Promise((r) => server.close(r));

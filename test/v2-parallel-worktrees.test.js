@@ -872,7 +872,15 @@ test('FEAT-092: Runner end-to-end worktree lifecycle — parallel disjoint, foll
         if (promptText.includes('You are the **Independent Plan Reviewer**')) {
           return { ok: true, code: 0, externalSessionId: 'ext-plan-rev', response: 'VERDICT: APPROVE\n- Clean.', numTurns: 1, durationMs: 5 };
         }
-        return { ok: true, code: 0, externalSessionId: 'ext-plan', response: '### Plan\nStep 1', numTurns: 1, durationMs: 5 };
+        return {
+          ok: true,
+          code: 0,
+          externalSessionId: 'ext-plan',
+          response:
+            '### Implementation Plan\n1. Update `src/core/worktree-manager.js` to handle detached plan snapshots.\n2. Verify cleanup via `npm test` and `node --check`.',
+          numTurns: 1,
+          durationMs: 5,
+        };
       },
       logger: { log() {}, error() {} },
     });
@@ -1279,7 +1287,12 @@ test('FEAT-092: Prompt injection in worker/planner prompts & ZERO leakage into r
       if (prompt.includes('Stage 4 — Delivery')) {
         return { ok: true, code: 0, response: 'Pushed feat/feat-092.' };
       }
-      return { ok: true, code: 0, response: '### Implementation Plan\n1. Do work.' };
+      return {
+        ok: true,
+        code: 0,
+        response:
+          '### Implementation Plan\n1. Update `src/core/worktree-manager.js` and `src/core/runner.js`.\n2. Verification: run `npm test` and syntax checks.',
+      };
     },
   };
   const stageSpec = {
@@ -1350,7 +1363,31 @@ test('FEAT-092: Prompt injection in worker/planner prompts & ZERO leakage into r
         if (prompt.includes('Independent Plan Reviewer') || prompt.includes('Independent Code Reviewer')) {
           return { ok: true, code: 0, response: 'VERDICT: APPROVE\n- Verified.' };
         }
-        return { ok: true, code: 0, response: 'Done.' };
+        if (prompt.includes('Agent research prompt')) {
+          return {
+            ok: true,
+            code: 0,
+            response: [
+              'Internal-only: no user-facing or operational UX surface.',
+              '## 1. External Research & Synthesis',
+              '- Reviewed worktree isolation patterns.',
+              '## 2. Architecture & Analysis',
+              '- Grounded in `src/core/worktree-manager.js`.',
+              '## 3. Options & Trade-offs',
+              '- Option A (Recommended): Keep agent prompts isolated.',
+              '## 4. Risks, Failure Modes & Verification',
+              '- Verify with `npm test`.',
+              '## 5. Proposed Ticket Breakdown',
+              '- #1 (`pr_approval`): Enforce prompt isolation.',
+            ].join('\n'),
+          };
+        }
+        return {
+          ok: true,
+          code: 0,
+          response:
+            '### Implementation Plan\n1. Update `src/core/worktree-manager.js` and `src/core/runner.js`.\n2. Verification: run `npm test` to confirm zero prompt leakage.',
+        };
       },
     };
     const captureSpec = { ...stageSpec, adapter: captureAdapter };

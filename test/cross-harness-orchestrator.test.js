@@ -110,7 +110,8 @@ test('runPlanWithReview: Stage 1 Planner -> Stage 2 Independent Plan Reviewer AP
           code: 0,
           externalSessionId: 'plan-sess-1',
           model: 'claude-sonnet-4-5',
-          response: '### Implementation Plan\n1. Reuse `parseReviewVerdict` in `src/core/orchestrator.js`.\n2. Add unit tests.',
+          response:
+            '### Implementation Plan\n1. Reuse `parseReviewVerdict` in `src/core/orchestrator.js` and preserve existing stage contracts.\n2. Add unit tests in `test/orchestrator.test.js` and verify with `npm test`.',
           usage: { input_tokens: 1000, output_tokens: 250, total_tokens: 1250 },
           numTurns: 1,
           durationMs: 120,
@@ -188,7 +189,8 @@ test('runPlanWithReview: CHANGES_REQUESTED triggers exactly 1 Stage 2b Plan Revi
             ok: true,
             code: 0,
             externalSessionId: 'planner-ext-42',
-            response: '### Draft Plan v1\n1. Edit orchestrator.js',
+            response:
+              '### Draft Plan v1\n1. Edit `src/core/orchestrator.js` to add plan revision helpers.\n2. Verification: run `npm test` to validate orchestration tests.',
             usage: { input_tokens: 800, output_tokens: 200, total_tokens: 1000 },
             numTurns: 1,
             durationMs: 100,
@@ -199,7 +201,8 @@ test('runPlanWithReview: CHANGES_REQUESTED triggers exactly 1 Stage 2b Plan Revi
             ok: true,
             code: 0,
             externalSessionId: 'planner-ext-42',
-            response: '### Finalized Plan v2\n1. Edit orchestrator.js.\n2. Handle reviewer quota fallback cleanly.\n3. Add full unit tests.',
+            response:
+              '### Finalized Plan v2\n1. Edit `src/core/orchestrator.js`.\n2. Handle reviewer quota fallback cleanly.\n3. Add full unit tests and verify with `npm test`.',
             usage: { input_tokens: 600, output_tokens: 250, total_tokens: 850 },
             numTurns: 1,
             durationMs: 110,
@@ -208,7 +211,19 @@ test('runPlanWithReview: CHANGES_REQUESTED triggers exactly 1 Stage 2b Plan Revi
         throw new Error(`Unexpected planner stage: ${stage}`);
       },
       reviewHandler: async (opts) => {
-        calls.push({ stage: opts.env.HANDOFF_ORCHESTRATE_STAGE, harness: 'codex', resume: opts.resumeSessionId });
+        const stage = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        calls.push({ stage, harness: 'codex', resume: opts.resumeSessionId });
+        if (stage === 'stage-plan-review-2') {
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'plan-rev-100',
+            response: 'VERDICT: APPROVE\n- Revised plan covers quota fallback cleanly.',
+            usage: { input_tokens: 300, output_tokens: 50, total_tokens: 350 },
+            numTurns: 1,
+            durationMs: 60,
+          };
+        }
         return {
           ok: true,
           code: 0,
@@ -235,23 +250,24 @@ test('runPlanWithReview: CHANGES_REQUESTED triggers exactly 1 Stage 2b Plan Revi
 
     assert.equal(res.ok, true);
     assert.equal(res.externalSessionId, 'planner-ext-42');
-    assert.equal(res.orchestrationMeta.reviewerVerdict, 'CHANGES_REQUESTED');
+    assert.equal(res.orchestrationMeta.reviewerVerdict, 'APPROVE');
     assert.equal(res.orchestrationMeta.revised, true);
-    assert.equal(res.usage.total_tokens, 2350);
+    assert.equal(res.usage.total_tokens, 2700);
 
-    // Strictly 3 stages: Planner -> Plan Reviewer -> 1x Plan Reviser (never a second review)
+    // Strictly 4 stages: Planner -> Plan Reviewer -> 1x Plan Reviser -> 1x Post-Revision Plan Re-Review (G4)
     assert.deepEqual(
       calls.map((c) => `${c.stage}:${c.harness}:resume=${c.resume}`),
       [
         'stage-plan:claude:resume=',
         'stage-plan-review:codex:resume=',
         'stage-plan-revise:claude:resume=planner-ext-42',
+        'stage-plan-review-2:codex:resume=',
       ]
     );
     assert.match(calls[2].prompt, /Missing graceful fallback when reviewer hits quota/);
     assert.ok(res.response.startsWith('### Finalized Plan v2'), 'Revised plan must be the primary body');
     assert.doesNotMatch(res.response, /Draft Plan v1/);
-    assert.match(res.response, /Plan Review \(`CHANGES_REQUESTED` → Revised\)/);
+    assert.match(res.response, /Plan Review \(`APPROVE` after revision\)/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -267,7 +283,8 @@ test('runPlanWithReview: gracefully falls back to Stage 1 plan when Plan Reviewe
         ok: true,
         code: 0,
         externalSessionId: 'plan-quota-1',
-        response: '### Solid Stage 1 Plan\n1. Step A\n2. Step B',
+        response:
+          '### Solid Stage 1 Plan\n1. Update `src/core/cross-harness-orchestrator.js` with fallback telemetry.\n2. Verification: run `npm test` and syntax checks.',
         usage: { input_tokens: 700, output_tokens: 150, total_tokens: 850 },
         numTurns: 1,
         durationMs: 90,
@@ -297,10 +314,11 @@ test('runPlanWithReview: gracefully falls back to Stage 1 plan when Plan Reviewe
     assert.equal(quotaRes.ok, true, 'Plan run must succeed despite reviewer quota error');
     assert.equal(quotaRes.quotaAlert, null, 'Reviewer quota must NOT fail or poison overall plan session');
     assert.equal(quotaRes.externalSessionId, 'plan-quota-1');
-    assert.equal(quotaRes.orchestrationMeta.reviewerVerdict, 'SKIPPED');
+    assert.equal(quotaRes.orchestrationMeta.reviewerVerdict, 'UNREVIEWED');
+    assert.equal(quotaRes.orchestrationMeta.unreviewedPlan, true);
     assert.ok(quotaRes.response.startsWith('### Solid Stage 1 Plan'));
-    assert.match(quotaRes.response, /Plan Review \(`SKIPPED`\)/);
-    assert.match(quotaRes.response, /delivering Stage 1 plan/i);
+    assert.match(quotaRes.response, /Plan Review \(`UNREVIEWED`\)/);
+    assert.match(quotaRes.response, /UNREVIEWED/i);
 
     // Case B: Reviewer throws / exits non-zero
     const crashTargets = makeBaseTargets({
@@ -308,7 +326,8 @@ test('runPlanWithReview: gracefully falls back to Stage 1 plan when Plan Reviewe
         ok: true,
         code: 0,
         externalSessionId: 'plan-crash-1',
-        response: '### Stage 1 Plan Surviving Reviewer Crash\n1. Step X',
+        response:
+          '### Stage 1 Plan Surviving Reviewer Crash\n1. Modify `src/core/orchestrator.js` for resilient parsing.\n2. Verification: run `npm test` to confirm pass.',
         numTurns: 1,
         durationMs: 70,
       }),
@@ -331,10 +350,11 @@ test('runPlanWithReview: gracefully falls back to Stage 1 plan when Plan Reviewe
 
     assert.equal(crashRes.ok, true);
     assert.equal(crashRes.quotaAlert, null);
-    assert.equal(crashRes.orchestrationMeta.reviewerVerdict, 'SKIPPED');
+    assert.equal(crashRes.orchestrationMeta.reviewerVerdict, 'UNREVIEWED');
+    assert.equal(crashRes.orchestrationMeta.unreviewedPlan, true);
     assert.match(crashRes.orchestrationMeta.reviewSkippedReason, /spawn codex ENOENT/);
     assert.ok(crashRes.response.startsWith('### Stage 1 Plan Surviving Reviewer Crash'));
-    assert.match(crashRes.response, /Plan Review \(`SKIPPED`\)/);
+    assert.match(crashRes.response, /Plan Review \(`UNREVIEWED`\)/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -415,13 +435,32 @@ test('Runner integration: ticket plan routes through runPlanWithReview when revi
         const stage = opts.env?.HANDOFF_ORCHESTRATE_STAGE || 'single-turn';
         calls1.push(`${stage}:${opts.harness}`);
         if (stage === 'stage-plan') {
-          return { ok: true, code: 0, externalSessionId: 'c-plan-1', response: '### Initial Plan\n- Step 1', numTurns: 1, durationMs: 50 };
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'c-plan-1',
+            response:
+              '### Initial Plan\n- Update `src/core/orchestrator.js` to handle plan review.\n- Verification: run `npm test` and syntax checks.',
+            numTurns: 1,
+            durationMs: 50,
+          };
         }
         if (stage === 'stage-plan-review') {
           return { ok: true, code: 0, externalSessionId: 'x-rev-1', response: 'VERDICT: CHANGES_REQUESTED\n- Add tests.', numTurns: 1, durationMs: 40 };
         }
         if (stage === 'stage-plan-revise') {
-          return { ok: true, code: 0, externalSessionId: 'c-plan-1', response: '### Final Plan\n- Step 1\n- Add unit tests', numTurns: 1, durationMs: 50 };
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'c-plan-1',
+            response:
+              '### Final Plan\n- Update `src/core/orchestrator.js`.\n- Add unit tests in `test/orchestrator.test.js` and run `npm test`.',
+            numTurns: 1,
+            durationMs: 50,
+          };
+        }
+        if (stage === 'stage-plan-review-2') {
+          return { ok: true, code: 0, externalSessionId: 'x-rev-2', response: 'VERDICT: APPROVE\n- Unit tests included.', numTurns: 1, durationMs: 35 };
         }
         throw new Error(`Unexpected stage ${stage}`);
       },
@@ -432,6 +471,7 @@ test('Runner integration: ticket plan routes through runPlanWithReview when revi
       'stage-plan:claude',
       'stage-plan-review:codex',
       'stage-plan-revise:claude',
+      'stage-plan-review-2:codex',
     ]);
     const completed1 = await store.getSession(sess1.id);
     assert.equal(completed1.status, 'completed');
@@ -441,7 +481,7 @@ test('Runner integration: ticket plan routes through runPlanWithReview when revi
     assert.equal(props1.length, 1);
     assert.equal(props1[0].mode, 'plan');
     assert.match(props1[0].payload.append_note, /#### Proposed Plan\n\n### Final Plan/);
-    assert.match(props1[0].payload.append_note, /Plan Review \(`CHANGES_REQUESTED` → Revised\)/);
+    assert.match(props1[0].payload.append_note, /Plan Review \(`APPROVE` after revision\)/);
 
     // 2. Project Agent Advisor chat (action='message') stays single-turn with zero extra overhead,
     //    while Project Agent Research & Plan (action='plan') runs Stage 1 -> Stage 2 -> Stage 2b with plan_scope='agent'
@@ -516,7 +556,20 @@ test('Runner integration: ticket plan routes through runPlanWithReview when revi
             ok: true,
             code: 0,
             externalSessionId: 'agent-plan-1',
-            response: '### Research & Plan\n- Draft options\n### Proposed Ticket Breakdown\n1. Ticket A',
+            response: [
+              '## 0. Intent & Interaction Brief',
+              '- Daily workflow: Admin triggers auth plan review.',
+              '## 1. External Research & Synthesis',
+              '- Reviewed OAuth 2.1 and RFC 9700 security guidelines.',
+              '## 2. Architecture & Analysis',
+              '- Reuse `src/core/auth.js` and `src/server.js` middleware.',
+              '## 3. Options & Trade-offs',
+              '- Option A (Recommended): Cookie sessions with CSRF token.',
+              '## 4. Risks, Failure Modes & Verification',
+              '- Verify with `npm test` and syntax checks.',
+              '## 5. Proposed Ticket Breakdown',
+              '1. Ticket A: Auth middleware hardening',
+            ].join('\n'),
             numTurns: 1,
             durationMs: 40,
           };
@@ -540,9 +593,22 @@ test('Runner integration: ticket plan routes through runPlanWithReview when revi
             ok: true,
             code: 0,
             externalSessionId: 'agent-plan-1',
-            response: '### Finalized Research & Plan\n### Proposed Ticket Breakdown\n1. Ticket A (branch_only)\n2. Ticket B (depends on #1, pr_approval)',
+            response:
+              '### Finalized Research & Plan\n### Proposed Ticket Breakdown\n1. Ticket A (branch_only)\n2. Ticket B (depends on #1, pr_approval)',
             numTurns: 1,
             durationMs: 35,
+          };
+        }
+        if (stage === 'stage-plan-review-2') {
+          assert.match(joinedArgs, /Objective Agent Research & Plan Review Rubric/);
+          assert.match(joinedArgs, /read-only/);
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'agent-rev-2',
+            response: 'VERDICT: APPROVE\n- Ticket ordering is clear.',
+            numTurns: 1,
+            durationMs: 25,
           };
         }
         throw new Error(`Unexpected agent plan stage ${stage}`);
@@ -553,8 +619,9 @@ test('Runner integration: ticket plan routes through runPlanWithReview when revi
       'stage-plan:claude',
       'stage-plan-review:codex',
       'stage-plan-revise:claude',
+      'stage-plan-review-2:codex',
     ]);
-    assert.equal(agentPlanStageArgs.length, 3);
+    assert.equal(agentPlanStageArgs.length, 4);
     const completedAgentPlan = await store.getSession(agentPlanSess.id);
     assert.equal(completedAgentPlan.status, 'completed');
     assert.equal(completedAgentPlan.metadata.orchestration.planScope, 'agent');
@@ -565,7 +632,7 @@ test('Runner integration: ticket plan routes through runPlanWithReview when revi
     assert.equal(agentPlanProps[0].payload.plan_scope, 'agent');
     assert.match(agentPlanProps[0].title, /Research & Plan for Handoff/);
     assert.match(agentPlanProps[0].payload.append_note, /Finalized Research & Plan/);
-    assert.match(agentPlanProps[0].payload.append_note, /Plan Review \(`CHANGES_REQUESTED` → Revised\)/);
+    assert.match(agentPlanProps[0].payload.append_note, /Plan Review \(`APPROVE` after revision\)/);
 
     // 3. Ticket action=plan with stages.review.enabled=false -> single-turn adapter.runTurn
     await store.updateHarnessSettings({
@@ -608,7 +675,15 @@ test('Runner integration: ticket plan routes through runPlanWithReview when revi
       detectGhFn: async () => ({ installed: false, authenticated: false, version: '' }),
       spawnFn: async (opts) => {
         calls2.push(`${opts.env?.HANDOFF_ORCHESTRATE_STAGE || 'single-turn'}:${opts.harness}`);
-        return { ok: true, code: 0, externalSessionId: 'c-plan-2', response: '### Direct Plan\n- Step 1', numTurns: 1, durationMs: 30 };
+        return {
+          ok: true,
+          code: 0,
+          externalSessionId: 'c-plan-2',
+          response:
+            '### Direct Plan\n- Update `src/core/orchestrator.js` directly with minimal diff.\n- Verification: run `npm test` and syntax checks.',
+          numTurns: 1,
+          durationMs: 30,
+        };
       },
       logger: { log() {}, error() {} },
     });
@@ -674,7 +749,18 @@ test('runCrossHarnessOrchestration: post-review delivery & merge proposal fire o
         throw new Error(`Unexpected implement stage: ${stage}`);
       },
       reviewHandler: async (opts) => {
-        timeline.push(opts.env.HANDOFF_ORCHESTRATE_STAGE);
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        timeline.push(st);
+        if (st === 'stage-review-2') {
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'rev-sess-2',
+            response: 'VERDICT: APPROVE\n- Missing PR URL guard verified.',
+            numTurns: 1,
+            durationMs: 60,
+          };
+        }
         return {
           ok: true,
           code: 0,
@@ -728,6 +814,7 @@ test('runCrossHarnessOrchestration: post-review delivery & merge proposal fire o
       'stage-implement',
       'stage-review',
       'stage-implement-fix-1',
+      'stage-review-2',
       'stage-deliver',
       'submit-merge-proposal',
     ]);
@@ -740,8 +827,8 @@ test('runCrossHarnessOrchestration: post-review delivery & merge proposal fire o
     assert.equal(sub.headSha, 'abc1234');
     assert.equal(sub.codePr, 'https://github.com/Breakpoint23/handoff/pull/10');
     assert.deepEqual(sub.batchItems, ['FEAT-036', 'FEAT-037']);
-    assert.equal(sub.reviewerVerdict, 'CHANGES_REQUESTED');
-    assert.match(sub.verification, /CHANGES_REQUESTED.*1 cycle/);
+    assert.equal(sub.reviewerVerdict, 'APPROVE');
+    assert.match(sub.verification, /APPROVE \(after 1 fix cycle\)/);
     assert.match(sub.summary, /abc1234/);
     assert.equal(res.orchestrationMeta.mergeProposalSubmitted, true);
     assert.equal(res.orchestrationMeta.mergeProposalId, 'prop-merge-1');
@@ -913,6 +1000,7 @@ test('runCrossHarnessOrchestration: maxReviewCycles bounded loop supports 2 cycl
       'stage-implement-fix-1',
       'stage-review-2',
       'stage-implement-fix-2',
+      'stage-review-3',
       'stage-deliver',
     ]);
     assert.equal(resB.orchestrationMeta.reviewerVerdict, 'CHANGES_REQUESTED');
@@ -1145,11 +1233,25 @@ test('FEAT-040: unified orchestrate runs Stage 1 Plan -> Stage 1b Plan Review ->
         const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
         stagesNoPlan.push(`${st}:sandbox=${opts.sandbox}`);
         if (st === 'stage-plan') {
-          return { ok: true, code: 0, externalSessionId: 'plan-1', response: '### Draft Plan\n1. Draft', durationMs: 20 };
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'plan-1',
+            response:
+              '### Draft Plan\n1. Update `src/core/git-delivery.js` and `src/core/cross-harness-orchestrator.js`.\n2. Verification: run `npm test`.',
+            durationMs: 20,
+          };
         }
         if (st === 'stage-plan-revise') {
           assert.equal(opts.resumeSessionId, 'plan-1');
-          return { ok: true, code: 0, externalSessionId: 'plan-1', response: '### Revised Final Plan\n1. Reuse git-delivery.js\n2. Add tests', durationMs: 20 };
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'plan-1',
+            response:
+              '### Revised Final Plan\n1. Reuse `src/core/git-delivery.js`.\n2. Add tests in `test/cross-harness-orchestrator.test.js` and run `npm test`.',
+            durationMs: 20,
+          };
         }
         if (st === 'stage-implement') {
           capturedImplPrompt = opts.prompt;
@@ -1166,6 +1268,9 @@ test('FEAT-040: unified orchestrate runs Stage 1 Plan -> Stage 1b Plan Review ->
         stagesNoPlan.push(`${st}:sandbox=${opts.sandbox}`);
         if (st === 'stage-plan-review') {
           return { ok: true, code: 0, response: 'VERDICT: CHANGES_REQUESTED\n- Reuse git-delivery.js.', durationMs: 15 };
+        }
+        if (st === 'stage-plan-review-2') {
+          return { ok: true, code: 0, response: 'VERDICT: APPROVE\n- Revised plan reuses git-delivery.js.', durationMs: 15 };
         }
         if (st === 'stage-review') {
           return { ok: true, code: 0, response: 'VERDICT: APPROVE\n- Clean diff.', durationMs: 15 };
@@ -1205,12 +1310,13 @@ test('FEAT-040: unified orchestrate runs Stage 1 Plan -> Stage 1b Plan Review ->
       'stage-plan:sandbox=true',
       'stage-plan-review:sandbox=true',
       'stage-plan-revise:sandbox=true',
+      'stage-plan-review-2:sandbox=true',
       'stage-implement:sandbox=false',
       'stage-review:sandbox=true',
       'stage-deliver:sandbox=false',
     ]);
-    assert.match(capturedImplPrompt, /Reuse git-delivery\.js/);
-    assert.equal(resA.orchestrationMeta.planReviewVerdict, 'CHANGES_REQUESTED');
+    assert.match(capturedImplPrompt, /Reuse `src\/core\/git-delivery\.js`/);
+    assert.equal(resA.orchestrationMeta.planReviewVerdict, 'APPROVE');
     assert.equal(resA.orchestrationMeta.planRevised, true);
     assert.equal(resA.orchestrationMeta.reviewerVerdict, 'APPROVE');
     assert.equal(mergesA.length, 1);
@@ -1595,7 +1701,8 @@ test('BUG-005: empty ok stage-plan triggers 1 bounded stage-plan-retry and recov
             code: 0,
             stopReason: 'end_turn',
             externalSessionId: 'plan-acp-1',
-            response: '### Recovered Plan\n1. Update command-validators.js\n2. Add retry recovery',
+            response:
+              '### Recovered Plan\n1. Update `src/core/permissions/command-validators.js` and `src/core/cross-harness-orchestrator.js`.\n2. Verification: add retry recovery tests and run `npm test`.',
             durationMs: 30,
           };
         }
@@ -1913,7 +2020,8 @@ test('BUG-005: runPlanWithReview retries empty stage-plan without externalSessio
             code: 0,
             externalSessionId: 'plan-retry-sess-1',
             model: 'claude-sonnet-4-5',
-            response: '### Fresh Retry Plan\n1. Fix stage-plan allowlist.',
+            response:
+              '### Fresh Retry Plan\n1. Fix `stage-plan` allowlist in `src/core/permissions/command-validators.js`.\n2. Verification: run `npm test` and syntax checks.',
             durationMs: 25,
           };
         }
@@ -2019,7 +2127,20 @@ test('runPlanWithReview(planScope=agent): forwards Workspace addDirs to Stage 1 
           ok: true,
           code: 0,
           externalSessionId: 'ws-plan-1',
-          response: '### Cross-Repo Research\n- Alpha + Beta shared contract\n### Proposed Ticket Breakdown\n1. Alpha API',
+          response: [
+            '## 0. Intent & Interaction Brief',
+            '- Workflow: Coordinate cross-repo API changes between alpha and beta.',
+            '## 1. External Research & Synthesis',
+            '- Reviewed OpenAPI 3.1 contract testing best practices.',
+            '## 2. Architecture & Cross-Repo Analysis',
+            '- Alpha + Beta shared contract in `alpha/api.js` and `beta/client.js`.',
+            '## 3. Options & Trade-offs',
+            '- Option A (Recommended): Versioned JSON contract.',
+            '## 4. Risks, Failure Modes & Verification',
+            '- Verify with `npm test` in both repos.',
+            '## 5. Proposed Ticket Breakdown',
+            '1. Alpha API (`branch_only`)',
+          ].join('\n'),
           durationMs: 40,
         };
       },
@@ -2061,10 +2182,11 @@ test('runPlanWithReview(planScope=agent): forwards Workspace addDirs to Stage 1 
     assert.equal(resSkipped.ok, true);
     assert.equal(resSkipped.quotaAlert, null, 'Reviewer quota failure must not fail the session');
     assert.equal(resSkipped.orchestrationMeta.planScope, 'agent');
-    assert.equal(resSkipped.orchestrationMeta.reviewerVerdict, 'SKIPPED');
+    assert.equal(resSkipped.orchestrationMeta.reviewerVerdict, 'UNREVIEWED');
+    assert.equal(resSkipped.orchestrationMeta.unreviewedPlan, true);
     assert.equal(resSkipped.orchestrationMeta.revised, false);
-    assert.match(resSkipped.response, /Cross-Repo Research/);
-    assert.match(resSkipped.response, /Plan Review \(`SKIPPED`\)/);
+    assert.match(resSkipped.response, /Cross-Repo Analysis/);
+    assert.match(resSkipped.response, /Plan Review \(`UNREVIEWED`\)/);
     assert.equal(captured.length, 2);
     assert.equal(captured[0].stage, 'stage-plan');
     assert.equal(captured[0].mode, 'plan');
@@ -2081,8 +2203,9 @@ test('runPlanWithReview(planScope=agent): forwards Workspace addDirs to Stage 1 
     assert.match(captured[1].prompt, /Objective Agent Research & Plan Review Rubric/);
     assert.match(captured[1].prompt, /do NOT.*propose-create/i);
 
-    // 2. Stage 2 CHANGES_REQUESTED triggers at most 1 Stage 2b revision cycle resuming Stage 1 session
+    // 2. Stage 2 CHANGES_REQUESTED triggers at most 1 Stage 2b revision cycle resuming Stage 1 session + 1x stage-plan-review-2
     let reviseCount = 0;
+    const reviewStages = [];
     const targetsRev = makeBaseTargets({
       plannerHandler: async (opts) => {
         const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
@@ -2093,7 +2216,19 @@ test('runPlanWithReview(planScope=agent): forwards Workspace addDirs to Stage 1 
             ok: true,
             code: 0,
             externalSessionId: 'ws-plan-2',
-            response: '### Draft Plan\n1. Ticket 1',
+            response: [
+              'Internal-only: no user-facing or operational UX surface.',
+              '## 1. External Research & Synthesis',
+              '- Reviewed rollout choreography patterns.',
+              '## 2. Architecture & Analysis',
+              '- Grounded in alpha and beta repositories.',
+              '## 3. Options & Trade-offs',
+              '- Option A (Recommended): Ordered rollout.',
+              '## 4. Risks, Failure Modes & Verification',
+              '- Verify with `npm test`.',
+              '## 5. Proposed Ticket Breakdown',
+              '1. Ticket 1',
+            ].join('\n'),
             durationMs: 30,
           };
         }
@@ -2112,12 +2247,15 @@ test('runPlanWithReview(planScope=agent): forwards Workspace addDirs to Stage 1 
         }
         throw new Error(`Unexpected stage ${st}`);
       },
-      reviewHandler: async () => ({
-        ok: true,
-        code: 0,
-        response: 'VERDICT: CHANGES_REQUESTED\n- Split into 2 ordered tickets.',
-        durationMs: 20,
-      }),
+      reviewHandler: async (opts) => {
+        reviewStages.push(opts.env.HANDOFF_ORCHESTRATE_STAGE);
+        return {
+          ok: true,
+          code: 0,
+          response: 'VERDICT: CHANGES_REQUESTED\n- Split into 2 ordered tickets.',
+          durationMs: 20,
+        };
+      },
     });
 
     const resRev = await runPlanWithReview({
@@ -2136,12 +2274,13 @@ test('runPlanWithReview(planScope=agent): forwards Workspace addDirs to Stage 1 
 
     assert.equal(resRev.ok, true);
     assert.equal(reviseCount, 1, 'Plan revision must be hard-capped at 1 cycle');
+    assert.deepEqual(reviewStages, ['stage-plan-review', 'stage-plan-review-2']);
     assert.equal(resRev.orchestrationMeta.planScope, 'agent');
     assert.equal(resRev.orchestrationMeta.reviewerVerdict, 'CHANGES_REQUESTED');
     assert.equal(resRev.orchestrationMeta.revised, true);
     assert.equal(resRev.orchestrationMeta.stages[0].role, 'Deep Researcher & Planner');
     assert.match(resRev.response, /Revised Cross-Repo Plan/);
-    assert.match(resRev.response, /Plan Review \(`CHANGES_REQUESTED` → Revised\)/);
+    assert.match(resRev.response, /Plan Review \(`CHANGES_REQUESTED` after revision\)/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -2519,7 +2658,8 @@ test('BUG-015: runPlanWithReview recovers empty stage-plan-review (with and with
         ok: true,
         code: 0,
         externalSessionId: 'plan-a-1',
-        response: '### Stage 1 Plan A\n1. Update helper.',
+        response:
+          '### Stage 1 Plan A\n1. Update helper functions in `src/core/orchestrator.js` to preserve clean review state.\n2. Verification: run `npm test` and syntax checks to confirm pass.',
         durationMs: 20,
       }),
       reviewHandler: async (opts) => {
@@ -2577,7 +2717,8 @@ test('BUG-015: runPlanWithReview recovers empty stage-plan-review (with and with
         ok: true,
         code: 0,
         externalSessionId: 'plan-b-1',
-        response: '### Stage 1 Plan B\n1. Add du validator.',
+        response:
+          '### Stage 1 Plan B\n1. Add `du` validator in `src/core/permissions/command-validators.js` with strict flag checks.\n2. Verification: run `npm test` and syntax checks.',
         durationMs: 20,
       }),
       reviewHandler: async (opts) => {
@@ -2650,7 +2791,8 @@ test('BUG-015: runPlanWithReview recovers empty stage-plan-review (with and with
         ok: true,
         code: 0,
         externalSessionId: 'plan-c-1',
-        response: '### Stage 1 Plan C\n1. Keep safe fallback.',
+        response:
+          '### Stage 1 Plan C\n1. Keep safe fallback in `src/core/cross-harness-orchestrator.js` with explicit diagnostics.\n2. Verification: run `npm test` and syntax checks to verify behavior.',
         durationMs: 20,
       }),
       reviewHandler: async (opts) => {
@@ -2681,7 +2823,8 @@ test('BUG-015: runPlanWithReview recovers empty stage-plan-review (with and with
     });
 
     assert.equal(resC.ok, true);
-    assert.equal(resC.orchestrationMeta.reviewerVerdict, 'SKIPPED');
+    assert.equal(resC.orchestrationMeta.reviewerVerdict, 'UNREVIEWED');
+    assert.equal(resC.orchestrationMeta.unreviewedPlan, true);
     assert.deepEqual(
       callsC.map((c) => c.stage),
       ['stage-plan-review', 'stage-plan-review-retry']
@@ -2691,7 +2834,7 @@ test('BUG-015: runPlanWithReview recovers empty stage-plan-review (with and with
     assert.match(resC.orchestrationMeta.reviewSkippedReason, /empty reviewer output after 1 retry/i);
     assert.match(resC.orchestrationMeta.reviewSkippedReason, /curl https:\/\/example\.com/);
     assert.ok(resC.response.startsWith('### Stage 1 Plan C'));
-    assert.match(resC.response, /Plan Review \(`SKIPPED`\)/);
+    assert.match(resC.response, /Plan Review \(`UNREVIEWED`\)/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -2712,7 +2855,8 @@ test('BUG-015: stage-plan-revise recovers empty output via stage-plan-revise-ret
             ok: true,
             code: 0,
             externalSessionId: 'planner-rev-1',
-            response: '### Stage 1 Draft\n1. Initial step.',
+            response:
+              '### Stage 1 Draft\n1. Update `src/core/orchestrator.js` with initial step and stage handling.\n2. Verification: run `npm test` and syntax checks.',
             durationMs: 20,
           };
         }
@@ -2739,10 +2883,13 @@ test('BUG-015: stage-plan-revise recovers empty output via stage-plan-revise-ret
         }
         throw new Error(`Unexpected planner stage: ${st}`);
       },
-      reviewHandler: async () => ({
+      reviewHandler: async (opts) => ({
         ok: true,
         code: 0,
-        response: 'VERDICT: CHANGES_REQUESTED\n- Add finding #2.',
+        response:
+          opts.env.HANDOFF_ORCHESTRATE_STAGE === 'stage-plan-review-2'
+            ? 'VERDICT: APPROVE\n- Finding #2 addressed.'
+            : 'VERDICT: CHANGES_REQUESTED\n- Add finding #2.',
         durationMs: 15,
       }),
     });
@@ -2761,7 +2908,7 @@ test('BUG-015: stage-plan-revise recovers empty output via stage-plan-revise-ret
 
     assert.equal(resA.ok, true);
     assert.equal(resA.externalSessionId, 'planner-rev-1');
-    assert.equal(resA.orchestrationMeta.reviewerVerdict, 'CHANGES_REQUESTED');
+    assert.equal(resA.orchestrationMeta.reviewerVerdict, 'APPROVE');
     assert.equal(resA.orchestrationMeta.revised, true);
     assert.deepEqual(
       plannerCallsA.map((c) => `${c.stage}:${c.resume}`),
@@ -2773,7 +2920,7 @@ test('BUG-015: stage-plan-revise recovers empty output via stage-plan-revise-ret
     );
     assert.match(plannerCallsA[2].prompt, /python3 -c "check\(\)"/);
     assert.ok(resA.response.startsWith('### Revised Plan After Retry'));
-    assert.match(resA.response, /Plan Review \(`CHANGES_REQUESTED` → Revised\)/);
+    assert.match(resA.response, /Plan Review \(`APPROVE` after revision\)/);
 
     // Case B: Double-empty stage-plan-revise falls back to Stage 1 plan with diagnostic revisionSkippedReason
     const plannerCallsB = [];
@@ -2786,7 +2933,8 @@ test('BUG-015: stage-plan-revise recovers empty output via stage-plan-revise-ret
             ok: true,
             code: 0,
             externalSessionId: 'planner-rev-2',
-            response: '### Stage 1 Fallback Plan\n1. Safe baseline.',
+            response:
+              '### Stage 1 Fallback Plan\n1. Safe baseline implementation in `src/core/orchestrator.js` and tests.\n2. Verification: run `npm test` and syntax checks.',
             durationMs: 20,
           };
         }
@@ -3081,14 +3229,21 @@ test('BUG-015: runCrossHarnessOrchestration recovers empty stage-review, blocks 
     assert.match(resB.error, /Review stage stage-review.*returned empty output after 1 retry/i);
     assert.match(resB.error, /python3 -c "bad\(\)"/);
 
-    // Case C: Double-empty stage-plan-review in runCrossHarnessOrchestration falls back to SKIPPED and overall pipeline succeeds
+    // Case C: Double-empty stage-plan-review in runCrossHarnessOrchestration marks UNREVIEWED (pauses by default, proceeds when allowUnreviewedPlan=true)
     const stagesC = [];
     const tC = makeBaseTargets({
       implementHandler: async (opts) => {
         const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
         stagesC.push(st);
         if (st === 'stage-plan') {
-          return { ok: true, code: 0, externalSessionId: 'plan-c', response: '### Stage 1 Plan\n1. Build.', durationMs: 20 };
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'plan-c',
+            response:
+              '### Stage 1 Plan\n1. Update `src/core/cross-harness-orchestrator.js` with plan-review fallback handling.\n2. Verification: run `npm test` and syntax checks.',
+            durationMs: 20,
+          };
         }
         if (st === 'stage-implement') {
           return { ok: true, code: 0, externalSessionId: 'impl-c', response: 'Committed locally.', durationMs: 20 };
@@ -3115,6 +3270,7 @@ test('BUG-015: runCrossHarnessOrchestration recovers empty stage-review, blocks 
       pipeline: {
         engine: 'runner',
         maxReviewCycles: 1,
+        allowUnreviewedPlan: true,
         stages: {
           plan: { ...tC.plannerTarget, enabled: true },
           explore: { ...tC.exploreTarget, enabled: true },
@@ -3137,8 +3293,8 @@ test('BUG-015: runCrossHarnessOrchestration recovers empty stage-review, blocks 
       logger: { log() {}, error() {} },
     });
 
-    assert.equal(resC.ok, true, 'Double-empty stage-plan-review must not fail runCrossHarnessOrchestration');
-    assert.equal(resC.orchestrationMeta.planReviewVerdict, 'SKIPPED');
+    assert.equal(resC.ok, true, 'Double-empty stage-plan-review with allowUnreviewedPlan=true must proceed cleanly');
+    assert.equal(resC.orchestrationMeta.planReviewVerdict, 'UNREVIEWED');
     assert.match(resC.orchestrationMeta.planReviewSkippedReason, /empty reviewer output after 1 retry/i);
     assert.equal(resC.orchestrationMeta.reviewerVerdict, 'APPROVE');
     assert.deepEqual(stagesC, [
@@ -3976,6 +4132,553 @@ test('FEAT-086 regression: attempt-0 recovery (with and without partial text) fo
     } finally {
       server.close();
     }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('BUG-024 G1: 2-line narration Stage 1 abort (with deniedPermissions and with review disabled) fails after 1 contract retry and emits NO plan card', async () => {
+  const store = new MemoryDbStore();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-bug024-g1-'));
+  const repoDir = path.join(tmpRoot, 'handoff');
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken: 'tok-bug024-g1',
+    auth: { username: 'admin', password: '', passwordHash: '', sessionSecret: 'test-secret' },
+  });
+
+  const mockDetect = async () => ({
+    defaultHarness: 'claude',
+    installedIds: ['claude', 'codex'],
+    harnesses: createDefaultHarnessRegistry()
+      .getStaticCatalog()
+      .map((h) => ({ ...h, installed: true, authenticated: true })),
+  });
+
+  try {
+    await store.createProject({ name: 'Handoff', slug: 'handoff', default_branch: 'v2' });
+    await store.updateHarnessSettings({
+      defaultHarness: 'claude',
+      orchestration: {
+        engine: 'runner',
+        maxReviewCycles: 1,
+        stages: {
+          review: { enabled: false, harness: 'codex', model: 'gpt-5.1-codex-mini' },
+        },
+      },
+    });
+
+    // 1. Runner integration with review.enabled=false: 2-line narration abort with deniedPermissions fails after 1 retry & creates NO plan card
+    const item = await store.createItem({
+      project: 'handoff',
+      type: 'bug',
+      title: 'G1 Narration Abort Guard',
+      body: 'Prevent stub plans from creating plan approval cards.',
+    });
+    const { session: planSess } = await store.enqueueSession({
+      itemId: item.id,
+      action: 'plan',
+      harness: 'claude',
+      message: 'Plan BUG-024',
+    });
+
+    const stageHistory = [];
+    await startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerToken: 'tok-bug024-g1',
+        runnerId: 'runner-g1',
+        projectPaths: { handoff: repoDir },
+        runner: { maxConcurrency: 1, harness: 'claude' },
+      },
+      once: true,
+      logsDir: path.join(tmpRoot, 'logs'),
+      detectHarnessesFn: mockDetect,
+      detectGhFn: async () => ({ installed: false, authenticated: false, version: '' }),
+      spawnFn: async (opts) => {
+        const st = opts.env?.HANDOFF_ORCHESTRATE_STAGE || 'single';
+        stageHistory.push(st);
+        return {
+          ok: true,
+          code: 0,
+          externalSessionId: 'g1-ext-1',
+          deniedPermissions: [{ toolName: 'run_command', command: 'cat /etc/shadow', decidedBy: 'runner:permission-policy' }],
+          response: 'I tried inspecting the repo.\nPermission denied while checking files.',
+          numTurns: 1,
+          durationMs: 20,
+        };
+      },
+      logger: { log() {}, error() {} },
+    });
+
+    assert.deepEqual(stageHistory, ['stage-plan', 'stage-plan-contract-retry']);
+    const failedSess = await store.getSession(planSess.id);
+    assert.equal(failedSess.status, 'failed');
+    const proposals = await store.listProposals({ itemId: item.id, status: 'all' });
+    assert.equal(proposals.length, 0, 'Failed plan contract MUST NOT create any plan approval card');
+
+    // 2. Unit recovery: if stage-plan-contract-retry returns a valid plan, runPlanWithReview succeeds cleanly
+    const retryStages = [];
+    const targets = makeBaseTargets({
+      plannerHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        retryStages.push({ stage: st, resume: opts.resumeSessionId, prompt: opts.prompt });
+        if (st === 'stage-plan') {
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'g1-rec-1',
+            deniedPermissions: [{ command: 'rm -rf /tmp/x', decidedBy: 'runner:permission-policy' }],
+            response: 'Let me inspect the repo.\nPermission denied.',
+            durationMs: 15,
+          };
+        }
+        return {
+          ok: true,
+          code: 0,
+          externalSessionId: 'g1-rec-1',
+          response:
+            '### Implementation Plan\n1. Create `src/core/plan-contract.js` with strict contract checks.\n2. Verification: run `npm test` and `node --check`.',
+          durationMs: 20,
+        };
+      },
+      reviewHandler: async () => ({
+        ok: true,
+        code: 0,
+        response: 'VERDICT: APPROVE\n- Plan contract satisfied.',
+        durationMs: 15,
+      }),
+    });
+
+    const recRes = await runPlanWithReview({
+      plannerTarget: targets.plannerTarget,
+      reviewTarget: targets.reviewTarget,
+      planPrompt: 'Plan G1 recovery',
+      session: { id: 's-g1-rec', harness: 'claude', action: 'plan' },
+      item: sampleItem,
+      project: sampleProject,
+      cwd: tmpRoot,
+      logsDir: tmpRoot,
+      logger: { log() {}, error() {} },
+    });
+    assert.equal(recRes.ok, true);
+    assert.deepEqual(
+      retryStages.map((s) => `${s.stage}:${s.resume}`),
+      ['stage-plan:', 'stage-plan-contract-retry:g1-rec-1']
+    );
+    assert.match(retryStages[1].prompt, /1 tool\/permission request/i);
+    assert.equal(recRes.orchestrationMeta.reviewerVerdict, 'APPROVE');
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('BUG-024 G2 & Pre-Implement Pause Propagation: allowUnreviewedPlan layering, UNREVIEWED pause -> mode=approval card before isPlan, and NEEDS SPLIT bypass before contract/review', async () => {
+  const registry = createDefaultHarnessRegistry();
+  // 1. allowUnreviewedPlan explicit precedence across runner < workspace < session top-level < session.orchestration (including true -> false override)
+  const pipeWorkspaceTrue = resolveOrchestrationPipeline({
+    session: { id: 's-allow-1', harness: 'claude', action: 'orchestrate', metadata: {} },
+    item: sampleItem,
+    config: { runner: { orchestration: { allowUnreviewedPlan: false } } },
+    harnessSettings: { orchestration: { allowUnreviewedPlan: true } },
+    registry,
+    allowUninstalled: true,
+  });
+  assert.equal(pipeWorkspaceTrue.allowUnreviewedPlan, true);
+
+  const pipeSessionTopFalse = resolveOrchestrationPipeline({
+    session: {
+      id: 's-allow-2',
+      harness: 'claude',
+      action: 'orchestrate',
+      metadata: { allow_unreviewed_plan: false },
+    },
+    item: sampleItem,
+    harnessSettings: { orchestration: { allowUnreviewedPlan: true } },
+    registry,
+    allowUninstalled: true,
+  });
+  assert.equal(
+    pipeSessionTopFalse.allowUnreviewedPlan,
+    false,
+    'session.metadata.allow_unreviewed_plan=false must override workspace true'
+  );
+
+  const pipeSessionOrchOverride = resolveOrchestrationPipeline({
+    session: {
+      id: 's-allow-3',
+      harness: 'claude',
+      action: 'orchestrate',
+      metadata: {
+        allow_unreviewed_plan: true,
+        orchestration: { allowUnreviewedPlan: false },
+      },
+    },
+    item: sampleItem,
+    harnessSettings: { orchestration: { allowUnreviewedPlan: true } },
+    registry,
+    allowUninstalled: true,
+  });
+  assert.equal(
+    pipeSessionOrchOverride.allowUnreviewedPlan,
+    false,
+    'session.metadata.orchestration.allowUnreviewedPlan=false must override top-level true'
+  );
+
+  const store = new MemoryDbStore();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-bug024-g2-'));
+  const repoDir = path.join(tmpRoot, 'handoff');
+  fs.mkdirSync(repoDir, { recursive: true });
+
+  const { server, baseUrl } = await startTestServer(store, {
+    runnerToken: 'tok-bug024-g2',
+    auth: { username: 'admin', password: '', passwordHash: '', sessionSecret: 'test-secret' },
+  });
+  const mockDetect = async () => ({
+    defaultHarness: 'claude',
+    installedIds: ['claude', 'codex'],
+    harnesses: registry.getStaticCatalog().map((h) => ({ ...h, installed: true, authenticated: true })),
+  });
+
+  try {
+    await store.createProject({ name: 'Handoff', slug: 'handoff', default_branch: 'v2' });
+    await store.updateHarnessSettings({
+      defaultHarness: 'claude',
+      orchestration: {
+        engine: 'runner',
+        maxReviewCycles: 1,
+        stages: {
+          explore: { enabled: true, harness: 'claude' },
+          implement: { enabled: true, harness: 'claude' },
+          review: { enabled: true, harness: 'codex' },
+        },
+      },
+    });
+
+    // 2. Ticket orchestrate: failed plan review -> UNREVIEWED -> pauses BEFORE stage-implement with approvalPause + mode='approval' card
+    const orchItem = await store.createItem({
+      project: 'handoff',
+      type: 'feature',
+      title: 'Unreviewed Plan Pause',
+      body: 'Need reviewed plan before implementing.',
+    });
+    const { session: orchSess } = await store.enqueueSession({
+      itemId: orchItem.id,
+      action: 'orchestrate',
+      harness: 'claude',
+      message: 'Orchestrate safely',
+      metadata: { delivery_policy: 'branch_only', target_branch: 'v2' },
+    });
+
+    const orchStages = [];
+    await startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerToken: 'tok-bug024-g2',
+        runnerId: 'runner-g2',
+        projectPaths: { handoff: repoDir },
+        runner: { maxConcurrency: 1, harness: 'claude' },
+      },
+      once: true,
+      logsDir: path.join(tmpRoot, 'logs-orch'),
+      detectHarnessesFn: mockDetect,
+      detectGhFn: async () => ({ installed: false, authenticated: false, version: '' }),
+      spawnFn: async (opts) => {
+        const st = opts.env?.HANDOFF_ORCHESTRATE_STAGE || 'single';
+        orchStages.push(st);
+        if (st === 'stage-plan') {
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'g2-plan-1',
+            response:
+              '### Implementation Plan\n1. Update `src/core/runner.js` approval pause routing.\n2. Verification: run `npm test` and syntax checks.',
+            numTurns: 1,
+            durationMs: 20,
+          };
+        }
+        if (st === 'stage-plan-review') {
+          return {
+            ok: false,
+            code: 1,
+            error: 'HTTP 429 rate limit exceeded',
+            response: '',
+            numTurns: 1,
+            durationMs: 10,
+          };
+        }
+        throw new Error(`Stage ${st} must NOT run after UNREVIEWED pause`);
+      },
+      logger: { log() {}, error() {} },
+    });
+
+    assert.deepEqual(orchStages, ['stage-plan', 'stage-plan-review']);
+    const doneOrch = await store.getSession(orchSess.id);
+    assert.equal(doneOrch.status, 'completed');
+    assert.equal(doneOrch.metadata.orchestration.planReviewVerdict, 'UNREVIEWED');
+    assert.equal(doneOrch.metadata.orchestration.approvalPause?.reason, 'unreviewed_plan');
+    assert.ok(doneOrch.metadata.orchestration.approvalPause?.summary.length > 0);
+    const orchProps = await store.listProposals({ itemId: orchItem.id, status: 'pending' });
+    assert.equal(orchProps.length, 1);
+    assert.equal(orchProps[0].mode, 'approval', 'Pre-implement UNREVIEWED pause must emit mode=approval card');
+    assert.match(orchProps[0].summary, /UNREVIEWED/);
+    assert.equal(orchProps[0].payload.pause_reason, 'unreviewed_plan');
+
+    // 3. Action=plan emitting NEEDS SPLIT: bypasses validatePlanContract() & stage-plan-review, and runner emits mode='approval' (BEFORE isPlan!)
+    const splitItem = await store.createItem({
+      project: 'handoff',
+      type: 'feature',
+      title: 'Oversized Split Ticket',
+      body: 'Huge scope.',
+    });
+    const { session: splitSess } = await store.enqueueSession({
+      itemId: splitItem.id,
+      action: 'plan',
+      harness: 'claude',
+      message: 'Plan huge ticket',
+    });
+
+    const splitStages = [];
+    await startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerToken: 'tok-bug024-g2',
+        runnerId: 'runner-g2-split',
+        projectPaths: { handoff: repoDir },
+        runner: { maxConcurrency: 1, harness: 'claude' },
+      },
+      once: true,
+      logsDir: path.join(tmpRoot, 'logs-split'),
+      detectHarnessesFn: mockDetect,
+      detectGhFn: async () => ({ installed: false, authenticated: false, version: '' }),
+      spawnFn: async (opts) => {
+        const st = opts.env?.HANDOFF_ORCHESTRATE_STAGE || 'single';
+        splitStages.push(st);
+        return {
+          ok: true,
+          code: 0,
+          externalSessionId: 'g2-split-1',
+          response: 'NEEDS SPLIT: This ticket touches 4 unrelated subsystems and should be split into 2 tickets.',
+          numTurns: 1,
+          durationMs: 15,
+        };
+      },
+      logger: { log() {}, error() {} },
+    });
+
+    assert.deepEqual(splitStages, ['stage-plan'], 'NEEDS SPLIT must bypass contract retry and plan review');
+    const doneSplit = await store.getSession(splitSess.id);
+    assert.equal(doneSplit.status, 'completed');
+    const splitProps = await store.listProposals({ itemId: splitItem.id, status: 'pending' });
+    assert.equal(splitProps.length, 1);
+    assert.equal(splitProps[0].mode, 'approval', 'NEEDS SPLIT on action=plan must emit mode=approval BEFORE isPlan');
+    const splitMsgs = await store.listMessages(splitItem.id);
+    const agentSplitMsg = splitMsgs.find((m) => m.sender_type === 'agent' && /NEEDS SPLIT:/.test(m.content));
+    assert.ok(agentSplitMsg);
+    assert.equal(agentSplitMsg.kind, 'text', 'Approval pause messageKind must be text, not plan');
+
+    // 4. Agent plan with failed reviewer emits mode='plan' with unreviewed_plan=true metadata & UNREVIEWED warning footer
+    const agentItem = await store.ensureProjectAgent('handoff');
+    const { session: agentSess } = await store.enqueueSession({
+      itemId: agentItem.id,
+      action: 'plan',
+      harness: 'claude',
+      message: 'Research & plan',
+    });
+    await startRunnerLoop({
+      config: {
+        serverUrl: baseUrl,
+        runnerToken: 'tok-bug024-g2',
+        runnerId: 'runner-g2-agent',
+        projectPaths: { handoff: repoDir },
+        runner: { maxConcurrency: 1, harness: 'claude' },
+      },
+      once: true,
+      logsDir: path.join(tmpRoot, 'logs-agent'),
+      detectHarnessesFn: mockDetect,
+      detectGhFn: async () => ({ installed: false, authenticated: false, version: '' }),
+      spawnFn: async (opts) => {
+        const st = opts.env?.HANDOFF_ORCHESTRATE_STAGE || 'single';
+        if (st === 'stage-plan') {
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'g2-agent-1',
+            response: [
+              'Internal-only: no user-facing or operational UX surface.',
+              '## 1. External Research & Synthesis',
+              '- Reviewed current Node 22 ESM patterns.',
+              '## 2. Architecture & Analysis',
+              '- Grounded in `src/core/cross-harness-orchestrator.js`.',
+              '## 3. Options & Trade-offs',
+              '- Option A (Recommended): Surface UNREVIEWED warning cleanly.',
+              '## 4. Risks, Failure Modes & Verification',
+              '- Verify with `npm test`.',
+              '## 5. Proposed Ticket Breakdown',
+              '- #1 (`pr_approval`): Add warning metadata.',
+            ].join('\n'),
+            numTurns: 1,
+            durationMs: 20,
+          };
+        }
+        return { ok: false, code: 1, error: 'Reviewer unavailable', response: '', numTurns: 1, durationMs: 10 };
+      },
+      logger: { log() {}, error() {} },
+    });
+
+    const doneAgent = await store.getSession(agentSess.id);
+    assert.equal(doneAgent.status, 'completed');
+    assert.equal(doneAgent.metadata.orchestration.reviewerVerdict, 'UNREVIEWED');
+    assert.equal(doneAgent.metadata.orchestration.unreviewedPlan, true);
+    const agentProps = await store.listProposals({ itemId: agentItem.id, status: 'pending' });
+    assert.equal(agentProps.length, 1);
+    assert.equal(agentProps[0].mode, 'plan');
+    assert.equal(agentProps[0].payload.unreviewed_plan, true);
+    assert.match(agentProps[0].payload.append_note, /Plan Review \(`UNREVIEWED`\)/);
+  } finally {
+    await new Promise((r) => server.close(r));
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('BUG-024 G5: UNKNOWN code review verdict triggers 1x stateless/stateful verdict retry, fails closed on double-UNKNOWN (blocking delivery & merge readiness), and enforces post-fix stage-review-2', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-bug024-g5-'));
+
+  try {
+    // 1. Stateless UNKNOWN verdict (no externalSessionId) -> 1x stage-review-verdict-retry with inlined prior output + review context -> recovers to APPROVE
+    const stagesA = [];
+    let verdictRetryPromptA = '';
+    const tA = makeBaseTargets({
+      implementHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        stagesA.push(st);
+        return { ok: true, code: 0, externalSessionId: 'g5-impl-a', response: `Done ${st}`, durationMs: 20 };
+      },
+      reviewHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        stagesA.push(st);
+        if (st === 'stage-review') {
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: '', // stateless stream-json harness
+            response: 'I looked at the diff and everything seems reasonable overall.',
+            durationMs: 20,
+          };
+        }
+        if (st === 'stage-review-verdict-retry') {
+          verdictRetryPromptA = opts.prompt;
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: '',
+            response: 'VERDICT: APPROVE\n- All checks verified cleanly.',
+            durationMs: 15,
+          };
+        }
+        throw new Error(`Unexpected review stage: ${st}`);
+      },
+    });
+
+    const resA = await runCrossHarnessOrchestration({
+      pipeline: {
+        engine: 'runner',
+        maxReviewCycles: 1,
+        stages: {
+          plan: { ...tA.plannerTarget, enabled: false },
+          explore: { ...tA.exploreTarget, enabled: false },
+          implement: tA.plannerTarget,
+          review: tA.reviewTarget,
+        },
+      },
+      session: { id: 's-g5-a', harness: 'claude', action: 'orchestrate', metadata: { delivery_policy: 'branch_only', target_branch: 'v2' } },
+      item: { ...sampleItem, body: '### Proposed Plan\n1. Ready.' },
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      inspectRepoStateFn: async () => ({ branch: 'feat/g5-a', headSha: 'aaa1111' }),
+      logger: { log() {}, error() {} },
+    });
+    assert.equal(resA.ok, true);
+    assert.equal(resA.orchestrationMeta.reviewerVerdict, 'APPROVE');
+    assert.deepEqual(stagesA, ['stage-implement', 'stage-review', 'stage-review-verdict-retry', 'stage-deliver']);
+    assert.match(verdictRetryPromptA, /Your Prior Unparsed Review Output/);
+    assert.match(verdictRetryPromptA, /everything seems reasonable overall/);
+    assert.match(verdictRetryPromptA, /Original Review Context/);
+
+    // 2. Double-UNKNOWN verdict MUST fail closed (ok: false) and NEVER reach stage-deliver or merge proposal
+    const stagesB = [];
+    let mergeCalledB = false;
+    const tB = makeBaseTargets({
+      implementHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        stagesB.push(st);
+        if (st === 'stage-implement') {
+          return { ok: true, code: 0, externalSessionId: 'g5-impl-b', response: 'Committed locally.', durationMs: 20 };
+        }
+        throw new Error(`Stage ${st} must NOT run after double-UNKNOWN verdict`);
+      },
+      reviewHandler: async (opts) => {
+        stagesB.push(opts.env.HANDOFF_ORCHESTRATE_STAGE);
+        return {
+          ok: true,
+          code: 0,
+          externalSessionId: 'g5-rev-b',
+          response: 'No explicit verdict marker emitted here.',
+          durationMs: 15,
+        };
+      },
+    });
+
+    const resB = await runCrossHarnessOrchestration({
+      pipeline: {
+        engine: 'runner',
+        maxReviewCycles: 1,
+        stages: {
+          plan: { ...tB.plannerTarget, enabled: false },
+          explore: { ...tB.exploreTarget, enabled: false },
+          implement: tB.plannerTarget,
+          review: tB.reviewTarget,
+        },
+      },
+      session: { id: 's-g5-b', harness: 'claude', action: 'orchestrate', metadata: { delivery_policy: 'pr_approval', target_branch: 'v2' } },
+      item: { ...sampleItem, body: '### Proposed Plan\n1. Ready.' },
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      onSubmitMergeProposal: async () => {
+        mergeCalledB = true;
+        return { proposal: { id: 'should-not-submit' } };
+      },
+      logger: { log() {}, error() {} },
+    });
+    assert.equal(resB.ok, false);
+    assert.equal(resB.code, 1);
+    assert.equal(resB.orchestrationMeta.reviewerVerdict, 'UNKNOWN');
+    assert.equal(mergeCalledB, false);
+    assert.deepEqual(stagesB, ['stage-implement', 'stage-review', 'stage-review-verdict-retry']);
+    assert.match(resB.error, /unparseable verdict \(UNKNOWN\)/i);
+
+    // 3. checkPrMergeReadiness rejects UNKNOWN verdict directly
+    const readinessUnknown = await checkPrMergeReadiness({
+      cwd: tmpDir,
+      targetBranch: 'v2',
+      reviewerVerdict: 'UNKNOWN',
+      reviewEnabled: true,
+      ghAvailable: false,
+      execFn: (cmd, args) => {
+        if (args[0] === 'status') return { ok: true, stdout: '', stderr: '' };
+        if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return { ok: true, stdout: 'feat/g5-test', stderr: '' };
+        if (args[0] === 'rev-parse' && args[1] === 'HEAD') return { ok: true, stdout: '1234567890abcdef', stderr: '' };
+        if (args[0] === 'ls-remote') return { ok: true, stdout: '1234567890abcdef\trefs/heads/feat/g5-test', stderr: '' };
+        return { ok: true, stdout: '', stderr: '' };
+      },
+    });
+    assert.equal(readinessUnknown.ready, false);
+    assert.equal(readinessUnknown.checks.reviewerVerdict, false);
+    assert.ok(readinessUnknown.failures.some((f) => /UNKNOWN/.test(f)));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

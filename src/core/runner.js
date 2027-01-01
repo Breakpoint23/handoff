@@ -2332,6 +2332,7 @@ export async function startRunnerLoop({
     }
 
     const clarifyMeta = runRes?.orchestrationMeta?.clarify || null;
+    const approvalPauseMeta = runRes?.orchestrationMeta?.approvalPause || null;
     let responseText = runRes.response || '';
     let messageKind = isEphemeralAsk ? 'agent_answer' : isPlan && !clarifyMeta ? 'plan' : 'text';
     if (!hasRealResponse) {
@@ -2374,7 +2375,14 @@ export async function startRunnerLoop({
         : 'failed';
 
     const needsApproval =
-      !quotaAlert && (deniedList.length > 0 || /(?:^|\n)NEEDS APPROVAL:/i.test(responseText));
+      !quotaAlert &&
+      (deniedList.length > 0 ||
+        Boolean(approvalPauseMeta) ||
+        /(?:^|\n)NEEDS (?:APPROVAL|SPLIT):/i.test(responseText));
+
+    if (!isEphemeralAsk && (needsApproval || !runRes.ok) && messageKind === 'plan') {
+      messageKind = 'text';
+    }
 
     const agentSenderName = isQaAgent
       ? `${project?.name || item.project} QA Agent`
@@ -2532,6 +2540,25 @@ export async function startRunnerLoop({
         },
         postChatMessage: true,
       };
+    } else if (!createProposal && needsApproval && !wasCancelled) {
+      const pauseSummary = String(approvalPauseMeta?.summary || responseText || '').trim();
+      createProposal = {
+        mode: 'approval',
+        title:
+          approvalPauseMeta?.reason === 'unreviewed_plan'
+            ? `Unreviewed Plan Approval Needed on ${item.id}`
+            : `Approval Needed on ${item.id}`,
+        summary: deniedNames
+          ? `Headless permission denied for: ${deniedNames}. Fix Ubuntu AppArmor userns (\`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0\`) or allow rules in \`settings.json\`.`
+          : pauseSummary.slice(0, 600),
+        author: agentAuthorTag,
+        payload: {
+          status: 'in_progress',
+          ...(approvalPauseMeta?.reason ? { pause_reason: approvalPauseMeta.reason } : {}),
+          chat_id: resolvedExternalSessionId || undefined,
+        },
+        postChatMessage: true,
+      };
     } else if (isPlan && runRes.ok && hasRealResponse && deniedList.length === 0 && !wasCancelled) {
       const planTitle = isAgentPlan
         ? isWorkspaceAgent
@@ -2539,6 +2566,7 @@ export async function startRunnerLoop({
           : `Research & Plan for ${project?.name || item.project}`
         : `Proposed Plan for ${item.id}`;
       const planHeading = isAgentPlan ? '#### Research & Plan' : '#### Proposed Plan';
+      const isUnreviewedPlan = runRes?.orchestrationMeta?.reviewerVerdict === 'UNREVIEWED';
       createProposal = {
         mode: 'plan',
         title: planTitle,
@@ -2546,21 +2574,8 @@ export async function startRunnerLoop({
         author: agentAuthorTag,
         payload: {
           ...(isAgentPlan ? { plan_scope: 'agent' } : {}),
+          ...(isUnreviewedPlan ? { unreviewed_plan: true } : {}),
           append_note: `${planHeading}\n\n${responseText}`,
-          chat_id: resolvedExternalSessionId || undefined,
-        },
-        postChatMessage: true,
-      };
-    } else if (!createProposal && needsApproval && !wasCancelled) {
-      createProposal = {
-        mode: 'approval',
-        title: `Approval Needed on ${item.id}`,
-        summary: deniedNames
-          ? `Headless permission denied for: ${deniedNames}. Fix Ubuntu AppArmor userns (\`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0\`) or allow rules in \`settings.json\`.`
-          : responseText.slice(0, 600),
-        author: agentAuthorTag,
-        payload: {
-          status: 'in_progress',
           chat_id: resolvedExternalSessionId || undefined,
         },
         postChatMessage: true,

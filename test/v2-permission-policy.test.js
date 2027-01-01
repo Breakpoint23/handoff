@@ -576,6 +576,13 @@ const outcomes = [];
 
 function sendNextStep() {
   if (stepIdx >= steps.length) {
+    const stageEnv = String(process.env.HANDOFF_ORCHESTRATE_STAGE || '');
+    let prefix = '';
+    if (stageEnv === 'stage-plan') {
+      prefix = '### Implementation Plan\\n1. Update \`src/server.js\` and \`src/core/permission-policy.js\`.\\n2. Verification: run \`npm test\` and syntax checks.\\n';
+    } else if (stageEnv.startsWith('stage-review') || stageEnv.startsWith('stage-plan-review')) {
+      prefix = 'VERDICT: APPROVE\\n';
+    }
     send({
       jsonrpc: '2.0',
       method: 'session/update',
@@ -583,7 +590,7 @@ function sendNextStep() {
         sessionId: activeSessionId,
         update: {
           sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: 'OUTCOMES:' + JSON.stringify(outcomes) },
+          content: { type: 'text', text: prefix + 'OUTCOMES:' + JSON.stringify(outcomes) },
         },
       },
     });

@@ -39,6 +39,7 @@ import {
   hasExistingPlan,
   normalizeOrchestrationConfig,
   parseReviewVerdict,
+  truncateHeadTail,
   buildOrchestratePlanStagePrompt,
   buildImplementStagePrompt,
   buildReviewStagePrompt,
@@ -47,6 +48,10 @@ import {
   buildPlanReviewStagePrompt,
   buildPlanRevisionStagePrompt,
 } from './orchestrator.js';
+import {
+  validatePlanContract,
+  buildPlanContractRetryPrompt,
+} from './plan-contract.js';
 import {
   extractPrUrlFromText,
   inspectGitAndPrState,
@@ -97,6 +102,62 @@ export {
   normalizeChangeMap,
 };
 
+const NEEDS_APPROVAL_OR_SPLIT_RE = /(?:^|\n)NEEDS (?:APPROVAL|SPLIT):/i;
+
+function hasExplicitAllowUnreviewedPlan(raw) {
+  if (!raw || typeof raw !== 'object') return false;
+  const camel = raw.allowUnreviewedPlan;
+  const snake = raw.allow_unreviewed_plan;
+  return (
+    (camel !== undefined && camel !== null && camel !== '') ||
+    (snake !== undefined && snake !== null && snake !== '')
+  );
+}
+
+function resolveAllowUnreviewedPlan(pipeline, session) {
+  if (hasExplicitAllowUnreviewedPlan(pipeline)) {
+    return normalizeOrchestrationConfig(pipeline).allowUnreviewedPlan;
+  }
+  const sessionMeta =
+    session?.metadata && typeof session.metadata === 'object' ? session.metadata : null;
+  const sessionOrch = sessionMeta?.orchestration || sessionMeta?.pipeline || null;
+  if (hasExplicitAllowUnreviewedPlan(sessionOrch)) {
+    return normalizeOrchestrationConfig(sessionOrch).allowUnreviewedPlan;
+  }
+  if (hasExplicitAllowUnreviewedPlan(sessionMeta)) {
+    return normalizeOrchestrationConfig(sessionMeta).allowUnreviewedPlan;
+  }
+  return false;
+}
+
+function buildVerdictRetryPrompt({ priorOutput = '', reviewPrompt = '', hasResumeSession = false } = {}) {
+  const lines = [
+    'Your previous review response did not contain a parseable verdict (`VERDICT: APPROVE` or `VERDICT: CHANGES_REQUESTED`).',
+    'Stay strictly READ-ONLY. Start your response on line 1 with an explicit verdict line:',
+    '`VERDICT: APPROVE` or `VERDICT: CHANGES_REQUESTED`',
+    'Follow immediately with your concise bulleted findings.',
+  ];
+  if (!hasResumeSession) {
+    const trimmedPrior = String(priorOutput || '').trim();
+    const trimmedReviewPrompt = String(reviewPrompt || '').trim();
+    if (trimmedPrior) {
+      lines.push(
+        '',
+        '### Your Prior Unparsed Review Output',
+        truncateHeadTail(trimmedPrior, 8000)
+      );
+    }
+    if (trimmedReviewPrompt) {
+      lines.push(
+        '',
+        '### Original Review Context',
+        truncateHeadTail(trimmedReviewPrompt, 12000)
+      );
+    }
+  }
+  return lines.join('\n');
+}
+
 function mergeOrchestrationLayers(...layers) {
   let merged = normalizeOrchestrationConfig({});
   for (const raw of layers) {
@@ -104,11 +165,15 @@ function mergeOrchestrationLayers(...layers) {
     const norm = normalizeOrchestrationConfig(raw);
     const hasEngine = raw.engine !== undefined && raw.engine !== '';
     const hasCycles = raw.maxReviewCycles !== undefined || raw.max_review_cycles !== undefined;
+    const hasAllowUnreviewed = hasExplicitAllowUnreviewedPlan(raw);
     const rawStages = raw.stages && typeof raw.stages === 'object' ? raw.stages : {};
 
     merged = {
       engine: hasEngine ? norm.engine : merged.engine,
       maxReviewCycles: hasCycles ? norm.maxReviewCycles : merged.maxReviewCycles,
+      allowUnreviewedPlan: hasAllowUnreviewed
+        ? norm.allowUnreviewedPlan
+        : merged.allowUnreviewedPlan,
       stages: {
         explore: mergeStageLayer(merged.stages.explore, rawStages.explore || raw.explore),
         implement: mergeStageLayer(merged.stages.implement, rawStages.implement || raw.implement),
@@ -162,11 +227,29 @@ export function resolveOrchestrationPipeline({
   agentCommand = 'agy',
   allowUninstalled = false,
 } = {}) {
-  const sessionOrch = session?.metadata?.orchestration || session?.metadata?.pipeline || null;
+  const sessionMeta =
+    session?.metadata && typeof session.metadata === 'object' ? session.metadata : null;
+  const sessionOrch = sessionMeta?.orchestration || sessionMeta?.pipeline || null;
+  const sessionTopLevelAllowLayer =
+    sessionMeta && hasExplicitAllowUnreviewedPlan(sessionMeta)
+      ? {
+          ...(sessionMeta.allowUnreviewedPlan !== undefined
+            ? { allowUnreviewedPlan: sessionMeta.allowUnreviewedPlan }
+            : {}),
+          ...(sessionMeta.allow_unreviewed_plan !== undefined
+            ? { allow_unreviewed_plan: sessionMeta.allow_unreviewed_plan }
+            : {}),
+        }
+      : null;
   const workspaceOrch = harnessSettings?.orchestration || null;
   const runnerOrch = config?.runner?.orchestration || null;
 
-  const merged = mergeOrchestrationLayers(runnerOrch, workspaceOrch, sessionOrch);
+  const merged = mergeOrchestrationLayers(
+    runnerOrch,
+    workspaceOrch,
+    sessionTopLevelAllowLayer,
+    sessionOrch
+  );
   const workspaceDefaultHarness = normalizeHarnessId(
     harnessSettings?.defaultHarness || configuredDefaultHarness,
     DEFAULT_HARNESS_ID
@@ -372,6 +455,7 @@ export function resolveOrchestrationPipeline({
   return {
     engine: merged.engine,
     maxReviewCycles: merged.maxReviewCycles,
+    allowUnreviewedPlan: Boolean(merged.allowUnreviewedPlan),
     stages: {
       plan,
       explore,
@@ -454,6 +538,7 @@ function createStageExecutor({
     retryRole = '',
     planScope = '',
     onStageEvents = null,
+    maxRecoveryRetriesOverride = null,
   }) => {
     if (!target?.adapter) {
       const errorMsg = `Harness adapter "${target?.harness || 'unknown'}" not available on this runner.`;
@@ -621,16 +706,33 @@ function createStageExecutor({
       }
 
       const attemptRes = normalizeTurnResult(rawRes, target.harness);
-      attemptRes.deniedPermissions = currentAttemptDeniedPermissions;
+      const rawDeniedPermissions = Array.isArray(rawRes?.deniedPermissions)
+        ? rawRes.deniedPermissions
+        : [];
+      attemptRes.deniedPermissions =
+        currentAttemptDeniedPermissions.length > 0 && rawDeniedPermissions.length > 0
+          ? currentAttemptDeniedPermissions.concat(rawDeniedPermissions)
+          : currentAttemptDeniedPermissions.length > 0
+            ? currentAttemptDeniedPermissions
+            : rawDeniedPermissions;
       lastAttemptRes = attemptRes;
       res = res
         ? mergeRecoveryAttemptResults(res, attemptRes, { reason: lastRecoveryCategory })
         : attemptRes;
 
+      const stageMaxRecoveryRetries =
+        maxRecoveryRetriesOverride !== null && maxRecoveryRetriesOverride !== undefined
+          ? parseNonNegativeNumber(maxRecoveryRetriesOverride, 0, { integer: true })
+          : effectiveMaxRecoveryRetries;
+      const stageMaxStallRetries =
+        maxRecoveryRetriesOverride !== null && maxRecoveryRetriesOverride !== undefined
+          ? Math.min(effectiveMaxStallRetries, stageMaxRecoveryRetries)
+          : effectiveMaxStallRetries;
+
       const cancelledNowCheck = Boolean(isCancelled());
       const classification = classifyTurnFailure({
         result: attemptRes,
-        deniedPermissions: currentAttemptDeniedPermissions,
+        deniedPermissions: attemptRes.deniedPermissions,
         cancelled: cancelledNowCheck,
         isEphemeralAsk,
         action: session?.action || '',
@@ -643,8 +745,8 @@ function createStageExecutor({
       const recoveryDecision = evaluateTurnRecovery({
         classification,
         retriesUsed,
-        maxRecoveryRetries: effectiveMaxRecoveryRetries,
-        maxStallRetries: effectiveMaxStallRetries,
+        maxRecoveryRetries: stageMaxRecoveryRetries,
+        maxStallRetries: stageMaxStallRetries,
       });
 
       if (!recoveryDecision.allowed) {
@@ -1088,6 +1190,11 @@ async function executePlanAndReviewStages({
     };
   }
 
+  let activePlanDeniedActions = Array.isArray(planRes.deniedActions) ? planRes.deniedActions : [];
+  let activePlanDeniedPermissions = Array.isArray(planRes.deniedPermissions)
+    ? planRes.deniedPermissions
+    : [];
+
   // Adaptive Clarify detection for Workspace/Project Agent Research & Plan sessions
   if (isAgentPlan && !isCancelled()) {
     const sessionMeta =
@@ -1189,6 +1296,10 @@ async function executePlanAndReviewStages({
       if (forceRes.ok && !forceRes.stageQuota && forcedText) {
         stage1Plan = forcedText;
         finalPlanText = forcedText;
+        activePlanDeniedActions = Array.isArray(forceRes.deniedActions) ? forceRes.deniedActions : [];
+        activePlanDeniedPermissions = Array.isArray(forceRes.deniedPermissions)
+          ? forceRes.deniedPermissions
+          : [];
         if (forceRes.externalSessionId) {
           plannerExternalSessionId = forceRes.externalSessionId;
         }
@@ -1198,6 +1309,161 @@ async function executePlanAndReviewStages({
         );
       }
     }
+  }
+
+  // Blocker/Split pause short-circuit strictly BEFORE validatePlanContract() and stage-plan-review
+  if (NEEDS_APPROVAL_OR_SPLIT_RE.test(stage1Plan)) {
+    return {
+      ok: true,
+      planRes,
+      stage1Plan,
+      finalPlanText: stage1Plan,
+      plannerExternalSessionId,
+      lastExitCode: 0,
+      lastError: '',
+      lastStderr: '',
+      planReviewOutput: '',
+      planReviewVerdict: 'SKIPPED',
+      reviewAttempted: false,
+      revised: false,
+      reviewSkippedReason: '',
+      revisionSkippedReason: '',
+      clarify: null,
+      clarifyForceRetried,
+    };
+  }
+
+  // G1: Enforce plan contract unconditionally (even when stages.review.enabled === false)
+  let contractValidation = validatePlanContract({
+    text: stage1Plan,
+    planScope: effectivePlanScope,
+    deniedActions: activePlanDeniedActions,
+    deniedPermissions: activePlanDeniedPermissions,
+  });
+  if (!contractValidation.ok && !isCancelled()) {
+    logger.log(
+      `${logPrefix} Stage 1 plan for ${item.id} failed contract validation (${contractValidation.reasons.join(' ')}); running 1 recovery retry.`
+    );
+    const contractRetryPrompt = buildPlanContractRetryPrompt({
+      originalPrompt: effectivePlanPrompt,
+      planScope: effectivePlanScope,
+      validation: contractValidation,
+    });
+    const contractRetryRes = await runStage({
+      stageKey: 'stage-plan-contract-retry',
+      role: isAgentPlan
+        ? 'Deep Researcher & Planner (Contract Retry)'
+        : 'Planner (Contract Retry)',
+      planScope: effectivePlanScope,
+      target: plannerTarget,
+      prompt: contractRetryPrompt,
+      stageMode: effectiveStageMode,
+      stageSandbox: effectiveStageSandbox,
+      stageResumeId: plannerExternalSessionId,
+      stageAddDir: addDir,
+      stageAddDirs: addDirs,
+      requireNonEmptyResponse: true,
+      maxRecoveryRetriesOverride: 0,
+    });
+
+    if (isCancelled() || contractRetryRes.stageQuota) {
+      return {
+        ok: false,
+        planRes,
+        stage1Plan,
+        finalPlanText: '',
+        plannerExternalSessionId,
+        lastExitCode: contractRetryRes.code || 1,
+        lastError: contractRetryRes.error || contractRetryRes.stageQuota?.message || '',
+        lastStderr: contractRetryRes.stderr || '',
+        planReviewOutput,
+        planReviewVerdict,
+        reviewAttempted,
+        revised,
+        reviewSkippedReason,
+        revisionSkippedReason,
+        clarify: null,
+        clarifyForceRetried,
+      };
+    }
+
+    const retryPlanText = (contractRetryRes.response || '').trim();
+    if (contractRetryRes.externalSessionId) {
+      plannerExternalSessionId = contractRetryRes.externalSessionId;
+    }
+
+    // If recovery retry explicitly emitted a blocker/split pause, honor it cleanly
+    if (contractRetryRes.ok && retryPlanText && NEEDS_APPROVAL_OR_SPLIT_RE.test(retryPlanText)) {
+      stage1Plan = retryPlanText;
+      finalPlanText = retryPlanText;
+      return {
+        ok: true,
+        planRes,
+        stage1Plan,
+        finalPlanText: stage1Plan,
+        plannerExternalSessionId,
+        lastExitCode: 0,
+        lastError: '',
+        lastStderr: '',
+        planReviewOutput: '',
+        planReviewVerdict: 'SKIPPED',
+        reviewAttempted: false,
+        revised: false,
+        reviewSkippedReason: '',
+        revisionSkippedReason: '',
+        clarify: null,
+        clarifyForceRetried,
+      };
+    }
+
+    const retryDeniedActions = Array.isArray(contractRetryRes.deniedActions)
+      ? contractRetryRes.deniedActions
+      : [];
+    const retryDeniedPermissions = Array.isArray(contractRetryRes.deniedPermissions)
+      ? contractRetryRes.deniedPermissions
+      : [];
+    const retryValidation = contractRetryRes.ok
+      ? validatePlanContract({
+          text: retryPlanText,
+          planScope: effectivePlanScope,
+          deniedActions: retryDeniedActions,
+          deniedPermissions: retryDeniedPermissions,
+        })
+      : {
+          ok: false,
+          reasons: [
+            contractRetryRes.error ||
+              `Stage 1 contract retry failed with exit code ${contractRetryRes.code || 1}.`,
+          ],
+          missingSections: contractValidation.missingSections,
+          deniedCount: retryDeniedActions.length + retryDeniedPermissions.length,
+        };
+
+    if (!retryValidation.ok) {
+      const failureSummary = retryValidation.reasons.join(' ');
+      return {
+        ok: false,
+        planRes,
+        stage1Plan,
+        finalPlanText: '',
+        plannerExternalSessionId,
+        lastExitCode: contractRetryRes.code || 1,
+        lastError: `Stage 1 plan failed contract validation after 1 recovery retry: ${failureSummary}`,
+        lastStderr: contractRetryRes.stderr || lastStderr,
+        planReviewOutput,
+        planReviewVerdict,
+        reviewAttempted,
+        revised,
+        reviewSkippedReason,
+        revisionSkippedReason,
+        clarify: null,
+        clarifyForceRetried,
+      };
+    }
+
+    stage1Plan = retryPlanText;
+    finalPlanText = retryPlanText;
+    contractValidation = retryValidation;
   }
 
   // Stage 1b / 2: Independent Plan Reviewer (fresh read-only session)
@@ -1246,11 +1512,13 @@ async function executePlanAndReviewStages({
         revised,
         reviewSkippedReason,
         revisionSkippedReason,
+        clarify: null,
+        clarifyForceRetried,
       };
     }
 
     if (reviewRes.stageQuota || !reviewRes.ok || !reviewerText) {
-      planReviewVerdict = 'SKIPPED';
+      planReviewVerdict = 'UNREVIEWED';
       reviewSkippedReason = formatSkippedDiagnosticReason({
         res: reviewRes,
         text: reviewerText,
@@ -1259,7 +1527,7 @@ async function executePlanAndReviewStages({
         emptyLabel: 'empty reviewer output',
       });
       logger.log(
-        `${logPrefix} Plan Reviewer unavailable for ${item.id} (${reviewSkippedReason}); falling back to Stage 1 plan.`
+        `${logPrefix} Plan Reviewer unavailable for ${item.id} (${reviewSkippedReason}); marking plan UNREVIEWED.`
       );
       return {
         ok: true,
@@ -1284,7 +1552,75 @@ async function executePlanAndReviewStages({
     planReviewOutput = reviewerText;
     planReviewVerdict = parseReviewVerdict(planReviewOutput);
 
-    // Optional 1-cycle Plan Revision (resumes Stage 1 session)
+    if (planReviewVerdict === 'UNKNOWN' && !isCancelled()) {
+      const verdictRetryPrompt = buildVerdictRetryPrompt({
+        priorOutput: planReviewOutput,
+        reviewPrompt,
+        hasResumeSession: Boolean(reviewRes.externalSessionId),
+      });
+      const verdictRetryRes = await runStage({
+        stageKey: 'stage-plan-review-verdict-retry',
+        role: 'Independent Plan Reviewer (Verdict Retry)',
+        planScope: effectivePlanScope,
+        target: reviewTarget,
+        prompt: verdictRetryPrompt,
+        stageMode: 'plan',
+        stageSandbox: true,
+        stageResumeId: reviewRes.externalSessionId || '',
+        stageAddDir: addDir,
+        stageAddDirs: addDirs,
+        suppressQuotaPropagation: true,
+        ignoreDeniedActions: true,
+        requireNonEmptyResponse: true,
+        maxRecoveryRetriesOverride: 0,
+      });
+
+      if (isCancelled()) {
+        return {
+          ok: false,
+          planRes,
+          stage1Plan,
+          finalPlanText,
+          plannerExternalSessionId,
+          lastExitCode,
+          lastError,
+          lastStderr,
+          planReviewOutput,
+          planReviewVerdict,
+          reviewAttempted,
+          revised,
+          reviewSkippedReason,
+          revisionSkippedReason,
+          clarify: null,
+          clarifyForceRetried,
+        };
+      }
+
+      const retryText = (verdictRetryRes.response || '').trim();
+      const retryDeniedSummary = formatDeniedSummary(collectDeniedEntries(verdictRetryRes));
+      if (verdictRetryRes.ok && !verdictRetryRes.stageQuota && retryText) {
+        const retryVerdict = parseReviewVerdict(retryText);
+        if (retryVerdict !== 'UNKNOWN') {
+          planReviewOutput = retryText;
+          planReviewVerdict = retryVerdict;
+        } else {
+          planReviewVerdict = 'UNREVIEWED';
+          reviewSkippedReason =
+            'plan reviewer returned unparseable verdict (UNKNOWN) after 1 retry';
+        }
+      } else {
+        planReviewVerdict = 'UNREVIEWED';
+        reviewSkippedReason = formatSkippedDiagnosticReason({
+          res: verdictRetryRes,
+          text: retryText,
+          retried: true,
+          deniedSummary: retryDeniedSummary,
+          emptyLabel: 'empty verdict retry output',
+        });
+      }
+    }
+
+    // Optional 1-cycle Plan Revision (resumes Stage 1 session) + 1x Post-Revision Re-Review (G4)
     if (planReviewVerdict === 'CHANGES_REQUESTED' && !isCancelled()) {
       const revisionPrompt = buildPlanRevisionStagePrompt({
         item,
@@ -1331,6 +1667,8 @@ async function executePlanAndReviewStages({
           revised,
           reviewSkippedReason,
           revisionSkippedReason,
+          clarify: null,
+          clarifyForceRetried,
         };
       }
 
@@ -1339,6 +1677,141 @@ async function executePlanAndReviewStages({
         revised = true;
         if (revRes.externalSessionId) {
           plannerExternalSessionId = revRes.externalSessionId;
+        }
+
+        // G4: Run 1x fresh read-only post-revision plan re-review (never triggers a 2nd revision)
+        if (!isCancelled()) {
+          const reReviewPrompt = buildPlanReviewStagePrompt({
+            item,
+            project,
+            session,
+            proposedPlan: finalPlanText,
+            planScope: effectivePlanScope,
+          });
+          const reReviewRes = await runStage({
+            stageKey: 'stage-plan-review-2',
+            role: 'Independent Plan Reviewer (Post-Revision)',
+            retryStageKey: 'stage-plan-review-2-retry',
+            retryRole: 'Independent Plan Reviewer (Post-Revision Retry)',
+            planScope: effectivePlanScope,
+            target: reviewTarget,
+            prompt: reReviewPrompt,
+            stageMode: 'plan',
+            stageSandbox: true,
+            stageResumeId: '',
+            stageAddDir: addDir,
+            stageAddDirs: addDirs,
+            suppressQuotaPropagation: true,
+            ignoreDeniedActions: true,
+            requireNonEmptyResponse: true,
+          });
+
+          if (isCancelled()) {
+            return {
+              ok: false,
+              planRes,
+              stage1Plan,
+              finalPlanText,
+              plannerExternalSessionId,
+              lastExitCode,
+              lastError,
+              lastStderr,
+              planReviewOutput,
+              planReviewVerdict,
+              reviewAttempted,
+              revised,
+              reviewSkippedReason,
+              revisionSkippedReason,
+              clarify: null,
+              clarifyForceRetried,
+            };
+          }
+
+          const reReviewText = (reReviewRes.response || '').trim();
+          const reReviewDeniedSummary = formatDeniedSummary(collectDeniedEntries(reReviewRes));
+          if (reReviewRes.stageQuota || !reReviewRes.ok || !reReviewText) {
+            planReviewVerdict = 'UNREVIEWED';
+            reviewSkippedReason = formatSkippedDiagnosticReason({
+              res: reReviewRes,
+              text: reReviewText,
+              retried: Boolean(reReviewRes.retried),
+              deniedSummary: reReviewDeniedSummary,
+              emptyLabel: 'empty post-revision reviewer output',
+            });
+          } else {
+            planReviewOutput = reReviewText;
+            planReviewVerdict = parseReviewVerdict(planReviewOutput);
+
+            if (planReviewVerdict === 'UNKNOWN' && !isCancelled()) {
+              const reVerdictRetryPrompt = buildVerdictRetryPrompt({
+                priorOutput: planReviewOutput,
+                reviewPrompt: reReviewPrompt,
+                hasResumeSession: Boolean(reReviewRes.externalSessionId),
+              });
+              const reVerdictRetryRes = await runStage({
+                stageKey: 'stage-plan-review-2-verdict-retry',
+                role: 'Independent Plan Reviewer (Post-Revision Verdict Retry)',
+                planScope: effectivePlanScope,
+                target: reviewTarget,
+                prompt: reVerdictRetryPrompt,
+                stageMode: 'plan',
+                stageSandbox: true,
+                stageResumeId: reReviewRes.externalSessionId || '',
+                stageAddDir: addDir,
+                stageAddDirs: addDirs,
+                suppressQuotaPropagation: true,
+                ignoreDeniedActions: true,
+                requireNonEmptyResponse: true,
+                maxRecoveryRetriesOverride: 0,
+              });
+
+              if (isCancelled()) {
+                return {
+                  ok: false,
+                  planRes,
+                  stage1Plan,
+                  finalPlanText,
+                  plannerExternalSessionId,
+                  lastExitCode,
+                  lastError,
+                  lastStderr,
+                  planReviewOutput,
+                  planReviewVerdict,
+                  reviewAttempted,
+                  revised,
+                  reviewSkippedReason,
+                  revisionSkippedReason,
+                  clarify: null,
+                  clarifyForceRetried,
+                };
+              }
+
+              const reRetryText = (reVerdictRetryRes.response || '').trim();
+              const reRetryDeniedSummary = formatDeniedSummary(
+                collectDeniedEntries(reVerdictRetryRes)
+              );
+              if (reVerdictRetryRes.ok && !reVerdictRetryRes.stageQuota && reRetryText) {
+                const reRetryVerdict = parseReviewVerdict(reRetryText);
+                if (reRetryVerdict !== 'UNKNOWN') {
+                  planReviewOutput = reRetryText;
+                  planReviewVerdict = reRetryVerdict;
+                } else {
+                  planReviewVerdict = 'UNREVIEWED';
+                  reviewSkippedReason =
+                    'post-revision plan reviewer returned unparseable verdict (UNKNOWN) after 1 retry';
+                }
+              } else {
+                planReviewVerdict = 'UNREVIEWED';
+                reviewSkippedReason = formatSkippedDiagnosticReason({
+                  res: reVerdictRetryRes,
+                  text: reRetryText,
+                  retried: true,
+                  deniedSummary: reRetryDeniedSummary,
+                  emptyLabel: 'empty post-revision verdict retry output',
+                });
+              }
+            }
+          }
         }
       } else {
         revisionSkippedReason = formatSkippedDiagnosticReason({
@@ -1384,15 +1857,22 @@ function formatPlanReviewFooter({
   revisionSkippedReason = '',
 }) {
   const reviewerLabel = reviewerModel ? `${reviewerHarness} / ${reviewerModel}` : reviewerHarness;
+  if (verdict === 'UNREVIEWED') {
+    const reasonText = reviewSkippedReason ? ` (${reviewSkippedReason})` : '';
+    return `> **Plan Review (\`UNREVIEWED\`):** Warning — independent plan review on \`${reviewerLabel}\` could not complete${reasonText}; this plan is **UNREVIEWED**.`;
+  }
   if (verdict === 'SKIPPED') {
     const reasonText = reviewSkippedReason ? ` (${reviewSkippedReason})` : '';
-    return `> **Plan Review (\`SKIPPED\`):** Independent plan review on \`${reviewerLabel}\` could not complete${reasonText}; delivering Stage 1 plan.`;
+    return `> **Plan Review (\`SKIPPED\`):** Independent plan review on \`${reviewerLabel}\` was skipped${reasonText}; delivering Stage 1 plan.`;
+  }
+  if (verdict === 'APPROVE' && revised) {
+    return `> **Plan Review (\`APPROVE\` after revision):** Verified read-only by \`${reviewerLabel}\` after 1-cycle plan revision.`;
   }
   if (verdict === 'APPROVE') {
     return `> **Plan Review (\`APPROVE\`):** Verified read-only by \`${reviewerLabel}\`. No blocking design issues found.`;
   }
   if (verdict === 'CHANGES_REQUESTED' && revised) {
-    return `> **Plan Review (\`CHANGES_REQUESTED\` → Revised):** Reviewed read-only by \`${reviewerLabel}\`; blocking findings addressed in a 1-cycle plan revision.`;
+    return `> **Plan Review (\`CHANGES_REQUESTED\` after revision):** Post-revision re-review by \`${reviewerLabel}\` still noted remaining items after 1 revision cycle.`;
   }
   if (verdict === 'CHANGES_REQUESTED') {
     const reasonText = revisionSkippedReason ? ` (${revisionSkippedReason})` : '';
@@ -1497,6 +1977,7 @@ export async function runPlanWithReview({
     primaryStageKeys: new Set([
       'stage-plan',
       'stage-plan-retry',
+      'stage-plan-contract-retry',
       'stage-plan-force',
       'stage-plan-force-retry',
       'stage-plan-revise',
@@ -1551,14 +2032,10 @@ export async function runPlanWithReview({
   const reviewRecord =
     [...state.stageRecords]
       .reverse()
-      .find(
-        (s) =>
-          (s.stage === 'stage-plan-review' || s.stage === 'stage-plan-review-retry') &&
-          s.model
-      ) ||
-    state.stageRecords.find(
-      (s) => s.stage === 'stage-plan-review' || s.stage === 'stage-plan-review-retry'
-    ) ||
+      .find((s) => s.stage.startsWith('stage-plan-review') && s.model) ||
+    [...state.stageRecords]
+      .reverse()
+      .find((s) => s.stage.startsWith('stage-plan-review')) ||
     null;
   let response = '';
   if (!cancelledNow && !state.quotaAlert && planRun.finalPlanText) {
@@ -1584,6 +2061,7 @@ export async function runPlanWithReview({
         (s) =>
           (s.stage === 'stage-plan' ||
             s.stage === 'stage-plan-retry' ||
+            s.stage === 'stage-plan-contract-retry' ||
             s.stage === 'stage-plan-force' ||
             s.stage === 'stage-plan-force-retry' ||
             s.stage === 'stage-plan-revise' ||
@@ -1627,6 +2105,7 @@ export async function runPlanWithReview({
       mode: 'plan_review',
       planScope: effectivePlanScope,
       reviewerVerdict: planRun.planReviewVerdict,
+      unreviewedPlan: planRun.planReviewVerdict === 'UNREVIEWED',
       revised: planRun.revised,
       ...(planRun.clarify ? { clarify: planRun.clarify } : {}),
       ...(planRun.clarifyForceRetried ? { clarifyForcePlanRetried: true } : {}),
@@ -2111,10 +2590,13 @@ export async function runCrossHarnessOrchestration({
   let qaBranch = '';
   let deliverySummary = '';
   let stoppedForApproval = false;
+  let approvalPauseSummary = '';
+  let approvalPause = null;
   let readinessFailureMessage = '';
   let readinessCheck = null;
   let mergeProposalSubmitted = false;
   let mergeProposalId = '';
+  const allowUnreviewedPlan = resolveAllowUnreviewedPlan(pipeline, session);
 
   const { explore, implement, review } = pipeline.stages;
   const planStageSpec = pipeline.stages.plan || {
@@ -2170,6 +2652,27 @@ export async function runCrossHarnessOrchestration({
     }
 
     planBrief = planRun.finalPlanText;
+
+    if (NEEDS_APPROVAL_OR_SPLIT_RE.test(planBrief)) {
+      stoppedForApproval = true;
+      approvalPauseSummary = planBrief;
+      approvalPause = {
+        reason: /(?:^|\n)NEEDS SPLIT:/i.test(planBrief) ? 'needs_split' : 'needs_approval',
+        summary: planBrief,
+      };
+      return buildFinalResult();
+    }
+
+    if (planReviewVerdict === 'UNREVIEWED' && !allowUnreviewedPlan) {
+      stoppedForApproval = true;
+      const reasonDetail = planReviewSkippedReason ? ` (${planReviewSkippedReason})` : '';
+      approvalPauseSummary = `NEEDS APPROVAL: Independent Plan Review could not complete${reasonDetail}; the Stage 1 plan is **UNREVIEWED**. Review the plan below and approve (or re-run with \`allowUnreviewedPlan: true\`) before implementation begins.\n\n${planBrief}`;
+      approvalPause = {
+        reason: 'unreviewed_plan',
+        summary: approvalPauseSummary,
+      };
+      return buildFinalResult();
+    }
   } else if (planStageSpec.skippedReason || planExists) {
     state.stageRecords.push({
       stage: 'stage-plan',
@@ -2243,7 +2746,7 @@ export async function runCrossHarnessOrchestration({
   const maxCycles = Number.isFinite(rawMaxCycles)
     ? Math.max(0, Math.min(2, Math.floor(rawMaxCycles)))
     : 1;
-  const reviewPasses = Math.max(1, maxCycles);
+  const reviewPasses = maxCycles + 1;
   if (review.enabled && !isCancelled()) {
     for (let cycle = 1; cycle <= reviewPasses && !isCancelled(); cycle += 1) {
       const reviewStageKey = cycle === 1 ? 'stage-review' : `stage-review-${cycle}`;
@@ -2296,6 +2799,53 @@ export async function runCrossHarnessOrchestration({
       }
 
       reviewVerdict = parseReviewVerdict(reviewOutput);
+
+      if (reviewVerdict === 'UNKNOWN' && !isCancelled()) {
+        const verdictRetryPrompt = buildVerdictRetryPrompt({
+          priorOutput: reviewOutput,
+          reviewPrompt,
+          hasResumeSession: Boolean(reviewRes.externalSessionId),
+        });
+        const verdictRetryRes = await runStage({
+          stageKey: `${reviewStageKey}-verdict-retry`,
+          role: `${reviewRole} (Verdict Retry)`,
+          target: review,
+          prompt: verdictRetryPrompt,
+          stageMode: 'plan',
+          stageSandbox: true,
+          stageResumeId: reviewRes.externalSessionId || '',
+          ignoreDeniedActions: true,
+          requireNonEmptyResponse: true,
+          maxRecoveryRetriesOverride: 0,
+        });
+
+        if (verdictRetryRes.stageQuota || isCancelled()) {
+          lastExitCode = verdictRetryRes.code;
+          lastError = verdictRetryRes.error || verdictRetryRes.stageQuota?.message || '';
+          lastStderr = verdictRetryRes.stderr || '';
+          return buildFinalResult();
+        }
+
+        const retryText = (verdictRetryRes.response || '').trim();
+        if (!verdictRetryRes.ok || !retryText) {
+          reviewVerdict = 'ERROR';
+          lastExitCode = verdictRetryRes.code || 1;
+          lastError =
+            verdictRetryRes.error ||
+            `Review stage ${reviewStageKey}-verdict-retry (${review.harness}) failed to return a valid verdict.`;
+          lastStderr = verdictRetryRes.stderr || '';
+          return buildFinalResult();
+        }
+
+        reviewOutput = retryText;
+        reviewVerdict = parseReviewVerdict(reviewOutput);
+
+        if (reviewVerdict === 'UNKNOWN') {
+          lastExitCode = 1;
+          lastError = `Review stage ${reviewStageKey} (${review.harness}) returned unparseable verdict (UNKNOWN) after 1 verdict retry; blocking delivery.`;
+          return buildFinalResult();
+        }
+      }
 
       if (reviewVerdict !== 'CHANGES_REQUESTED' || cycle > maxCycles) {
         break;
@@ -2357,7 +2907,6 @@ export async function runCrossHarnessOrchestration({
   const reviewApprovedOrFixed =
     !review.enabled ||
     reviewVerdict === 'APPROVE' ||
-    reviewVerdict === 'UNKNOWN' ||
     (reviewVerdict === 'CHANGES_REQUESTED' && fixCyclesCompleted > 0);
 
   const qaStage = pipeline.stages?.qa || null;
@@ -2930,10 +3479,8 @@ export async function runCrossHarnessOrchestration({
     const failedStage = state.stageRecords.find(
       (s) =>
         s.status === 'failed' &&
-        s.stage !== 'stage-plan-review' &&
-        s.stage !== 'stage-plan-review-retry' &&
-        s.stage !== 'stage-plan-revise' &&
-        s.stage !== 'stage-plan-revise-retry'
+        !s.stage.startsWith('stage-plan-review') &&
+        !s.stage.startsWith('stage-plan-revise')
     );
     const overallOk = !cancelledNow && !state.quotaAlert && !failedStage && lastExitCode === 0;
 
@@ -2941,7 +3488,13 @@ export async function runCrossHarnessOrchestration({
     if (readinessFailureMessage) {
       response = readinessFailureMessage;
     } else if (stoppedForApproval) {
-      response = deliverySummary || qaFixSummary || fixSummary || implementSummary;
+      response =
+        approvalPauseSummary ||
+        deliverySummary ||
+        qaFixSummary ||
+        fixSummary ||
+        implementSummary ||
+        planBrief;
     } else if (!cancelledNow && !state.quotaAlert) {
       const lines = ['### Cross-Harness Orchestration Summary', ''];
       for (const s of state.stageRecords) {
@@ -3044,6 +3597,7 @@ export async function runCrossHarnessOrchestration({
         planRevised,
         ...(planReviewSkippedReason ? { planReviewSkippedReason } : {}),
         ...(planRevisionSkippedReason ? { planRevisionSkippedReason } : {}),
+        ...(approvalPause ? { approvalPause } : {}),
         reviewerVerdict: reviewVerdict,
         reviewCycles: fixCyclesCompleted,
         ...(qaAttempted || qaSkippedReason

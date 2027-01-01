@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   hasExistingPlan,
+  normalizeOrchestrationConfig,
   buildOrchestratorPrompt,
   buildOrchestratePlanStagePrompt,
   buildExploreStagePrompt,
@@ -391,12 +392,13 @@ test('Agent Plan review & revision prompts audit external citations and preserve
 
   const leadingSection =
     '## 1. External Research & State-of-the-Art Synthesis\n- Paper: RFC 9999 (2026) https://example.org/rfc9999\n';
+  const middleHeading = '\n## 3. Options & Trade-offs\n### Option B: Hybrid Streaming Gate\n';
   const trailingSection =
     '\n## 5. Proposed Ticket Breakdown\n1. Ticket #1 (branch_only): Core rubric\n2. Ticket #2 (pr_approval): Integration tests\n';
-  const longPlan = `${leadingSection}${'Detailed citation & benchmark analysis line.\n'.repeat(800)}${trailingSection}`;
-  assert.ok(longPlan.length > 30000);
+  const longPlan = `${leadingSection}${'Detailed citation & benchmark analysis line.\n'.repeat(650)}${middleHeading}${'Deep trade-off analysis line.\n'.repeat(800)}${trailingSection}`;
+  assert.ok(longPlan.length > 52000);
 
-  // Stage 2: Agent Plan Review (24,000 char head+tail budget)
+  // Stage 2: Agent Plan Review (48,000 char head+tail budget + middle heading outline)
   const reviewPrompt = buildPlanReviewStagePrompt({
     item: agentItem,
     project: { slug: 'general', name: 'General' },
@@ -410,16 +412,18 @@ test('Agent Plan review & revision prompts audit external citations and preserve
   assert.ok(reviewPrompt.includes(getDesignRubric('agent_plan_review')));
   assert.ok(reviewPrompt.includes('External Research & State-of-the-Art Synthesis'));
   assert.ok(reviewPrompt.includes('https://example.org/rfc9999'));
+  assert.ok(reviewPrompt.includes('Full Plan Heading Outline'));
+  assert.ok(reviewPrompt.includes('### Option B: Hybrid Streaming Gate'));
   assert.ok(reviewPrompt.includes('Proposed Ticket Breakdown'));
   assert.ok(reviewPrompt.includes('Ticket #2 (pr_approval): Integration tests'));
   assert.match(reviewPrompt, /chars omitted/);
 
-  // Extract plan snippet to confirm 24,000-char cap
+  // Extract plan snippet to confirm 48,000-char cap (G6)
   const reviewStart = reviewPrompt.indexOf('### Stage 1 Research & Plan Proposal\n') + '### Stage 1 Research & Plan Proposal\n'.length;
   const reviewEnd = reviewPrompt.indexOf('\n\n---\n\n### Agent Plan Review Instructions');
   const reviewSnippet = reviewPrompt.slice(reviewStart, reviewEnd);
-  assert.ok(reviewSnippet.length <= 24000, `Review snippet ${reviewSnippet.length} exceeded 24000`);
-  assert.ok(reviewSnippet.length > 20000, `Review snippet ${reviewSnippet.length} should use raised 24000 budget`);
+  assert.ok(reviewSnippet.length <= 48000, `Review snippet ${reviewSnippet.length} exceeded 48000`);
+  assert.ok(reviewSnippet.length > 42000, `Review snippet ${reviewSnippet.length} should use raised 48000 budget`);
 
   // Stage 2b: Agent Plan Revision without resumeChatId (16,000 char head+tail budget)
   const revisionPrompt = buildPlanRevisionStagePrompt({
@@ -553,4 +557,82 @@ test('FEAT-048: Scoped Two-Level Planning embeds Macro-to-Micro handoff, targete
   assert.match(createTicketsPrompt, /### Implementation Plan/);
   assert.match(createTicketsPrompt, /hasExistingPlan\(\)/);
   assert.match(createTicketsPrompt, /User note: Start with ticket 1/);
+});
+
+test('BUG-024: normalizeOrchestrationConfig preserves allowUnreviewedPlan, G3 uses >=12000 char head/tail findings budget, and G6 keeps 35k plans intact', () => {
+  // 1. allowUnreviewedPlan normalization
+  assert.equal(normalizeOrchestrationConfig({}).allowUnreviewedPlan, false);
+  assert.equal(normalizeOrchestrationConfig({ allowUnreviewedPlan: true }).allowUnreviewedPlan, true);
+  assert.equal(normalizeOrchestrationConfig({ allow_unreviewed_plan: true }).allowUnreviewedPlan, true);
+  assert.equal(normalizeOrchestrationConfig({ allow_unreviewed_plan: 'true' }).allowUnreviewedPlan, true);
+  assert.equal(normalizeOrchestrationConfig({ allowUnreviewedPlan: 'false' }).allowUnreviewedPlan, false);
+
+  // 2. G3: Findings > 4,000 chars (up to 12,000 chars) reach both plan reviser and code fix prompts intact,
+  //    and > 12,000 chars preserve both leading and trailing blocking findings via head/tail truncation
+  const midFindings = `VERDICT: CHANGES_REQUESTED\n- Leading blocking item #1\n${'x'.repeat(8500)}\n- Trailing blocking item #99 (must not be clipped at 4000 chars)`;
+  assert.ok(midFindings.length > 8500 && midFindings.length < 12000);
+
+  const ticketRevMid = buildPlanRevisionStagePrompt({
+    item: sampleItem,
+    project: sampleProject,
+    session: { id: 's-g3-t', action: 'plan' },
+    planReviewOutput: midFindings,
+    planScope: 'ticket',
+  });
+  assert.ok(ticketRevMid.includes('Leading blocking item #1'));
+  assert.ok(ticketRevMid.includes('Trailing blocking item #99'));
+
+  const agentRevMid = buildPlanRevisionStagePrompt({
+    item: { ...sampleItem, id: 'AGENT-HANDOFF', type: 'agent' },
+    project: sampleProject,
+    session: { id: 's-g3-a', action: 'plan' },
+    planReviewOutput: midFindings,
+    planScope: 'agent',
+  });
+  assert.ok(agentRevMid.includes('Leading blocking item #1'));
+  assert.ok(agentRevMid.includes('Trailing blocking item #99'));
+
+  const codeFixMid = buildReviewFixStagePrompt({
+    item: sampleItem,
+    project: sampleProject,
+    session: { id: 's-g3-c', action: 'orchestrate' },
+    reviewOutput: midFindings,
+  });
+  assert.ok(codeFixMid.includes('Leading blocking item #1'));
+  assert.ok(codeFixMid.includes('Trailing blocking item #99'));
+
+  const hugeFindings = `VERDICT: CHANGES_REQUESTED\n- FIRST_BLOCKER\n${'z'.repeat(16000)}\n- LAST_BLOCKER_TAIL`;
+  const ticketRevHuge = buildPlanRevisionStagePrompt({
+    item: sampleItem,
+    project: sampleProject,
+    session: { id: 's-g3-th', action: 'plan' },
+    planReviewOutput: hugeFindings,
+    planScope: 'ticket',
+  });
+  assert.ok(ticketRevHuge.includes('FIRST_BLOCKER'));
+  assert.ok(ticketRevHuge.includes('LAST_BLOCKER_TAIL'));
+  assert.match(ticketRevHuge, /chars omitted/);
+
+  const codeFixHuge = buildReviewFixStagePrompt({
+    item: sampleItem,
+    project: sampleProject,
+    session: { id: 's-g3-ch', action: 'orchestrate' },
+    reviewOutput: hugeFindings,
+  });
+  assert.ok(codeFixHuge.includes('FIRST_BLOCKER'));
+  assert.ok(codeFixHuge.includes('LAST_BLOCKER_TAIL'));
+  assert.match(codeFixHuge, /chars omitted/);
+
+  // 3. G6: 35,000-char plan passes completely intact without mid-plan truncation
+  const plan35k = `## 0. Intent\n${'Middle plan content line.\n'.repeat(1300)}## 5. Ticket Breakdown\n- Final ticket`;
+  assert.ok(plan35k.length > 30000 && plan35k.length < 48000);
+  const prompt35k = buildPlanReviewStagePrompt({
+    item: sampleItem,
+    project: sampleProject,
+    session: { id: 's-g6-35k', action: 'plan' },
+    proposedPlan: plan35k,
+    planScope: 'ticket',
+  });
+  assert.ok(prompt35k.includes(plan35k));
+  assert.doesNotMatch(prompt35k, /chars omitted/);
 });
