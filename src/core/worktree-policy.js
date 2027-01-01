@@ -4,7 +4,7 @@
  * Shared by DbStore, MemoryDbStore, and runner.js to guarantee 100% parity without bloating stores.
  */
 
-import { ITEM_AGENT_TYPE, slugify } from './markdown.js';
+import { ITEM_AGENT_TYPE, ITEM_QA_AGENT_TYPE, isSystemChannelItem, slugify } from './markdown.js';
 
 export const WORKTREE_SETTINGS_KEY = 'worktree_settings';
 
@@ -213,13 +213,21 @@ function isReadOnlyAgent(session, item) {
   return Boolean(item?.type === ITEM_AGENT_TYPE && Boolean(session?.sandbox));
 }
 
+function isReadOnlyQaAgent(session, item) {
+  return Boolean(item?.type === ITEM_QA_AGENT_TYPE && session?.sandbox !== false);
+}
+
+function isReadOnlySystemChannel(session, item) {
+  return isReadOnlyAgent(session, item) || isReadOnlyQaAgent(session, item);
+}
+
 function isNonSandboxAgent(session, item) {
   return Boolean(item?.type === ITEM_AGENT_TYPE && !session?.sandbox);
 }
 
 function isWorktreeDomainSession(session, item) {
   return Boolean(
-    item?.type !== ITEM_AGENT_TYPE &&
+    !isSystemChannelItem(item) &&
       String(session?.metadata?.worktree_mode || '').trim().toLowerCase() === 'worktree'
   );
 }
@@ -256,8 +264,10 @@ export function evaluateClaimCandidate({
   const candidateAction = String(candidate.action || 'message').trim().toLowerCase();
   const candidateIsEphemeral = isEphemeralAsk(candidate, item);
   const candidateIsReadOnlyAgent = isReadOnlyAgent(candidate, item);
+  const candidateIsQaAgent = item?.type === ITEM_QA_AGENT_TYPE;
+  const candidateIsReadOnlyQaAgent = isReadOnlyQaAgent(candidate, item);
   const candidateIsNonSandboxAgent = isNonSandboxAgent(candidate, item);
-  const candidateIsAgent = item?.type === ITEM_AGENT_TYPE;
+  const candidateIsSystemChannel = isSystemChannelItem(item);
 
   const sameProjectActive = (Array.isArray(activeSessions) ? activeSessions : []).filter((entry) => {
     const s = entry?.session || entry;
@@ -279,9 +289,21 @@ export function evaluateClaimCandidate({
     }
   }
 
-  // 2. Read-only Project/Workspace Agent chats & ephemeral asks run concurrently with project work
+  // 2. Read-only Project/Workspace Agent chats, ephemeral asks, and dedicated QA-<SLUG> sweeps
+  //    run concurrently with project work (per-item lock already enforced in Step 1)
   if (candidateIsReadOnlyAgent) {
     return { eligible: true, domain: 'read_only_agent', reason: '', metadataPatch: null };
+  }
+  if (candidateIsReadOnlyQaAgent) {
+    return { eligible: true, domain: 'read_only_qa_agent', reason: '', metadataPatch: null };
+  }
+  if (candidateIsQaAgent) {
+    return {
+      eligible: false,
+      domain: 'read_only_qa_agent',
+      reason: 'qa_agent_requires_sandbox',
+      metadataPatch: null,
+    };
   }
 
   const policy = resolveProjectWorktreePolicy(worktreeSettings, candidateProject, {
@@ -294,11 +316,11 @@ export function evaluateClaimCandidate({
   // 3. `action === 'merge'` (main domain):
   //    Require 0 active main-domain non-ephemeral non-sandbox sessions AND
   //    0 active worktree-domain sessions on the same item_id or holding source_branch / target_branch.
-  if (!candidateIsAgent && candidateAction === 'merge') {
+  if (!candidateIsSystemChannel && candidateAction === 'merge') {
     const blockedByMainDomain = sameProjectActive.some((entry) => {
       const s = entry?.session || entry;
       const it = entry?.item || null;
-      if (isReadOnlyAgent(s, it)) return false;
+      if (isReadOnlySystemChannel(s, it)) return false;
       return !isWorktreeDomainSession(s, it);
     });
     if (blockedByMainDomain) {
@@ -340,14 +362,14 @@ export function evaluateClaimCandidate({
   // 4. Non-sandbox agent (Hands-On) OR worktrees disabled OR non-worktree-eligible action -> main domain single-slot isolation
   if (
     candidateIsNonSandboxAgent ||
-    candidateIsAgent ||
+    candidateIsSystemChannel ||
     !worktreeEnabled ||
     !WORKTREE_ELIGIBLE_ACTIONS.has(candidateAction)
   ) {
     const blockedByProject = sameProjectActive.some((entry) => {
       const s = entry?.session || entry;
       const it = entry?.item || null;
-      return !isReadOnlyAgent(s, it);
+      return !isReadOnlySystemChannel(s, it);
     });
     if (blockedByProject) {
       return { eligible: false, domain: 'main', reason: 'project_busy', metadataPatch: null };
@@ -371,7 +393,7 @@ export function evaluateClaimCandidate({
   const hasActiveMainWritableTicket = sameProjectActive.some((entry) => {
     const s = entry?.session || entry;
     const it = entry?.item || null;
-    if (it?.type === ITEM_AGENT_TYPE) return false;
+    if (isSystemChannelItem(it)) return false;
     if (isWorktreeDomainSession(s, it)) return false;
     const aAction = String(s.action || 'message').trim().toLowerCase();
     return aAction !== 'merge' && WRITABLE_TICKET_ACTIONS.has(aAction);
@@ -434,7 +456,7 @@ export function evaluateClaimCandidate({
     const blockedByBranch = sameProjectActive.some((entry) => {
       const s = entry?.session || entry;
       const it = entry?.item || null;
-      if (isReadOnlyAgent(s, it)) return false;
+      if (isReadOnlySystemChannel(s, it)) return false;
       if (isDetachedWorktreeSession(s)) return false;
       const aAction = String(s.action || 'message').trim().toLowerCase();
       if (aAction === 'plan') return false;
@@ -505,7 +527,7 @@ export function buildActiveSiblingsSnapshot({
     if (!s || s.parent_session_id) continue;
     if (!ACTIVE_SESSION_STATUSES.has(String(s.status || '').trim())) continue;
     if (isFlagTrue(s.metadata?.ephemeral)) continue;
-    if (it?.type === ITEM_AGENT_TYPE) continue;
+    if (isSystemChannelItem(it)) continue;
 
     const sProj = String(s.project || s.project_slug || it?.project || '').trim();
     if (sProj !== projectKey) continue;

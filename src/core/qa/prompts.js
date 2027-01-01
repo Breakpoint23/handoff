@@ -814,13 +814,13 @@ ${lensSection}
 ### Behavioral Oracle (.handoff/qa.json)
 ${oracleSection || '- (No additional surfaces declared beyond readiness probe.)'}
 
-### Deduplication & Proposal Rules (Proof-or-Silence)
-1. First call \`handoff_list\` for project \`${projectSlug}\` so you do NOT propose duplicate bugs already tracked in the backlog.
+### Deduplication & Reporting Rules (Proof-or-Silence)
+1. First call \`handoff_list\` for project \`${projectSlug}\` so you do NOT report duplicate bugs already tracked in the backlog.
 2. Probe the live sandbox across the lenses above using \`handoff-qa\` MCP tools.
-3. For each **reproduced, deduplicated** finding with concrete tool-observed evidence (never for speculation or declared \`intendedBehaviors\`):
-   - **Verified \`blocker\`** -> submit an inline bug proposal via \`handoff_propose_create\` with \`project: "${projectSlug}"\`, \`type: "bug"\`, \`priority: "high"\` (or \`"medium"\`), \`labels: "qa,bug-hunt"\`, and exact repro steps + tool evidence in \`body\`.
-   - **Verified \`inconvenience\`** -> submit a non-blocking low-priority UX card via \`handoff_propose_create\` with \`project: "${projectSlug}"\`, \`type: "bug"\`, \`priority: "low"\`, \`labels: "ux-friction,bug-hunt"\`, and exact observed evidence in \`body\`.
-   - **Unverified or \`intendedBehaviors\`** -> **SILENCE** (do NOT call \`handoff_propose_create\`).
+3. Report every **reproduced, deduplicated** finding with concrete tool-observed evidence **exclusively** inside your final structured \`qa-verdict\` JSON block (never create tickets or proposals directly via MCP/CLI — mutating Handoff tools are disabled in QA runs so the QA Workbench remains the single triage hub):
+   - **Verified \`blocker\`** -> include in \`findings\` with \`"tier": "blocker"\`, exact \`tool\`, \`route\`, \`evidence\`, \`repro\`, and module/feature/node tags when applicable.
+   - **Verified \`inconvenience\`** -> include in \`findings\` with \`"tier": "inconvenience"\`, exact \`tool\`, \`route\`, \`evidence\`, \`repro\`, and module/feature/node tags when applicable.
+   - **Unverified or \`intendedBehaviors\`** -> **SILENCE** (omit from \`findings\` completely).
 
 ---
 

@@ -3,6 +3,7 @@ import { withTransaction } from '../../db/pool.js';
 import {
   DEFAULT_DELIVERY_POLICY,
   getAgentItemId,
+  getQaAgentItemId,
   slugify,
 } from '../markdown.js';
 import { computeTreeStaleness } from './functionality-tree.js';
@@ -633,7 +634,11 @@ export async function dbTriageQaFinding(
       nextLinkedItemId = createdItem.id;
     } else if (cleanAction === 'reverify') {
       nextStatus = 'reverify_requested';
-      const agentItemId = getAgentItemId(cleanSlug);
+      const qaAgent =
+        typeof store.ensureProjectQaAgent === 'function'
+          ? await store.ensureProjectQaAgent(cleanSlug, client)
+          : null;
+      const qaItemId = qaAgent?.id || getQaAgentItemId(cleanSlug);
       const reverifyMsg = [
         `Re-verify QA finding "${finding.title}" (${finding.tier}) against the live ephemeral sandbox.`,
         finding.route ? `Route: ${finding.route}` : '',
@@ -644,7 +649,7 @@ export async function dbTriageQaFinding(
         .filter(Boolean)
         .join('\n');
       const dispatched = await store._enqueueSessionWithClient(client, {
-        itemId: agentItemId,
+        itemId: qaItemId,
         action: 'message',
         sandbox: true,
         message: reverifyMsg,

@@ -7,6 +7,7 @@ import {
   connectItemStream,
   connectMultiItemStream,
 } from './api.js';
+import { isSystemChannelItem } from './markdown-core.js';
 import { escapeHtml, renderMarkdown, bindMarkdownEvents } from './markdown-preview.js';
 import { renderIcon } from './modules/icons.js';
 import {
@@ -1520,7 +1521,7 @@ function renderSidebar() {
   const openCount = (slug) =>
     state.items.filter(
       (i) =>
-        i.type !== 'agent' &&
+        !isSystemChannelItem(i) &&
         (slug === 'all' || i.project === slug) &&
         i.status !== 'done' &&
         i.status !== 'wont_fix'

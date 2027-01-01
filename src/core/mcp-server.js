@@ -67,6 +67,10 @@ export function parseMcpSessionContext(env = {}) {
   const action = String(src.HANDOFF_MCP_ACTION || '').trim().toLowerCase() || 'message';
 
   const isAgent = parseEnvBool(src.HANDOFF_MCP_IS_AGENT) ?? false;
+  const isQaAgent = parseEnvBool(src.HANDOFF_MCP_IS_QA_AGENT) ?? false;
+  const qaMode = String(src.HANDOFF_MCP_QA_MODE || '').trim().toLowerCase();
+  const stageKey = String(src.HANDOFF_MCP_STAGE_KEY || '').trim().toLowerCase();
+  const isQaContext = isQaAgent || qaMode === 'bug-hunt' || stageKey === 'stage-qa';
   const isEphemeralAsk =
     parseEnvBool(src.HANDOFF_MCP_EPHEMERAL_ASK) ??
     (rawMode === 'ask' || rawMode === 'ephemeral_ask' || rawMode === 'ephemeral-ask');
@@ -78,10 +82,15 @@ export function parseMcpSessionContext(env = {}) {
     rawMode === 'plan' || rawMode === 'read-only' || rawMode === 'readonly';
 
   const sandbox =
-    isEphemeralAsk || isAgentPlan || explicitSandbox === true || (explicitSandbox === undefined && modeImpliesReadOnly);
+    isEphemeralAsk ||
+    isAgentPlan ||
+    isQaContext ||
+    explicitSandbox === true ||
+    (explicitSandbox === undefined && modeImpliesReadOnly);
   const isReadOnly =
     isEphemeralAsk ||
     isAgentPlan ||
+    isQaContext ||
     (explicitReadOnly !== undefined ? explicitReadOnly : sandbox || modeImpliesReadOnly);
 
   const dispatchPolicy =
@@ -91,6 +100,9 @@ export function parseMcpSessionContext(env = {}) {
 
   return {
     isAgent,
+    isQaAgent,
+    qaMode,
+    stageKey,
     isEphemeralAsk,
     isAgentPlan,
     action,

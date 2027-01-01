@@ -9,6 +9,7 @@
  * - Strict-CSP HTML renderer (zero inline style= or on*= attributes)
  */
 
+import { isSystemChannelItem } from '../markdown-core.js';
 import { classifyInboxItemAttention } from './approvals.js';
 import { escapeHtml, getItemLiveMeta, isItemLiveSession } from './minimal-views.js';
 import { canonicalAgentIdForProject, shouldShowGeneralProject } from './workspace-nav.js';
@@ -233,7 +234,7 @@ export function groupSidebarChatsByProject({
   const itemsByProject = new Map();
   const openCountByProject = new Map();
   for (const item of items || []) {
-    if (!item || typeof item !== 'object' || item.type === 'agent') continue;
+    if (!item || typeof item !== 'object' || isSystemChannelItem(item)) continue;
     const slug = String(item.project || 'general').trim() || 'general';
     if (!itemsByProject.has(slug)) itemsByProject.set(slug, []);
     itemsByProject.get(slug).push(item);

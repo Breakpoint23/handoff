@@ -1,4 +1,4 @@
-import { getAgentItemId, slugify } from '../core/markdown.js';
+import { getQaAgentItemId, slugify } from '../core/markdown.js';
 import { requireOperatorSession } from '../core/security.js';
 import { getClientIp } from '../core/auth.js';
 import { isFeatureEnabled, sendFeatureDisabled } from '../core/hardening.js';
@@ -236,9 +236,13 @@ export function createQaHandlers({
         .join(' with ');
       const sweepMessage =
         userPrompt ||
-        `Run an adversarial Bug-Hunt QA sweep for project "${slug}" across ${scopeDesc} and propose verified bugs.`;
+        `Run an adversarial Bug-Hunt QA sweep for project "${slug}" across ${scopeDesc} and report verified findings.`;
 
-      const targetItemId = getAgentItemId(slug);
+      const qaAgent =
+        typeof store.ensureProjectQaAgent === 'function'
+          ? await store.ensureProjectQaAgent(slug)
+          : null;
+      const targetItemId = qaAgent?.id || getQaAgentItemId(slug);
       const dispatched = await store.enqueueSession({
         itemId: targetItemId,
         action: 'message',

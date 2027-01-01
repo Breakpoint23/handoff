@@ -327,8 +327,8 @@ test('FEAT-084 + FEAT-090: scopeQaDiffToSurfaces and prompts wire extended Oracl
     browser: { available: true, source: 'managed-dir' },
   });
   assert.match(bhPrompt, /handoff_list/);
-  assert.match(bhPrompt, /handoff_propose_create/);
-  assert.match(bhPrompt, /ux-friction/);
+  assert.doesNotMatch(bhPrompt, /handoff_propose_create/);
+  assert.match(bhPrompt, /qa-verdict/);
   assert.equal(QA_LENSES.length, 3);
 });
 
@@ -805,7 +805,7 @@ test('FEAT-084: bug-hunt CLI 403 fallback, proposal approval sandbox/metadata pa
     });
 
     assert.equal(bhRes.mode, 'proposal', '403 from directDispatch=false must auto-fall back to proposeDispatch');
-    assert.equal(bhRes.targetItemId, 'AGENT-HANDOFF');
+    assert.equal(bhRes.targetItemId, 'QA-HANDOFF');
     assert.equal(bhRes.proposal.mode, 'dispatch');
     assert.equal(bhRes.proposal.payload.sandbox, true);
     assert.deepEqual(bhRes.proposal.payload.metadata, { qa_mode: 'bug-hunt' });

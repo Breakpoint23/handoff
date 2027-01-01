@@ -6,6 +6,7 @@
  * - Strict CSP (zero inline style= or on*= attributes)
  */
 
+import { isSystemChannelItem } from '../markdown-core.js';
 import { classifyInboxItemAttention } from './approvals.js';
 import { resolveProjectDotTone } from './chat-workspace.js';
 import { escapeHtml, getItemLiveMeta, isItemLiveSession } from './minimal-views.js';
@@ -215,7 +216,7 @@ export function buildChatPickerEntries({
 
   // 3. Ticket Chats
   for (const item of items || []) {
-    if (!item || typeof item !== 'object' || item.type === 'agent') continue;
+    if (!item || typeof item !== 'object' || isSystemChannelItem(item)) continue;
     const slug = String(item.project || 'general').trim() || 'general';
     const proj = projBySlug.get(slug);
     const name = slug === 'general' ? 'Workspace' : String(proj?.name || slug);

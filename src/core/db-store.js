@@ -3,13 +3,16 @@ import { withTransaction } from '../db/pool.js';
 import {
   VALID_TYPES,
   ITEM_AGENT_TYPE,
+  ITEM_QA_AGENT_TYPE,
   VALID_STATUSES,
   VALID_PRIORITIES,
   VALID_DISPATCH_ACTIONS,
   DEFAULT_DELIVERY_POLICY,
   normalizeDeliveryPolicy,
   normalizeBatchItems,
+  isSystemChannelItem,
   getAgentItemId,
+  getQaAgentItemId,
   slugify,
   diffItems,
 } from './markdown.js';
@@ -313,9 +316,10 @@ function mapProposalRow(row, currentItem = null) {
 }
 
 export function applyPayloadToItem(existing, payload = {}) {
+  const isSystemChannel = isSystemChannelItem(existing);
   const nextBodyBase = payload.body !== undefined ? String(payload.body) : existing.body || '';
   let nextBody = nextBodyBase;
-  if (existing?.type !== ITEM_AGENT_TYPE && (payload.append_note || payload.appendNote)) {
+  if (!isSystemChannel && (payload.append_note || payload.appendNote)) {
     const note = String(payload.append_note || payload.appendNote).trim();
     if (note) {
       const stamp = new Date().toISOString().slice(0, 16).replace('T', ' ');
@@ -325,13 +329,16 @@ export function applyPayloadToItem(existing, payload = {}) {
   }
   return {
     ...existing,
-    project: payload.project ? slugify(payload.project) : existing.project,
-    type:
-      existing.type === ITEM_AGENT_TYPE
-        ? ITEM_AGENT_TYPE
-        : VALID_TYPES.includes(payload.type)
-          ? payload.type
-          : existing.type,
+    project: isSystemChannel
+      ? existing.project
+      : payload.project
+        ? slugify(payload.project)
+        : existing.project,
+    type: isSystemChannel
+      ? existing.type
+      : VALID_TYPES.includes(payload.type)
+        ? payload.type
+        : existing.type,
     title: payload.title !== undefined && String(payload.title).trim() ? String(payload.title).trim() : existing.title,
     status: VALID_STATUSES.includes(payload.status) ? payload.status : existing.status,
     priority: VALID_PRIORITIES.includes(payload.priority) ? payload.priority : existing.priority,
@@ -500,6 +507,9 @@ export class DbStore {
       );
       const project = mapProjectRow(res.rows[0]);
       await this.ensureProjectAgent(finalSlug, client);
+      if (finalSlug !== 'general') {
+        await this.ensureProjectQaAgent(finalSlug, client);
+      }
       return project;
     });
   }
@@ -570,6 +580,12 @@ export class DbStore {
          SET title = $2, updated_at = NOW()
          WHERE project_slug = $1 AND type = 'agent' AND title = $3`,
         [slug, `${nextName} Agent`, `${existing.name} Agent`]
+      );
+      await this.pool.query(
+        `UPDATE items
+         SET title = $2, updated_at = NOW()
+         WHERE project_slug = $1 AND type = 'qa_agent' AND title = $3`,
+        [slug, `${nextName} QA Agent`, `${existing.name} QA Agent`]
       );
     }
     return this.getProject(slug);
@@ -789,7 +805,7 @@ export class DbStore {
     if (slug === 'general') throw new Error('Cannot delete the default "general" project.');
     return withTransaction(this.pool, async (client) => {
       const countRes = await client.query(
-        `SELECT COUNT(*)::int AS cnt FROM items WHERE project_slug = $1 AND type <> 'agent'`,
+        `SELECT COUNT(*)::int AS cnt FROM items WHERE project_slug = $1 AND type NOT IN ('agent', 'qa_agent')`,
         [slug]
       );
       if (countRes.rows[0].cnt > 0) {
@@ -797,7 +813,10 @@ export class DbStore {
           `Project "${slug}" still has ${countRes.rows[0].cnt} item(s). Move or delete them first.`
         );
       }
-      await client.query(`DELETE FROM items WHERE project_slug = $1 AND type = 'agent'`, [slug]);
+      await client.query(
+        `DELETE FROM items WHERE project_slug = $1 AND type IN ('agent', 'qa_agent')`,
+        [slug]
+      );
       const del = await client.query('DELETE FROM projects WHERE slug = $1 RETURNING slug', [slug]);
       if (del.rowCount === 0) throw new Error(`Project "${slug}" not found.`);
       return { deleted: slug };
@@ -837,6 +856,48 @@ export class DbStore {
 
       const finalRes = await db.query(
         `SELECT id FROM items WHERE project_slug = $1 AND type = 'agent' LIMIT 1`,
+        [cleanSlug]
+      );
+      return finalRes.rows[0] ? this.getItem(finalRes.rows[0].id, db) : null;
+    };
+
+    return client ? run(client) : withTransaction(this.pool, run);
+  }
+
+  async ensureProjectQaAgent(slug, client = null) {
+    const rawSlug = String(slug || '').trim();
+    const cleanSlug = rawSlug ? slugify(rawSlug) : '';
+    if (!cleanSlug || cleanSlug === 'general') {
+      const err = new Error('QA Agent channels require a concrete project slug (not "general").');
+      err.status = 400;
+      throw err;
+    }
+    const run = async (db) => {
+      const existingRes = await db.query(
+        `SELECT id FROM items WHERE project_slug = $1 AND type = 'qa_agent' LIMIT 1`,
+        [cleanSlug]
+      );
+      if (existingRes.rows[0]) {
+        return this.getItem(existingRes.rows[0].id, db);
+      }
+
+      const projRes = await db.query('SELECT * FROM projects WHERE slug = $1', [cleanSlug]);
+      const proj = projRes.rows[0];
+      if (!proj) throw new Error(`Project "${cleanSlug}" not found.`);
+
+      const id = getQaAgentItemId(cleanSlug);
+      const title = `${proj.name} QA Agent`;
+      const body = `Dedicated read-only QA Agent for ${proj.name}.`;
+
+      await db.query(
+        `INSERT INTO items (id, project_slug, type, title, status, priority, labels, author, body)
+         VALUES ($1, $2, 'qa_agent', $3, 'in_progress', 'medium', '["qa_agent"]'::jsonb, 'system', $4)
+         ON CONFLICT DO NOTHING`,
+        [id, cleanSlug, title, body]
+      );
+
+      const finalRes = await db.query(
+        `SELECT id FROM items WHERE project_slug = $1 AND type = 'qa_agent' LIMIT 1`,
         [cleanSlug]
       );
       return finalRes.rows[0] ? this.getItem(finalRes.rows[0].id, db) : null;
@@ -920,7 +981,7 @@ export class DbStore {
       params.push(filters.type);
       clauses.push(`i.type = $${params.length}`);
     } else if (!filters.includeAgents) {
-      clauses.push(`i.type <> 'agent'`);
+      clauses.push(`i.type NOT IN ('agent', 'qa_agent')`);
     }
     if (filters.status && filters.status !== 'all') {
       params.push(filters.status);
@@ -1137,9 +1198,10 @@ export class DbStore {
       if (!existingRow) throw new Error(`Item "${id}" not found.`);
       const existing = mapItemRow(existingRow);
 
-      const nextProject = updates.project
-        ? await this.ensureProjectExists(updates.project, db)
-        : existing.project;
+      const nextProject =
+        !isSystemChannelItem(existing) && updates.project
+          ? await this.ensureProjectExists(updates.project, db)
+          : existing.project;
       const merged = applyPayloadToItem(existing, { ...updates, project: nextProject });
       if (!merged.title) throw new Error('Title cannot be empty.');
       const explicitChatHarness =
@@ -1255,8 +1317,12 @@ export class DbStore {
     return withTransaction(this.pool, async (client) => {
       const existing = await this.getItem(id, client);
       if (!existing) throw new Error(`Item "${id}" not found.`);
-      if (existing.type === ITEM_AGENT_TYPE) {
-        throw new Error('Cannot delete a built-in Project/Workspace Agent channel.');
+      if (isSystemChannelItem(existing)) {
+        throw new Error(
+          existing.type === ITEM_QA_AGENT_TYPE
+            ? 'Cannot delete a built-in Project QA Agent channel.'
+            : 'Cannot delete a built-in Project/Workspace Agent channel.'
+        );
       }
       await dbRevertCommentsBeforeItemDelete(client, existing.id);
       const res = await client.query(
@@ -1525,9 +1591,19 @@ export class DbStore {
       DEFAULT_HARNESS_ID;
 
     const isAgent = item.type === ITEM_AGENT_TYPE;
+    const isQaAgent = item.type === ITEM_QA_AGENT_TYPE;
+    if (isQaAgent && (action !== 'message' || sandbox === false)) {
+      const err = new Error(
+        'QA Agent channels (QA-<SLUG>) only support read-only sandboxed bug-hunt message sessions.'
+      );
+      err.status = 400;
+      err.code = 'QA_AGENT_READONLY_ONLY';
+      throw err;
+    }
     const isEphemeral = Boolean(
       metadata && typeof metadata === 'object' && !Array.isArray(metadata) && metadata.ephemeral === true
     );
+    const skipItemMutation = isEphemeral || isQaAgent;
     const explicitModel = cleanModelId(model, { treatInheritAsEmpty: true });
     const rawExplicitEffort = reasoningEffort !== undefined && reasoningEffort !== '' ? reasoningEffort : effort;
     const explicitEffort = cleanReasoningEffort(rawExplicitEffort, { strict: Boolean(rawExplicitEffort) });
@@ -1535,7 +1611,7 @@ export class DbStore {
     let nextPrefHarness = item.chat_pref_harness || '';
     let nextChatModel = item.chat_model || '';
     let nextChatEffort = item.chat_effort || '';
-    if (persistPreferences && !isEphemeral) {
+    if (persistPreferences && !skipItemMutation) {
       nextPrefHarness = effectiveHarness;
       nextChatModel = explicitModel;
       nextChatEffort = explicitEffort;
@@ -1543,8 +1619,8 @@ export class DbStore {
 
     const resolvedModelInfo = resolveEffectiveModel({
       explicitModel,
-      stickyModel: persistPreferences && !isEphemeral ? nextChatModel : item.chat_model || '',
-      stickyHarness: persistPreferences && !isEphemeral ? nextPrefHarness : item.chat_pref_harness || '',
+      stickyModel: persistPreferences && !skipItemMutation ? nextChatModel : item.chat_model || '',
+      stickyHarness: persistPreferences && !skipItemMutation ? nextPrefHarness : item.chat_pref_harness || '',
       harness: effectiveHarness,
       defaultHarness: globalHarness.defaultHarness,
       action,
@@ -1558,8 +1634,8 @@ export class DbStore {
 
     const resolvedEffortInfo = resolveEffectiveEffort({
       explicitEffort,
-      stickyEffort: persistPreferences && !isEphemeral ? nextChatEffort : item.chat_effort || '',
-      stickyHarness: persistPreferences && !isEphemeral ? nextPrefHarness : item.chat_pref_harness || '',
+      stickyEffort: persistPreferences && !skipItemMutation ? nextChatEffort : item.chat_effort || '',
+      stickyHarness: persistPreferences && !skipItemMutation ? nextPrefHarness : item.chat_pref_harness || '',
       harness: effectiveHarness,
       defaultHarness: globalHarness.defaultHarness,
       action,
@@ -1571,12 +1647,13 @@ export class DbStore {
     });
     const effectiveEffort = resolvedEffortInfo.effort;
 
-    // Apply optional branch/PR/chatId/sticky preference metadata updates on dispatch (never on ephemeral ask)
+    // Apply optional branch/PR/chatId/sticky preference metadata updates on dispatch (never on ephemeral ask or QA agent)
     const nextBranch =
-      !isEphemeral && codeBranch !== undefined ? String(codeBranch || '').trim() : item.code_branch;
+      !skipItemMutation && codeBranch !== undefined ? String(codeBranch || '').trim() : item.code_branch;
     const nextPr =
-      !isEphemeral && codePr !== undefined ? String(codePr || '').trim() : item.code_pr;
-    const rawChatIdParam = !isEphemeral && chatId !== undefined ? String(chatId || '').trim() : null;
+      !skipItemMutation && codePr !== undefined ? String(codePr || '').trim() : item.code_pr;
+    const rawChatIdParam =
+      !skipItemMutation && chatId !== undefined ? String(chatId || '').trim() : null;
     // Ignore echoed item.chat_id when switching harnesses so stale UI/CLI fields cannot leak an incompatible resume ID
     const isExplicitChatOverride =
       rawChatIdParam !== null && rawChatIdParam !== item.chat_id;
@@ -1588,7 +1665,7 @@ export class DbStore {
       : item.chat_harness;
 
     if (
-      !isEphemeral &&
+      !skipItemMutation &&
       (nextBranch !== item.code_branch ||
         nextPr !== item.code_pr ||
         nextChat !== item.chat_id ||
@@ -1621,9 +1698,9 @@ export class DbStore {
       );
     }
 
-    // Per-harness resume safety: ephemeral asks ALWAYS start fresh with empty resume IDs
+    // Per-harness resume safety: ephemeral asks and QA agent sweeps ALWAYS start fresh with empty resume IDs
     let resumeExternalId = '';
-    if (!isEphemeral) {
+    if (!skipItemMutation) {
       if (isExplicitChatOverride) {
         resumeExternalId = rawChatIdParam;
       } else if (item.chat_id) {
@@ -1637,10 +1714,10 @@ export class DbStore {
       }
     }
     const resumeAgyId =
-      !isEphemeral && effectiveHarness === DEFAULT_HARNESS_ID ? resumeExternalId : '';
+      !skipItemMutation && effectiveHarness === DEFAULT_HARNESS_ID ? resumeExternalId : '';
 
     const sessionId = crypto.randomUUID();
-    const isSandbox = isEphemeral
+    const isSandbox = isEphemeral || isQaAgent
       ? true
       : forceAgentSandbox && isAgent
         ? true
@@ -1653,6 +1730,10 @@ export class DbStore {
 
     const sessionMeta =
       metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? { ...metadata } : {};
+    if (isQaAgent) {
+      sessionMeta.qa_mode = 'bug-hunt';
+      delete sessionMeta.qaMode;
+    }
     sessionMeta.model_source = resolvedModelInfo.source;
     if (explicitModel) {
       sessionMeta.explicit_model = explicitModel;
@@ -1989,7 +2070,7 @@ export class DbStore {
         ? client.query(
             `SELECT id, project_slug, type, title, status, priority, code_branch, updated_at
              FROM items
-             WHERE type <> 'agent'
+             WHERE type NOT IN ('agent', 'qa_agent')
              ORDER BY
                CASE status WHEN 'in_progress' THEN 0 WHEN 'todo' THEN 1 WHEN 'backlog' THEN 2 ELSE 3 END,
                CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,
@@ -1999,7 +2080,7 @@ export class DbStore {
         : client.query(
             `SELECT id, project_slug, type, title, status, priority, code_branch, updated_at
              FROM items
-             WHERE project_slug = $1 AND type <> 'agent'
+             WHERE project_slug = $1 AND type NOT IN ('agent', 'qa_agent')
              ORDER BY
                CASE status WHEN 'in_progress' THEN 0 WHEN 'todo' THEN 1 WHEN 'backlog' THEN 2 ELSE 3 END,
                CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,
@@ -2447,7 +2528,7 @@ export class DbStore {
         activeSessions: activeEntries,
         claimedProject: session.project,
         claimedItemId: session.item_id,
-        claimedIsAgent: item?.type === ITEM_AGENT_TYPE,
+        claimedIsAgent: isSystemChannelItem(item),
         claimedIsEphemeral: isEphemeral,
       });
       let projectContext = null;
@@ -2954,7 +3035,7 @@ export class DbStore {
 
       for (const candidateId of targetIds) {
         const item = await this.getItem(candidateId, client);
-        if (!item || item.type === ITEM_AGENT_TYPE || CLOSED_ITEM_STATUSES.includes(item.status)) {
+        if (!item || isSystemChannelItem(item) || CLOSED_ITEM_STATUSES.includes(item.status)) {
           continue;
         }
         const updated = await this.updateItem(
@@ -3188,7 +3269,7 @@ export class DbStore {
 
         // Record branch/PR metadata immediately and keep the item in_progress (never done before merge)
         const nextItemStatus =
-          resolvedItem.type !== ITEM_AGENT_TYPE && ['backlog', 'todo'].includes(resolvedItem.status)
+          !isSystemChannelItem(resolvedItem) && ['backlog', 'todo'].includes(resolvedItem.status)
             ? 'in_progress'
             : resolvedItem.status;
         const nextItemBranch = codeBranch || resolvedItem.code_branch || '';

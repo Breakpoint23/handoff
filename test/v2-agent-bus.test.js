@@ -2090,7 +2090,7 @@ test('FEAT-051 DbStore SQL contract: countBusEventsForSession delegates (no doub
   assert.equal(res.proposal.status, 'approved');
 });
 
-test('BUG-022 POST /api/proposals & /api/proposals/create fail closed for ephemeral ask and non-plan Research & Plan sessions while preserving bug-hunt & plan proposals', async () => {
+test('BUG-022 + FEAT-106 POST /api/proposals & /api/proposals/create fail closed for ephemeral ask, non-plan Research & Plan, and QA bug-hunt sessions while preserving Advisor & plan proposals', async () => {
   const store = new MemoryDbStore();
   await store.createProject({ name: 'Alpha', slug: 'alpha' });
   await store.createProject({ name: 'Beta', slug: 'beta' });
@@ -2337,8 +2337,8 @@ test('BUG-022 POST /api/proposals & /api/proposals/create fail closed for epheme
     assert.equal(rpPlanOk.data.proposal.mode, 'plan');
     assert.equal(rpPlanOk.data.proposal.session_id, rpSessionId);
 
-    // 3. Legitimate qa_mode: 'bug-hunt' session (AGENT-*, action: 'message', sandbox: true)
-    //    must still be able to propose bugs via body.sessionId and X-Handoff-Session-Id
+    // 3. FEAT-106 Layer 3: qa_mode: 'bug-hunt' sessions are blocked with 403 QA_SESSION_PROPOSAL_BLOCKED
+    //    while regular Advisor AGENT-* message sessions can still submit triage proposals
     const bugHuntEnq = await store.enqueueSession({
       itemId: betaAgent.id,
       action: 'message',
@@ -2360,9 +2360,30 @@ test('BUG-022 POST /api/proposals & /api/proposals/create fail closed for epheme
       },
       headers: { 'X-Handoff-Session-Id': bugHuntSessionId },
     });
-    assert.equal(bugHuntProposal.status, 201);
-    assert.equal(bugHuntProposal.data.proposal.mode, 'create');
-    assert.equal(bugHuntProposal.data.proposal.session_id, bugHuntSessionId);
+    assert.equal(bugHuntProposal.status, 403);
+    assert.equal(bugHuntProposal.data.code, 'QA_SESSION_PROPOSAL_BLOCKED');
+
+    const advisorEnq = await store.enqueueSession({
+      itemId: betaAgent.id,
+      action: 'message',
+      sandbox: true,
+      message: 'Triage user report',
+    });
+    const advisorProposal = await apiJson(baseUrl, '/api/proposals', {
+      method: 'POST',
+      body: {
+        mode: 'create',
+        itemId: betaAgent.id,
+        project: 'beta',
+        type: 'bug',
+        title: 'Triaged bug from Advisor chat',
+        sessionId: advisorEnq.session.id,
+      },
+      headers: { 'X-Handoff-Session-Id': advisorEnq.session.id },
+    });
+    assert.equal(advisorProposal.status, 201);
+    assert.equal(advisorProposal.data.proposal.mode, 'create');
+    assert.equal(advisorProposal.data.proposal.session_id, advisorEnq.session.id);
 
     // 4. Legitimate ticket plan session (non-agent item) & operator call without sessionId
     const ticketApprovalProposal = await apiJson(baseUrl, '/api/proposals', {

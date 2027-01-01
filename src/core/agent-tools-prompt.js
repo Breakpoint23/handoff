@@ -2,6 +2,7 @@ import path from 'node:path';
 import { TOOL_ROOT } from './config.js';
 import {
   ITEM_AGENT_TYPE,
+  ITEM_QA_AGENT_TYPE,
   DEFAULT_DELIVERY_POLICY,
   normalizeDeliveryPolicy,
   normalizeBatchItems,
@@ -300,6 +301,11 @@ export function buildRunnerPrompt({
   resumeChatId,
   mcpEnabled = false,
 }) {
+  if (item?.type === ITEM_QA_AGENT_TYPE) {
+    throw new Error(
+      `QA Agent channel (${item.id || 'QA'}) must execute exclusively via runBugHuntSessionFn(), never buildRunnerPrompt().`
+    );
+  }
   if (item?.type === ITEM_AGENT_TYPE) {
     return buildProjectAgentPrompt({
       item,

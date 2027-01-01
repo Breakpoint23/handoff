@@ -1,7 +1,7 @@
 import { requireOperatorSession } from '../core/security.js';
 import { isFeatureEnabled } from '../core/hardening.js';
 import { isEphemeralAskSession } from '../core/agent-bus.js';
-import { ITEM_AGENT_TYPE } from '../core/markdown.js';
+import { ITEM_AGENT_TYPE, ITEM_QA_AGENT_TYPE } from '../core/markdown.js';
 
 function collectProposalSessionIds(body, headers) {
   const sessionIds = new Set();
@@ -52,12 +52,26 @@ async function checkProposalSessionGuard({ store, body, headers }) {
       };
     }
 
+    const sourceItem =
+      session.item_id && typeof store.getItem === 'function'
+        ? await store.getItem(session.item_id)
+        : null;
+    const sessionQaMode = String(session.metadata?.qa_mode ?? session.metadata?.qaMode ?? '')
+      .trim()
+      .toLowerCase();
+    if (sourceItem?.type === ITEM_QA_AGENT_TYPE || sessionQaMode === 'bug-hunt') {
+      return {
+        status: 403,
+        body: {
+          error:
+            'Proposal creation is blocked inside read-only QA Agent and bug-hunt sessions. Report verified findings in the structured qa-verdict JSON block instead.',
+          code: 'QA_SESSION_PROPOSAL_BLOCKED',
+        },
+      };
+    }
+
     const sessionAction = String(session.action || '').trim().toLowerCase();
     if (sessionAction === 'plan' && requestedMode !== 'plan') {
-      const sourceItem =
-        session.item_id && typeof store.getItem === 'function'
-          ? await store.getItem(session.item_id)
-          : null;
       if (sourceItem?.type === ITEM_AGENT_TYPE) {
         return {
           status: 403,

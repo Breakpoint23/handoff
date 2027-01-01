@@ -1,6 +1,8 @@
 export const VALID_TYPES = ['bug', 'feature'];
 export const ITEM_AGENT_TYPE = 'agent';
-export const ALL_ITEM_TYPES = ['bug', 'feature', 'agent'];
+export const ITEM_QA_AGENT_TYPE = 'qa_agent';
+export const SYSTEM_CHANNEL_ITEM_TYPES = ['agent', 'qa_agent'];
+export const ALL_ITEM_TYPES = ['bug', 'feature', 'agent', 'qa_agent'];
 export const VALID_STATUSES = ['backlog', 'todo', 'in_progress', 'done', 'wont_fix'];
 export const VALID_PRIORITIES = ['low', 'medium', 'high', 'critical'];
 export const VALID_DISPATCH_ACTIONS = ['plan', 'work', 'orchestrate', 'merge', 'message'];
@@ -38,10 +40,26 @@ export function isAgentItem(item) {
   return Boolean(item && item.type === ITEM_AGENT_TYPE);
 }
 
+export function isQaAgentItem(item) {
+  return Boolean(item && item.type === ITEM_QA_AGENT_TYPE);
+}
+
+export function isSystemChannelItem(item) {
+  return Boolean(item && SYSTEM_CHANNEL_ITEM_TYPES.includes(item.type));
+}
+
 export function getAgentItemId(projectSlug) {
   const clean = slugify(projectSlug || 'general');
   if (clean === 'general') return 'AGENT-WORKSPACE';
   return `AGENT-${clean.toUpperCase()}`;
+}
+
+export function getQaAgentItemId(projectSlug) {
+  const raw = String(projectSlug || '').trim();
+  if (!raw) return '';
+  const clean = slugify(raw);
+  if (!clean || clean === 'general') return '';
+  return `QA-${clean.toUpperCase()}`;
 }
 
 export function slugify(input) {

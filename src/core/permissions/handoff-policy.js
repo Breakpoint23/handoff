@@ -88,17 +88,22 @@ export function evaluateHandoffOperationPolicy(operation = {}, context = {}) {
   const opReason = String(operation?.reason || '').trim();
 
   const isAgent = Boolean(context.isAgent);
+  const isQaAgent = Boolean(context.isQaAgent);
+  const qaMode = String(context.qaMode || '').trim().toLowerCase();
+  const stageKey = String(context.stageKey || '').trim().toLowerCase();
+  const isQaContext = isQaAgent || qaMode === 'bug-hunt' || stageKey === 'stage-qa';
   const isEphemeralAsk = Boolean(context.isEphemeralAsk);
   const action = String(context.action || 'message').trim().toLowerCase();
   const isAgentPlan =
     context.isAgentPlan !== undefined ? Boolean(context.isAgentPlan) : isAgent && action === 'plan';
-  const isReadOnly = isEphemeralAsk
-    ? true
-    : context.isReadOnly !== undefined
-      ? Boolean(context.isReadOnly)
-      : context.readOnly !== undefined
-        ? Boolean(context.readOnly)
-        : Boolean(context.sandbox) || isAgentPlan;
+  const isReadOnly =
+    isEphemeralAsk || isQaContext
+      ? true
+      : context.isReadOnly !== undefined
+        ? Boolean(context.isReadOnly)
+        : context.readOnly !== undefined
+          ? Boolean(context.readOnly)
+          : Boolean(context.sandbox) || isAgentPlan;
   const dispatchPolicy =
     String(context.dispatchPolicy || 'approval').trim().toLowerCase() === 'direct'
       ? 'direct'
@@ -110,6 +115,13 @@ export function evaluateHandoffOperationPolicy(operation = {}, context = {}) {
         decision: 'deny',
         rule: 'ephemeral_ask_deny_handoff_triage',
         reason: `Blocked in ephemeral read-only ask session: confused-deputy guard denies \`handoff ${subcommand}\` during inter-agent Q&A.`,
+      };
+    }
+    if (isQaContext) {
+      return {
+        decision: 'deny',
+        rule: 'qa_context_deny_handoff_triage',
+        reason: `Blocked in read-only QA context: do not call \`handoff ${subcommand}\` during QA sweeps or stage-qa. Report verified findings exclusively in the structured qa-verdict JSON block.`,
       };
     }
     if (isAgentPlan) {
@@ -148,6 +160,14 @@ export function evaluateHandoffOperationPolicy(operation = {}, context = {}) {
         rule: 'ephemeral_ask_deny_handoff_dispatch',
         reason:
           'Blocked in ephemeral read-only ask session: confused-deputy guard denies `handoff dispatch` during inter-agent Q&A even on direct-dispatch projects.',
+      };
+    }
+    if (isQaContext) {
+      return {
+        decision: 'deny',
+        rule: 'qa_context_deny_handoff_dispatch',
+        reason:
+          'Blocked in read-only QA context: direct `handoff dispatch` is disabled during QA sweeps and stage-qa.',
       };
     }
     if (isAgentPlan) {
@@ -199,6 +219,14 @@ export function evaluateHandoffOperationPolicy(operation = {}, context = {}) {
           'Blocked in ephemeral read-only ask session: confused-deputy guard denies `handoff delegate` during inter-agent Q&A even on direct-dispatch projects.',
       };
     }
+    if (isQaContext) {
+      return {
+        decision: 'deny',
+        rule: 'qa_context_deny_bus_delegate',
+        reason:
+          'Blocked in read-only QA context: `handoff delegate` is disabled during QA sweeps and stage-qa.',
+      };
+    }
     if (isAgentPlan) {
       return {
         decision: 'deny',
@@ -230,6 +258,14 @@ export function evaluateHandoffOperationPolicy(operation = {}, context = {}) {
         rule: 'ephemeral_ask_deny_bus_notify',
         reason:
           'Blocked in ephemeral read-only ask session: `handoff notify` is disabled during inter-agent Q&A.',
+      };
+    }
+    if (isQaContext) {
+      return {
+        decision: 'deny',
+        rule: 'qa_context_deny_bus_notify',
+        reason:
+          'Blocked in read-only QA context: `handoff notify` is disabled during QA sweeps and stage-qa.',
       };
     }
     if (isAgentPlan) {

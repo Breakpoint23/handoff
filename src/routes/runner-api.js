@@ -1,4 +1,5 @@
 import { DEFAULT_HARNESS_ID } from '../core/harnesses/base.js';
+import { ITEM_QA_AGENT_TYPE } from '../core/markdown.js';
 import { recommendFailoverHarnesses } from '../core/quota.js';
 import {
   isEphemeralAskSession,
@@ -902,9 +903,15 @@ export function createRunnerApiHandlers({
         });
       }
 
-      // Optionally auto-create a DB proposal (strictly suppressed on ephemeral ask sessions)
+      let item = await store.getItem(session.item_id);
+      const sessionQaMode = String(session.metadata?.qa_mode ?? session.metadata?.qaMode ?? '')
+        .trim()
+        .toLowerCase();
+      const isQaSession = item?.type === ITEM_QA_AGENT_TYPE || sessionQaMode === 'bug-hunt';
+
+      // Optionally auto-create a DB proposal (strictly suppressed on ephemeral ask and QA / bug-hunt sessions)
       let proposal = null;
-      if (body.createProposal && !isEphemeralAsk) {
+      if (body.createProposal && !isEphemeralAsk && !isQaSession) {
         const pRes = await store.createProposal({
           mode: body.createProposal.mode || 'plan',
           itemId: session.item_id,
@@ -954,7 +961,9 @@ export function createRunnerApiHandlers({
         }
       }
 
-      const item = await store.getItem(session.item_id);
+      if (autoClosedItems.length > 0 || proposal) {
+        item = await store.getItem(session.item_id);
+      }
 
       // Persist unified QA run & fingerprint-deduplicated findings (both bug_hunt & stage_qa)
       let qaRun = null;
