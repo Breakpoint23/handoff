@@ -1125,3 +1125,60 @@ test('FEAT-049: cross-harness orchestrator passes stage-scoped mcpServers reflec
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('FEAT-112: MCP handoff_dispatch and handoff_propose_dispatch schemas & handlers forward pipelineProfile', async () => {
+  const dispatchTool = MCP_TOOLS.find((t) => t.name === 'handoff_dispatch');
+  const proposeDispatchTool = MCP_TOOLS.find((t) => t.name === 'handoff_propose_dispatch');
+  assert.deepEqual(dispatchTool.inputSchema.properties.pipelineProfile.enum, [
+    'fast',
+    'standard',
+    'thorough',
+  ]);
+  assert.deepEqual(proposeDispatchTool.inputSchema.properties.pipelineProfile.enum, [
+    'fast',
+    'standard',
+    'thorough',
+  ]);
+
+  const api = createMockApi(async (apiPath, opts) => ({
+    ok: true,
+    apiPath,
+    pipelineProfile: opts.body?.pipelineProfile,
+  }));
+  const server = createHandoffMcpServer({
+    api,
+    env: {
+      HANDOFF_SESSION_ID: 'sess-mcp-112',
+      HANDOFF_ITEM_ID: 'AGENT-HANDOFF',
+      HANDOFF_MCP_IS_AGENT: '1',
+      HANDOFF_MCP_DISPATCH_POLICY: 'direct',
+    },
+  });
+
+  const dispRes = await server.handleMessage({
+    jsonrpc: '2.0',
+    id: 'd1',
+    method: 'tools/call',
+    params: {
+      name: 'handoff_dispatch',
+      arguments: { itemId: 'FEAT-112', action: 'orchestrate', pipelineProfile: 'fast' },
+    },
+  });
+  assert.equal(dispRes.result.isError, false);
+  assert.equal(api.calls.at(-1).apiPath, '/api/items/FEAT-112/dispatch');
+  assert.equal(api.calls.at(-1).body.pipelineProfile, 'fast');
+
+  const propRes = await server.handleMessage({
+    jsonrpc: '2.0',
+    id: 'p1',
+    method: 'tools/call',
+    params: {
+      name: 'handoff_propose_dispatch',
+      arguments: { targetItemId: 'FEAT-112', action: 'orchestrate', pipelineProfile: 'thorough' },
+    },
+  });
+  assert.equal(propRes.result.isError, false);
+  assert.equal(api.calls.at(-1).apiPath, '/api/proposals');
+  assert.equal(api.calls.at(-1).body.mode, 'dispatch');
+  assert.equal(api.calls.at(-1).body.pipelineProfile, 'thorough');
+});

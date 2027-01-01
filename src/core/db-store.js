@@ -17,7 +17,12 @@ import {
   diffItems,
 } from './markdown.js';
 import { DEFAULT_HARNESS_ID, normalizeHarnessId } from './harnesses/base.js';
-import { normalizeOrchestrationConfig } from './orchestrator.js';
+import {
+  DEFAULT_PIPELINE_PROFILE,
+  normalizePipelineProfile,
+  validatePipelineProfileCandidates,
+  normalizeOrchestrationConfig,
+} from './orchestrator.js';
 import { buildCreateTicketsFromPlanPrompt } from './project-agent.js';
 import { normalizeChangeMap } from './git-delivery.js';
 import {
@@ -88,6 +93,13 @@ const VALID_SESSION_STATUSES = [
   'failed',
   'cancelled',
 ];
+
+function createInvalidPipelineProfileError(message) {
+  const err = new Error(message || 'Invalid pipelineProfile.');
+  err.status = 400;
+  err.code = 'INVALID_PIPELINE_PROFILE';
+  return err;
+}
 
 function normalizeLabels(labels) {
   if (Array.isArray(labels)) {
@@ -1548,6 +1560,8 @@ export class DbStore {
       forceAgentSandbox = false,
       author = 'user',
       deliveryPolicy,
+      pipelineProfile,
+      pipeline_profile,
       metadata = {},
       excludeProposalIds = [],
       skipUserMessage = false,
@@ -1736,6 +1750,26 @@ export class DbStore {
 
     const sessionMeta =
       metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? { ...metadata } : {};
+    const profileCheck = validatePipelineProfileCandidates(
+      pipelineProfile,
+      pipeline_profile,
+      sessionMeta.pipelineProfile,
+      sessionMeta.pipeline_profile,
+      sessionMeta.orchestration?.pipelineProfile,
+      sessionMeta.orchestration?.pipeline_profile,
+      sessionMeta.pipeline?.pipelineProfile,
+      sessionMeta.pipeline?.pipeline_profile
+    );
+    if (!profileCheck.ok) {
+      throw createInvalidPipelineProfileError(profileCheck.error);
+    }
+    const effectivePipelineProfile = profileCheck.value;
+    if (effectivePipelineProfile) {
+      sessionMeta.pipeline_profile = effectivePipelineProfile;
+    } else {
+      delete sessionMeta.pipeline_profile;
+    }
+    delete sessionMeta.pipelineProfile;
     if (isQaAgent) {
       sessionMeta.qa_mode = 'bug-hunt';
       delete sessionMeta.qaMode;
@@ -1859,6 +1893,7 @@ export class DbStore {
               code_branch: nextBranch || undefined,
               code_pr: nextPr || undefined,
               delivery_policy: effectiveDeliveryPolicy || undefined,
+              pipeline_profile: effectivePipelineProfile || undefined,
               ...(isAgentDelegate
                 ? {
                     bus_kind: 'agent_delegate',
@@ -3174,6 +3209,28 @@ export class DbStore {
           !Array.isArray(normalizedPayload.metadata)
             ? { ...normalizedPayload.metadata }
             : null;
+        const dispatchProfileCheck = validatePipelineProfileCandidates(
+          normalizedPayload.pipeline_profile,
+          normalizedPayload.pipelineProfile,
+          rawDispatchMeta?.pipeline_profile,
+          rawDispatchMeta?.pipelineProfile,
+          rawDispatchMeta?.orchestration?.pipelineProfile,
+          rawDispatchMeta?.orchestration?.pipeline_profile
+        );
+        if (!dispatchProfileCheck.ok) {
+          throw createInvalidPipelineProfileError(dispatchProfileCheck.error);
+        }
+        const reqPipelineProfile = dispatchProfileCheck.value;
+        if (rawDispatchMeta) {
+          if (
+            rawDispatchMeta.pipelineProfile !== undefined &&
+            rawDispatchMeta.pipeline_profile === undefined
+          ) {
+            const metaProfile = normalizePipelineProfile(rawDispatchMeta.pipelineProfile, '');
+            if (metaProfile) rawDispatchMeta.pipeline_profile = metaProfile;
+          }
+          delete rawDispatchMeta.pipelineProfile;
+        }
         normalizedPayload = {
           ...normalizedPayload,
           target_item_id: targetItem.id,
@@ -3191,12 +3248,15 @@ export class DbStore {
             normalizedPayload.target_runner_id ?? normalizedPayload.targetRunnerId ?? ''
           ).trim(),
           ...(reqDeliveryPolicy ? { delivery_policy: reqDeliveryPolicy } : {}),
+          ...(reqPipelineProfile ? { pipeline_profile: reqPipelineProfile } : {}),
           ...(reqBatchItems.length > 0 ? { batch_items: reqBatchItems } : {}),
           ...(hasValidSandbox ? { sandbox: normalizedPayload.sandbox } : {}),
           ...(rawDispatchMeta ? { metadata: rawDispatchMeta } : {}),
         };
         if (!hasValidSandbox) delete normalizedPayload.sandbox;
         if (!rawDispatchMeta) delete normalizedPayload.metadata;
+        if (!reqPipelineProfile) delete normalizedPayload.pipeline_profile;
+        delete normalizedPayload.pipelineProfile;
         delete normalizedPayload.deliveryPolicy;
         delete normalizedPayload.batchItems;
         const sourceId = itemId || targetItem.id;
@@ -3622,6 +3682,8 @@ export class DbStore {
       createTickets = false,
       followUpAction = '',
       deliveryPolicy = '',
+      pipelineProfile,
+      pipeline_profile,
       forceAgentSandbox = false,
       clarifyAnswers,
       stopClarifying = false,
@@ -3631,6 +3693,14 @@ export class DbStore {
       reasoningEffort,
     } = {}
   ) {
+    const approveProfileCheck = validatePipelineProfileCandidates(
+      pipelineProfile,
+      pipeline_profile
+    );
+    if (!approveProfileCheck.ok) {
+      throw createInvalidPipelineProfileError(approveProfileCheck.error);
+    }
+    const overridePipelineProfile = approveProfileCheck.value;
     return withTransaction(this.pool, async (client) => {
       const pRes = await client.query('SELECT * FROM proposals WHERE id = $1 FOR UPDATE', [
         proposalId,
@@ -3702,8 +3772,20 @@ export class DbStore {
           payload.metadata && typeof payload.metadata === 'object' && !Array.isArray(payload.metadata)
             ? { ...payload.metadata }
             : {};
+        const reqPipelineProfile = normalizePipelineProfile(
+          payload.pipeline_profile ??
+            payload.pipelineProfile ??
+            payloadMeta.pipeline_profile ??
+            payloadMeta.pipelineProfile,
+          ''
+        );
+        const effectivePipelineProfile = overridePipelineProfile || reqPipelineProfile;
+        const pipelineProfileChanged =
+          Boolean(overridePipelineProfile) &&
+          effectivePipelineProfile !== (reqPipelineProfile || DEFAULT_PIPELINE_PROFILE);
         const dispatchMetadata = {
           ...payloadMeta,
+          ...(effectivePipelineProfile ? { pipeline_profile: effectivePipelineProfile } : {}),
           ...(Array.isArray(payload.batch_items) && payload.batch_items.length > 0
             ? { batch_items: normalizeBatchItems(payload.batch_items) }
             : {}),
@@ -3723,6 +3805,7 @@ export class DbStore {
               }
             : {}),
         };
+        delete dispatchMetadata.pipelineProfile;
 
         const dispatched = await this._enqueueSessionWithClient(client, {
           itemId: targetId,
@@ -3740,6 +3823,7 @@ export class DbStore {
           targetRunnerId: payload.target_runner_id ?? payload.targetRunnerId ?? undefined,
           author: interAgent ? interAgent.sender_name || interAgent.source_item_id || author : author,
           deliveryPolicy: payload.delivery_policy || payload.deliveryPolicy || '',
+          pipelineProfile: effectivePipelineProfile || undefined,
           metadata: dispatchMetadata,
           excludeProposalIds: [proposalId],
         });
@@ -3759,11 +3843,15 @@ export class DbStore {
           requested_model: reqModel,
           effort: dispatchedSession.reasoning_effort || effectiveEffort,
           requested_effort: reqEffort,
+          pipeline_profile:
+            dispatchedSession.metadata?.pipeline_profile || effectivePipelineProfile || '',
+          requested_pipeline_profile: reqPipelineProfile,
           overridden:
             effectiveAction !== reqAction ||
             harnessChanged ||
             effectiveModel !== reqModel ||
-            effectiveEffort !== reqEffort,
+            effectiveEffort !== reqEffort ||
+            pipelineProfileChanged,
           dispatched_session_id: dispatchedSession.id,
           decidedBy: String(author || 'user'),
           decidedAt: new Date().toISOString(),
@@ -3981,6 +4069,9 @@ export class DbStore {
               deliveryPolicy || payload.delivery_policy || payload.deliveryPolicy,
               DEFAULT_DELIVERY_POLICY
             );
+            const effectivePlanPipelineProfile =
+              overridePipelineProfile ||
+              normalizePipelineProfile(payload.pipeline_profile ?? payload.pipelineProfile, '');
             const continueMessage = trimmedNote
               ? `Plan approved! ${trimmedNote}`
               : effectiveFollowUpAction === 'orchestrate'
@@ -3996,6 +4087,7 @@ export class DbStore {
               reasoningEffort: (reasoningEffort !== undefined ? reasoningEffort : effort) || '',
               author,
               deliveryPolicy: effectiveDeliveryPolicy,
+              pipelineProfile: effectivePlanPipelineProfile || undefined,
               metadata: {
                 approved_plan_proposal_id: proposalId,
               },
@@ -4018,6 +4110,9 @@ export class DbStore {
               continued: true,
               action: effectiveFollowUpAction,
               delivery_policy: effectiveDeliveryPolicy,
+              ...(effectivePlanPipelineProfile
+                ? { pipeline_profile: effectivePlanPipelineProfile }
+                : {}),
               dispatched_session_id: continued.session.id,
               decidedBy: String(author || 'user'),
               decidedAt: new Date().toISOString(),
@@ -4924,7 +5019,23 @@ export class DbStore {
   }
 
   async updateHarnessSettings({ defaultHarness, defaultModel, orchestration, project, harness, model } = {}) {
+    if (orchestration && typeof orchestration === 'object') {
+      const orchProfileCheck = validatePipelineProfileCandidates(
+        orchestration.pipelineProfile,
+        orchestration.pipeline_profile
+      );
+      if (!orchProfileCheck.ok) {
+        throw createInvalidPipelineProfileError(orchProfileCheck.error);
+      }
+    }
     const current = await this.getHarnessSettings();
+    const incomingOrchProfile =
+      orchestration && typeof orchestration === 'object'
+        ? normalizePipelineProfile(
+            orchestration.pipelineProfile ?? orchestration.pipeline_profile,
+            ''
+          )
+        : '';
     const next = {
       defaultHarness:
         defaultHarness !== undefined
@@ -4937,6 +5048,10 @@ export class DbStore {
           ? normalizeOrchestrationConfig({
               ...current.orchestration,
               ...(orchestration && typeof orchestration === 'object' ? orchestration : {}),
+              pipelineProfile:
+                incomingOrchProfile ||
+                current.orchestration?.pipelineProfile ||
+                DEFAULT_PIPELINE_PROFILE,
               stages: {
                 ...(current.orchestration?.stages || {}),
                 ...(orchestration?.stages && typeof orchestration.stages === 'object'

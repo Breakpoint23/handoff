@@ -22,16 +22,17 @@ export const DESIGN_RUBRIC_STAGES = Object.freeze([
 
 export const DESIGN_RUBRIC_BLOCKS = Object.freeze({
   plan: `### Engineering & Solution Design Rubric
-Scale: **Tier 1** (fix), **Tier 2** (feature, 2-3 options), **Tier 3** (arch/perf).
+Scale: **Tier 1** (fix), **Tier 2** (feature), **Tier 3** (arch/perf).
 1. **Reuse:** repo helpers/modules first.
-2. **Invariants:** clean data, single source of truth, schema/store parity.
-3. **Complexity & I/O:** no O(n^2), N+1, unbounded growth, blocking I/O.
-4. **Deps:** prefer stdlib/repo libs over custom crypto/parsers; obey \`AGENTS.md\`.
-5. **YAGNI:** simplest optimal option; skip speculative abstractions.
+2. **Invariants:** clean state, schema/store parity.
+3. **Complexity:** no O(n^2), N+1, unbounded/blocking I/O.
+4. **Deps:** stdlib/repo libs over custom parsers; obey \`AGENTS.md\`.
+5. **YAGNI:** simplest option; no speculative abstractions.
 6. **Failure modes & tests:** edge cases, cleanup paths, deterministic tests.
 **Empirical Probes:** Tier 2/3 perf/query: run non-mutating tests or \`/tmp\` benchmarks on synthetic data; keep \`git status\` clean, never mutate repo/DB, never install deps, log in options table.
 **External Docs (Opt-In):** Tier 2/3 APIs/protocols/RFCs/libs: verify via read-only web search (skip Tier 1 fixes; disclose if unavailable; never fabricate URLs).
-**Visuals (Opt-In):** Tier 2/3 flow/UI: optional \`flow-diff\`, \`mermaid\`, or zero-JS \`ui-preview\` (omit for trivial Tier 1).`,
+**Visuals (Opt-In):** Tier 2/3 flow/UI: optional \`flow-diff\`, \`mermaid\`, or zero-JS \`ui-preview\` (omit for trivial Tier 1).
+**Scope:** If oversized for one slice, halt with \`NEEDS SPLIT:\`.`,
 
   explore: `### Exploration Design Lens
 Stay strictly read-only and surface the concrete engineering facts downstream stages need to avoid slop:
@@ -46,7 +47,8 @@ Deliver the simplest optimal solution aligned with the approved plan and repo \`
 - Keep modules small and cohesive (extract focused modules rather than bloating god-files) and maintain schema/store/test parity.
 - Guard state invariants, error/timeout/cleanup paths, and complexity/I/O (no accidental O(n^2), N+1 queries, or unbounded memory).
 - Apply YAGNI: skip speculative abstractions, unused flags, and premature indirection.
-- **Pre-commit self-audit:** inspect \`git diff\` and \`git status\` before committing to catch logic bugs, edge cases, security flaws, missing critical tests, or unintended file edits.`,
+- **Pre-commit self-audit:** inspect \`git diff\` and \`git status\` before committing to catch logic bugs, edge cases, security flaws, missing critical tests, or unintended file edits.
+- **Oversized scope:** if scope exceeds one clean vertical slice, stop with \`NEEDS SPLIT:\` and propose smaller tickets.`,
 
   review: `### Objective Two-Bucket Review Rubric
 Classify every finding strictly into Blocking vs. Non-blocking so reviews catch real slop without nitpick loops:
@@ -80,14 +82,15 @@ Lead with **External State-of-the-Art Research**, then ground recommendations in
   4. Prefer stdlib/repo deps over custom crypto/parsers; honor \`AGENTS.md\`.
   5. Apply YAGNI: prefer simpler options over hype.
   6. Cover failure modes, tests, and non-mutating empirical probes.
-- **Visual Previews (Opt-In):** For Tier 2/3 flow/UI plans, optionally include \`flow-diff\`, \`mermaid\`, or static zero-JS \`ui-preview\` (omit for Tier 1 fixes).`,
+- **Visual Previews (Opt-In):** For Tier 2/3 flow/UI plans, optionally include \`flow-diff\`, \`mermaid\`, or static zero-JS \`ui-preview\` (omit for Tier 1 fixes).
+- **Ticket Sizing:** Keep tickets small vertical slices with clear acceptance criteria.`,
 
   agent_plan_review: `### Objective Agent Research & Plan Review Rubric
 Audit external research, product/UX brief, architecture, and Proposed Ticket Breakdown read-only:
 - **Blocking (\`CHANGES_REQUESTED\`)** — request revisions ONLY for concrete defects:
   - Unverified/fabricated external citations or URLs, stale versions/recency, or poor methodology fit.
   - Unverified cross-repo impacts, missed reuse, broken invariants, or \`AGENTS.md\` violations.
-  - Overlapping/misordered ticket boundaries, missing dependencies, wrong \`branch_only\` vs \`pr_approval\` ordering, YAGNI over-engineering, missing failure modes/verification, or unverified Tier 2/3 perf claims needing a non-mutating empirical probe.
+  - Overlapping/misordered/oversized ticket boundaries (favor small vertical slices), missing dependencies, wrong \`branch_only\` vs \`pr_approval\` ordering, YAGNI over-engineering, missing failure modes/verification, or unverified Tier 2/3 perf claims needing a non-mutating empirical probe.
   - Product/UX gaps (unless internal-only): missing Section 0/operational I/O, unasked product assumptions silently treated as settled, user-vision drift, or missing Decision Ledger classifications.
 - **Non-blocking (\`APPROVE\`)** — never block for wording tweaks, speculative future-proofing, or tiny-input micro-optimizations.`,
 

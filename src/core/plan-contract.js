@@ -246,3 +246,82 @@ export function buildPlanContractRetryPrompt({
 
   return lines.join('\n');
 }
+
+const APPROVED_BRIEF_HEADING_RE =
+  /^[ ]{0,3}#{1,6}\s+(?:(?:section\s*)?0[\s.):—-]+)?(?:intent\s*(?:&|and)\s*interaction\s*brief|approved(?:\s+agent)?\s+brief|brief\s*(?:&|and)\s*macro\s*baseline|macro\s*baseline)\b/i;
+const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})([^\n]*)$/;
+const FENCE_CLOSE_RE = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/;
+
+/**
+ * Detect whether a ticket body carries forward an approved Workspace/Project Agent Brief
+ * (unfenced Brief / Macro Baseline heading) AND a closed, non-empty fenced `acceptance` block
+ * (`cmd: <id>` lines are treated as informational content).
+ *
+ * Linear O(n) single-pass CommonMark fence scan; CRLF/LF safe.
+ * Intentionally separate from `hasExistingPlan()`, which remains strictly for finalized
+ * ticket micro-plan headings / `kind === 'plan'` messages.
+ */
+export function hasApprovedAgentBrief(body) {
+  const raw = String(body || '');
+  if (!raw.trim()) return false;
+
+  const lines = raw.split(/\r?\n/);
+  let hasBriefHeading = false;
+  let hasClosedAcceptanceBlock = false;
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let inAcceptanceFence = false;
+  let acceptanceHasContent = false;
+
+  for (const line of lines) {
+    if (!inFence) {
+      const openMatch = line.match(FENCE_OPEN_RE);
+      if (openMatch) {
+        const marker = openMatch[1];
+        const info = openMatch[2] || '';
+        // CommonMark: backtick fence info strings cannot contain backticks
+        if (marker[0] === '`' && info.includes('`')) {
+          if (!hasBriefHeading && APPROVED_BRIEF_HEADING_RE.test(line)) {
+            hasBriefHeading = true;
+          }
+          continue;
+        }
+        inFence = true;
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+        const firstToken = info.trim().split(/\s+/)[0]?.toLowerCase() || '';
+        inAcceptanceFence = firstToken === 'acceptance';
+        acceptanceHasContent = false;
+        continue;
+      }
+      if (!hasBriefHeading && APPROVED_BRIEF_HEADING_RE.test(line)) {
+        hasBriefHeading = true;
+      }
+      continue;
+    }
+
+    const closeMatch = line.match(FENCE_CLOSE_RE);
+    if (
+      closeMatch &&
+      closeMatch[1][0] === fenceChar &&
+      closeMatch[1].length >= fenceLen
+    ) {
+      if (inAcceptanceFence && acceptanceHasContent) {
+        hasClosedAcceptanceBlock = true;
+      }
+      inFence = false;
+      fenceChar = '';
+      fenceLen = 0;
+      inAcceptanceFence = false;
+      acceptanceHasContent = false;
+      continue;
+    }
+
+    if (inAcceptanceFence && !acceptanceHasContent && line.trim().length > 0) {
+      acceptanceHasContent = true;
+    }
+  }
+
+  return hasBriefHeading && hasClosedAcceptanceBlock;
+}

@@ -109,6 +109,7 @@ export async function proposeDispatch(api, opts = {}) {
   }
   const itemId = String(opts.fromItemId || opts.itemId || targetItemId).trim();
   const metadata = cleanPlainObject(opts.metadata);
+  const pipelineProfile = cleanStr(opts.pipelineProfile ?? opts.pipeline_profile);
   return api.request('/api/proposals', {
     method: 'POST',
     body: {
@@ -125,6 +126,7 @@ export async function proposeDispatch(api, opts = {}) {
           ? opts.targetRunnerId.trim()
           : opts.targetRunnerId,
       deliveryPolicy: opts.deliveryPolicy || undefined,
+      ...(pipelineProfile ? { pipelineProfile } : {}),
       batchItems: opts.batchItems || undefined,
       ...(typeof opts.sandbox === 'boolean' ? { sandbox: opts.sandbox } : {}),
       ...(metadata ? { metadata } : {}),
@@ -174,6 +176,7 @@ export async function dispatchItem(api, opts = {}) {
       ? fromItemId
       : undefined;
   const metadata = cleanPlainObject(opts.metadata);
+  const pipelineProfile = cleanStr(opts.pipelineProfile ?? opts.pipeline_profile);
   return api.request(`/api/items/${encodeURIComponent(itemId)}/dispatch`, {
     method: 'POST',
     body: {
@@ -190,6 +193,7 @@ export async function dispatchItem(api, opts = {}) {
           ? opts.targetRunnerId.trim()
           : opts.targetRunnerId,
       deliveryPolicy: opts.deliveryPolicy || undefined,
+      ...(pipelineProfile ? { pipelineProfile } : {}),
       ...(typeof opts.sandbox === 'boolean' ? { sandbox: opts.sandbox } : {}),
       ...(metadata ? { metadata } : {}),
       author: opts.author || undefined,

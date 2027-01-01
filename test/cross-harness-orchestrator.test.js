@@ -4683,3 +4683,438 @@ test('BUG-024 G5: UNKNOWN code review verdict triggers 1x stateless/stateful ver
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('FEAT-112: Ticket pipeline profiles (fast/standard/thorough), layer precedence, force propagation, and NEEDS SPLIT/APPROVAL halts', async () => {
+  const registry = createDefaultHarnessRegistry();
+  const briefBody = [
+    '## Macro Baseline & Approved Decisions',
+    '- Small vertical slice for ticket profiles.',
+    '',
+    '```acceptance',
+    'test: unit tests pass',
+    '```',
+  ].join('\n');
+  const standaloneItem = { ...sampleItem, body: 'Standalone ticket with no brief and no plan.' };
+  const briefItem = { ...sampleItem, body: briefBody };
+  const plannedItem = { ...sampleItem, body: '### Implementation Plan\n1. Step one' };
+
+  const baseResolveOpts = {
+    project: sampleProject,
+    registry,
+    allowUninstalled: true,
+    configuredDefaultHarness: 'claude',
+  };
+
+  // 1. fast profile skips Stage 1 Plan, Plan Review, and Stage QA; workspace explore.force=true MUST NOT leak
+  const fastPipe = resolveOrchestrationPipeline({
+    ...baseResolveOpts,
+    item: standaloneItem,
+    session: { id: 's-f112-fast', harness: 'claude', action: 'orchestrate', metadata: { pipeline_profile: 'fast' } },
+    config: { runner: { orchestration: { stages: { explore: { enabled: true, force: true }, qa: { enabled: true } } } } },
+    harnessSettings: {
+      defaultHarness: 'claude',
+      orchestration: { stages: { explore: { enabled: true, force: true }, qa: { enabled: true } } },
+    },
+  });
+  assert.equal(fastPipe.pipelineProfile, 'fast');
+  assert.equal(fastPipe.stages.plan.enabled, false);
+  assert.equal(fastPipe.stages.plan.force, false);
+  assert.equal(fastPipe.stages.explore.enabled, false);
+  assert.equal(fastPipe.stages.explore.force, false);
+  assert.equal(fastPipe.stages.qa.enabled, false);
+
+  // 2. standard skips Stage 1 on Brief+acceptance or existing plan, runs on standalone; explicit standard clears workspace fast/force
+  const stdBriefPipe = resolveOrchestrationPipeline({
+    ...baseResolveOpts,
+    item: briefItem,
+    session: { id: 's-f112-std-b', harness: 'claude', action: 'orchestrate', metadata: { pipeline_profile: 'standard' } },
+    harnessSettings: {
+      defaultHarness: 'claude',
+      orchestration: { pipelineProfile: 'fast', stages: { explore: { enabled: false, force: true }, qa: { enabled: false } } },
+    },
+  });
+  assert.equal(stdBriefPipe.pipelineProfile, 'standard');
+  assert.equal(stdBriefPipe.stages.plan.enabled, false);
+  assert.equal(stdBriefPipe.stages.plan.force, false);
+  assert.match(stdBriefPipe.stages.plan.skippedReason, /Approved Agent Brief/i);
+  assert.equal(stdBriefPipe.stages.qa.enabled, true);
+
+  const stdStandalonePipe = resolveOrchestrationPipeline({
+    ...baseResolveOpts,
+    item: standaloneItem,
+    session: { id: 's-f112-std-s', harness: 'claude', action: 'orchestrate', metadata: { pipeline_profile: 'standard' } },
+    harnessSettings: {
+      defaultHarness: 'claude',
+      orchestration: { pipelineProfile: 'fast', stages: { explore: { enabled: false }, qa: { enabled: false } } },
+    },
+  });
+  assert.equal(stdStandalonePipe.pipelineProfile, 'standard');
+  assert.equal(stdStandalonePipe.stages.plan.enabled, true);
+  assert.equal(stdStandalonePipe.stages.plan.force, false);
+  assert.equal(stdStandalonePipe.stages.qa.enabled, true);
+
+  // 3. thorough sets force=true on stages.plan and runs Stage 1 even when plan or brief exists (overriding workspace explore.enabled=false)
+  const thoroughPipe = resolveOrchestrationPipeline({
+    ...baseResolveOpts,
+    item: plannedItem,
+    recentMessages: [{ kind: 'plan', content: '### Proposed Plan\n1. Existing' }],
+    session: { id: 's-f112-thor', harness: 'claude', action: 'orchestrate', metadata: { pipeline_profile: 'thorough' } },
+    harnessSettings: {
+      defaultHarness: 'claude',
+      orchestration: { stages: { explore: { enabled: false, force: false } } },
+    },
+  });
+  assert.equal(thoroughPipe.pipelineProfile, 'thorough');
+  assert.equal(thoroughPipe.stages.plan.enabled, true);
+  assert.equal(thoroughPipe.stages.plan.force, true);
+  assert.equal(thoroughPipe.stages.explore.force, true);
+
+  // 4. Explicit sessionOrch overrides survive profilePreset in both resolveOrchestrationPipeline() and runCrossHarnessOrchestration()
+  const fastWithSessionPlan = resolveOrchestrationPipeline({
+    ...baseResolveOpts,
+    item: standaloneItem,
+    session: {
+      id: 's-f112-fast-ovr',
+      harness: 'claude',
+      action: 'orchestrate',
+      metadata: {
+        pipeline_profile: 'fast',
+        orchestration: { stages: { explore: { enabled: true } } },
+      },
+    },
+  });
+  assert.equal(fastWithSessionPlan.pipelineProfile, 'fast');
+  assert.equal(fastWithSessionPlan.stages.plan.enabled, true);
+  assert.equal(fastWithSessionPlan.stages.qa.enabled, false);
+
+  const thoroughWithSessionForceFalse = resolveOrchestrationPipeline({
+    ...baseResolveOpts,
+    item: briefItem,
+    session: {
+      id: 's-f112-thor-ovr',
+      harness: 'claude',
+      action: 'orchestrate',
+      metadata: {
+        pipeline_profile: 'thorough',
+        orchestration: { stages: { plan: { force: false } } },
+      },
+    },
+  });
+  assert.equal(thoroughWithSessionForceFalse.pipelineProfile, 'thorough');
+  assert.equal(thoroughWithSessionForceFalse.stages.plan.force, false);
+  assert.equal(thoroughWithSessionForceFalse.stages.plan.enabled, false);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-feat112-orch-'));
+  try {
+    // 5. Execution check: thorough runs Stage 1 Plan + Plan Review even when brief + existing plan exist
+    const thoroughStages = [];
+    const tThor = makeBaseTargets({
+      plannerHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        thoroughStages.push(st);
+        if (st === 'stage-plan') {
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'thor-plan-1',
+            response:
+              '### Micro Implementation Plan\n1. Update `src/core/orchestrator.js` and `src/core/cross-harness-orchestrator.js` to propagate `force`.\n2. Run `npm test` and syntax checks to verify all profile combinations.',
+            durationMs: 15,
+          };
+        }
+        if (st === 'stage-implement') {
+          return { ok: true, code: 0, externalSessionId: 'thor-impl-1', response: 'Committed locally.', durationMs: 20 };
+        }
+        if (st === 'stage-deliver') {
+          return { ok: true, code: 0, externalSessionId: 'thor-impl-1', response: 'Pushed branch.', durationMs: 15 };
+        }
+        throw new Error(`Unexpected planner/implement stage: ${st}`);
+      },
+      reviewHandler: async (opts) => {
+        thoroughStages.push(opts.env.HANDOFF_ORCHESTRATE_STAGE);
+        return { ok: true, code: 0, externalSessionId: 'thor-rev-1', response: 'VERDICT: APPROVE\n- Looks solid.', durationMs: 10 };
+      },
+    });
+    const resThor = await runCrossHarnessOrchestration({
+      pipeline: {
+        engine: 'runner',
+        pipelineProfile: 'thorough',
+        maxReviewCycles: 1,
+        stages: {
+          plan: { ...tThor.plannerTarget, enabled: true, force: true, skipProfile: 'thorough' },
+          explore: { ...tThor.exploreTarget, enabled: true, force: true, skipProfile: 'thorough' },
+          implement: tThor.plannerTarget,
+          review: tThor.reviewTarget,
+          qa: { stage: 'qa', enabled: false },
+        },
+      },
+      session: {
+        id: 's-f112-exec-thor',
+        harness: 'claude',
+        action: 'orchestrate',
+        metadata: { delivery_policy: 'branch_only', pipeline_profile: 'thorough', target_branch: 'v2' },
+      },
+      item: plannedItem,
+      recentMessages: [{ kind: 'plan', content: '### Proposed Plan\n1. Existing' }],
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      inspectRepoStateFn: () => ({ branch: 'feat/feat-112', headSha: 'abc112' }),
+      logger: { log() {}, error() {} },
+    });
+    assert.equal(resThor.ok, true);
+    assert.equal(resThor.orchestrationMeta.pipelineProfile, 'thorough');
+    assert.deepEqual(thoroughStages, [
+      'stage-plan',
+      'stage-plan-review',
+      'stage-implement',
+      'stage-review',
+      'stage-deliver',
+    ]);
+
+    // 6. Execution check: fast + explicit sessionOrch.stages.explore.enabled=true runs Stage 1 on standalone ticket
+    const fastOvrStages = [];
+    const tFastOvr = makeBaseTargets({
+      plannerHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        fastOvrStages.push(st);
+        if (st === 'stage-plan') {
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'fo-plan-1',
+            response:
+              '### Micro Implementation Plan\n1. Edit `src/core/orchestrator.js` to handle explicit session overrides cleanly.\n2. Run `npm test` and verify all assertions pass.',
+            durationMs: 10,
+          };
+        }
+        return { ok: true, code: 0, externalSessionId: 'fo-impl-1', response: 'Done.', durationMs: 10 };
+      },
+      reviewHandler: async (opts) => {
+        fastOvrStages.push(opts.env.HANDOFF_ORCHESTRATE_STAGE);
+        return { ok: true, code: 0, response: 'VERDICT: APPROVE\n- Good.', durationMs: 10 };
+      },
+    });
+    const resFastOvr = await runCrossHarnessOrchestration({
+      pipeline: {
+        engine: 'runner',
+        pipelineProfile: 'fast',
+        maxReviewCycles: 1,
+        stages: {
+          plan: { ...tFastOvr.plannerTarget, enabled: true, force: false, skipProfile: 'standard' },
+          explore: { ...tFastOvr.exploreTarget, enabled: true, force: false, skipProfile: 'standard' },
+          implement: tFastOvr.plannerTarget,
+          review: tFastOvr.reviewTarget,
+          qa: { stage: 'qa', enabled: false },
+        },
+      },
+      session: {
+        id: 's-f112-exec-fast-ovr',
+        harness: 'claude',
+        action: 'orchestrate',
+        metadata: {
+          delivery_policy: 'branch_only',
+          pipeline_profile: 'fast',
+          orchestration: { stages: { explore: { enabled: true } } },
+          target_branch: 'v2',
+        },
+      },
+      item: standaloneItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      inspectRepoStateFn: () => ({ branch: 'feat/feat-112', headSha: 'def112' }),
+      logger: { log() {}, error() {} },
+    });
+    assert.equal(resFastOvr.ok, true);
+    assert.equal(fastOvrStages[0], 'stage-plan');
+    assert.equal(fastOvrStages[1], 'stage-plan-review');
+
+    // 7. Execution check: Stage 1 NEEDS SPLIT: halts before stage-implement and populates approvalPause
+    const splitStages = [];
+    const tSplit = makeBaseTargets({
+      plannerHandler: async (opts) => {
+        const st = opts.env.HANDOFF_ORCHESTRATE_STAGE;
+        splitStages.push(st);
+        if (st === 'stage-plan') {
+          return {
+            ok: true,
+            code: 0,
+            externalSessionId: 'split-plan-1',
+            response: 'NEEDS SPLIT: Ticket touches 5 unrelated subsystems; split into FEAT-112A and FEAT-112B.',
+            durationMs: 10,
+          };
+        }
+        throw new Error(`Stage ${st} must NOT run after Stage 1 NEEDS SPLIT:`);
+      },
+      reviewHandler: async () => {
+        throw new Error('Plan Reviewer must NOT run after Stage 1 NEEDS SPLIT:');
+      },
+    });
+    const resSplit = await runCrossHarnessOrchestration({
+      pipeline: {
+        engine: 'runner',
+        pipelineProfile: 'standard',
+        maxReviewCycles: 1,
+        stages: {
+          plan: { ...tSplit.plannerTarget, enabled: true, force: false, skipProfile: 'standard' },
+          explore: { ...tSplit.exploreTarget, enabled: true, force: false, skipProfile: 'standard' },
+          implement: tSplit.plannerTarget,
+          review: tSplit.reviewTarget,
+          qa: { stage: 'qa', enabled: false },
+        },
+      },
+      session: {
+        id: 's-f112-split',
+        harness: 'claude',
+        action: 'orchestrate',
+        metadata: { delivery_policy: 'branch_only', target_branch: 'v2' },
+      },
+      item: standaloneItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      logger: { log() {}, error() {} },
+    });
+    assert.equal(resSplit.ok, true);
+    assert.deepEqual(splitStages, ['stage-plan']);
+    assert.equal(resSplit.orchestrationMeta.approvalPause.reason, 'needs_split');
+    assert.match(resSplit.orchestrationMeta.approvalPause.summary, /NEEDS SPLIT:/);
+    assert.match(resSplit.response, /NEEDS SPLIT:/);
+
+    // 8. Stage 2 Implement NEEDS SPLIT: halts before review/delivery with approvalPause.reason === 'needs_split'
+    const implSplitStages = [];
+    const tImplSplit = makeBaseTargets({
+      implementHandler: async (opts) => {
+        implSplitStages.push(opts.env.HANDOFF_ORCHESTRATE_STAGE);
+        return {
+          ok: true,
+          code: 0,
+          response: 'NEEDS SPLIT: Implementation requires splitting backend and frontend into separate slices.',
+          durationMs: 10,
+        };
+      },
+      reviewHandler: async () => {
+        throw new Error('Code Reviewer must NOT run after Implementer NEEDS SPLIT:');
+      },
+    });
+    const resImplSplit = await runCrossHarnessOrchestration({
+      pipeline: {
+        engine: 'runner',
+        pipelineProfile: 'fast',
+        maxReviewCycles: 1,
+        stages: {
+          plan: { ...tImplSplit.plannerTarget, enabled: false, force: false, skipProfile: 'fast' },
+          explore: { ...tImplSplit.exploreTarget, enabled: false, force: false, skipProfile: 'fast' },
+          implement: tImplSplit.plannerTarget,
+          review: tImplSplit.reviewTarget,
+          qa: { stage: 'qa', enabled: false },
+        },
+      },
+      session: {
+        id: 's-f112-impl-split',
+        harness: 'claude',
+        action: 'orchestrate',
+        metadata: { delivery_policy: 'branch_only', pipeline_profile: 'fast', target_branch: 'v2' },
+      },
+      item: standaloneItem,
+      project: sampleProject,
+      cwd: tmpDir,
+      logsDir: tmpDir,
+      logger: { log() {}, error() {} },
+    });
+    assert.equal(resImplSplit.ok, true);
+    assert.deepEqual(implSplitStages, ['stage-implement']);
+    assert.equal(resImplSplit.orchestrationMeta.approvalPause.reason, 'needs_split');
+    assert.match(resImplSplit.response, /NEEDS SPLIT:/);
+
+    // 9. Runner integration: orchestrate Stage 1 NEEDS SPLIT: halts before stage-implement and emits non-empty mode='approval' card with pause_reason='needs_split'
+    const store = new MemoryDbStore();
+    await store.createProject({ name: 'Handoff', slug: 'handoff', default_branch: 'v2' });
+    await store.updateHarnessSettings({
+      defaultHarness: 'claude',
+      orchestration: {
+        engine: 'runner',
+        maxReviewCycles: 1,
+        stages: {
+          explore: { enabled: true, harness: 'claude' },
+          implement: { enabled: true, harness: 'claude' },
+          review: { enabled: true, harness: 'codex' },
+        },
+      },
+    });
+    const runnerItem = await store.createItem({
+      project: 'handoff',
+      type: 'feature',
+      title: 'Oversized Orchestrate Ticket',
+      body: 'Standalone ticket exceeding a single vertical slice.',
+    });
+    const { session: runnerSess } = await store.enqueueSession({
+      itemId: runnerItem.id,
+      action: 'orchestrate',
+      harness: 'claude',
+      message: 'Implement oversized ticket',
+      metadata: { delivery_policy: 'branch_only', target_branch: 'v2' },
+    });
+    const { server: runnerServer, baseUrl: runnerBaseUrl } = await startTestServer(store, {
+      runnerToken: 'tok-feat112-split',
+      auth: { username: 'admin', password: '', passwordHash: '', sessionSecret: 'test-secret' },
+    });
+    const runnerStages = [];
+    try {
+      await startRunnerLoop({
+        config: {
+          serverUrl: runnerBaseUrl,
+          runnerToken: 'tok-feat112-split',
+          runnerId: 'r-feat112-split',
+          projectPaths: { handoff: tmpDir },
+          runner: {
+            harness: 'claude',
+            maxConcurrency: 1,
+          },
+        },
+        once: true,
+        logsDir: tmpDir,
+        detectHarnessesFn: async () => ({
+          defaultHarness: 'claude',
+          installedIds: ['claude', 'codex'],
+          harnesses: registry
+            .getStaticCatalog()
+            .map((h) => ({ ...h, installed: true, authenticated: true })),
+        }),
+        detectGhFn: async () => ({ installed: false, authenticated: false, version: '' }),
+        spawnFn: async (opts) => {
+          const st = opts.env?.HANDOFF_ORCHESTRATE_STAGE || 'single';
+          runnerStages.push(st);
+          if (st === 'stage-plan') {
+            return {
+              ok: true,
+              code: 0,
+              externalSessionId: 'r-split-1',
+              response: 'NEEDS SPLIT: Scope touches 4 independent modules; split into 2 vertical slices.',
+              numTurns: 1,
+              durationMs: 15,
+            };
+          }
+          throw new Error(`Runner must NOT execute ${st} after Stage 1 NEEDS SPLIT:`);
+        },
+        logger: { log() {}, error() {} },
+      });
+
+      assert.deepEqual(runnerStages, ['stage-plan']);
+      const doneRunnerSess = await store.getSession(runnerSess.id);
+      assert.equal(doneRunnerSess.status, 'completed');
+      assert.equal(doneRunnerSess.metadata?.orchestration?.approvalPause?.reason, 'needs_split');
+      const props = await store.listProposals({ itemId: runnerItem.id, status: 'pending' });
+      assert.equal(props.length, 1);
+      assert.equal(props[0].mode, 'approval');
+      assert.equal(props[0].title, `Ticket Split Needed on ${runnerItem.id}`);
+      assert.equal(props[0].payload?.pause_reason, 'needs_split');
+      assert.match(props[0].summary, /NEEDS SPLIT:/);
+    } finally {
+      await new Promise((r) => runnerServer.close(r));
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

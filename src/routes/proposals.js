@@ -6,6 +6,7 @@ import {
   stripReservedProposalKeys,
   validateClarifyAnswers,
 } from '../core/clarify-contract.js';
+import { validatePipelineProfileCandidates } from '../core/orchestrator.js';
 
 function collectProposalSessionIds(body, headers) {
   const sessionIds = new Set();
@@ -135,35 +136,70 @@ export function createProposalHandlers({
         sendJson(res, guardRejection.status, guardRejection.body);
         return true;
       }
-      const rawPayload = body.payload || {
-        project: body.project,
-        type: body.type,
-        title: body.title,
-        status: body.status,
-        priority: body.priority,
-        labels: body.labels,
-        code_branch: body.codeBranch ?? body.code_branch ?? body.branch,
-        target_branch: body.targetBranch ?? body.target_branch ?? body.target,
-        code_pr: body.codePr ?? body.code_pr ?? body.pr,
-        chat_id: body.chatId ?? body.chat_id,
-        body: body.body,
-        append_note: body.appendNote ?? body.append_note,
-        target_item_id: body.targetItemId ?? body.target_item_id,
-        action: body.action,
-        message: body.message,
-        harness: body.harness,
-        model: body.model,
-        effort: body.effort ?? body.reasoningEffort ?? body.reasoning_effort,
-        target_runner_id: body.targetRunnerId ?? body.target_runner_id,
-        batch_items: body.batchItems ?? body.batch_items,
-        verification: body.verification ?? body.verdict,
-        delivery_policy: body.deliveryPolicy ?? body.delivery_policy,
-        change_map: body.changeMap ?? body.change_map,
-        ...(typeof body.sandbox === 'boolean' ? { sandbox: body.sandbox } : {}),
-        ...(body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
-          ? { metadata: body.metadata }
-          : {}),
-      };
+      const profileCheck = validatePipelineProfileCandidates(
+        body.pipelineProfile,
+        body.pipeline_profile,
+        body.payload?.pipelineProfile,
+        body.payload?.pipeline_profile,
+        body.metadata?.pipelineProfile,
+        body.metadata?.pipeline_profile,
+        body.payload?.metadata?.pipelineProfile,
+        body.payload?.metadata?.pipeline_profile,
+        body.metadata?.orchestration?.pipelineProfile,
+        body.metadata?.orchestration?.pipeline_profile,
+        body.payload?.metadata?.orchestration?.pipelineProfile,
+        body.payload?.metadata?.orchestration?.pipeline_profile
+      );
+      if (!profileCheck.ok) {
+        sendJson(res, 400, {
+          error: profileCheck.error,
+          code: 'INVALID_PIPELINE_PROFILE',
+        });
+        return true;
+      }
+      const topLevelProfileCheck = validatePipelineProfileCandidates(
+        body.pipelineProfile,
+        body.pipeline_profile
+      );
+      let rawPayload;
+      if (body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)) {
+        rawPayload = { ...body.payload };
+        if (topLevelProfileCheck.value) {
+          rawPayload.pipeline_profile = topLevelProfileCheck.value;
+          delete rawPayload.pipelineProfile;
+        }
+      } else {
+        rawPayload = {
+          project: body.project,
+          type: body.type,
+          title: body.title,
+          status: body.status,
+          priority: body.priority,
+          labels: body.labels,
+          code_branch: body.codeBranch ?? body.code_branch ?? body.branch,
+          target_branch: body.targetBranch ?? body.target_branch ?? body.target,
+          code_pr: body.codePr ?? body.code_pr ?? body.pr,
+          chat_id: body.chatId ?? body.chat_id,
+          body: body.body,
+          append_note: body.appendNote ?? body.append_note,
+          target_item_id: body.targetItemId ?? body.target_item_id,
+          action: body.action,
+          message: body.message,
+          harness: body.harness,
+          model: body.model,
+          effort: body.effort ?? body.reasoningEffort ?? body.reasoning_effort,
+          target_runner_id: body.targetRunnerId ?? body.target_runner_id,
+          batch_items: body.batchItems ?? body.batch_items,
+          verification: body.verification ?? body.verdict,
+          delivery_policy: body.deliveryPolicy ?? body.delivery_policy,
+          ...(profileCheck.value ? { pipeline_profile: profileCheck.value } : {}),
+          change_map: body.changeMap ?? body.change_map,
+          ...(typeof body.sandbox === 'boolean' ? { sandbox: body.sandbox } : {}),
+          ...(body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
+            ? { metadata: body.metadata }
+            : {}),
+        };
+      }
       const payload = stripReservedProposalKeys(rawPayload);
       const result = await store.createProposal({
         mode: body.mode || 'update',
@@ -263,6 +299,17 @@ export function createProposalHandlers({
         return true;
       }
       const body = await readJsonBody(req);
+      const approveProfileCheck = validatePipelineProfileCandidates(
+        body.pipelineProfile,
+        body.pipeline_profile
+      );
+      if (!approveProfileCheck.ok) {
+        sendJson(res, 400, {
+          error: approveProfileCheck.error,
+          code: 'INVALID_PIPELINE_PROFILE',
+        });
+        return true;
+      }
       const continueAgent =
         body.continueAgent !== undefined
           ? Boolean(body.continueAgent)
@@ -322,6 +369,7 @@ export function createProposalHandlers({
         createTickets,
         followUpAction: rawFollowUpAction,
         deliveryPolicy: rawDeliveryPolicy,
+        pipelineProfile: approveProfileCheck.value || undefined,
         forceAgentSandbox,
         clarifyAnswers,
         stopClarifying,
@@ -364,6 +412,7 @@ export function createProposalHandlers({
           model: body.model || '',
           reasoningEffort: body.reasoningEffort ?? body.reasoning_effort ?? body.effort ?? '',
           deliveryPolicy: rawDeliveryPolicy || 'pr_approval',
+          pipelineProfile: approveProfileCheck.value || undefined,
           forceAgentSandbox,
           author: effectiveAuth.username || 'user',
         });

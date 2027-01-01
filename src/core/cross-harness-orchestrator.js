@@ -36,8 +36,11 @@ import {
   formatWorktreeBranchGuard,
 } from './agent-bus.js';
 import {
-  hasExistingPlan,
+  DEFAULT_PIPELINE_PROFILE,
+  PIPELINE_PROFILE_PRESETS,
+  normalizePipelineProfile,
   normalizeOrchestrationConfig,
+  shouldSkipTicketPlanStage,
   parseReviewVerdict,
   truncateHeadTail,
   buildOrchestratePlanStagePrompt,
@@ -104,6 +107,23 @@ export {
 
 const NEEDS_APPROVAL_OR_SPLIT_RE = /(?:^|\n)NEEDS (?:APPROVAL|SPLIT):/i;
 
+function buildApprovalPauseMeta(summaryText) {
+  const summary = String(summaryText || '').trim();
+  return {
+    reason: /(?:^|\n)NEEDS SPLIT:/i.test(summary) ? 'needs_split' : 'needs_approval',
+    summary,
+  };
+}
+
+function mergeRawStagePair(baseRaw, overrideRaw) {
+  const hasBase = baseRaw && typeof baseRaw === 'object';
+  const hasOverride = overrideRaw && typeof overrideRaw === 'object';
+  if (!hasBase && !hasOverride) return null;
+  if (!hasOverride) return baseRaw;
+  if (!hasBase) return overrideRaw;
+  return { ...baseRaw, ...overrideRaw };
+}
+
 function hasExplicitAllowUnreviewedPlan(raw) {
   if (!raw || typeof raw !== 'object') return false;
   const camel = raw.allowUnreviewedPlan;
@@ -166,16 +186,24 @@ function mergeOrchestrationLayers(...layers) {
     const hasEngine = raw.engine !== undefined && raw.engine !== '';
     const hasCycles = raw.maxReviewCycles !== undefined || raw.max_review_cycles !== undefined;
     const hasAllowUnreviewed = hasExplicitAllowUnreviewedPlan(raw);
+    const explicitProfile = normalizePipelineProfile(
+      raw.pipelineProfile ?? raw.pipeline_profile,
+      ''
+    );
     const rawStages = raw.stages && typeof raw.stages === 'object' ? raw.stages : {};
+
+    let nextExplore = mergeStageLayer(merged.stages.explore, rawStages.explore || raw.explore);
+    nextExplore = mergeStageLayer(nextExplore, rawStages.plan || raw.plan);
 
     merged = {
       engine: hasEngine ? norm.engine : merged.engine,
+      pipelineProfile: explicitProfile || merged.pipelineProfile,
       maxReviewCycles: hasCycles ? norm.maxReviewCycles : merged.maxReviewCycles,
       allowUnreviewedPlan: hasAllowUnreviewed
         ? norm.allowUnreviewedPlan
         : merged.allowUnreviewedPlan,
       stages: {
-        explore: mergeStageLayer(merged.stages.explore, rawStages.explore || raw.explore),
+        explore: nextExplore,
         implement: mergeStageLayer(merged.stages.implement, rawStages.implement || raw.implement),
         review: mergeStageLayer(merged.stages.review, rawStages.review || raw.review),
         qa: mergeStageLayer(merged.stages.qa, rawStages.qa || raw.qa),
@@ -244,12 +272,44 @@ export function resolveOrchestrationPipeline({
   const workspaceOrch = harnessSettings?.orchestration || null;
   const runnerOrch = config?.runner?.orchestration || null;
 
+  const sessionProfile = normalizePipelineProfile(
+    sessionMeta?.pipeline_profile ??
+      sessionMeta?.pipelineProfile ??
+      sessionOrch?.pipelineProfile ??
+      sessionOrch?.pipeline_profile,
+    ''
+  );
+  const workspaceProfile = normalizePipelineProfile(
+    workspaceOrch?.pipelineProfile ?? workspaceOrch?.pipeline_profile,
+    ''
+  );
+  const runnerProfile = normalizePipelineProfile(
+    runnerOrch?.pipelineProfile ?? runnerOrch?.pipeline_profile,
+    ''
+  );
+  const pipelineProfile =
+    sessionProfile || workspaceProfile || runnerProfile || DEFAULT_PIPELINE_PROFILE;
+  const profilePreset =
+    pipelineProfile !== DEFAULT_PIPELINE_PROFILE || Boolean(sessionProfile)
+      ? PIPELINE_PROFILE_PRESETS[pipelineProfile]
+      : null;
+
   const merged = mergeOrchestrationLayers(
     runnerOrch,
     workspaceOrch,
+    profilePreset,
     sessionTopLevelAllowLayer,
     sessionOrch
   );
+  const rawSessionPlanStage = mergeRawStagePair(
+    sessionOrch?.stages?.explore || sessionOrch?.explore,
+    sessionOrch?.stages?.plan || sessionOrch?.plan
+  );
+  const skipProfile =
+    (pipelineProfile === 'fast' && rawSessionPlanStage?.enabled === true) ||
+    (pipelineProfile === 'thorough' && rawSessionPlanStage?.force === false)
+      ? DEFAULT_PIPELINE_PROFILE
+      : pipelineProfile;
   const workspaceDefaultHarness = normalizeHarnessId(
     harnessSettings?.defaultHarness || configuredDefaultHarness,
     DEFAULT_HARNESS_ID
@@ -377,24 +437,34 @@ export function resolveOrchestrationPipeline({
     explicitSessionModel: String(session?.model || '').trim(),
   });
 
-  const planExists = hasExistingPlan(item?.body, recentMessages);
+  const planForce = Boolean(merged.stages.explore?.force);
+  const planSkip = shouldSkipTicketPlanStage({
+    profile: skipProfile,
+    body: item?.body,
+    recentMessages,
+    forcePlan: planForce,
+  });
   const exploreRaw = resolveStageTarget('explore', merged.stages.explore, {
     fallbackHarness: implement.harness,
     preferFastModel: true,
   });
-  const exploreSkippedForPlan = Boolean(planExists && !merged.stages.explore?.force);
+  const exploreSkipped = Boolean(planSkip.skip);
   const explore = {
     ...exploreRaw,
-    enabled: Boolean(exploreRaw.enabled && !exploreSkippedForPlan),
-    skippedReason: exploreSkippedForPlan ? 'Existing approved plan found in item history/chat' : '',
+    force: planForce,
+    skipProfile,
+    enabled: Boolean(exploreRaw.enabled && !exploreSkipped),
+    skippedReason: exploreSkipped ? planSkip.reason : '',
   };
 
   // Stage 1 Plan defaults to the Implementer's primary harness/model (matching standalone action=plan),
-  // while honoring stages.explore.enabled === false as an opt-out.
+  // while honoring stages.explore.enabled === false as an opt-out and stages.explore.force as a force-run override.
   const plan = {
     ...implement,
     stage: 'plan',
-    enabled: Boolean(exploreRaw.enabled && !exploreSkippedForPlan),
+    force: planForce,
+    skipProfile,
+    enabled: Boolean(exploreRaw.enabled && !exploreSkipped),
     skippedReason: explore.skippedReason,
   };
 
@@ -454,6 +524,7 @@ export function resolveOrchestrationPipeline({
 
   return {
     engine: merged.engine,
+    pipelineProfile,
     maxReviewCycles: merged.maxReviewCycles,
     allowUnreviewedPlan: Boolean(merged.allowUnreviewedPlan),
     stages: {
@@ -2220,6 +2291,8 @@ export async function runQuickWorkWithReview({
   let fixSummary = '';
   let fixCyclesCompleted = 0;
   let stoppedForApproval = false;
+  let approvalPauseSummary = '';
+  let approvalPause = null;
 
   // ---- Stage 1: Implement (local feature-branch commit only) ----
   const effectiveImplementPrompt = appendWorkerWorktreeContext(
@@ -2256,8 +2329,10 @@ export async function runQuickWorkWithReview({
     return buildQuickWorkResult();
   }
 
-  if (/(?:^|\n)NEEDS APPROVAL:/i.test(implementSummary)) {
+  if (NEEDS_APPROVAL_OR_SPLIT_RE.test(implementSummary)) {
     stoppedForApproval = true;
+    approvalPauseSummary = implementSummary;
+    approvalPause = buildApprovalPauseMeta(implementSummary);
     return buildQuickWorkResult();
   }
 
@@ -2351,8 +2426,10 @@ export async function runQuickWorkWithReview({
         return buildQuickWorkResult();
       }
 
-      if (/(?:^|\n)NEEDS APPROVAL:/i.test(fixSummary)) {
+      if (NEEDS_APPROVAL_OR_SPLIT_RE.test(fixSummary)) {
         stoppedForApproval = true;
+        approvalPauseSummary = fixSummary;
+        approvalPause = buildApprovalPauseMeta(fixSummary);
         return buildQuickWorkResult();
       }
 
@@ -2375,7 +2452,7 @@ export async function runQuickWorkWithReview({
 
     let response = '';
     if (stoppedForApproval) {
-      response = fixSummary || implementSummary;
+      response = approvalPauseSummary || fixSummary || implementSummary;
     } else if (!cancelledNow && !state.quotaAlert && overallOk) {
       const repoInfo =
         typeof inspectRepoStateFn === 'function'
@@ -2446,6 +2523,7 @@ export async function runQuickWorkWithReview({
       orchestrationMeta: {
         engine: 'runner',
         mode: 'quick_work',
+        ...(approvalPause ? { approvalPause } : {}),
         reviewerVerdict: reviewVerdict,
         reviewCycles: fixCyclesCompleted,
         ...(reviewSkippedReason ? { reviewSkippedReason } : {}),
@@ -2602,13 +2680,27 @@ export async function runCrossHarnessOrchestration({
   const planStageSpec = pipeline.stages.plan || {
     ...implement,
     stage: 'plan',
+    force: Boolean(explore?.force),
+    skipProfile: explore?.skipProfile || '',
     enabled: Boolean(explore?.enabled),
     skippedReason: explore?.skippedReason || '',
   };
 
-  // ---- Stage 1: Plan + Independent Plan Reviewer (skipped if approved plan exists or opted out) ----
-  const planExists = hasExistingPlan(item?.body, recentMessages);
-  const shouldRunPlanStage = Boolean(planStageSpec.enabled && !planExists);
+  // ---- Stage 1: Plan + Independent Plan Reviewer (profile- and brief-aware) ----
+  const effectivePlanProfile = normalizePipelineProfile(
+    planStageSpec.skipProfile ||
+      pipeline.pipelineProfile ||
+      session?.metadata?.pipeline_profile ||
+      session?.metadata?.pipelineProfile,
+    DEFAULT_PIPELINE_PROFILE
+  );
+  const planSkip = shouldSkipTicketPlanStage({
+    profile: effectivePlanProfile,
+    body: item?.body,
+    recentMessages,
+    forcePlan: Boolean(planStageSpec.force),
+  });
+  const shouldRunPlanStage = Boolean(planStageSpec.enabled && !planSkip.skip);
 
   if (shouldRunPlanStage && !isCancelled()) {
     const planPrompt = buildOrchestratePlanStagePrompt({
@@ -2656,10 +2748,7 @@ export async function runCrossHarnessOrchestration({
     if (NEEDS_APPROVAL_OR_SPLIT_RE.test(planBrief)) {
       stoppedForApproval = true;
       approvalPauseSummary = planBrief;
-      approvalPause = {
-        reason: /(?:^|\n)NEEDS SPLIT:/i.test(planBrief) ? 'needs_split' : 'needs_approval',
-        summary: planBrief,
-      };
+      approvalPause = buildApprovalPauseMeta(planBrief);
       return buildFinalResult();
     }
 
@@ -2673,7 +2762,7 @@ export async function runCrossHarnessOrchestration({
       };
       return buildFinalResult();
     }
-  } else if (planStageSpec.skippedReason || planExists) {
+  } else if (planStageSpec.skippedReason || planSkip.skip) {
     state.stageRecords.push({
       stage: 'stage-plan',
       role: 'Planner',
@@ -2684,7 +2773,7 @@ export async function runCrossHarnessOrchestration({
       durationMs: 0,
       tokens: 0,
       externalSessionId: '',
-      skippedReason: planStageSpec.skippedReason || 'Existing approved plan found in item history/chat',
+      skippedReason: planStageSpec.skippedReason || planSkip.reason,
     });
   }
 
@@ -2736,8 +2825,10 @@ export async function runCrossHarnessOrchestration({
     return buildFinalResult();
   }
 
-  if (/(?:^|\n)NEEDS APPROVAL:/i.test(implementSummary)) {
+  if (NEEDS_APPROVAL_OR_SPLIT_RE.test(implementSummary)) {
     stoppedForApproval = true;
+    approvalPauseSummary = implementSummary;
+    approvalPause = buildApprovalPauseMeta(implementSummary);
     return buildFinalResult();
   }
 
@@ -2894,8 +2985,10 @@ export async function runCrossHarnessOrchestration({
         return buildFinalResult();
       }
 
-      if (/(?:^|\n)NEEDS APPROVAL:/i.test(fixSummary)) {
+      if (NEEDS_APPROVAL_OR_SPLIT_RE.test(fixSummary)) {
         stoppedForApproval = true;
+        approvalPauseSummary = fixSummary;
+        approvalPause = buildApprovalPauseMeta(fixSummary);
         return buildFinalResult();
       }
 
@@ -3180,8 +3273,10 @@ export async function runCrossHarnessOrchestration({
             return buildFinalResult();
           }
 
-          if (/(?:^|\n)NEEDS APPROVAL:/i.test(qaFixSummary)) {
+          if (NEEDS_APPROVAL_OR_SPLIT_RE.test(qaFixSummary)) {
             stoppedForApproval = true;
+            approvalPauseSummary = qaFixSummary;
+            approvalPause = buildApprovalPauseMeta(qaFixSummary);
             return buildFinalResult();
           }
 
@@ -3287,8 +3382,10 @@ export async function runCrossHarnessOrchestration({
       return buildFinalResult();
     }
 
-    if (/(?:^|\n)NEEDS APPROVAL:/i.test(deliverySummary)) {
+    if (NEEDS_APPROVAL_OR_SPLIT_RE.test(deliverySummary)) {
       stoppedForApproval = true;
+      approvalPauseSummary = deliverySummary;
+      approvalPause = buildApprovalPauseMeta(deliverySummary);
       return buildFinalResult();
     }
 
@@ -3593,6 +3690,12 @@ export async function runCrossHarnessOrchestration({
       quotaHarness: state.quotaHarness || sessionHarness,
       orchestrationMeta: {
         engine: 'runner',
+        pipelineProfile:
+          pipeline.pipelineProfile ||
+          normalizePipelineProfile(
+            session?.metadata?.pipeline_profile ?? session?.metadata?.pipelineProfile,
+            DEFAULT_PIPELINE_PROFILE
+          ),
         planReviewVerdict,
         planRevised,
         ...(planReviewSkippedReason ? { planReviewSkippedReason } : {}),

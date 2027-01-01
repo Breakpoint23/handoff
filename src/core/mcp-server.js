@@ -273,6 +273,11 @@ export const MCP_TOOLS = Object.freeze([
           enum: ['pr_approval', 'branch_only'],
           description: 'Delivery policy for orchestrated runs.',
         },
+        pipelineProfile: {
+          type: 'string',
+          enum: ['fast', 'standard', 'thorough'],
+          description: 'Optional ticket pipeline profile (fast, standard, or thorough).',
+        },
         batchItems: {
           oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
           description: 'Optional batch item IDs.',
@@ -335,6 +340,11 @@ export const MCP_TOOLS = Object.freeze([
         effort: { type: 'string' },
         targetRunnerId: { type: 'string' },
         deliveryPolicy: { type: 'string', enum: ['pr_approval', 'branch_only'] },
+        pipelineProfile: {
+          type: 'string',
+          enum: ['fast', 'standard', 'thorough'],
+          description: 'Optional ticket pipeline profile (fast, standard, or thorough).',
+        },
         author: { type: 'string' },
       },
       additionalProperties: false,
@@ -542,6 +552,7 @@ export function createHandoffMcpServer({
           effort: args.effort,
           targetRunnerId: args.targetRunnerId,
           deliveryPolicy: args.deliveryPolicy,
+          pipelineProfile: args.pipelineProfile ?? args.pipeline_profile,
           batchItems: args.batchItems,
           summary: args.summary,
           author: args.author || 'agent:project',
@@ -578,6 +589,7 @@ export function createHandoffMcpServer({
           effort: args.effort,
           targetRunnerId: args.targetRunnerId,
           deliveryPolicy: args.deliveryPolicy,
+          pipelineProfile: args.pipelineProfile ?? args.pipeline_profile,
           author: args.author,
           sessionId: injectedSessionId,
         });

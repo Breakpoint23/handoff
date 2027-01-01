@@ -12,6 +12,7 @@ import { getClientIp } from '../core/auth.js';
 import { isFeatureEnabled, sendFeatureDisabled } from '../core/hardening.js';
 import { isEphemeralAskSession } from '../core/agent-bus.js';
 import { ITEM_AGENT_TYPE, ITEM_QA_AGENT_TYPE } from '../core/markdown.js';
+import { validatePipelineProfileCandidates } from '../core/orchestrator.js';
 
 function coerceAgentPolicy(policy, directDispatchEnabled) {
   const base = policy || { defaultDispatchPolicy: 'approval', byProject: {} };
@@ -247,6 +248,17 @@ export function createBoardHandlers({
           return true;
         }
         const body = await readJsonBody(req);
+        const orchProfileCheck = validatePipelineProfileCandidates(
+          body.orchestration?.pipelineProfile,
+          body.orchestration?.pipeline_profile
+        );
+        if (!orchProfileCheck.ok) {
+          sendJson(res, 400, {
+            error: orchProfileCheck.error,
+            code: 'INVALID_PIPELINE_PROFILE',
+          });
+          return true;
+        }
         const harnessSettings = await store.updateHarnessSettings({
           defaultHarness: body.defaultHarness ?? body.default_harness,
           defaultModel: body.defaultModel ?? body.default_model,
@@ -627,6 +639,21 @@ export function createBoardHandlers({
           return true;
         }
         const body = await readJsonBody(req);
+        const profileCheck = validatePipelineProfileCandidates(
+          body.pipelineProfile,
+          body.pipeline_profile,
+          body.metadata?.pipelineProfile,
+          body.metadata?.pipeline_profile,
+          body.orchestration?.pipelineProfile,
+          body.orchestration?.pipeline_profile
+        );
+        if (!profileCheck.ok) {
+          sendJson(res, 400, {
+            error: profileCheck.error,
+            code: 'INVALID_PIPELINE_PROFILE',
+          });
+          return true;
+        }
         const dispatch = body.dispatch !== false;
         if (dispatch) {
           const forceAgentSandbox = !isFeatureEnabled(effectiveCfg, 'handsOnAgents');
@@ -689,6 +716,7 @@ export function createBoardHandlers({
             sandbox: body.sandbox,
             forceAgentSandbox,
             deliveryPolicy: body.deliveryPolicy ?? body.delivery_policy,
+            pipelineProfile: profileCheck.value || undefined,
             metadata:
               body.metadata || body.orchestration
                 ? {
@@ -800,6 +828,21 @@ export function createBoardHandlers({
       }
       const itemId = dispatchMatch[1];
       const body = await readJsonBody(req);
+      const profileCheck = validatePipelineProfileCandidates(
+        body.pipelineProfile,
+        body.pipeline_profile,
+        body.metadata?.pipelineProfile,
+        body.metadata?.pipeline_profile,
+        body.orchestration?.pipelineProfile,
+        body.orchestration?.pipeline_profile
+      );
+      if (!profileCheck.ok) {
+        sendJson(res, 400, {
+          error: profileCheck.error,
+          code: 'INVALID_PIPELINE_PROFILE',
+        });
+        return true;
+      }
       const forceAgentSandbox = !isFeatureEnabled(effectiveCfg, 'handsOnAgents');
       const targetItem = await store.getItem(itemId);
       const reqAction = String(body.action || 'plan').trim().toLowerCase();
@@ -858,6 +901,7 @@ export function createBoardHandlers({
         sandbox: body.sandbox,
         forceAgentSandbox,
         deliveryPolicy: body.deliveryPolicy ?? body.delivery_policy,
+        pipelineProfile: profileCheck.value || undefined,
         metadata:
           body.metadata || body.orchestration
             ? {

@@ -1593,3 +1593,287 @@ test('Clarify proposals classify as Live Blockers, render Answer Questions butto
     'dismissed'
   );
 });
+
+test('FEAT-112: pipelineProfile validates with HTTP 400 and flows end-to-end across REST routes, MemoryDbStore, and DbStore SQL parity', async () => {
+  const store = new MemoryDbStore();
+  const { server, baseUrl } = await startTestServer(store, {
+    auth: { passwordHash: '', password: '' },
+    runnerToken: '',
+  });
+
+  try {
+    await store.createProject({ name: 'Handoff', slug: 'handoff' });
+    const item = await store.createItem({
+      project: 'handoff',
+      type: 'feature',
+      title: 'Pipeline Profile Target',
+      status: 'todo',
+    });
+    const agent = await store.ensureProjectAgent('handoff');
+
+    // 1. HTTP 400 on invalid pipelineProfile across /messages, /dispatch, /proposals (top-level & nested payload/metadata), /approve, and /settings/harness
+    const badMsg = await fetch(`${baseUrl}/api/items/${item.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({ action: 'orchestrate', content: 'Go', pipelineProfile: 'auto' }),
+    });
+    assert.equal(badMsg.status, 400);
+    assert.equal((await badMsg.json()).code, 'INVALID_PIPELINE_PROFILE');
+
+    const badDispatch = await fetch(`${baseUrl}/api/items/${item.id}/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({ action: 'orchestrate', metadata: { pipeline_profile: 'turbo' } }),
+    });
+    assert.equal(badDispatch.status, 400);
+    assert.equal((await badDispatch.json()).code, 'INVALID_PIPELINE_PROFILE');
+
+    const badPropNested = await fetch(`${baseUrl}/api/proposals`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({
+        mode: 'dispatch',
+        itemId: agent.id,
+        payload: { target_item_id: item.id, action: 'orchestrate', pipelineProfile: 'ultra' },
+      }),
+    });
+    assert.equal(badPropNested.status, 400);
+    assert.equal((await badPropNested.json()).code, 'INVALID_PIPELINE_PROFILE');
+
+    const badHarness = await fetch(`${baseUrl}/api/settings/harness`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({ orchestration: { pipelineProfile: 'invalid' } }),
+    });
+    assert.equal(badHarness.status, 400);
+    assert.equal((await badHarness.json()).code, 'INVALID_PIPELINE_PROFILE');
+
+    // 2. Valid PUT /api/settings/harness persists pipelineProfile & folds stages.plan
+    const okHarness = await fetch(`${baseUrl}/api/settings/harness`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({
+        orchestration: { pipeline_profile: 'thorough', stages: { plan: { force: true } } },
+      }),
+    });
+    assert.equal(okHarness.status, 200);
+    const harnessJson = await okHarness.json();
+    assert.equal(harnessJson.harnessSettings.orchestration.pipelineProfile, 'thorough');
+    assert.equal(harnessJson.harnessSettings.orchestration.stages.explore.force, true);
+
+    // 3. POST /api/items/:id/messages persists canonical session.metadata.pipeline_profile
+    const okMsg = await fetch(`${baseUrl}/api/items/${item.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({ action: 'orchestrate', content: 'Run fast', pipelineProfile: 'fast' }),
+    });
+    assert.equal(okMsg.status, 201);
+    const msgJson = await okMsg.json();
+    assert.equal(msgJson.session.metadata.pipeline_profile, 'fast');
+    assert.equal(msgJson.session.metadata.pipelineProfile, undefined);
+    assert.equal(msgJson.message.metadata.pipeline_profile, 'fast');
+
+    // 4. POST /api/items/:id/dispatch persists canonical session.metadata.pipeline_profile
+    const okDisp = await fetch(`${baseUrl}/api/items/${item.id}/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({ action: 'orchestrate', message: 'Run thorough', pipeline_profile: 'thorough' }),
+    });
+    assert.equal(okDisp.status, 201);
+    const dispJson = await okDisp.json();
+    assert.equal(dispJson.session.metadata.pipeline_profile, 'thorough');
+    assert.equal(dispJson.message.metadata.pipeline_profile, 'thorough');
+
+    // 5. POST /api/proposals (mode='dispatch') merges top-level pipelineProfile even when body.payload is supplied
+    const okProp = await fetch(`${baseUrl}/api/proposals`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({
+        mode: 'dispatch',
+        itemId: agent.id,
+        pipelineProfile: 'fast',
+        payload: { target_item_id: item.id, action: 'orchestrate', message: 'Ship slice' },
+      }),
+    });
+    assert.equal(okProp.status, 201);
+    const propJson = await okProp.json();
+    assert.equal(propJson.proposal.payload.pipeline_profile, 'fast');
+    assert.equal(propJson.proposal.payload.pipelineProfile, undefined);
+
+    // 6. POST /api/proposals/:id/approve rejects invalid pipelineProfile with 400 and applies valid Dispatch Card override
+    const badApprove = await fetch(`${baseUrl}/api/proposals/${propJson.proposal.id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({ pipelineProfile: 'bogus' }),
+    });
+    assert.equal(badApprove.status, 400);
+    assert.equal((await badApprove.json()).code, 'INVALID_PIPELINE_PROFILE');
+
+    const okApprove = await fetch(`${baseUrl}/api/proposals/${propJson.proposal.id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({ pipelineProfile: 'thorough' }),
+    });
+    assert.equal(okApprove.status, 200);
+    const approveJson = await okApprove.json();
+    assert.equal(approveJson.dispatchedSession.metadata.pipeline_profile, 'thorough');
+    assert.equal(approveJson.proposal.payload.resolution.pipeline_profile, 'thorough');
+    assert.equal(approveJson.proposal.payload.resolution.requested_pipeline_profile, 'fast');
+    assert.equal(approveJson.proposal.payload.resolution.overridden, true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+
+  // 7. DbStore SQL parity for Dispatch Card pipelineProfile override & 400-tagged invalid validation
+  const queries = [];
+  const fakePool = {
+    async connect() {
+      return {
+        async query(sql, params) {
+          queries.push({ sql, params });
+          if (/^BEGIN|^COMMIT|^ROLLBACK/i.test(sql.trim())) return { rows: [] };
+          if (sql.includes('FROM proposals WHERE id = $1 FOR UPDATE')) {
+            return {
+              rows: [
+                {
+                  id: 'prop-db-112',
+                  mode: 'dispatch',
+                  item_id: 'AGENT-HANDOFF',
+                  session_id: null,
+                  message_id: null,
+                  title: 'Dispatch FEAT-112',
+                  summary: 'Run pipeline',
+                  author: 'agent:project',
+                  status: 'pending',
+                  payload: {
+                    target_item_id: 'FEAT-112',
+                    action: 'orchestrate',
+                    message: 'Execute slice',
+                    pipeline_profile: 'fast',
+                    metadata: { batch_items: ['FEAT-112'] },
+                  },
+                },
+              ],
+            };
+          }
+          if (/FROM items\b[\s\S]*LOWER\((?:i\.)?id\)\s*=\s*LOWER\(\$1\)/i.test(sql)) {
+            const reqId = String(params[0] || '');
+            const isAgentRow = reqId.toUpperCase() === 'AGENT-HANDOFF';
+            return {
+              rows: [
+                {
+                  id: isAgentRow ? 'AGENT-HANDOFF' : 'FEAT-112',
+                  project_slug: 'handoff',
+                  type: isAgentRow ? 'agent' : 'feature',
+                  status: 'todo',
+                  priority: 'high',
+                  title: isAgentRow ? 'Handoff Agent' : 'FEAT-112',
+                  labels: [],
+                  body: '',
+                  code_branch: '',
+                  code_pr: '',
+                  chat_id: '',
+                  chat_harness: '',
+                  chat_pref_harness: '',
+                  chat_model: '',
+                  chat_effort: '',
+                  created_at: new Date().toISOString(),
+                  updated_at: new Date().toISOString(),
+                },
+              ],
+            };
+          }
+          if (sql.includes('FROM projects WHERE slug = $1')) {
+            return { rows: [{ default_harness: '', default_model: '', preferred_runner_id: '' }] };
+          }
+          if (sql.includes('FROM app_settings')) {
+            return { rows: [] };
+          }
+          if (sql.includes('INSERT INTO agent_sessions')) {
+            return {
+              rows: [
+                {
+                  id: params[0],
+                  item_id: params[1],
+                  project_slug: params[2],
+                  harness: params[3],
+                  external_session_id: params[4],
+                  agy_conversation_id: params[5],
+                  role: 'coordinator',
+                  model: params[6],
+                  action: params[7],
+                  user_message: params[8],
+                  mode: params[9],
+                  sandbox: params[10],
+                  status: 'queued',
+                  metadata: JSON.parse(params[11]),
+                  target_runner_id: params[12],
+                  reasoning_effort: params[13],
+                  created_at: new Date().toISOString(),
+                  updated_at: new Date().toISOString(),
+                },
+              ],
+            };
+          }
+          if (sql.includes('UPDATE proposals') && sql.includes("status = 'rejected'")) {
+            return { rows: [] };
+          }
+          if (sql.includes('INSERT INTO messages')) {
+            return {
+              rows: [
+                {
+                  id: 1,
+                  item_id: params[0],
+                  session_id: params[1],
+                  sender_type: params[2],
+                  sender_name: params[3],
+                  kind: params[4],
+                  content: params[5],
+                  metadata: JSON.parse(params[6]),
+                  created_at: new Date().toISOString(),
+                },
+              ],
+            };
+          }
+          if (sql.includes('UPDATE proposals') && sql.includes("status = 'approved'")) {
+            return {
+              rows: [
+                {
+                  id: params[0],
+                  mode: 'dispatch',
+                  item_id: 'AGENT-HANDOFF',
+                  status: 'approved',
+                  payload: JSON.parse(params[2]),
+                  decision_note: params[3],
+                  resolved_at: new Date().toISOString(),
+                },
+              ],
+            };
+          }
+          return { rows: [] };
+        },
+        release() {},
+      };
+    },
+    async query() {
+      return { rows: [] };
+    },
+  };
+
+  const dbStore = new DbStore(fakePool);
+  await assert.rejects(
+    () => dbStore.approveProposal('prop-db-112', { pipelineProfile: 'bad' }),
+    (err) => err.status === 400 && err.code === 'INVALID_PIPELINE_PROFILE'
+  );
+
+  const dbApproved = await dbStore.approveProposal('prop-db-112', {
+    pipelineProfile: 'thorough',
+    author: 'alice',
+  });
+  assert.equal(dbApproved.dispatchedSession.metadata.pipeline_profile, 'thorough');
+  assert.equal(dbApproved.proposal.payload.resolution.pipeline_profile, 'thorough');
+  assert.equal(dbApproved.proposal.payload.resolution.requested_pipeline_profile, 'fast');
+  assert.equal(dbApproved.proposal.payload.resolution.overridden, true);
+  const insertSess = queries.find((q) => q.sql.includes('INSERT INTO agent_sessions'));
+  assert.equal(JSON.parse(insertSess.params[11]).pipeline_profile, 'thorough');
+});

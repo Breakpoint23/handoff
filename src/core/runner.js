@@ -2542,19 +2542,24 @@ export async function startRunnerLoop({
       };
     } else if (!createProposal && needsApproval && !wasCancelled) {
       const pauseSummary = String(approvalPauseMeta?.summary || responseText || '').trim();
+      const pauseReason =
+        approvalPauseMeta?.reason ||
+        (/(?:^|\n)NEEDS SPLIT:/i.test(pauseSummary) ? 'needs_split' : '');
       createProposal = {
         mode: 'approval',
         title:
-          approvalPauseMeta?.reason === 'unreviewed_plan'
+          pauseReason === 'unreviewed_plan'
             ? `Unreviewed Plan Approval Needed on ${item.id}`
-            : `Approval Needed on ${item.id}`,
+            : pauseReason === 'needs_split'
+              ? `Ticket Split Needed on ${item.id}`
+              : `Approval Needed on ${item.id}`,
         summary: deniedNames
           ? `Headless permission denied for: ${deniedNames}. Fix Ubuntu AppArmor userns (\`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0\`) or allow rules in \`settings.json\`.`
           : pauseSummary.slice(0, 600),
         author: agentAuthorTag,
         payload: {
           status: 'in_progress',
-          ...(approvalPauseMeta?.reason ? { pause_reason: approvalPauseMeta.reason } : {}),
+          ...(pauseReason ? { pause_reason: pauseReason } : {}),
           chat_id: resolvedExternalSessionId || undefined,
         },
         postChatMessage: true,

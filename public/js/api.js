@@ -118,6 +118,8 @@ export const api = {
     request(`./api/items/${encodeURIComponent(id)}/chat-preferences`, { method: 'PUT', body: data }),
   sendItemMessage: (id, data) =>
     request(`./api/items/${encodeURIComponent(id)}/messages`, { method: 'POST', body: data }),
+  dispatchItem: (id, data) =>
+    request(`./api/items/${encodeURIComponent(id)}/dispatch`, { method: 'POST', body: data }),
   cancelSession: (sessionId) =>
     request(`./api/sessions/${encodeURIComponent(sessionId)}/cancel`, { method: 'POST' }),
 

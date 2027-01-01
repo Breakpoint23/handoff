@@ -7,6 +7,7 @@ import {
 } from './markdown.js';
 import { normalizeHarnessId } from './harnesses/base.js';
 import { getDesignRubric } from './design-rubric.js';
+import { hasApprovedAgentBrief } from './plan-contract.js';
 import {
   formatUnreadAgentNotesBlock,
   formatInterAgentBusGuidance,
@@ -14,6 +15,91 @@ import {
   formatWorktreeBranchGuard,
   isBusMessageKind,
 } from './agent-bus.js';
+
+export { hasApprovedAgentBrief };
+
+export const VALID_PIPELINE_PROFILES = Object.freeze(['fast', 'standard', 'thorough']);
+export const DEFAULT_PIPELINE_PROFILE = 'standard';
+
+export const PIPELINE_PROFILE_PRESETS = Object.freeze({
+  fast: Object.freeze({
+    pipelineProfile: 'fast',
+    stages: Object.freeze({
+      explore: Object.freeze({ enabled: false, force: false }),
+      qa: Object.freeze({ enabled: false }),
+    }),
+  }),
+  standard: Object.freeze({
+    pipelineProfile: 'standard',
+    stages: Object.freeze({
+      explore: Object.freeze({ enabled: true, force: false }),
+      qa: Object.freeze({ enabled: true }),
+    }),
+  }),
+  thorough: Object.freeze({
+    pipelineProfile: 'thorough',
+    stages: Object.freeze({
+      explore: Object.freeze({ enabled: true, force: true }),
+    }),
+  }),
+});
+
+export function normalizePipelineProfile(raw, fallback = '') {
+  if (typeof raw !== 'string') return fallback;
+  const norm = raw.trim().toLowerCase();
+  if (!norm) return fallback;
+  return VALID_PIPELINE_PROFILES.includes(norm) ? norm : fallback;
+}
+
+export function parsePipelineProfileInput(raw) {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: '' };
+  }
+  if (typeof raw !== 'string') {
+    return {
+      ok: false,
+      value: '',
+      error: `Invalid pipelineProfile: expected one of ${VALID_PIPELINE_PROFILES.join(', ')}.`,
+    };
+  }
+  const norm = raw.trim().toLowerCase();
+  if (!norm) {
+    return { ok: true, value: '' };
+  }
+  if (!VALID_PIPELINE_PROFILES.includes(norm)) {
+    return {
+      ok: false,
+      value: '',
+      error: `Invalid pipelineProfile "${raw.trim()}". Use: ${VALID_PIPELINE_PROFILES.join(', ')}.`,
+    };
+  }
+  return { ok: true, value: norm };
+}
+
+/**
+ * Validate a priority-ordered list of candidate `pipelineProfile` inputs.
+ * Rejects if ANY candidate is non-empty and invalid; otherwise returns the first non-empty valid value.
+ */
+export function validatePipelineProfileCandidates(...candidates) {
+  let resolved = '';
+  for (const raw of candidates) {
+    const parsed = parsePipelineProfileInput(raw);
+    if (!parsed.ok) return parsed;
+    if (!resolved && parsed.value) {
+      resolved = parsed.value;
+    }
+  }
+  return { ok: true, value: resolved };
+}
+
+function mergeRawStagePair(baseRaw, overrideRaw) {
+  const hasBase = baseRaw && typeof baseRaw === 'object';
+  const hasOverride = overrideRaw && typeof overrideRaw === 'object';
+  if (!hasBase && !hasOverride) return null;
+  if (!hasOverride) return baseRaw;
+  if (!hasBase) return overrideRaw;
+  return { ...baseRaw, ...overrideRaw };
+}
 
 function getWritableWorktreeBranch(session) {
   const meta = session?.metadata && typeof session.metadata === 'object' ? session.metadata : {};
@@ -57,6 +143,10 @@ export function normalizeOrchestrationConfig(raw = null) {
   const src = raw && typeof raw === 'object' ? raw : {};
   const rawEngine = String(src.engine || '').trim().toLowerCase();
   const engine = rawEngine === 'native' || rawEngine === 'runner' ? rawEngine : 'runner';
+  const pipelineProfile = normalizePipelineProfile(
+    src.pipelineProfile ?? src.pipeline_profile,
+    DEFAULT_PIPELINE_PROFILE
+  );
   const rawCycles = src.maxReviewCycles ?? src.max_review_cycles;
   const parsedCycles =
     rawCycles !== undefined && rawCycles !== '' && rawCycles !== null ? Number(rawCycles) : 1;
@@ -69,13 +159,15 @@ export function normalizeOrchestrationConfig(raw = null) {
       ? parseBooleanFlag(rawAllowUnreviewed, false)
       : false;
   const stages = src.stages && typeof src.stages === 'object' ? src.stages : {};
+  const rawExplore = mergeRawStagePair(stages.explore || src.explore, stages.plan || src.plan);
 
   return {
     engine,
+    pipelineProfile,
     maxReviewCycles,
     allowUnreviewedPlan,
     stages: {
-      explore: normalizeStageSpec(stages.explore || src.explore, true),
+      explore: normalizeStageSpec(rawExplore, true),
       implement: normalizeStageSpec(stages.implement || src.implement, true),
       review: normalizeStageSpec(stages.review || src.review, true),
       qa: normalizeStageSpec(stages.qa || src.qa, true),
@@ -112,6 +204,48 @@ export function hasExistingPlan(body, recentMessages = []) {
     if (!m || isBusMessageKind(m.kind)) return false;
     return m.kind === 'plan' || regex.test(String(m.content || ''));
   });
+}
+
+/**
+ * Shared decision helper determining whether Stage 1 (Plan + Independent Plan Review)
+ * should be skipped for a ticket orchestration run.
+ *
+ * Used across `resolveOrchestrationPipeline()`, `runCrossHarnessOrchestration()`,
+ * and native `buildOrchestratorPrompt()`.
+ */
+export function shouldSkipTicketPlanStage({
+  profile = DEFAULT_PIPELINE_PROFILE,
+  body = '',
+  recentMessages = [],
+  forcePlan = false,
+} = {}) {
+  const effectiveProfile = normalizePipelineProfile(profile, DEFAULT_PIPELINE_PROFILE);
+  if (forcePlan === true) {
+    return { skip: false, reason: '' };
+  }
+  if (effectiveProfile === 'thorough') {
+    return { skip: false, reason: '' };
+  }
+  if (effectiveProfile === 'fast') {
+    return {
+      skip: true,
+      reason: 'Ticket pipeline profile "fast" skips Stage 1 Plan & Plan Review',
+    };
+  }
+  if (hasExistingPlan(body, recentMessages)) {
+    return {
+      skip: true,
+      reason: 'Existing approved plan found in item history/chat',
+    };
+  }
+  if (hasApprovedAgentBrief(body)) {
+    return {
+      skip: true,
+      reason:
+        'Approved Agent Brief + acceptance criteria present (standard profile skips Stage 1 Plan & Plan Review)',
+    };
+  }
+  return { skip: false, reason: '' };
 }
 
 /**
@@ -160,7 +294,43 @@ export function buildOrchestratorPrompt({
     session?.user_message ||
     item.dispatch_message ||
     'Orchestrate end-to-end implementation with independent plan and code review.';
-  const planAlreadyPresent = hasExistingPlan(item.body, recentMessages);
+  const sessionMeta =
+    session?.metadata && typeof session.metadata === 'object' ? session.metadata : {};
+  const sessionOrch =
+    sessionMeta.orchestration && typeof sessionMeta.orchestration === 'object'
+      ? sessionMeta.orchestration
+      : sessionMeta.pipeline && typeof sessionMeta.pipeline === 'object'
+        ? sessionMeta.pipeline
+        : null;
+  const pipelineProfile = normalizePipelineProfile(
+    sessionMeta.pipeline_profile ??
+      sessionMeta.pipelineProfile ??
+      sessionOrch?.pipelineProfile ??
+      sessionOrch?.pipeline_profile,
+    DEFAULT_PIPELINE_PROFILE
+  );
+  const rawPlanStage = mergeRawStagePair(
+    sessionOrch?.stages?.explore || sessionOrch?.explore,
+    sessionOrch?.stages?.plan || sessionOrch?.plan
+  );
+  const forcePlan =
+    rawPlanStage?.force !== undefined
+      ? Boolean(rawPlanStage.force)
+      : pipelineProfile === 'thorough';
+  const effectiveSkipProfile =
+    (pipelineProfile === 'fast' && rawPlanStage?.enabled === true) ||
+    (pipelineProfile === 'thorough' && rawPlanStage?.force === false)
+      ? DEFAULT_PIPELINE_PROFILE
+      : pipelineProfile;
+  const planSkip = shouldSkipTicketPlanStage({
+    profile: effectiveSkipProfile,
+    body: item.body,
+    recentMessages,
+    forcePlan,
+  });
+  const skipStage1 = planSkip.skip || rawPlanStage?.enabled === false;
+  const skipStage1Reason =
+    planSkip.reason || 'Plan stage disabled in orchestration config';
   const unreadNotesText = formatUnreadAgentNotesBlock(unreadAgentNotes);
   const unreadNotesBlock = unreadNotesText ? `\n\n${unreadNotesText}` : '';
   const activeSiblingsText = formatActiveSiblingsBlock(activeSiblings, {
@@ -177,9 +347,9 @@ export function buildOrchestratorPrompt({
   const chatIdFlag = effectiveChatId ? ` --chat-id ${effectiveChatId}` : '';
   const batchFlag = batchItems.length > 0 ? ` --batch-items ${batchItems.join(',')}` : '';
 
-  const stage1Instructions = planAlreadyPresent
+  const stage1Instructions = skipStage1
     ? `### Stage 1 — Plan Check (SKIP REDUNDANT PLANNING)
-An approved plan already exists in the item history/chat. Do NOT burn tokens re-planning or spawning a plan reviewer; go directly to Stage 2.`
+${skipStage1Reason}. Do NOT burn tokens re-planning or spawning a plan reviewer; go directly to Stage 2.`
     : `### Stage 1 — Implementation Plan & Stage 1b Independent Plan Reviewer
 Before editing any files:
 1. Inspect the relevant files read-only and draft a concise, file-exact micro implementation plan for ${item.id} (treat any approved parent Agent Research & Plan context in the ticket body/history as your macro baseline, verify live branch state, stay zero-call by default — pull-on-ambiguity via Inter-Agent Bus once available rather than mandatory planning ping-pong — and for Tier 2/3 external APIs/protocols/RFCs/libraries optionally verify exact specs via auto-allowed read-only web search; skip for Tier 1 local fixes and disclose if web tools are unavailable; for non-trivial Tier 2/3 execution flows or UI changes, optionally include \`flow-diff\` JSON, \`mermaid\`, or static zero-JS \`ui-preview\` HTML+CSS blocks; omit for trivial Tier 1 fixes).
@@ -254,6 +424,7 @@ ${formatInterAgentBusGuidance({ cliRef, role: 'ticket_work' })}
 ### Mid-Run Blocker / Approval Rule
 If you hit an ambiguity, destructive action, or design choice requiring user approval before continuing:
 - STOP cleanly without guessing.
+- If the ticket turns out to be oversized for a single clean vertical slice, STOP cleanly before editing/committing and begin a line with \`NEEDS SPLIT:\` proposing smaller, dependency-ordered vertical-slice tickets.
 - Submit an approval card directly into the item chat:
   node ${cliRef} propose-update ${item.id} --mode approval --status in_progress${chatIdFlag} --append-note 'NEEDS APPROVAL: <exact question, trade-offs, and recommended option>' --author ${authorTag}`;
 }
@@ -355,6 +526,7 @@ Explore the relevant files read-only and output a concise, file-exact Markdown m
 4. **Execution & Verification:** Step-by-step file-exact implementation plan and exact verification commands.
 5. **Targeted External Verification (Opt-In):** For Tier 2/3 tickets touching external APIs, protocols, RFCs, or libraries, optionally verify exact specs/versions via auto-allowed read-only web search (skip for Tier 1 local fixes; disclose honestly if web tools are unavailable and never fabricate URLs).
 6. **Optional Visual Plan Previews (Tier 2/3 only — omit for trivial Tier 1 fixes):** when illustrating backend/data-flow changes or UI changes, optionally include \`flow-diff\` JSON (\`nodes\` + \`edges\`), \`mermaid\`, or static zero-JS \`ui-preview\` HTML+CSS blocks.
+7. **Oversized Ticket Stop Signal:** If inspecting live files reveals this ticket is too large for a single focused vertical slice, STOP without guessing and begin a line with \`NEEDS SPLIT:\` proposing smaller, dependency-ordered vertical-slice tickets.
 
 Note: Immediately after your turn, an Independent Plan Reviewer will fact-check this plan read-only before Stage 2 Implement begins.
 
@@ -502,6 +674,7 @@ ${formatInterAgentBusGuidance({ cliRef, role: 'ticket_work' })}
 ### Mid-Run Blocker / Approval Rule
 If you hit an ambiguity, destructive action, or design choice requiring user approval before continuing:
 - STOP cleanly without guessing and begin a line with \`NEEDS APPROVAL:\` explaining the exact question, trade-offs, and recommended option.
+- If the ticket turns out to be oversized for a single clean vertical slice, STOP cleanly before committing and begin a line with \`NEEDS SPLIT:\` proposing smaller, dependency-ordered vertical-slice tickets.
 - Submit an approval card into the item chat:
   node ${cliRef} propose-update ${item.id} --mode approval --status in_progress${chatIdFlag} --append-note 'NEEDS APPROVAL: <exact question, trade-offs, and recommended option>' --author ${authorTag}`;
 }
@@ -583,6 +756,7 @@ ${formatInterAgentBusGuidance({ cliRef, role: 'ticket_work' })}
 
 If you run into an ambiguity, risky/destructive choice, or anything requiring user approval before proceeding:
 - STOP cleanly without guessing and begin a line with \`NEEDS APPROVAL:\` explaining the exact question, trade-offs, and recommended option.
+- If the ticket turns out to be oversized for a single clean vertical slice, STOP cleanly before committing and begin a line with \`NEEDS SPLIT:\` proposing smaller, dependency-ordered vertical-slice tickets.
 - Submit an interactive approval card into the Handoff chat:
   node ${cliRef} propose-update ${item.id} --mode approval --status in_progress${chatIdFlag} --append-note 'NEEDS APPROVAL: <exact question, trade-offs, and recommended option>' --author ${authorTag}`;
 }

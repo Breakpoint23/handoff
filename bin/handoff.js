@@ -90,8 +90,8 @@ Usage:
   handoff list [--project <slug>] [--type bug|feature] [--status <status>] [--priority <p>] [--q <search>] [--json]
   handoff show <ID> [--json]
   handoff proposals [--status pending|all] [--json]
-  handoff message <ID> "<text>" [--action message|plan|work|orchestrate|merge] [--delivery-policy pr_approval|branch_only] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model <m>] [--runner <runner-id>]
-  handoff dispatch <ID> [--action plan|work|orchestrate|merge|message] [--delivery-policy pr_approval|branch_only] [--message "<msg>"] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model <m>] [--runner <runner-id>] [--branch "<branch>"] [--code-pr "<url>"]
+  handoff message <ID> "<text>" [--action message|plan|work|orchestrate|merge] [--delivery-policy pr_approval|branch_only] [--profile fast|standard|thorough] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model <m>] [--runner <runner-id>]
+  handoff dispatch <ID> [--action plan|work|orchestrate|merge|message] [--delivery-policy pr_approval|branch_only] [--profile fast|standard|thorough] [--message "<msg>"] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model <m>] [--runner <runner-id>] [--branch "<branch>"] [--code-pr "<url>"]
   handoff bug-hunt <project-slug> [--module <id>...] [--node <moduleId/featureId>...] [--lens <id>...] [--propose] [--message "<msg>"] [--harness agy|opencode|gemini|<custom>] [--model <m>] [--effort <e>] [--runner <runner-id>] [--json]
   handoff status [--json]
 
@@ -99,7 +99,7 @@ Propose changes for user review (saved in PostgreSQL & posted inline in chat):
   handoff propose-create --project <slug> --type <bug|feature> --title "<title>" [--priority medium] [--status todo] [--labels a,b] [--body "<md>"] [--from-item <ID>] [--author agent]
   handoff propose-update <ID> [--mode update|plan|approval|merge] [--status <status>] [--priority <p>] [--title "<title>"] [--labels a,b] [--branch "<branch>"] [--code-pr "<url>"] [--chat-id "<id>"] [--append-note "<note>"] [--author agent]
   handoff propose-merge <ITEM-ID> --branch <branch> --target <target> [--pr <url>] [--batch-items <ID1,ID2>] [--verification "<verdict>"] --summary "<text>" [--author agent]
-  handoff propose-dispatch <TARGET-ID> [--action plan|work|orchestrate|merge|message] [--delivery-policy pr_approval|branch_only] [--message "<msg>"] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model "<m>"] [--runner <runner-id>] [--from-item <AGENT-ID>] [--author agent:project]
+  handoff propose-dispatch <TARGET-ID> [--action plan|work|orchestrate|merge|message] [--delivery-policy pr_approval|branch_only] [--profile fast|standard|thorough] [--message "<msg>"] [--harness agy|opencode|gemini|claude|codex|<custom>] [--model "<m>"] [--runner <runner-id>] [--from-item <AGENT-ID>] [--author agent:project]
 
 Inter-Agent Bus (requires active agent session via HANDOFF_SESSION_ID):
   handoff notify <TARGET-ID> "<note>" [--json]
@@ -709,6 +709,12 @@ async function main() {
       const text = flags.message || args.slice(1).join(' ') || '';
       const action = flags.action || (command === 'message' ? 'message' : 'plan');
       const fromItemId = flags['from-item'] || process.env.HANDOFF_ITEM_ID || '';
+      const pipelineProfile =
+        typeof flags.profile === 'string'
+          ? flags.profile.trim()
+          : typeof flags['pipeline-profile'] === 'string'
+            ? flags['pipeline-profile'].trim()
+            : undefined;
       const res = await dispatchItem(api, {
         itemId: id,
         action,
@@ -721,6 +727,7 @@ async function main() {
         effort: typeof flags.effort === 'string' ? flags.effort.trim() : '',
         targetRunnerId: typeof flags.runner === 'string' ? flags.runner.trim() : undefined,
         deliveryPolicy: flags['delivery-policy'] || undefined,
+        pipelineProfile: pipelineProfile || undefined,
         author: flags.author || undefined,
         fromItemId,
         sessionId: process.env.HANDOFF_SESSION_ID || null,
@@ -842,6 +849,12 @@ async function main() {
       const action = flags.action || 'plan';
       const message = flags.message || args.slice(1).join(' ') || '';
       const fromItemId = flags['from-item'] || process.env.HANDOFF_ITEM_ID || targetId;
+      const pipelineProfile =
+        typeof flags.profile === 'string'
+          ? flags.profile.trim()
+          : typeof flags['pipeline-profile'] === 'string'
+            ? flags['pipeline-profile'].trim()
+            : undefined;
       const res = await proposeDispatch(api, {
         fromItemId,
         targetItemId: targetId,
@@ -852,6 +865,7 @@ async function main() {
         effort: typeof flags.effort === 'string' ? flags.effort.trim() : '',
         targetRunnerId: typeof flags.runner === 'string' ? flags.runner.trim() : undefined,
         deliveryPolicy: flags['delivery-policy'] || undefined,
+        pipelineProfile: pipelineProfile || undefined,
         batchItems: flags['batch-items'] || undefined,
         summary: flags.summary || '',
         author: flags.author || 'agent:project',

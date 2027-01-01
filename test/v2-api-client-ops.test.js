@@ -462,8 +462,13 @@ register('data:text/javascript,' + encodeURIComponent(loaderSource), import.meta
       },
       {
         label: 'dispatch',
-        args: ['dispatch', 'FEAT-059', '--action', 'plan'],
+        args: ['dispatch', 'FEAT-059', '--action', 'plan', '--profile', 'fast'],
         expectStdout: /Queued plan session sess-99 for FEAT-059/,
+      },
+      {
+        label: 'propose-dispatch',
+        args: ['propose-dispatch', 'FEAT-059', '--action', 'orchestrate', '--pipeline-profile', 'thorough'],
+        expectStdout: /Submitted dispatch proposal prop-1 for FEAT-059/,
       },
       {
         label: 'notify',
@@ -500,5 +505,51 @@ register('data:text/javascript,' + encodeURIComponent(loaderSource), import.meta
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('FEAT-112: handoff-ops, CLI --profile/--pipeline-profile, and public/js/api.js forward pipelineProfile', async () => {
+  const { api, calls } = createRecordingApi();
+
+  await dispatchItem(api, {
+    itemId: 'FEAT-112',
+    action: 'orchestrate',
+    pipelineProfile: 'fast',
+  });
+  assert.equal(calls.at(-1).apiPath, '/api/items/FEAT-112/dispatch');
+  assert.equal(calls.at(-1).body.pipelineProfile, 'fast');
+
+  await proposeDispatch(api, {
+    targetItemId: 'FEAT-112',
+    fromItemId: 'AGENT-HANDOFF',
+    action: 'orchestrate',
+    pipelineProfile: 'thorough',
+  });
+  assert.equal(calls.at(-1).apiPath, '/api/proposals');
+  assert.equal(calls.at(-1).body.mode, 'dispatch');
+  assert.equal(calls.at(-1).body.pipelineProfile, 'thorough');
+
+  // Verify public/js/api.js exports dispatchItem and forwards pipelineProfile across endpoints
+  const { api: webApi } = await import('../public/js/api.js');
+  const seenFetches = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    seenFetches.push({ url, method: init?.method, body: init?.body ? JSON.parse(init.body) : null });
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  };
+  try {
+    await webApi.dispatchItem('FEAT-112', { action: 'orchestrate', pipelineProfile: 'fast' });
+    assert.equal(seenFetches.at(-1).url, './api/items/FEAT-112/dispatch');
+    assert.equal(seenFetches.at(-1).body.pipelineProfile, 'fast');
+
+    await webApi.sendItemMessage('FEAT-112', { action: 'orchestrate', pipelineProfile: 'standard' });
+    assert.equal(seenFetches.at(-1).url, './api/items/FEAT-112/messages');
+    assert.equal(seenFetches.at(-1).body.pipelineProfile, 'standard');
+
+    await webApi.approveProposal('prop-112', { pipelineProfile: 'thorough' });
+    assert.equal(seenFetches.at(-1).url, './api/proposals/prop-112/approve');
+    assert.equal(seenFetches.at(-1).body.pipelineProfile, 'thorough');
+  } finally {
+    globalThis.fetch = origFetch;
   }
 });
