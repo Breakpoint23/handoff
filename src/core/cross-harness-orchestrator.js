@@ -47,10 +47,12 @@ import {
   buildImplementStagePrompt,
   buildReviewStagePrompt,
   buildReviewFixStagePrompt,
+  buildVerificationFixStagePrompt,
   buildDeliveryStagePrompt,
   buildPlanReviewStagePrompt,
   buildPlanRevisionStagePrompt,
 } from './orchestrator.js';
+import { runVerificationGate } from './verification-gate.js';
 import {
   validatePlanContract,
   buildPlanContractRetryPrompt,
@@ -2198,6 +2200,204 @@ export async function runPlanWithReview({
 }
 
 /**
+ * Run the Runner-Executed Verification Gate (FEAT-114) and trigger at most 1 bounded
+ * fix turn (`stage-verify-fix-1`) when a target-branch verification check fails.
+ */
+async function executeVerificationGateWithFix({
+  stageKey = 'stage-verify',
+  recheckStageKey = 'stage-verify-recheck',
+  verificationGateEnabled = true,
+  runVerificationGateFn = runVerificationGate,
+  verificationState,
+  cwd,
+  targetBranch,
+  item,
+  project,
+  session,
+  cliPath,
+  mode = 'auto',
+  sandbox = false,
+  addDir = '',
+  addDirs = [],
+  implementTarget,
+  sessionHarness,
+  getImplementSessionId,
+  setImplementSessionId,
+  runStage,
+  state,
+  isCancelled,
+  logger = console,
+  logPrefix = '[runner][orchestrate]',
+  localOnly = true,
+}) {
+  if (isCancelled()) return { stopped: true, reason: 'cancelled' };
+
+  if (!verificationGateEnabled) {
+    if (!verificationState.skippedLogged) {
+      verificationState.skippedLogged = true;
+      const skippedReason =
+        'Verification gate disabled by security profile or configuration (verificationGate=false).';
+      verificationState.lastResult = {
+        status: 'skipped',
+        ok: true,
+        passed: false,
+        skipped: true,
+        skippedReason,
+        targetBranch,
+        manifestRef: '',
+        durationMs: 0,
+        results: [],
+        matchedAcceptanceIds: [],
+        unmatchedAcceptanceIds: [],
+        evidenceMarkdown: '',
+      };
+      logger.log(`${logPrefix} Skipping verification gate for ${item?.id || 'item'}: ${skippedReason}`);
+    }
+    return { stopped: false };
+  }
+
+  const gateRes = await runVerificationGateFn({
+    cwd,
+    targetBranch,
+    itemBody: item?.body || '',
+    enabled: true,
+  });
+  verificationState.lastResult = gateRes;
+
+  if (!gateRes || gateRes.skipped || gateRes.status === 'skipped') {
+    if (!verificationState.skippedLogged) {
+      verificationState.skippedLogged = true;
+      const skippedReason = gateRes?.skippedReason || 'Verification gate skipped.';
+      logger.log(`${logPrefix} Skipping verification gate for ${item?.id || 'item'}: ${skippedReason}`);
+    }
+    return { stopped: false };
+  }
+
+  verificationState.runs += 1;
+  verificationState.evidenceMarkdown = gateRes.evidenceMarkdown || '';
+  state.stageRecords.push({
+    stage: stageKey,
+    role: 'Verification Gate',
+    harness: 'runner',
+    model: '',
+    transport: 'execFile',
+    status: gateRes.passed ? 'completed' : 'failed',
+    durationMs: Number(gateRes.durationMs || 0),
+    tokens: 0,
+    externalSessionId: '',
+  });
+
+  if (gateRes.passed || verificationState.fixTurnsUsed >= 1 || isCancelled()) {
+    return { stopped: Boolean(isCancelled()) };
+  }
+
+  // Trigger at most 1 bounded fix turn on failing runner verification.
+  verificationState.fixTurnsUsed += 1;
+  logger.log(
+    `${logPrefix} Verification gate failed for ${item?.id || 'item'}; triggering bounded fix turn 1/1.`
+  );
+
+  const fixPrompt = buildVerificationFixStagePrompt({
+    item,
+    project,
+    session,
+    verificationEvidence: verificationState.evidenceMarkdown,
+    cliPath,
+    harnessId: implementTarget?.harness || sessionHarness,
+    resumeChatId: getImplementSessionId(),
+    localOnly,
+  });
+  const fixRes = await runStage({
+    stageKey: 'stage-verify-fix-1',
+    role: 'Verification Fixer',
+    target: implementTarget,
+    prompt: fixPrompt,
+    stageMode: mode,
+    stageSandbox: sandbox,
+    stageResumeId: getImplementSessionId(),
+    stageAddDir: addDir,
+    stageAddDirs: addDirs,
+  });
+
+  verificationState.fixSummary = fixRes.response || '';
+  if (fixRes.externalSessionId) {
+    setImplementSessionId(fixRes.externalSessionId);
+  }
+
+  if (
+    isCancelled() ||
+    fixRes.stageQuota ||
+    !fixRes.ok ||
+    (fixRes.deniedActions && fixRes.deniedActions.length > 0)
+  ) {
+    return { stopped: true, fixRes };
+  }
+
+  if (NEEDS_APPROVAL_OR_SPLIT_RE.test(verificationState.fixSummary)) {
+    return {
+      stopped: true,
+      fixRes,
+      approvalPause: buildApprovalPauseMeta(verificationState.fixSummary),
+      approvalPauseSummary: verificationState.fixSummary,
+    };
+  }
+
+  // Re-run verification gate once after the fix turn to attach fresh evidence to Stage 3 review.
+  const recheckRes = await runVerificationGateFn({
+    cwd,
+    targetBranch,
+    itemBody: item?.body || '',
+    enabled: true,
+  });
+  verificationState.lastResult = recheckRes;
+  if (recheckRes && !recheckRes.skipped && recheckRes.status !== 'skipped') {
+    verificationState.runs += 1;
+    verificationState.evidenceMarkdown = recheckRes.evidenceMarkdown || '';
+    state.stageRecords.push({
+      stage: recheckStageKey,
+      role: 'Verification Gate (Recheck)',
+      harness: 'runner',
+      model: '',
+      transport: 'execFile',
+      status: recheckRes.passed ? 'completed' : 'failed',
+      durationMs: Number(recheckRes.durationMs || 0),
+      tokens: 0,
+      externalSessionId: '',
+    });
+  }
+
+  return { stopped: Boolean(isCancelled()), fixRes };
+}
+
+function serializeVerificationGateMeta(verificationState) {
+  const last = verificationState?.lastResult;
+  if (!last) return null;
+  return {
+    status: last.status,
+    passed: Boolean(last.passed),
+    skipped: Boolean(last.skipped),
+    ...(last.skippedReason ? { skippedReason: last.skippedReason } : {}),
+    manifestRef: last.manifestRef || '',
+    runs: Number(verificationState.runs || 0),
+    fixTurnsUsed: Number(verificationState.fixTurnsUsed || 0),
+    matchedAcceptanceIds: Array.isArray(last.matchedAcceptanceIds) ? last.matchedAcceptanceIds : [],
+    unmatchedAcceptanceIds: Array.isArray(last.unmatchedAcceptanceIds)
+      ? last.unmatchedAcceptanceIds
+      : [],
+    commands: Array.isArray(last.results)
+      ? last.results.map((r) => ({
+          id: r.id,
+          ok: Boolean(r.ok),
+          code: Number(r.code ?? (r.ok ? 0 : 1)),
+          timedOut: Boolean(r.timedOut),
+          durationMs: Number(r.durationMs || 0),
+          matchedAcceptance: Boolean(r.matchedAcceptance),
+        }))
+      : [],
+  };
+}
+
+/**
  * Execute Quick Work (`ticket action=work`) with Independent Code Review:
  * Stage 1 (Implement: local feature-branch commit only; never pushes/opens PR/raises Merge Card)
  * -> Stage 2 (Independent Code Reviewer, fresh read-only; graceful quota/error fallback)
@@ -2217,6 +2417,8 @@ export async function runQuickWorkWithReview({
   cwd,
   logsDir,
   env = {},
+  liveCfg = null,
+  serverFeatures = null,
   cliPath,
   mode = 'auto',
   sandbox = false,
@@ -2235,6 +2437,7 @@ export async function runQuickWorkWithReview({
   onDiscoveredConfig,
   buildStageMcpServers = null,
   inspectRepoStateFn = null,
+  runVerificationGateFn = runVerificationGate,
   isCancelled = () => false,
   acpSpawnFn,
   streamSpawnFn,
@@ -2266,7 +2469,7 @@ export async function runQuickWorkWithReview({
     sleepFn,
     randomFn,
     sessionHarness,
-    primaryStageKeys: new Set(['stage-implement', 'stage-implement-fix-1']),
+    primaryStageKeys: new Set(['stage-implement', 'stage-verify-fix-1', 'stage-implement-fix-1']),
     logPrefix: '[runner][quick-work]',
     onSpawn,
     onEvents,
@@ -2293,6 +2496,21 @@ export async function runQuickWorkWithReview({
   let stoppedForApproval = false;
   let approvalPauseSummary = '';
   let approvalPause = null;
+  const effectiveVerifyEnv = {
+    ...process.env,
+    ...(env && typeof env === 'object' ? env : {}),
+  };
+  const verificationGateEnabled =
+    serverFeatures?.verificationGate !== false &&
+    isFeatureEnabled(liveCfg || {}, 'verificationGate', effectiveVerifyEnv);
+  const verificationState = {
+    runs: 0,
+    fixTurnsUsed: 0,
+    skippedLogged: false,
+    lastResult: null,
+    evidenceMarkdown: '',
+    fixSummary: '',
+  };
 
   // ---- Stage 1: Implement (local feature-branch commit only) ----
   const effectiveImplementPrompt = appendWorkerWorktreeContext(
@@ -2336,14 +2554,63 @@ export async function runQuickWorkWithReview({
     return buildQuickWorkResult();
   }
 
+  // ---- Runner-Executed Verification Gate (post-implement, max 1 fix turn) ----
+  const postImplVerify = await executeVerificationGateWithFix({
+    stageKey: 'stage-verify',
+    recheckStageKey: 'stage-verify-recheck',
+    verificationGateEnabled,
+    runVerificationGateFn,
+    verificationState,
+    cwd,
+    targetBranch,
+    item,
+    project,
+    session,
+    cliPath,
+    mode,
+    sandbox,
+    addDir,
+    addDirs,
+    implementTarget: resolvedImplement,
+    sessionHarness,
+    getImplementSessionId: () => implementExternalSessionId,
+    setImplementSessionId: (nextId) => {
+      implementExternalSessionId = nextId;
+      if (resolvedImplement?.harness === sessionHarness) {
+        lastExternalSessionId = nextId;
+      }
+    },
+    runStage,
+    state,
+    isCancelled,
+    logger,
+    logPrefix: '[runner][quick-work]',
+    localOnly: true,
+  });
+  if (postImplVerify.fixRes) {
+    lastExitCode = postImplVerify.fixRes.code;
+    lastError = postImplVerify.fixRes.error || '';
+    lastStderr = postImplVerify.fixRes.stderr || '';
+  }
+  if (postImplVerify.approvalPause) {
+    stoppedForApproval = true;
+    approvalPauseSummary = postImplVerify.approvalPauseSummary;
+    approvalPause = postImplVerify.approvalPause;
+    return buildQuickWorkResult();
+  }
+  if (postImplVerify.stopped) {
+    return buildQuickWorkResult();
+  }
+
   // ---- Stage 2: Independent Code Review (fresh read-only, graceful fallback) ----
   if (resolvedReview && resolvedReview.enabled !== false && !isCancelled()) {
     const reviewPrompt = buildReviewStagePrompt({
       item,
       project,
       session,
-      implementSummary,
+      implementSummary: verificationState.fixSummary || implementSummary,
       targetBranch,
+      verificationEvidence: verificationState.evidenceMarkdown,
     });
     const reviewRes = await runStage({
       stageKey: 'stage-review',
@@ -2434,6 +2701,53 @@ export async function runQuickWorkWithReview({
       }
 
       fixCyclesCompleted = 1;
+
+      const postFixVerify = await executeVerificationGateWithFix({
+        stageKey: 'stage-verify-after-fix-1',
+        recheckStageKey: 'stage-verify-recheck-after-fix-1',
+        verificationGateEnabled,
+        runVerificationGateFn,
+        verificationState,
+        cwd,
+        targetBranch,
+        item,
+        project,
+        session,
+        cliPath,
+        mode,
+        sandbox,
+        addDir,
+        addDirs,
+        implementTarget: resolvedImplement,
+        sessionHarness,
+        getImplementSessionId: () => implementExternalSessionId,
+        setImplementSessionId: (nextId) => {
+          implementExternalSessionId = nextId;
+          if (resolvedImplement?.harness === sessionHarness) {
+            lastExternalSessionId = nextId;
+          }
+        },
+        runStage,
+        state,
+        isCancelled,
+        logger,
+        logPrefix: '[runner][quick-work]',
+        localOnly: true,
+      });
+      if (postFixVerify.fixRes) {
+        lastExitCode = postFixVerify.fixRes.code;
+        lastError = postFixVerify.fixRes.error || '';
+        lastStderr = postFixVerify.fixRes.stderr || '';
+      }
+      if (postFixVerify.approvalPause) {
+        stoppedForApproval = true;
+        approvalPauseSummary = postFixVerify.approvalPauseSummary;
+        approvalPause = postFixVerify.approvalPause;
+        return buildQuickWorkResult();
+      }
+      if (postFixVerify.stopped) {
+        return buildQuickWorkResult();
+      }
     }
   }
 
@@ -2446,7 +2760,8 @@ export async function runQuickWorkWithReview({
       (s) =>
         s.status === 'failed' &&
         s.stage !== 'stage-review' &&
-        s.stage !== 'stage-review-retry'
+        s.stage !== 'stage-review-retry' &&
+        !(s.stage.startsWith('stage-verify') && !s.stage.startsWith('stage-verify-fix'))
     );
     const overallOk = !cancelledNow && !state.quotaAlert && !failedPrimary && lastExitCode === 0;
 
@@ -2527,6 +2842,9 @@ export async function runQuickWorkWithReview({
         reviewerVerdict: reviewVerdict,
         reviewCycles: fixCyclesCompleted,
         ...(reviewSkippedReason ? { reviewSkippedReason } : {}),
+        ...(serializeVerificationGateMeta(verificationState)
+          ? { verificationGate: serializeVerificationGateMeta(verificationState) }
+          : {}),
         ...(state.recoveryStages.length > 0
           ? {
               recovery: {
@@ -2590,6 +2908,7 @@ export async function runCrossHarnessOrchestration({
   loadQaManifestFn = null,
   discoverQaBrowserFn = discoverQaBrowser,
   collectGitDiffPathsFn = collectGitDiffPaths,
+  runVerificationGateFn = runVerificationGate,
   isCancelled = () => false,
   acpSpawnFn,
   streamSpawnFn,
@@ -2620,6 +2939,7 @@ export async function runCrossHarnessOrchestration({
     sessionHarness,
     primaryStageKeys: new Set([
       'stage-implement',
+      'stage-verify-fix-1',
       'stage-implement-fix-1',
       'stage-implement-fix-2',
       'stage-qa-fix-1',
@@ -2675,6 +2995,21 @@ export async function runCrossHarnessOrchestration({
   let mergeProposalSubmitted = false;
   let mergeProposalId = '';
   const allowUnreviewedPlan = resolveAllowUnreviewedPlan(pipeline, session);
+  const effectiveVerifyEnv = {
+    ...process.env,
+    ...(env && typeof env === 'object' ? env : {}),
+  };
+  const verificationGateEnabled =
+    serverFeatures?.verificationGate !== false &&
+    isFeatureEnabled(liveCfg || {}, 'verificationGate', effectiveVerifyEnv);
+  const verificationState = {
+    runs: 0,
+    fixTurnsUsed: 0,
+    skippedLogged: false,
+    lastResult: null,
+    evidenceMarkdown: '',
+    fixSummary: '',
+  };
 
   const { explore, implement, review } = pipeline.stages;
   const planStageSpec = pipeline.stages.plan || {
@@ -2832,6 +3167,54 @@ export async function runCrossHarnessOrchestration({
     return buildFinalResult();
   }
 
+  // ---- Runner-Executed Verification Gate (post-implement, max 1 fix turn) ----
+  const postImplVerify = await executeVerificationGateWithFix({
+    stageKey: 'stage-verify',
+    recheckStageKey: 'stage-verify-recheck',
+    verificationGateEnabled,
+    runVerificationGateFn,
+    verificationState,
+    cwd,
+    targetBranch,
+    item,
+    project,
+    session,
+    cliPath,
+    mode,
+    sandbox: false,
+    addDir,
+    addDirs,
+    implementTarget: implement,
+    sessionHarness,
+    getImplementSessionId: () => implementExternalSessionId,
+    setImplementSessionId: (nextId) => {
+      implementExternalSessionId = nextId;
+      if (implement.harness === sessionHarness) {
+        lastExternalSessionId = nextId;
+      }
+    },
+    runStage,
+    state,
+    isCancelled,
+    logger,
+    logPrefix: '[runner][orchestrate]',
+    localOnly: true,
+  });
+  if (postImplVerify.fixRes) {
+    lastExitCode = postImplVerify.fixRes.code;
+    lastError = postImplVerify.fixRes.error || '';
+    lastStderr = postImplVerify.fixRes.stderr || '';
+  }
+  if (postImplVerify.approvalPause) {
+    stoppedForApproval = true;
+    approvalPauseSummary = postImplVerify.approvalPauseSummary;
+    approvalPause = postImplVerify.approvalPause;
+    return buildFinalResult();
+  }
+  if (postImplVerify.stopped) {
+    return buildFinalResult();
+  }
+
   // ---- Stage 3: Independent Code Review + Bounded Stage 3b Local Fix Loop ----
   const rawMaxCycles = Number(pipeline.maxReviewCycles ?? 1);
   const maxCycles = Number.isFinite(rawMaxCycles)
@@ -2847,8 +3230,9 @@ export async function runCrossHarnessOrchestration({
         item,
         project,
         session,
-        implementSummary: fixSummary || implementSummary,
+        implementSummary: fixSummary || verificationState.fixSummary || implementSummary,
         targetBranch,
+        verificationEvidence: verificationState.evidenceMarkdown,
       });
       const reviewRes = await runStage({
         stageKey: reviewStageKey,
@@ -2993,6 +3377,54 @@ export async function runCrossHarnessOrchestration({
       }
 
       fixCyclesCompleted = cycle;
+
+      // Re-run verification gate after each review fix cycle (fix turn only if fixTurnsUsed == 0).
+      const postFixVerify = await executeVerificationGateWithFix({
+        stageKey: `stage-verify-after-fix-${cycle}`,
+        recheckStageKey: `stage-verify-recheck-after-fix-${cycle}`,
+        verificationGateEnabled,
+        runVerificationGateFn,
+        verificationState,
+        cwd,
+        targetBranch,
+        item,
+        project,
+        session,
+        cliPath,
+        mode,
+        sandbox: false,
+        addDir,
+        addDirs,
+        implementTarget: implement,
+        sessionHarness,
+        getImplementSessionId: () => implementExternalSessionId,
+        setImplementSessionId: (nextId) => {
+          implementExternalSessionId = nextId;
+          if (implement.harness === sessionHarness) {
+            lastExternalSessionId = nextId;
+          }
+        },
+        runStage,
+        state,
+        isCancelled,
+        logger,
+        logPrefix: '[runner][orchestrate]',
+        localOnly: true,
+      });
+      if (postFixVerify.fixRes) {
+        lastExitCode = postFixVerify.fixRes.code;
+        lastError = postFixVerify.fixRes.error || '';
+        lastStderr = postFixVerify.fixRes.stderr || '';
+      }
+      if (postFixVerify.approvalPause) {
+        stoppedForApproval = true;
+        approvalPauseSummary = postFixVerify.approvalPauseSummary;
+        approvalPause = postFixVerify.approvalPause;
+        return buildFinalResult();
+      }
+      if (postFixVerify.stopped) {
+        return buildFinalResult();
+      }
     }
   }
 
@@ -3577,7 +4009,8 @@ export async function runCrossHarnessOrchestration({
       (s) =>
         s.status === 'failed' &&
         !s.stage.startsWith('stage-plan-review') &&
-        !s.stage.startsWith('stage-plan-revise')
+        !s.stage.startsWith('stage-plan-revise') &&
+        !(s.stage.startsWith('stage-verify') && !s.stage.startsWith('stage-verify-fix'))
     );
     const overallOk = !cancelledNow && !state.quotaAlert && !failedStage && lastExitCode === 0;
 
@@ -3703,6 +4136,9 @@ export async function runCrossHarnessOrchestration({
         ...(approvalPause ? { approvalPause } : {}),
         reviewerVerdict: reviewVerdict,
         reviewCycles: fixCyclesCompleted,
+        ...(serializeVerificationGateMeta(verificationState)
+          ? { verificationGate: serializeVerificationGateMeta(verificationState) }
+          : {}),
         ...(qaAttempted || qaSkippedReason
           ? {
               qaMode: 'stage_qa',

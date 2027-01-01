@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "commands": [
+    {
+      "id": "test",
+      "argv": ["npm", "test"],
+      "timeoutSec": 180
+    },
+    {
+      "id": "check",
+      "argv": ["npm", "run", "check"],
+      "timeoutSec": 60
+    }
+  ]
+}

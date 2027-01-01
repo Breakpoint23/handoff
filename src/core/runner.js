@@ -2009,6 +2009,8 @@ export async function startRunnerLoop({
             cwd,
             logsDir,
             env: runEnv,
+            liveCfg,
+            serverFeatures,
             cliPath,
             mode: sessionMode,
             sandbox: sessionSandbox,

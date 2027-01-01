@@ -771,11 +771,22 @@ export function buildReviewStagePrompt({
   session,
   implementSummary = '',
   targetBranch = '',
+  verificationEvidence = '',
 }) {
   const ctx = buildSharedItemContext({ item, project, session });
   const baseBranch = targetBranch || ctx.targetBranch;
   const implSnippet = implementSummary
     ? `\n\n### Implementer Summary\n${String(implementSummary).slice(0, 2400)}`
+    : '';
+  const trimmedEvidence = String(verificationEvidence || '').trim();
+  const boundedEvidence = trimmedEvidence ? truncateHeadTail(trimmedEvidence, 8000) : '';
+  const evidenceBlock = boundedEvidence
+    ? /^#{1,4}\s+Runner-Executed Verification Evidence\b/i.test(boundedEvidence)
+      ? `\n\n${boundedEvidence}`
+      : `\n\n### Runner-Executed Verification Evidence\n${boundedEvidence}`
+    : '';
+  const evidenceGuidance = evidenceBlock
+    ? `\n5. Rely on the **Runner-Executed Verification Evidence** above as external ground truth for test/check results rather than unverified self-reported logs; if any required verification check failed, return \`VERDICT: CHANGES_REQUESTED\`.`
     : '';
 
   return `You are the **Independent Code Reviewer** (Stage 3 of Handoff Code Review, session: ${session?.id || 'local'}) for item ${item.id}.
@@ -788,7 +799,7 @@ User Instruction:
 ${ctx.userMsg}
 
 Item Description:
-${item.body || '(no description)'}${implSnippet}
+${item.body || '(no description)'}${implSnippet}${evidenceBlock}
 
 ---
 
@@ -797,9 +808,47 @@ ${item.body || '(no description)'}${implSnippet}
 2. Verify against ${item.id}'s acceptance criteria and the Objective Two-Bucket Review Rubric below.
 3. Start your final response with a single explicit verdict line:
    \`VERDICT: APPROVE\` or \`VERDICT: CHANGES_REQUESTED\`
-4. Follow with a concise bulleted list of concrete findings (file + line + issue).
+4. Follow with a concise bulleted list of concrete findings (file + line + issue).${evidenceGuidance}
 
 ${getDesignRubric('review')}`;
+}
+
+/**
+ * Bounded single-turn fix prompt when the Runner-Executed Verification Gate fails
+ * after implementation or review fixes (FEAT-114).
+ */
+export function buildVerificationFixStagePrompt({
+  item,
+  project,
+  session,
+  verificationEvidence = '',
+  cliPath,
+  harnessId = 'agy',
+  resumeChatId = '',
+  localOnly = true,
+}) {
+  const resolvedCli = cliPath || path.join(TOOL_ROOT, 'bin/handoff.js');
+  const cliRef = /\s/.test(resolvedCli) ? `"${resolvedCli}"` : resolvedCli;
+  const ctx = buildSharedItemContext({ item, project, session, resumeChatId });
+  const commitStep = localOnly
+    ? `3. Commit your fixes **locally** to the feature branch and leave the working tree clean (\`git status --porcelain\` empty). Do NOT run \`git push\`, \`gh pr create\`, or \`propose-merge\` in this stage.`
+    : `3. Commit your fixes to the feature branch and leave the working tree clean.`;
+
+  return `You are the **Verification Fixer** (Runner-Executed Verification Gate Fix Turn, session: ${session?.id || 'local'}) for item ${item.id}.
+
+The Handoff runner executed the target branch's deterministic verification commands (\`.handoff/verify.json\`) and observed failure(s):
+
+${truncateHeadTail(verificationEvidence || '(no verification output)', 10000)}
+
+---
+
+### Fix Instructions
+1. Diagnose and fix the root cause of every failing verification command above (do NOT weaken tests or bypass checks, and do NOT modify \`.handoff/verify.json\` expecting it to alter target-branch verification).
+2. Re-run the failing verification commands locally and confirm they pass cleanly.
+${commitStep}
+4. Summarize the root cause, exact fix, and verification results in your final response. (Handoff CLI reference if needed for read-only context: \`${cliRef}\`, harness: \`${normalizeHarnessId(harnessId, 'agy')}\`, target branch: \`${ctx.targetBranch}\`.)
+
+${getDesignRubric('review_fix')}`;
 }
 
 /**

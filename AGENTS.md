@@ -39,8 +39,8 @@ Run these before committing any change:
 # Full test suite (~3-4s, no external Postgres required)
 npm test
 
-# Syntax check all JS files
-find src bin public/js test -name '*.js' -print0 | xargs -0 -n1 node --check
+# Syntax check all JS files (pure Node, no shell pipes)
+npm run check
 ```
 
 ---

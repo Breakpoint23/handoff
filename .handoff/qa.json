@@ -1851,6 +1851,8 @@
           "src/core/cross-harness-orchestrator.js",
           "src/core/clarify-contract.js",
           "src/core/plan-contract.js",
+          "src/core/verify-manifest.js",
+          "src/core/verification-gate.js",
           "src/core/design-rubric.js",
           "src/core/agent-tools-prompt.js",
           "src/core/failure-triage.js",
@@ -1872,6 +1874,9 @@
               "src/core/orchestrator.js",
               "src/core/cross-harness-orchestrator.js",
               "src/core/clarify-contract.js",
+              "src/core/plan-contract.js",
+              "src/core/verify-manifest.js",
+              "src/core/verification-gate.js",
               "src/core/design-rubric.js",
               "src/core/agent-tools-prompt.js"
             ],
@@ -1879,6 +1884,8 @@
               "test/orchestrator.test.js",
               "test/cross-harness-orchestrator.test.js",
               "test/v2-clarify-contract.test.js",
+              "test/v2-plan-contract.test.js",
+              "test/v2-verification-gate.test.js",
               "test/design-rubric.test.js",
               "test/v2-agent-tools-prompt.test.js"
             ],
@@ -1904,6 +1911,15 @@
                 "severity": "blocker",
                 "risk": "high",
                 "testRefs": ["test/v2-clarify-contract.test.js"]
+              },
+              {
+                "id": "verification-gate-enforces-target-branch-manifest-and-fix-cap",
+                "title": "verify-manifest and verification-gate read .handoff/verify.json strictly from target branch, run argv-only execFile with shell:false, cap fix turns at 1, and inject Runner-Executed Verification Evidence",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-verification-gate.test.js"]
               },
               {
                 "id": "design-rubric-and-tool-prompts-inject-contracts",
