@@ -69,6 +69,8 @@ test('project-agent helpers collect git snapshots, find common workspace root, a
   assert.match(projPrompt, /Quick Work/);
   assert.match(projPrompt, /--action orchestrate/);
   assert.match(projPrompt, /--delivery-policy branch_only/);
+  assert.match(projPrompt, /Parallel Worktrees vs\. Stacked Single-Branch Batches/);
+  assert.match(projPrompt, /disjoint files/);
   assert.match(projPrompt, /FEAT-001/);
   assert.match(projPrompt, /Initial commit/);
 
@@ -370,6 +372,8 @@ test('buildProjectAgentPrompt renders strictly read-only Research & Plan instruc
   assert.match(projPlanPrompt, /4\.\s+\*\*Risks, Failure Modes & Verification Strategy\*\*/);
   assert.match(projPlanPrompt, /5\.\s+\*\*Proposed Ticket Breakdown\*\*/);
   assert.match(projPlanPrompt, /branch_only.*pr_approval/i);
+  assert.match(projPlanPrompt, /Parallel Worktrees vs\. Stacked Single-Branch Batch/);
+  assert.match(projPlanPrompt, /handoff_ask/);
   assert.equal(projPlanPrompt.includes('NEEDS APPROVAL:'), false);
   assert.doesNotMatch(projPlanPrompt, /Direct Dispatch Enabled/);
 

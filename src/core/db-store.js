@@ -37,6 +37,14 @@ import {
   resolveOrchestratorSubagentModels,
 } from './model-policy.js';
 import {
+  WORKTREE_SETTINGS_KEY,
+  normalizeWorktreeSettings,
+  mergeWorktreeSettings,
+  normalizeBranchKey,
+  evaluateClaimCandidate,
+  buildActiveSiblingsSnapshot,
+} from './worktree-policy.js';
+import {
   dbGetQaProjectBaselines,
   dbUpsertQaProjectSnapshots,
   dbGetQaProjectState,
@@ -2205,8 +2213,12 @@ export class DbStore {
     askOnly = false,
     excludeAsk = false,
     forceApproval = false,
+    parallelWorktreesEnabled = true,
   }) {
     return withTransaction(this.pool, async (client) => {
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext('handoff_claim_scheduler'))`);
+      const worktreeSettings = await this.getWorktreeSettings(client);
+
       const params = [];
       let projectFilter = '';
       if (Array.isArray(projects) && projects.length > 0) {
@@ -2260,24 +2272,107 @@ export class DbStore {
                  )
              )
            )
-           AND (
-             (i.type = 'agent' AND s.sandbox = TRUE)
-             OR NOT EXISTS (
-               SELECT 1 FROM agent_sessions active
-               JOIN items active_item ON active_item.id = active.item_id
-               WHERE active.project_slug = s.project_slug
-                 AND active.parent_session_id IS NULL
-                 AND active.status IN ('running', 'waiting_approval')
-                 AND NOT (active_item.type = 'agent' AND active.sandbox = TRUE)
-             )
-           )
          ORDER BY s.created_at ASC
          FOR UPDATE OF s SKIP LOCKED
-         LIMIT 1`,
+         LIMIT 50`,
         params
       );
 
-      const picked = pickRes.rows[0];
+      const candidateRows = pickRes.rows || [];
+      if (candidateRows.length === 0) return null;
+
+      const candidateProjects = Array.from(
+        new Set(candidateRows.map((r) => String(r.project_slug || '').trim()).filter(Boolean))
+      );
+      const candidateItemIds = Array.from(
+        new Set(candidateRows.map((r) => String(r.item_id || '').trim()).filter(Boolean))
+      );
+
+      const activeRes = await client.query(
+        `SELECT a.id, a.item_id, a.project_slug, a.parent_session_id, a.action, a.status, a.sandbox, a.metadata, a.created_at, a.started_at,
+                ai.type AS item_type, ai.title AS item_title, ai.code_branch AS item_code_branch
+         FROM agent_sessions a
+         JOIN items ai ON ai.id = a.item_id
+         WHERE a.parent_session_id IS NULL
+           AND a.status IN ('running', 'waiting_approval')
+           AND a.project_slug = ANY($1::text[])
+         ORDER BY a.created_at ASC`,
+        [candidateProjects]
+      );
+      const activeEntries = (activeRes.rows || []).map((row) => ({
+        session: {
+          id: row.id,
+          item_id: row.item_id,
+          project: row.project_slug,
+          project_slug: row.project_slug,
+          parent_session_id: row.parent_session_id || null,
+          action: row.action,
+          status: row.status,
+          sandbox: Boolean(row.sandbox),
+          metadata: row.metadata || {},
+          created_at: row.created_at,
+          started_at: row.started_at,
+        },
+        item: {
+          id: row.item_id,
+          project: row.project_slug,
+          type: row.item_type,
+          title: row.item_title || '',
+          code_branch: row.item_code_branch || '',
+        },
+      }));
+
+      const candItemsRes = await client.query(
+        `SELECT id, project_slug, type, title, code_branch
+         FROM items
+         WHERE id = ANY($1::text[])`,
+        [candidateItemIds]
+      );
+      const candItemsById = new Map();
+      for (const row of candItemsRes.rows || []) {
+        candItemsById.set(row.id, {
+          id: row.id,
+          project: row.project_slug,
+          type: row.type,
+          title: row.title || '',
+          code_branch: row.code_branch || '',
+        });
+      }
+
+      const candProjectsRes = await client.query(
+        `SELECT slug, default_branch
+         FROM projects
+         WHERE slug = ANY($1::text[])`,
+        [candidateProjects]
+      );
+      const candProjectsBySlug = new Map();
+      for (const row of candProjectsRes.rows || []) {
+        candProjectsBySlug.set(row.slug, {
+          slug: row.slug,
+          default_branch: row.default_branch || 'main',
+        });
+      }
+
+      let picked = null;
+      let pickedDecision = null;
+      for (const candRow of candidateRows) {
+        const mappedCand = mapSessionRow(candRow);
+        const candItem = candItemsById.get(mappedCand.item_id) || null;
+        const candProject = candProjectsBySlug.get(mappedCand.project) || null;
+        const decision = evaluateClaimCandidate({
+          candidate: mappedCand,
+          item: candItem,
+          project: candProject,
+          activeSessions: activeEntries,
+          worktreeSettings,
+          parallelWorktreesEnabled: Boolean(parallelWorktreesEnabled),
+        });
+        if (decision.eligible) {
+          picked = candRow;
+          pickedDecision = decision;
+          break;
+        }
+      }
       if (!picked) return null;
 
       if (runnerId) {
@@ -2290,17 +2385,38 @@ export class DbStore {
       }
 
       const cwd = cwdByProject[picked.project_slug] || '';
-      const updRes = await client.query(
-        `UPDATE agent_sessions
-         SET status = 'running',
-             runner_id = $2,
-             cwd = $3,
-             started_at = NOW(),
-             updated_at = NOW()
-         WHERE id = $1
-         RETURNING *`,
-        [picked.id, runnerId || null, cwd]
-      );
+      const updRes = pickedDecision?.metadataPatch
+        ? await client.query(
+            `UPDATE agent_sessions
+             SET status = 'running',
+                 runner_id = $2,
+                 cwd = $3,
+                 metadata = $4::jsonb,
+                 started_at = NOW(),
+                 updated_at = NOW()
+             WHERE id = $1
+             RETURNING *`,
+            [
+              picked.id,
+              runnerId || null,
+              cwd,
+              JSON.stringify({
+                ...(picked.metadata && typeof picked.metadata === 'object' ? picked.metadata : {}),
+                ...pickedDecision.metadataPatch,
+              }),
+            ]
+          )
+        : await client.query(
+            `UPDATE agent_sessions
+             SET status = 'running',
+                 runner_id = $2,
+                 cwd = $3,
+                 started_at = NOW(),
+                 updated_at = NOW()
+             WHERE id = $1
+             RETURNING *`,
+            [picked.id, runnerId || null, cwd]
+          );
 
       const session = mapSessionRow(updRes.rows[0]);
       const isEphemeral = Boolean(session.metadata?.ephemeral === true);
@@ -2327,6 +2443,13 @@ export class DbStore {
 
       const item = mapItemRow(itemRes.rows[0]);
       const project = mapProjectRow(projRes.rows[0]);
+      const activeSiblings = buildActiveSiblingsSnapshot({
+        activeSessions: activeEntries,
+        claimedProject: session.project,
+        claimedItemId: session.item_id,
+        claimedIsAgent: item?.type === ITEM_AGENT_TYPE,
+        claimedIsEphemeral: isEphemeral,
+      });
       let projectContext = null;
       let dispatchPolicy = 'approval';
       if (item && item.type === ITEM_AGENT_TYPE) {
@@ -2426,6 +2549,8 @@ export class DbStore {
         project,
         recentMessages: recentMsgs.rows.reverse().map(mapMessageRow),
         unreadAgentNotes,
+        activeSiblings,
+        worktreeSettings,
         projectContext,
         dispatchPolicy,
         harnessSettings,
@@ -2613,6 +2738,22 @@ export class DbStore {
       await this.pool.query(
         'UPDATE items SET chat_id = $2, chat_harness = $3, updated_at = NOW() WHERE id = $1',
         [existing.item_id, extId, effectiveHarness]
+      );
+    }
+
+    const reportedWorktreeBranch = normalizeBranchKey(metadata?.worktree_branch || '');
+    const isWritableWorktree =
+      !isEphemeral &&
+      String(nextMeta.worktree_mode || '').trim().toLowerCase() === 'worktree' &&
+      nextMeta.worktree_detached !== true &&
+      String(nextMeta.worktree_detached || '').trim().toLowerCase() !== 'true' &&
+      ['orchestrate', 'work', 'message'].includes(String(existing.action || '').trim().toLowerCase());
+    if (isWritableWorktree && reportedWorktreeBranch) {
+      await this.pool.query(
+        `UPDATE items
+         SET code_branch = $2, updated_at = NOW()
+         WHERE id = $1 AND COALESCE(TRIM(code_branch), '') = ''`,
+        [existing.item_id, reportedWorktreeBranch]
       );
     }
 
@@ -4618,6 +4759,18 @@ export class DbStore {
       defaultHarness: harnessSettings.defaultHarness,
     });
     await this.setSetting('model_settings', next);
+    return next;
+  }
+
+  async getWorktreeSettings(client = this.pool) {
+    const raw = (await this.getSetting(WORKTREE_SETTINGS_KEY, null, client)) || {};
+    return normalizeWorktreeSettings(raw);
+  }
+
+  async saveWorktreeSettings(patch = {}) {
+    const current = await this.getWorktreeSettings();
+    const next = mergeWorktreeSettings(current, patch);
+    await this.setSetting(WORKTREE_SETTINGS_KEY, next);
     return next;
   }
 

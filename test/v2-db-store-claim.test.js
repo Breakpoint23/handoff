@@ -29,8 +29,38 @@ function createMockClaimPool({
       if (normalized === 'BEGIN' || normalized === 'COMMIT' || normalized === 'ROLLBACK') {
         return { rows: [] };
       }
+      if (/^SELECT pg_advisory_xact_lock\(/i.test(normalized)) {
+        return { rows: [{ pg_advisory_xact_lock: '' }] };
+      }
       if (/^SELECT s\.\* FROM agent_sessions s/i.test(normalized)) {
         return { rows: [{ ...currentSession }] };
+      }
+      if (/^SELECT a\.id, a\.item_id, a\.project_slug/i.test(normalized)) {
+        return { rows: [] };
+      }
+      if (/^SELECT id, project_slug, type, title, code_branch FROM items WHERE id = ANY\(\$1::text\[\]\)$/i.test(normalized)) {
+        return {
+          rows:
+            Array.isArray(params[0]) && params[0].includes(itemRow.id)
+              ? [
+                  {
+                    id: itemRow.id,
+                    project_slug: itemRow.project_slug,
+                    type: itemRow.type,
+                    title: itemRow.title,
+                    code_branch: itemRow.code_branch,
+                  },
+                ]
+              : [],
+        };
+      }
+      if (/^SELECT slug, default_branch FROM projects WHERE slug = ANY\(\$1::text\[\]\)$/i.test(normalized)) {
+        return {
+          rows:
+            Array.isArray(params[0]) && params[0].includes(projectRow.slug)
+              ? [{ slug: projectRow.slug, default_branch: projectRow.default_branch }]
+              : [],
+        };
       }
       if (/^INSERT INTO runners/i.test(normalized)) {
         return { rows: [] };

@@ -47,6 +47,7 @@ import { createBoardHandlers } from './routes/board.js';
 import { createProposalHandlers } from './routes/proposals.js';
 import { createRunnerApiHandlers } from './routes/runner-api.js';
 import { createQaHandlers } from './routes/qa.js';
+import { createWorktreeHandlers } from './routes/worktrees.js';
 import { computeDiscoveredReposCatalog } from './core/repo-discovery.js';
 import {
   reconcileStaleRunnerSessions,
@@ -645,6 +646,14 @@ export function createAppServer({
     auditLogger,
     nowFn,
   });
+  const worktreeHandlers = createWorktreeHandlers({
+    store,
+    hub,
+    sendJson,
+    readJsonBody,
+    resolveConfig,
+    getAuthState,
+  });
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -822,6 +831,17 @@ export function createAppServer({
         }
         if (
           await qaHandlers.handleQaRoutes(req, res, {
+            method,
+            pathname,
+            urlObj,
+            cfg,
+            authState,
+          })
+        ) {
+          return;
+        }
+        if (
+          await worktreeHandlers.handleWorktreeRoutes(req, res, {
             method,
             pathname,
             urlObj,

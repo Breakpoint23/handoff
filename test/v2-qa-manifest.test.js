@@ -922,3 +922,74 @@ test('FEAT-090: validateQaManifest preserves backward compatibility and enforces
   assert.ok(badOracle.errors.some((e) => /surfaces\.notTestable\[0\].*exceeds maximum length/i.test(e)));
   assert.ok(badOracle.errors.some((e) => /surfaces\.notTestable\[1\]\.script.*forbidden/i.test(e)));
 });
+
+test('FEAT-091: resolvePythonExecutable and buildAdapterLaunchSpec resolve git-common-dir-verified fallbackVenvRoot from linked worktree while rejecting unrelated repos and escaping symlinks', () => {
+  const base = makeTempDir('handoff-qa-wt-venv-');
+  const mainRepo = path.join(base, 'main-repo');
+  const linkedWt = path.join(base, 'linked-wt');
+  const unrelatedRepo = path.join(base, 'unrelated-repo');
+  const outsideVenv = path.join(base, 'outside-venv');
+
+  fs.mkdirSync(path.join(mainRepo, '.venv', 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(unrelatedRepo, '.venv', 'bin'), { recursive: true });
+  fs.mkdirSync(path.join(outsideVenv, 'bin'), { recursive: true });
+
+  fs.symlinkSync(process.execPath, path.join(mainRepo, '.venv', 'bin', 'python'));
+  fs.symlinkSync(process.execPath, path.join(unrelatedRepo, '.venv', 'bin', 'python'));
+  fs.symlinkSync(process.execPath, path.join(outsideVenv, 'bin', 'python'));
+
+  try {
+    // Initialize mainRepo and unrelatedRepo as separate git repos
+    for (const dir of [mainRepo, unrelatedRepo]) {
+      execFileSync('git', ['-C', dir, 'init', '-b', 'v2'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', dir, 'config', 'user.email', 'qa@handoff.local'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', dir, 'config', 'user.name', 'QA Test'], { stdio: 'ignore' });
+      fs.writeFileSync(path.join(dir, '.gitignore'), '.venv/\n', 'utf8');
+      fs.writeFileSync(path.join(dir, 'app.py'), 'app = object()\n', 'utf8');
+      execFileSync('git', ['-C', dir, 'add', '.'], { stdio: 'ignore' });
+      execFileSync('git', ['-C', dir, 'commit', '-m', 'init'], { stdio: 'ignore' });
+    }
+
+    // Create a real linked worktree off mainRepo (no local .venv inside linkedWt)
+    execFileSync('git', ['-C', mainRepo, 'worktree', 'add', '-b', 'feat/qa-wt', linkedWt, 'v2'], {
+      stdio: 'ignore',
+    });
+
+    // 1. Verified git-common-dir fallback resolves mainRepo's .venv
+    const resolved = resolvePythonExecutable(linkedWt, { fallbackVenvRoot: mainRepo });
+    assert.equal(resolved.source, 'worktree-fallback-venv');
+    assert.equal(
+      resolved.executable,
+      path.join(fs.realpathSync(mainRepo), '.venv', 'bin', 'python')
+    );
+
+    // buildAdapterLaunchSpec threads fallbackVenvRoot for python-uvicorn
+    const spec = buildAdapterLaunchSpec({
+      manifest: {
+        schemaVersion: 1,
+        runtime: { adapter: 'python-uvicorn', entry: 'app:app' },
+      },
+      repoRoot: linkedWt,
+      fallbackVenvRoot: mainRepo,
+      port: 41234,
+      tempDir: path.join(base, 'tmp-qa'),
+    });
+    assert.equal(spec.command, resolved.executable);
+    assert.equal(spec.pythonSource, 'worktree-fallback-venv');
+    assert.equal(spec.cwd, fs.realpathSync(linkedWt));
+
+    // 2. Unrelated git repo passed as fallbackVenvRoot is rejected (different git-common-dir)
+    const rejectedUnrelated = resolvePythonExecutable(linkedWt, { fallbackVenvRoot: unrelatedRepo });
+    assert.equal(rejectedUnrelated.source, 'system');
+    assert.equal(rejectedUnrelated.executable, 'python3');
+
+    // 3. Escaping .venv symlink inside mainRepo is STILL rejected even when git-common-dir matches
+    fs.rmSync(path.join(mainRepo, '.venv'), { recursive: true, force: true });
+    fs.symlinkSync(outsideVenv, path.join(mainRepo, '.venv'));
+    const rejectedEscapedFallback = resolvePythonExecutable(linkedWt, { fallbackVenvRoot: mainRepo });
+    assert.equal(rejectedEscapedFallback.source, 'system');
+    assert.equal(rejectedEscapedFallback.executable, 'python3');
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

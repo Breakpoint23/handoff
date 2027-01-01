@@ -934,6 +934,29 @@
           </div>
         </div>
 
+        <!-- Existing Project Parallel Git Worktrees (FEAT-093) -->
+        <div class="project-provision-box project-worktree-box hidden" id="projectWorktreeBox">
+          <div class="project-worktree-header">
+            <label class="checkbox-row">
+              <input type="checkbox" id="projectWorktreeEnabled" />
+              <span><strong>Parallel Worktrees</strong></span>
+            </label>
+            <label class="project-worktree-max-field">
+              <span class="muted small">Max Parallel</span>
+              <select id="projectWorktreeMaxParallel" class="select-sm" aria-label="Max parallel worktrees">
+                <option value="1">1</option>
+                <option value="2">2</option>
+                <option value="3">3</option>
+                <option value="4">4</option>
+              </select>
+            </label>
+          </div>
+          <div class="muted small">
+            Run independent tickets concurrently in isolated git worktrees (off by default).
+          </div>
+          <div class="project-worktree-warning small hidden" id="projectWorktreeWarning" role="status"></div>
+        </div>
+
         <div class="modal-footer">
           <button type="button" class="btn btn-danger-ghost hidden" id="btnDeleteProject">Delete</button>
           <div class="spacer"></div>

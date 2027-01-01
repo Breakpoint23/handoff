@@ -207,6 +207,10 @@ import {
   createQaWorkbenchState,
   createQaWorkbenchController,
 } from './modules/qa-workbench-controller.js';
+import {
+  getWorktreeConfigWarning,
+  renderWorktreeSessionBadgeHtml,
+} from './modules/worktree-ui.js';
 
 const ONBOARDING_DISMISSED_KEY = 'handoff.onboarding.dismissed';
 
@@ -337,6 +341,7 @@ const state = {
     reviewModel: '',
     byHarness: {},
   },
+  worktreeSettings: { defaultMaxParallel: 1, worktreeRoot: '', byProject: {} },
   harnesses: null,
   proposals: [],
   proposalsCount: 0,
@@ -2863,6 +2868,7 @@ function renderRunnersView() {
             ? 'is-queued'
             : '';
     const runnerBadgeHtml = renderRunnerSessionBadgeHtml(s, dash.runners || []);
+    const worktreeBadgeHtml = renderWorktreeSessionBadgeHtml(s, { escapeHtml });
     const effortChipHtml = s.reasoning_effort
       ? `<span class="effort-pill" title="Reasoning effort: ${escapeHtml(s.reasoning_effort)}">${escapeHtml(s.reasoning_effort)}</span>`
       : '';
@@ -2876,6 +2882,7 @@ function renderRunnersView() {
           <span class="type-pill">${escapeHtml(s.action)}</span>
           <span class="label-chip">${escapeHtml(s.project)}</span>
           ${runnerBadgeHtml}
+          ${worktreeBadgeHtml}
           ${s.harness ? `<span class="label-chip">${escapeHtml(s.harness)}${s.model ? ` · ${escapeHtml(s.model)}` : ''}</span>` : ''}
           ${effortChipHtml}
           <span class="label-chip">${escapeHtml(s.status)}</span>
@@ -5955,6 +5962,7 @@ async function refreshData() {
   state.agentPolicy = boot.agentPolicy || { defaultDispatchPolicy: 'approval', byProject: {} };
   state.harnessSettings = boot.harnessSettings || { defaultHarness: 'agy', defaultModel: '' };
   if (boot.modelSettings) state.modelSettings = boot.modelSettings;
+  if (boot.worktreeSettings) state.worktreeSettings = boot.worktreeSettings;
   state.harnesses = boot.harnesses || state.harnesses;
   state.quota = boot.quota || state.quota;
   state.runners = boot.runners || null;
@@ -6099,6 +6107,25 @@ function updateProjectModalProvisionPreview() {
   $('projectCloneHint')?.classList.toggle('hidden', !hasRemoteRepo);
 }
 
+function updateProjectWorktreeControls() {
+  const enabledEl = $('projectWorktreeEnabled');
+  const maxSel = $('projectWorktreeMaxParallel');
+  const warnEl = $('projectWorktreeWarning');
+  if (!enabledEl || !maxSel || !warnEl) return;
+  const enabled = Boolean(enabledEl.checked);
+  maxSel.disabled = !enabled;
+  const maxParallel = Math.max(1, Math.min(4, Number(maxSel.value) || 1));
+  const warning = getWorktreeConfigWarning({
+    enabled,
+    maxParallel,
+    parallelWorktreesEnabled: isFeatureEnabled('parallelWorktrees'),
+    securityProfile: state.config?.profile || 'standard',
+    runners: state.runners?.runners || [],
+  });
+  warnEl.textContent = warning;
+  warnEl.classList.toggle('hidden', !warning);
+}
+
 function openProjectModal(slug = null) {
   const proj = slug ? state.projects.find((p) => p.slug === slug) : null;
   $('projectEditSlug').value = proj ? proj.slug : '';
@@ -6131,6 +6158,7 @@ function openProjectModal(slug = null) {
 
   const createBox = $('projectProvisionCreateBox');
   const statusBox = $('projectVpsStatusBox');
+  const worktreeBox = $('projectWorktreeBox');
   const runners = state.runners?.runners || [];
   const onlineRunners = getOnlineRunners();
   const runnerHasGh = onlineRunners.some((r) => r.capabilities?.hasGh);
@@ -6139,6 +6167,7 @@ function openProjectModal(slug = null) {
     const allowProvision = isFeatureEnabled('provisioning');
     createBox?.classList.toggle('hidden', !allowProvision);
     statusBox?.classList.add('hidden');
+    worktreeBox?.classList.add('hidden');
     if ($('projectProvisionEnabled')) {
       $('projectProvisionEnabled').checked = allowProvision && onlineRunners.length > 0;
     }
@@ -6168,8 +6197,24 @@ function openProjectModal(slug = null) {
     createBox?.classList.add('hidden');
     if (proj.slug === 'general') {
       statusBox?.classList.add('hidden');
+      worktreeBox?.classList.add('hidden');
     } else {
       statusBox?.classList.remove('hidden');
+      if (worktreeBox) {
+        worktreeBox.classList.remove('hidden');
+        const wtEntry = state.worktreeSettings?.byProject?.[proj.slug] || null;
+        const wtEnabled = Boolean(wtEntry?.enabled);
+        const wtMaxParallel = wtEntry
+          ? Math.max(1, Math.min(4, Number(wtEntry.maxParallel) || 1))
+          : 1;
+        worktreeBox.dataset.initialEnabled = wtEnabled ? '1' : '0';
+        worktreeBox.dataset.initialMaxParallel = String(wtMaxParallel);
+        if ($('projectWorktreeEnabled')) $('projectWorktreeEnabled').checked = wtEnabled;
+        if ($('projectWorktreeMaxParallel')) {
+          $('projectWorktreeMaxParallel').value = String(wtMaxParallel);
+        }
+        updateProjectWorktreeControls();
+      }
       const vps = getProjectVpsStatus(proj);
       const badge = $('projectVpsStatusBadge');
       const detail = $('projectVpsStatusDetail');
@@ -6887,6 +6932,15 @@ function bindEvents() {
   $('projectName')?.addEventListener('input', updateProjectModalProvisionPreview);
   $('projectRepo')?.addEventListener('input', updateProjectModalProvisionPreview);
   $('projectProvisionEnabled')?.addEventListener('change', updateProjectModalProvisionPreview);
+  $('projectWorktreeEnabled')?.addEventListener('change', () => {
+    const enabledEl = $('projectWorktreeEnabled');
+    const maxSel = $('projectWorktreeMaxParallel');
+    if (enabledEl?.checked && maxSel && Number(maxSel.value) < 2) {
+      maxSel.value = '2';
+    }
+    updateProjectWorktreeControls();
+  });
+  $('projectWorktreeMaxParallel')?.addEventListener('change', updateProjectWorktreeControls);
 
   $('projectForm').addEventListener('submit', async (e) => {
     e.preventDefault();
@@ -6915,9 +6969,31 @@ function bindEvents() {
         defaultBranch,
       };
     }
+    let projectUpdated = false;
     try {
       if (editSlug) {
         await api.updateProject(editSlug, payload);
+        projectUpdated = true;
+        const wtBox = $('projectWorktreeBox');
+        if (editSlug !== 'general' && wtBox && !wtBox.classList.contains('hidden')) {
+          const wtEnabled = Boolean($('projectWorktreeEnabled')?.checked);
+          const wtMaxParallel = Math.max(
+            1,
+            Math.min(4, Number($('projectWorktreeMaxParallel')?.value) || 1)
+          );
+          const prevEnabled = wtBox.dataset.initialEnabled === '1';
+          const prevMax = Number(wtBox.dataset.initialMaxParallel) || 1;
+          if (wtEnabled !== prevEnabled || wtMaxParallel !== prevMax) {
+            const wtRes = await api.updateWorktreeSettings({
+              project: editSlug,
+              enabled: wtEnabled,
+              maxParallel: wtMaxParallel,
+            });
+            if (wtRes?.worktreeSettings) {
+              state.worktreeSettings = wtRes.worktreeSettings;
+            }
+          }
+        }
         showToast('Project updated', 'success');
       } else {
         const res = await api.createProject(payload);
@@ -6929,6 +7005,9 @@ function bindEvents() {
       closeModal('projectModal');
       await refreshData();
     } catch (err) {
+      if (projectUpdated) {
+        await refreshData().catch(() => {});
+      }
       showToast(err.message, 'error');
     }
   });
