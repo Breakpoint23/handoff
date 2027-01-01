@@ -840,6 +840,17 @@ test('FEAT-095 module-scoped bug-hunt prompt, handoff-ops, and unified bug-hunt 
     loadQaManifestFn: () => ({ ok: true, exists: true, manifest: V2_MANIFEST }),
     bootQaSandboxFn: async () => ({ url: 'http://127.0.0.1:4124', adapter: 'node-http', teardown: async () => {} }),
     discoverQaBrowserFn: () => ({ available: false, detail: 'test' }),
+    runVerificationGateFn: async () => ({
+      status: 'skipped',
+      ok: true,
+      passed: false,
+      skipped: true,
+      skippedReason: 'stubbed in QA workbench test',
+      results: [],
+      matchedAcceptanceIds: [],
+      unmatchedAcceptanceIds: [],
+      evidenceMarkdown: '',
+    }),
   });
 
   assert.equal(orchRes.ok, true);

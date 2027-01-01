@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   CANVAS_SHEET_TABS,
+  VALID_ARTIFACT_KINDS,
   createCanvasSheetState,
   normalizeCanvasSheetTab,
   isCanvasSheetEligible,
@@ -298,6 +299,73 @@ test('canvas-sheet artifact extraction, nested backtick fence safety, and strict
   assert.ok(emptyReview.includes('Review 3 pending'));
   assert.ok(renderCanvasEmptySlotHtml('artifact').includes('No artifact pinned'));
   assert.ok(renderCanvasEmptySlotHtml('details').includes('Thread details'));
+});
+
+test('canvas-sheet accepts breadboard in VALID_ARTIFACT_KINDS and renders selectionMeta cleanly', () => {
+  assert.equal(VALID_ARTIFACT_KINDS.has('breadboard'), true);
+
+  // 1. Direct breadboard object with selectionMeta (unselected)
+  const bbArtifact = normalizeCanvasArtifact({
+    kind: 'breadboard',
+    title: 'Option A — Navigation Flow',
+    breadboard: {
+      places: [
+        {
+          name: 'Clarify Card',
+          inputs: ['Choice click'],
+          outputs: ['Answered count'],
+          actions: [{ label: 'Expand in Canvas', to: 'Artifact Tab' }],
+        },
+      ],
+    },
+    selectionMeta: {
+      proposalId: 'prop-123',
+      questionId: 'q_nav',
+      optionId: 'opt_a',
+      optionLabel: 'Option A',
+      selected: false,
+    },
+  });
+  assert.equal(bbArtifact.kind, 'breadboard');
+  assert.ok(bbArtifact.breadboard);
+  assert.ok(bbArtifact.source.includes('Clarify Card'));
+  assert.equal(bbArtifact.selectionMeta.proposalId, 'prop-123');
+  assert.equal(bbArtifact.selectionMeta.selected, false);
+
+  const bbHtml = renderCanvasArtifactHtml(bbArtifact, { renderMarkdown });
+  assert.ok(bbHtml.includes('Breadboard'));
+  assert.ok(bbHtml.includes('breadboard-diagram'));
+  assert.ok(bbHtml.includes('Clarify Card'));
+  assert.ok(bbHtml.includes('Artifact Tab'));
+  assert.ok(bbHtml.includes('data-canvas-select-option="true"'));
+  assert.ok(bbHtml.includes('data-clarify-proposal-id="prop-123"'));
+  assert.ok(bbHtml.includes('data-clarify-question-id="q_nav"'));
+  assert.ok(bbHtml.includes('data-clarify-option-id="opt_a"'));
+  assert.ok(bbHtml.includes('Select this option'));
+
+  // Strict CSP check on breadboard + selectionMeta output
+  const strippedVals = bbHtml.replace(/"[^"]*"/g, '""');
+  assert.equal(/<[a-z][^>]*\son[a-z]+\s*=/i.test(strippedVals), false);
+  assert.equal(/<[a-z][^>]*\sstyle\s*=/i.test(strippedVals), false);
+
+  // 2. JSON source fallback for breadboard + selected state
+  const bbFromSource = normalizeCanvasArtifact({
+    kind: 'breadboard',
+    source: JSON.stringify({
+      places: [{ name: 'Home', inputs: [], outputs: ['List'], actions: [] }],
+    }),
+    selectionMeta: {
+      proposalId: 'prop-123',
+      questionId: 'q_nav',
+      optionId: 'opt_b',
+      selected: true,
+    },
+  });
+  assert.equal(bbFromSource.kind, 'breadboard');
+  assert.equal(bbFromSource.breadboard.places[0].name, 'Home');
+  const selectedHtml = renderCanvasArtifactHtml(bbFromSource, { renderMarkdown });
+  assert.ok(selectedHtml.includes('Selected ✓'));
+  assert.ok(selectedHtml.includes('is-selected'));
 });
 
 test('syncCanvasSheetDom and undockCanvasSheet preserve zero backdrop leakage and restore both DOM nodes', () => {

@@ -73,6 +73,10 @@ test('project-agent helpers collect git snapshots, find common workspace root, a
   assert.match(projPrompt, /disjoint files/);
   assert.match(projPrompt, /FEAT-001/);
   assert.match(projPrompt, /Initial commit/);
+  // Mode isolation: Advisor prompt must not include Research & Plan Section 0 or clarify directives
+  assert.doesNotMatch(projPrompt, /Intent & Interaction Brief/);
+  assert.doesNotMatch(projPrompt, /NEEDS CLARIFICATION:/);
+  assert.doesNotMatch(projPrompt, /Product & UX Clarity Rubric/);
 
   const wsPrompt = buildRunnerPrompt({
     item: { id: 'AGENT-WORKSPACE', project: 'general', type: 'agent', title: 'Workspace Agent', chat_id: '' },
@@ -94,6 +98,10 @@ test('project-agent helpers collect git snapshots, find common workspace root, a
   assert.match(wsPrompt, /Direct Dispatch Enabled/);
   assert.match(wsPrompt, /Unified 4-Mode Ticket Workflow/);
   assert.match(wsPrompt, /Default to `--action orchestrate`/);
+  // Mode isolation: Hands-On prompt must not include Research & Plan Section 0 or clarify directives
+  assert.doesNotMatch(wsPrompt, /Intent & Interaction Brief/);
+  assert.doesNotMatch(wsPrompt, /NEEDS CLARIFICATION:/);
+  assert.doesNotMatch(wsPrompt, /Product & UX Clarity Rubric/);
 
   const skillText = fs.readFileSync(path.resolve('skills/handoff/SKILL.md'), 'utf8');
   assert.match(skillText, /Unified 4-Mode Ticket Workflow/);
@@ -361,11 +369,31 @@ test('buildProjectAgentPrompt renders strictly read-only Research & Plan instruc
   });
   assert.match(projPlanPrompt, /RESEARCH & PLAN \(STRICTLY READ-ONLY — NO MUTATIONS OR PREMATURE TICKETS\)/);
   assert.match(projPlanPrompt, /External Research & Solution Design Rubric/);
+  assert.match(projPlanPrompt, /Product & UX Clarity Rubric/);
   assert.match(projPlanPrompt, /external state-of-the-art research/i);
   assert.match(projPlanPrompt, /read-only web-search tools/i);
   assert.match(projPlanPrompt, /disclose honestly if web tools are unavailable/i);
+  assert.match(projPlanPrompt, /Adaptive Clarify Guidance/i);
+  assert.match(projPlanPrompt, /NEEDS CLARIFICATION:/);
+  assert.match(projPlanPrompt, /`clarify` JSON block/);
+  assert.match(projPlanPrompt, /`single`.*`multi`.*`visual`.*`breadboard`.*`ui-preview`.*`mermaid`.*`text`/);
+  assert.match(projPlanPrompt, /`group`/);
+  assert.match(projPlanPrompt, /0–2 questions.*~3–6.*8–15\+/);
+  assert.match(projPlanPrompt, /Proceed to Plan Now/);
   assert.match(projPlanPrompt, /Available Read-Only Handoff Inspection Commands/);
   assert.match(projPlanPrompt, /Do NOT call `propose-create`/);
+  assert.match(projPlanPrompt, /0\.\s+\*\*Intent & Interaction Brief\*\*/);
+  assert.match(projPlanPrompt, /Daily Workflow & User Trigger/i);
+  assert.match(projPlanPrompt, /Operational I\/O/i);
+  assert.match(projPlanPrompt, /Key UI\/System States/i);
+  assert.match(projPlanPrompt, /Quoted User Vision \/ Goals/i);
+  assert.match(projPlanPrompt, /What It Replaces or Simplifies/i);
+  assert.match(projPlanPrompt, /Breadboard Journey.*Places → Affordances → Connections/i);
+  assert.match(projPlanPrompt, /Decision Ledger/i);
+  assert.match(projPlanPrompt, /USER-DECIDED/);
+  assert.match(projPlanPrompt, /AGENT-PROPOSED/);
+  assert.match(projPlanPrompt, /UNRESOLVED-DEFAULTED/);
+  assert.match(projPlanPrompt, /Internal-only: no user-facing or operational UX surface\./);
   assert.match(projPlanPrompt, /1\.\s+\*\*External Research & State-of-the-Art Synthesis\*\*/);
   assert.match(projPlanPrompt, /2\.\s+\*\*Architecture & Analysis\*\*/);
   assert.match(projPlanPrompt, /3\.\s+\*\*Options & Trade-offs\*\*/);
@@ -385,11 +413,36 @@ test('buildProjectAgentPrompt renders strictly read-only Research & Plan instruc
   });
   assert.match(wsPlanPrompt, /Handoff Workspace Agent/);
   assert.match(wsPlanPrompt, /External Research & Solution Design Rubric/);
+  assert.match(wsPlanPrompt, /Product & UX Clarity Rubric/);
+  assert.match(wsPlanPrompt, /Adaptive Clarify Guidance/i);
+  assert.match(wsPlanPrompt, /NEEDS CLARIFICATION:/);
   assert.match(wsPlanPrompt, /across all mapped workspace repositories/);
+  assert.match(wsPlanPrompt, /0\.\s+\*\*Intent & Interaction Brief\*\*/);
+  assert.match(wsPlanPrompt, /USER-DECIDED/);
+  assert.match(wsPlanPrompt, /AGENT-PROPOSED/);
+  assert.match(wsPlanPrompt, /UNRESOLVED-DEFAULTED/);
+  assert.match(wsPlanPrompt, /Internal-only: no user-facing or operational UX surface\./);
   assert.match(wsPlanPrompt, /1\.\s+\*\*External Research & State-of-the-Art Synthesis\*\*/);
   assert.match(wsPlanPrompt, /2\.\s+\*\*Architecture & Cross-Repo Analysis\*\*/);
   assert.match(wsPlanPrompt, /5\.\s+\*\*Proposed Ticket Breakdown\*\*/);
+  assert.equal(wsPlanPrompt.includes('NEEDS APPROVAL:'), false);
   assert.doesNotMatch(wsPlanPrompt, /init-project --name/);
+
+  const ephemeralAskPrompt = buildProjectAgentPrompt({
+    item: { id: 'AGENT-ALPHA', project: 'alpha', type: 'agent', title: 'Alpha Agent', chat_id: '' },
+    project: { slug: 'alpha', name: 'Alpha', repo: '/tmp/alpha' },
+    session: {
+      id: 's-ask-1',
+      action: 'message',
+      sandbox: true,
+      user_message: 'Where is auth defined?',
+      metadata: { ephemeral: true, source_item_id: 'FEAT-010', source_project: 'beta', hop_count: 1 },
+    },
+  });
+  assert.match(ephemeralAskPrompt, /EPHEMERAL READ-ONLY INTER-AGENT Q&A/);
+  assert.doesNotMatch(ephemeralAskPrompt, /Intent & Interaction Brief/);
+  assert.doesNotMatch(ephemeralAskPrompt, /NEEDS CLARIFICATION:/);
+  assert.doesNotMatch(ephemeralAskPrompt, /Product & UX Clarity Rubric/);
 });
 
 test('Agent Research & Plan sessions force sandbox=true and claim concurrently with active feature runs', async () => {

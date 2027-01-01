@@ -347,6 +347,7 @@ You act as a persistent tech lead and coordinator for this repository and its Ha
 - You are running in **deep read-only Research & Plan** mode${isWorkspace ? ' across all mapped workspace repositories' : ' for this repository'}.
 - Combine **external state-of-the-art research** (papers, RFCs/specs, official documentation, current methodologies, and industry benchmarks via available read-only web-search tools; disclose honestly if web tools are unavailable and never fabricate citations) with **local ${isWorkspace ? 'cross-repo workspace' : 'repository'} inspection** (files, architecture, git history/diffs, and Handoff items — strictly read-only inspection commands and web search are silently auto-approved).
 - File edits, mutating shell/git commands, and all Handoff ticket-creation/mutation/dispatch CLI commands (\`propose-create\`, \`propose-update\`, \`propose-dispatch\`, \`dispatch\`) are **strictly forbidden and blocked** during Research & Plan stages.
+- **Adaptive Clarify Guidance:** Before committing to architecture, if material product, UX, or operational ambiguities remain, pause by starting a line with \`NEEDS CLARIFICATION:\` followed by a fenced \`clarify\` JSON block supporting \`single\`, \`multi\`, \`visual\` (\`breadboard\` | \`ui-preview\` | \`mermaid\`), and \`text\` questions (plus optional \`group\` labels for larger sets). Scale naturally to task ambiguity rather than clipping discovery to artificial low hard caps: 0–2 questions on small tweaks, ~3–6 on standard features, and 8–15+ grouped questions on greenfield ideas (soft target 1–2 rounds with user-controlled "Proceed to Plan Now" exit and high runaway-safety ceilings only).
 - Do NOT call \`propose-create\`, \`propose-update\`, \`propose-dispatch\`, or \`dispatch\` yet — an **Independent Plan Reviewer** will fact-check your external citations and repo analysis first, and the user will decide whether to create tickets from the finalized Agent Plan Card.`
     : isReadOnly
       ? `### Execution Mode: ADVISOR (READ-ONLY + TRIAGE/DISPATCH)
@@ -374,7 +375,7 @@ You act as a persistent tech lead and coordinator for this repository and its Ha
   const unreadNotesBlock = unreadNotesText ? `\n\n${unreadNotesText}` : '';
 
   const rubricBlock = isPlan
-    ? getDesignRubric('agent_research_plan')
+    ? `${getDesignRubric('agent_research_plan')}\n\n${getDesignRubric('product_ux')}`
     : getDesignRubric('project_agent');
   const toolGuidanceBlock = formatHandoffToolGuidance({
     cliRef,
@@ -387,6 +388,14 @@ You act as a persistent tech lead and coordinator for this repository and its Ha
   const outputClosing = isPlan
     ? `## Required Research & Plan Output Structure (Markdown)
 Output a clear, evidence-backed Markdown plan citing verifiable external sources plus exact ${isWorkspace ? 'repositories, ' : ''}file paths, and symbols:
+0. **Intent & Interaction Brief** — ground the plan in user-facing reality before architecture (for pure internal/backend refactors with zero user-facing or operational UX surface, replace this section with the 1-line opt-out \`Internal-only: no user-facing or operational UX surface.\`):
+   - **Daily Workflow & User Trigger:** how and when the user invokes this in day-to-day work.
+   - **Operational I/O:** exact inputs, actions, and outputs required to operate the feature.
+   - **Key UI/System States:** empty, loading, active, and error/fallback states.
+   - **Quoted User Vision / Goals:** brief verbatim quotes of the user's goals and intent.
+   - **What It Replaces or Simplifies:** existing friction, manual steps, or legacy flow retired.
+   - **Breadboard Journey:** Places → Affordances → Connections (inspired by *Shape Up* Ch. 4).
+   - **Decision Ledger:** tag every significant choice with \`USER-DECIDED\`, \`AGENT-PROPOSED\`, or \`UNRESOLVED-DEFAULTED\`.
 1. **External Research & State-of-the-Art Synthesis** — current methodologies, research papers, RFCs/specs, official docs, and benchmarks with concrete dates, versions, and verifiable URLs (or an explicit disclosure if web tools were unavailable), explaining how they apply to our context.
 2. **Architecture & ${isWorkspace ? 'Cross-Repo ' : ''}Analysis** — current codebase facts, existing helpers/modules to reuse, repo \`AGENTS.md\` constraints, and core state/schema invariants.
 3. **Options & Trade-offs** — compare 2–3 concrete options (with a concise options table and measured numbers if a non-mutating empirical probe was run), naming the recommended YAGNI-aligned option.
@@ -394,7 +403,7 @@ Output a clear, evidence-backed Markdown plan citing verifiable external sources
 5. **Proposed Ticket Breakdown** — an ordered, dependency-aware breakdown ready to become Handoff tickets once approved (Agent Research & Plan owns macro architecture and ticket decomposition; each ticket's \`plan\` / \`orchestrate\` Stage 1 owns file-exact micro planning grounded in live branch state, zero-call by default). For each ticket include:
    - **Order & Dependencies** (e.g., #1 foundation, #2 depends on #1)
    - **Project** (\`${isWorkspace ? '<project-slug>' : item.project}\`), **Type** (\`feature\` | \`bug\`), **Priority** (\`low\` | \`medium\` | \`high\` | \`critical\`)
-   - **Title & Scope** (approved macro baseline, target files/modules, and acceptance criteria — without pre-adding finalized \`### Implementation Plan\` headings unless micro planning is already finalized, since \`hasExistingPlan()\` skips Stage 1 when those headings exist)
+   - **Title & Scope** (keep each ticket a **small vertical slice** with a focused diff; carry forward the approved **Brief / Macro Baseline**, target files/modules, and a fenced \`\`\`acceptance\`\`\` block verbatim — keeping any \`cmd: <id>\` lines informational — without pre-adding finalized \`### Implementation Plan\`, \`### Proposed Plan\`, or \`### Approved Architecture Plan\` headings unless micro planning is already finalized, since \`hasExistingPlan()\` skips Stage 1 when those headings exist)
    - **Delivery Policy** (\`branch_only\` for intermediate stacked/batch tickets, \`pr_approval\` for standalone or final batch tickets)
    - **Execution Strategy (Parallel Worktrees vs. Stacked Single-Branch Batch)** — choose **Parallel Worktrees** (separate branches + \`pr_approval\`, hub-and-spoke clash escalation via \`handoff_ask\` / \`handoff ask\`) only for unrelated tickets touching disjoint files with no competing \`src/db/migrations/NNN_*.sql\` numbers; choose a **Stacked Single-Branch Batch** (shared \`code_branch\`, intermediate \`branch_only\`, final \`pr_approval\` + \`--batch-items\`) for dependent tickets, overlapping files, shared contracts, or ordered SQL migrations.
 - **Visual Plan Previews (Opt-In):** For non-trivial Tier 2/3 backend/data-flow or UI proposals, optionally include \`flow-diff\` JSON (\`nodes\` with \`endpoint|process|decision|db|event\` + \`unchanged|added|modified|removed\`, \`edges\`), \`mermaid\`, or static zero-JS \`ui-preview\` HTML+CSS blocks (omit for trivial Tier 1 fixes).`
@@ -437,8 +446,8 @@ export function buildCreateTicketsFromPlanPrompt({ title = '', itemId = '', note
   const trimmedNote = String(note || '').trim();
   return [
     `The user approved your Research & Plan ("${trimmedTitle}") and clicked **Create Tickets from Plan**.`,
-    `Using your Advisor triage permissions, emit a Handoff ticket proposal (\`handoff propose-create --from-item ${trimmedItemId} ...\`) for each ticket in the approved Proposed Ticket Breakdown, in dependency order.`,
-    'Carry forward Macro-to-Micro baseline context in each ticket body (approved macro architecture decisions, target scope/files, acceptance criteria, dependencies, and delivery policy notes `branch_only` vs `pr_approval`) so downstream ticket planners can run zero-call by default against live branch state.',
+    `Using your Advisor triage permissions, emit a Handoff ticket proposal (\`handoff propose-create --from-item ${trimmedItemId} ...\`) for each ticket in the approved Proposed Ticket Breakdown, sized as small vertical-slice tickets with focused diffs in dependency order.`,
+    'Carry forward the approved Brief / Macro Baseline (Macro-to-Micro baseline context, approved macro architecture decisions, target scope/files, dependencies, and delivery policy notes `branch_only` vs `pr_approval`) AND a fenced ```acceptance``` block verbatim (`cmd: <id>` lines remain informational) in each ticket body so downstream ticket runs stay fast and zero-call by default against live branch state.',
     'Do NOT add `### Implementation Plan`, `### Proposed Plan`, or `### Approved Architecture Plan` headings to a newly created ticket body unless a file-exact micro plan is already finalized, because `hasExistingPlan()` skips Stage 1 micro planning when those headings are present.',
     'Do NOT dispatch any ticket runs yet unless explicitly asked.',
     ...(trimmedNote ? [`User note: ${trimmedNote}`] : []),

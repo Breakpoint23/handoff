@@ -12,8 +12,14 @@
  */
 
 import {
+  DEFAULT_PIPELINE_PROFILE,
+  normalizePipelineProfile,
+  isAgentTargetId,
+  getPlanReviewHealth,
+  renderPlanReviewWarningHtml,
   isAcpPermissionProposal,
   isAgentPlanProposal,
+  isClarifyProposal,
   isProposalLiveBlocker,
   isNonMainBaseBranch,
   formatAcpOptionLabel,
@@ -29,6 +35,14 @@ import {
 import { escapeHtml, stripMarkdownPreview } from './minimal-views.js';
 import { renderIcon } from './icons.js';
 import { renderCompactChangeMapPillsHtml } from './change-map-ui.js';
+import {
+  getClarifyRound,
+  getClarifySpec,
+  getOrInitClarifyDraft,
+  renderClarifyCardBodyHtml,
+  renderClarifyCardFooterHtml,
+  renderClarifyResolvedAuditHtml,
+} from './clarify-card-ui.js';
 
 const EDITABLE_PAYLOAD_FIELDS = [
   'title',
@@ -43,6 +57,125 @@ const EDITABLE_PAYLOAD_FIELDS = [
   'body',
   'append_note',
 ];
+
+const DECISION_LEDGER_TAGS = [
+  {
+    key: 'userDecided',
+    tag: 'USER-DECIDED',
+    className: 'is-user-decided',
+    title: 'Explicitly decided by the user',
+  },
+  {
+    key: 'agentProposed',
+    tag: 'AGENT-PROPOSED',
+    className: 'is-agent-proposed',
+    title: 'Proposed by the agent for review',
+  },
+  {
+    key: 'unresolvedDefaulted',
+    tag: 'UNRESOLVED-DEFAULTED',
+    className: 'is-unresolved-defaulted',
+    title: 'Unresolved decision using a default assumption',
+  },
+];
+
+const DECISION_LEDGER_META_BY_TAG = new Map(DECISION_LEDGER_TAGS.map((t) => [t.tag, t]));
+
+const DECISION_LEDGER_TOKEN_RE =
+  /(?<![A-Za-z0-9_-])(USER-DECIDED|AGENT-PROPOSED|UNRESOLVED-DEFAULTED)(?![A-Za-z0-9_-])/g;
+
+const DECISION_LEDGER_HTML_TOKENIZER_RE =
+  /<pre\b[^>]*>[\s\S]*?<\/pre>|<code(?:\s[^>]*)?>\s*(USER-DECIDED|AGENT-PROPOSED|UNRESOLVED-DEFAULTED)\s*<\/code>|<code\b[^>]*>[\s\S]*?<\/code>|<[^>]+>|(?<![A-Za-z0-9_-])(USER-DECIDED|AGENT-PROPOSED|UNRESOLVED-DEFAULTED)(?![A-Za-z0-9_-])/gi;
+
+export function getPlanMarkdownSource(prop, msg = null) {
+  const payload = prop?.payload || msg?.metadata?.payload || {};
+  const candidates = [
+    payload.plan,
+    payload.append_note,
+    payload.appendNote,
+    payload.body,
+    msg?.content,
+    prop?.summary,
+  ];
+  for (const candidate of candidates) {
+    const clean = String(candidate || '').trim();
+    if (clean) return clean;
+  }
+  return '';
+}
+
+export function extractDecisionLedgerCounts(text) {
+  const counts = {
+    userDecided: 0,
+    agentProposed: 0,
+    unresolvedDefaulted: 0,
+    total: 0,
+  };
+  const source = String(text || '');
+  if (!source) return counts;
+
+  const lines = source.split(/\r?\n/);
+  let openFenceChar = '';
+  let openFenceLen = 0;
+
+  for (const line of lines) {
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const fenceChar = marker[0];
+      const trailing = fenceMatch[2] || '';
+      if (!openFenceChar) {
+        if (!(fenceChar === '`' && trailing.includes('`'))) {
+          openFenceChar = fenceChar;
+          openFenceLen = marker.length;
+        }
+        continue;
+      }
+      if (fenceChar === openFenceChar && marker.length >= openFenceLen && /^\s*$/.test(trailing)) {
+        openFenceChar = '';
+        openFenceLen = 0;
+        continue;
+      }
+    }
+    if (openFenceChar) continue;
+
+    DECISION_LEDGER_TOKEN_RE.lastIndex = 0;
+    let m = null;
+    while ((m = DECISION_LEDGER_TOKEN_RE.exec(line)) !== null) {
+      const meta = DECISION_LEDGER_META_BY_TAG.get(m[1]);
+      if (meta) {
+        counts[meta.key] += 1;
+        counts.total += 1;
+      }
+    }
+  }
+
+  return counts;
+}
+
+export function renderDecisionLedgerSummaryPillsHtml(prop, msg = null) {
+  const source = getPlanMarkdownSource(prop, msg);
+  const counts = extractDecisionLedgerCounts(source);
+  if (counts.total === 0) return '';
+  return DECISION_LEDGER_TAGS.filter((t) => counts[t.key] > 0)
+    .map(
+      (t) =>
+        `<span class="decision-ledger-pill ${t.className}" title="${escapeHtml(t.title)}">${escapeHtml(t.tag)} <strong>${counts[t.key]}</strong></span>`
+    )
+    .join('');
+}
+
+export function decorateDecisionLedgerHtml(html) {
+  const input = String(html || '');
+  if (!input) return '';
+  return input.replace(DECISION_LEDGER_HTML_TOKENIZER_RE, (match, codeTag, bareTag) => {
+    const rawTag = codeTag || bareTag;
+    if (!rawTag) return match;
+    const meta = DECISION_LEDGER_META_BY_TAG.get(rawTag);
+    if (!meta) return match;
+    return `<span class="decision-ledger-pill ${meta.className}" title="${escapeHtml(meta.title)}">${meta.tag}</span>`;
+  });
+}
 
 function defaultMarkdownFallback(md) {
   const clean = String(md || '').trim();
@@ -105,6 +238,16 @@ export function getApprovalModeMeta(prop) {
       icon: renderIcon('lock', { size: 14 }),
       label: 'Permission',
       pillClass: 'is-blocker is-acp',
+      isBlocker: true,
+    };
+  }
+  if (isClarifyProposal(prop)) {
+    return {
+      key: 'clarify',
+      iconName: 'clipboard-list',
+      icon: renderIcon('clipboard-list', { size: 14 }),
+      label: 'Clarify',
+      pillClass: 'is-blocker is-clarify',
       isBlocker: true,
     };
   }
@@ -171,7 +314,7 @@ export function getApprovalModeMeta(prop) {
   };
 }
 
-export function buildCompactApprovalMetaPillsHtml(prop) {
+export function buildCompactApprovalMetaPillsHtml(prop, msg = null) {
   if (!prop) return '';
   const payload = prop.payload || {};
   const pills = [];
@@ -226,10 +369,16 @@ export function buildCompactApprovalMetaPillsHtml(prop) {
     const targetId = String(payload.target_item_id || '').trim();
     const actionLabel = formatDispatchActionName(payload.action);
     const runtimeParts = [payload.harness, payload.model].filter(Boolean);
+    const rawProfile = payload.pipeline_profile ?? payload.pipelineProfile ?? '';
     if (targetId) {
       pills.push(`<span class="approval-meta-pill is-id">${escapeHtml(targetId)}</span>`);
     }
     pills.push(`<span class="approval-meta-pill">${escapeHtml(actionLabel)}</span>`);
+    if (rawProfile && !isAgentTargetId(targetId)) {
+      pills.push(
+        `<span class="approval-meta-pill is-profile">${escapeHtml(`profile:${normalizePipelineProfile(rawProfile, DEFAULT_PIPELINE_PROFILE)}`)}</span>`
+      );
+    }
     if (runtimeParts.length > 0) {
       pills.push(
         `<span class="approval-meta-pill is-code">${escapeHtml(runtimeParts.join(' · '))}</span>`
@@ -264,6 +413,14 @@ export function buildCompactApprovalMetaPillsHtml(prop) {
     if (prop.item_id) {
       pills.push(`<span class="approval-meta-pill is-id">${escapeHtml(prop.item_id)}</span>`);
     }
+    const warningPillHtml = renderPlanReviewWarningHtml(prop, msg, { compact: true });
+    if (warningPillHtml) {
+      pills.push(warningPillHtml);
+    }
+    const ledgerPillsHtml = renderDecisionLedgerSummaryPillsHtml(prop, msg);
+    if (ledgerPillsHtml) {
+      pills.push(ledgerPillsHtml);
+    }
     return pills.join('');
   }
 
@@ -289,6 +446,23 @@ export function buildCompactApprovalMetaPillsHtml(prop) {
     return pills.join('');
   }
 
+  if (isClarifyProposal(prop)) {
+    const round = getClarifyRound(prop);
+    const spec = getClarifySpec(prop);
+    const questions = Array.isArray(spec?.questions) ? spec.questions : [];
+    const hasVisual = questions.some((q) => q?.kind === 'visual');
+    pills.push(`<span class="approval-meta-pill is-code">Round ${round}</span>`);
+    if (questions.length > 0) {
+      pills.push(
+        `<span class="approval-meta-pill">${questions.length} question${questions.length === 1 ? '' : 's'}</span>`
+      );
+    }
+    if (hasVisual) {
+      pills.push('<span class="approval-meta-pill">Visual choices</span>');
+    }
+    return pills.join('');
+  }
+
   if (mode === 'approval') {
     if (payload.status) {
       pills.push(`<span class="approval-meta-pill">${escapeHtml(String(payload.status))}</span>`);
@@ -301,6 +475,12 @@ export function buildCompactApprovalMetaPillsHtml(prop) {
 
 function getCompactPreviewText(prop, msg = null) {
   const payload = prop?.payload || {};
+  if (isClarifyProposal(prop)) {
+    const spec = getClarifySpec(prop);
+    const firstPrompt = Array.isArray(spec?.questions) ? spec.questions[0]?.prompt || '' : '';
+    const raw = firstPrompt || prop.summary || prop.title || '';
+    return stripMarkdownPreview(raw, 135);
+  }
   if (isAcpPermissionProposal(prop)) {
     const raw = payload.description || payload.command || payload.filePath || prop.summary || msg?.content || '';
     return stripMarkdownPreview(raw, 130);
@@ -372,9 +552,14 @@ export function renderCompactApprovalCardHtml(
   const status = effectiveProp.status;
   const mode = effectiveProp.mode;
   const isAcpPerm = isAcpPermissionProposal(effectiveProp);
+  const isClarify = isClarifyProposal(effectiveProp);
   const isMerge = mode === 'merge';
   const isDispatch = mode === 'dispatch';
   const isBlocker = isProposalLiveBlocker(effectiveProp);
+  const planHealth = mode === 'plan' ? getPlanReviewHealth(effectiveProp, msg) : { status: 'none' };
+  const isPlanWarning =
+    mode === 'plan' &&
+    (planHealth.status === 'unreviewed' || planHealth.status === 'changes_requested');
   const meta = getApprovalModeMeta(effectiveProp);
   const statusLabel = formatProposalStatusLabel(prop || effectiveProp, msg);
   const statusClass = getProposalCardStatusClass(prop || effectiveProp, msg);
@@ -395,9 +580,13 @@ export function renderCompactApprovalCardHtml(
     'is-inspectable',
     statusClass,
     isAcpPerm ? 'is-acp-permission' : '',
+    isClarify ? 'is-clarify-proposal' : '',
     isBlocker ? 'is-live-blocker' : '',
     isMerge ? 'is-merge-proposal' : '',
     isDispatch ? 'is-dispatch-proposal' : '',
+    isPlanWarning ? 'is-plan-warning' : '',
+    planHealth.status === 'unreviewed' ? 'is-plan-unreviewed' : '',
+    planHealth.status === 'changes_requested' ? 'is-plan-changes-requested' : '',
   ]
     .filter(Boolean)
     .join(' ');
@@ -421,7 +610,10 @@ export function renderCompactApprovalCardHtml(
     `;
   }
 
-  const metaPillsHtml = buildCompactApprovalMetaPillsHtml(effectiveProp);
+  const metaPillsHtml = buildCompactApprovalMetaPillsHtml(effectiveProp, msg);
+  const planWarningBannerHtml = isPlanWarning
+    ? renderPlanReviewWarningHtml(effectiveProp, msg)
+    : '';
   const previewText = getCompactPreviewText(effectiveProp, msg);
   const actionButtonsHtml = propId
     ? renderProposalActionButtonsHtml(effectiveProp, {
@@ -445,6 +637,7 @@ export function renderCompactApprovalCardHtml(
           ${relTime ? `<span class="chat-approval-time muted small">${escapeHtml(relTime)}</span>` : ''}
         </div>
       </div>
+      ${planWarningBannerHtml}
       <div class="chat-approval-compact-line2">
         <span class="chat-approval-compact-preview" title="${escapeHtml(previewText)}">${escapeHtml(previewText || effectiveProp.title)}</span>
         <div class="chat-approval-actions is-compact-actions">
@@ -679,7 +872,12 @@ export function renderDispatchDetailHtml(prop, { renderMarkdown = defaultMarkdow
   const mdRender = typeof renderMarkdown === 'function' ? renderMarkdown : defaultMarkdownFallback;
   const payload = prop.payload || {};
   const targetId = String(payload.target_item_id || '').trim();
+  const isAgentTarget = isAgentTargetId(targetId);
   const actionText = formatDispatchActionName(payload.action);
+  const profileText = normalizePipelineProfile(
+    payload.pipeline_profile ?? payload.pipelineProfile,
+    DEFAULT_PIPELINE_PROFILE
+  );
   const harnessText = String(payload.harness || '').trim() || 'Default';
   const modelText = String(payload.model || '').trim() || 'Auto';
   const effortText = String(payload.effort || payload.reasoning_effort || '').trim() || 'Default';
@@ -688,6 +886,15 @@ export function renderDispatchDetailHtml(prop, { renderMarkdown = defaultMarkdow
   const targetHtml = targetId
     ? `<button type="button" class="btn btn-ghost btn-xs" data-open-item="${escapeHtml(targetId)}">Open ${escapeHtml(targetId)}</button>`
     : '<span class="muted">—</span>';
+
+  const profileCellHtml = isAgentTarget
+    ? ''
+    : `
+        <div class="approval-dispatch-cell">
+          <span class="muted small">Profile</span>
+          <div><code>${escapeHtml(profileText)}</code></div>
+        </div>
+      `;
 
   const instructionsHtml = instructions
     ? `
@@ -710,6 +917,7 @@ export function renderDispatchDetailHtml(prop, { renderMarkdown = defaultMarkdow
           <span class="muted small">Action</span>
           <div><strong>${escapeHtml(actionText)}</strong></div>
         </div>
+        ${profileCellHtml}
         <div class="approval-dispatch-cell">
           <span class="muted small">Harness</span>
           <div><code>${escapeHtml(harnessText)}</code></div>
@@ -744,6 +952,7 @@ export function renderApprovalDetailModalHtml({
   harnessesCatalog = null,
   activeSession = null,
   planFlowFiles = null,
+  theme = 'dark',
   formatRelative = () => '',
   renderMarkdown = defaultMarkdownFallback,
 } = {}) {
@@ -754,6 +963,7 @@ export function renderApprovalDetailModalHtml({
   const status = effectiveProp.status;
   const payload = effectiveProp.payload || {};
   const isAcpPerm = isAcpPermissionProposal(effectiveProp);
+  const isClarify = isClarifyProposal(effectiveProp);
   const isMerge = mode === 'merge';
   const isDispatch = mode === 'dispatch';
   const meta = getApprovalModeMeta(effectiveProp);
@@ -804,6 +1014,28 @@ export function renderApprovalDetailModalHtml({
     `
     : '';
 
+  const closeBtnHtml = `<button type="button" class="btn btn-ghost btn-sm" data-close-approval-detail="true">Close</button>`;
+
+  if (isClarify) {
+    if (status === 'pending' && propId) {
+      const draft = getOrInitClarifyDraft(effectiveProp);
+      const bodyHtml = renderClarifyCardBodyHtml(effectiveProp, { draft, theme });
+      const footerHtml = renderClarifyCardFooterHtml(effectiveProp, { draft });
+      return { headerHtml, queueNavHtml, bodyHtml, footerHtml };
+    }
+    const bodyHtml = renderClarifyResolvedAuditHtml(effectiveProp);
+    const postActionsHtml = renderResolvedPostActionsHtml(effectiveProp, msg, { activeSession });
+    const footerHtml = `
+      <div class="chat-approval-actions approval-detail-actions is-resolved-footer">
+        <span class="chat-action-tag ${escapeHtml(statusClass)}">${escapeHtml(statusLabel)}</span>
+        ${postActionsHtml}
+        <div class="spacer"></div>
+        ${closeBtnHtml}
+      </div>
+    `;
+    return { headerHtml, queueNavHtml, bodyHtml, footerHtml };
+  }
+
   const bodySections = [];
 
   if (isMerge) {
@@ -820,16 +1052,18 @@ export function renderApprovalDetailModalHtml({
 
   // Deduplicated full Markdown content blocks (summary, message content, plan/body)
   const seenMarkdown = new Set();
-  const pushMarkdownSection = (label, rawText) => {
+  const pushMarkdownSection = (label, rawText, { decorateLedger = false } = {}) => {
     const clean = String(rawText || '').trim();
     if (!clean) return;
     const norm = normalizeComparableText(clean);
     if (!norm || seenMarkdown.has(norm)) return;
     seenMarkdown.add(norm);
+    const rendered = mdRender(clean);
+    const htmlBody = decorateLedger ? decorateDecisionLedgerHtml(rendered) : rendered;
     bodySections.push(`
       <section class="approval-detail-section">
         ${label ? `<div class="approval-detail-section-label">${escapeHtml(label)}</div>` : ''}
-        <div class="approval-detail-markdown md-preview">${mdRender(clean)}</div>
+        <div class="approval-detail-markdown md-preview">${htmlBody}</div>
       </section>
     `);
   };
@@ -842,13 +1076,32 @@ export function renderApprovalDetailModalHtml({
     pushMarkdownSection('Chat Message', msg?.content);
   } else if (mode === 'plan') {
     const isAgentPlan = isAgentPlanProposal(effectiveProp);
+    const ledgerSummaryHtml = renderDecisionLedgerSummaryPillsHtml(effectiveProp, msg);
+    const warningBannerHtml = renderPlanReviewWarningHtml(effectiveProp, msg);
+    const primaryPlan = getPlanMarkdownSource(effectiveProp, msg);
+    const primaryNorm = normalizeComparableText(primaryPlan);
+    const isRedundantPlanSnippet = (rawText) => {
+      const norm = normalizeComparableText(rawText);
+      if (!norm) return true;
+      return Boolean(primaryNorm && primaryNorm.includes(norm));
+    };
+
     bodySections.push(
-      `<div class="approval-plan-scope-bar"><span class="approval-meta-pill">${renderIcon(isAgentPlan ? 'map' : 'clipboard-list', { size: 13 })} ${isAgentPlan ? 'Agent Research &amp; Plan' : 'Ticket Implementation Plan'}</span></div>`
+      `<div class="approval-plan-scope-bar"><span class="approval-meta-pill">${renderIcon(isAgentPlan ? 'map' : 'clipboard-list', { size: 13 })} ${isAgentPlan ? 'Agent Research &amp; Plan' : 'Ticket Implementation Plan'}</span>${ledgerSummaryHtml ? `<span class="approval-plan-ledger-pills">${ledgerSummaryHtml}</span>` : ''}</div>`
     );
-    pushMarkdownSection('Plan & Summary', payload.plan || msg?.content || effectiveProp.summary);
-    pushMarkdownSection('Summary', effectiveProp.summary);
-    pushMarkdownSection('Details', msg?.content);
-    pushMarkdownSection('Proposed Body', payload.body);
+    if (warningBannerHtml) {
+      bodySections.push(warningBannerHtml);
+    }
+    pushMarkdownSection('Plan & Summary', primaryPlan, { decorateLedger: true });
+    if (!isRedundantPlanSnippet(effectiveProp.summary)) {
+      pushMarkdownSection('Summary', effectiveProp.summary, { decorateLedger: true });
+    }
+    if (!isRedundantPlanSnippet(msg?.content)) {
+      pushMarkdownSection('Details', msg?.content, { decorateLedger: true });
+    }
+    if (!isRedundantPlanSnippet(payload.body)) {
+      pushMarkdownSection('Proposed Body', payload.body, { decorateLedger: true });
+    }
   } else if (mode === 'create' || mode === 'update') {
     pushMarkdownSection('Summary', effectiveProp.summary);
     pushMarkdownSection('Details', msg?.content);
@@ -879,8 +1132,6 @@ export function renderApprovalDetailModalHtml({
   const bodyHtml =
     bodySections.filter(Boolean).join('') ||
     `<p class="muted">${escapeHtml(effectiveProp.title)}</p>`;
-
-  const closeBtnHtml = `<button type="button" class="btn btn-ghost btn-sm" data-close-approval-detail="true">Close</button>`;
 
   let footerHtml = '';
   if (status === 'pending' && propId) {
@@ -932,7 +1183,8 @@ export function createApprovalModalState() {
 }
 
 export function getApprovalRenderKey(prop, msg = null, activeSession = null) {
-  const resolution = prop?.payload?.resolution || msg?.metadata?.resolution || null;
+  const payload = prop?.payload || msg?.metadata?.payload || {};
+  const resolution = payload.resolution || msg?.metadata?.resolution || null;
   let resolutionKey = '';
   if (resolution) {
     try {
@@ -941,6 +1193,16 @@ export function getApprovalRenderKey(prop, msg = null, activeSession = null) {
       resolutionKey = String(resolution);
     }
   }
+  const effectiveMode = String(prop?.mode || msg?.metadata?.mode || '').toLowerCase();
+  const isPlan = effectiveMode === 'plan';
+  const planHealthStatus = isPlan ? getPlanReviewHealth(prop, msg).status : '';
+  const planSource = isPlan ? getPlanMarkdownSource(prop, msg) : '';
+  const ledgerCounts = planSource ? extractDecisionLedgerCounts(planSource) : null;
+  const ledgerKey =
+    ledgerCounts && ledgerCounts.total > 0
+      ? `${ledgerCounts.userDecided}:${ledgerCounts.agentProposed}:${ledgerCounts.unresolvedDefaulted}`
+      : '';
+  const profileKey = String(payload.pipeline_profile ?? payload.pipelineProfile ?? '');
   return [
     String(prop?.id || ''),
     String(prop?.status || msg?.metadata?.status || ''),
@@ -948,6 +1210,10 @@ export function getApprovalRenderKey(prop, msg = null, activeSession = null) {
     String(prop?.summary || ''),
     String(prop?.decision_note || ''),
     resolutionKey,
+    planHealthStatus,
+    ledgerKey,
+    profileKey,
+    String(planSource.length),
     msg?.id != null ? String(msg.id) : '',
     String(msg?.content || ''),
     String(activeSession?.id || ''),

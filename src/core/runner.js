@@ -1939,7 +1939,7 @@ export async function startRunnerLoop({
             streamSpawnFn: effectiveSpawnFn,
             logger,
           });
-        } else if ((isTicketPlan || isAgentPlan) && orchestrationPipeline?.stages?.review?.enabled) {
+        } else if (isTicketPlan || isAgentPlan) {
           runRes = await runPlanWithReview({
             plannerTarget: {
               stage: 'plan',
@@ -1953,7 +1953,7 @@ export async function startRunnerLoop({
               adapter,
               fallbackReason: '',
             },
-            reviewTarget: orchestrationPipeline.stages.review,
+            reviewTarget: orchestrationPipeline?.stages?.review || { enabled: false },
             planPrompt: prompt,
             planScope: isAgentPlan ? 'agent' : 'ticket',
             activeSiblings: isAgentPlan ? [] : effectiveActiveSiblings,
@@ -2009,6 +2009,8 @@ export async function startRunnerLoop({
             cwd,
             logsDir,
             env: runEnv,
+            liveCfg,
+            serverFeatures,
             cliPath,
             mode: sessionMode,
             sandbox: sessionSandbox,
@@ -2331,8 +2333,10 @@ export async function startRunnerLoop({
       }
     }
 
+    const clarifyMeta = runRes?.orchestrationMeta?.clarify || null;
+    const approvalPauseMeta = runRes?.orchestrationMeta?.approvalPause || null;
     let responseText = runRes.response || '';
-    let messageKind = isEphemeralAsk ? 'agent_answer' : isPlan ? 'plan' : 'text';
+    let messageKind = isEphemeralAsk ? 'agent_answer' : isPlan && !clarifyMeta ? 'plan' : 'text';
     if (!hasRealResponse) {
       if (wasCancelled) {
         responseText = 'Run stopped by user.';
@@ -2373,7 +2377,14 @@ export async function startRunnerLoop({
         : 'failed';
 
     const needsApproval =
-      !quotaAlert && (deniedList.length > 0 || /(?:^|\n)NEEDS APPROVAL:/i.test(responseText));
+      !quotaAlert &&
+      (deniedList.length > 0 ||
+        Boolean(approvalPauseMeta) ||
+        /(?:^|\n)NEEDS (?:APPROVAL|SPLIT):/i.test(responseText));
+
+    if (!isEphemeralAsk && (needsApproval || !runRes.ok) && messageKind === 'plan') {
+      messageKind = 'text';
+    }
 
     const agentSenderName = isQaAgent
       ? `${project?.name || item.project} QA Agent`
@@ -2503,6 +2514,58 @@ export async function startRunnerLoop({
     if (isEphemeralAsk || isQaAgent || isBugHunt) {
       // Strictly suppress auto-proposals on ephemeral ask and QA / bug-hunt sessions
       createProposal = null;
+    } else if (
+      clarifyMeta &&
+      !wasCancelled &&
+      !quotaAlert &&
+      runRes.ok &&
+      hasRealResponse &&
+      deniedList.length === 0
+    ) {
+      const clarifyRound = Number(clarifyMeta.round || 1);
+      const clarifyTitle = isWorkspaceAgent
+        ? `Clarification Needed (Round ${clarifyRound})`
+        : `Clarification Needed for ${project?.name || item.project} (Round ${clarifyRound})`;
+      createProposal = {
+        mode: 'approval',
+        title: clarifyTitle,
+        summary: responseText.slice(0, 600),
+        author: agentAuthorTag,
+        payload: {
+          clarify: true,
+          clarify_round: clarifyRound,
+          clarify_spec: clarifyMeta.spec,
+          clarify_original_request:
+            clarifyMeta.originalRequest || session.user_message || '',
+          ...(clarifyMeta.priorQa ? { clarify_prior_qa: clarifyMeta.priorQa } : {}),
+          chat_id: resolvedExternalSessionId || undefined,
+        },
+        postChatMessage: true,
+      };
+    } else if (!createProposal && needsApproval && !wasCancelled) {
+      const pauseSummary = String(approvalPauseMeta?.summary || responseText || '').trim();
+      const pauseReason =
+        approvalPauseMeta?.reason ||
+        (/(?:^|\n)NEEDS SPLIT:/i.test(pauseSummary) ? 'needs_split' : '');
+      createProposal = {
+        mode: 'approval',
+        title:
+          pauseReason === 'unreviewed_plan'
+            ? `Unreviewed Plan Approval Needed on ${item.id}`
+            : pauseReason === 'needs_split'
+              ? `Ticket Split Needed on ${item.id}`
+              : `Approval Needed on ${item.id}`,
+        summary: deniedNames
+          ? `Headless permission denied for: ${deniedNames}. Fix Ubuntu AppArmor userns (\`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0\`) or allow rules in \`settings.json\`.`
+          : pauseSummary.slice(0, 600),
+        author: agentAuthorTag,
+        payload: {
+          status: 'in_progress',
+          ...(pauseReason ? { pause_reason: pauseReason } : {}),
+          chat_id: resolvedExternalSessionId || undefined,
+        },
+        postChatMessage: true,
+      };
     } else if (isPlan && runRes.ok && hasRealResponse && deniedList.length === 0 && !wasCancelled) {
       const planTitle = isAgentPlan
         ? isWorkspaceAgent
@@ -2510,6 +2573,7 @@ export async function startRunnerLoop({
           : `Research & Plan for ${project?.name || item.project}`
         : `Proposed Plan for ${item.id}`;
       const planHeading = isAgentPlan ? '#### Research & Plan' : '#### Proposed Plan';
+      const isUnreviewedPlan = runRes?.orchestrationMeta?.reviewerVerdict === 'UNREVIEWED';
       createProposal = {
         mode: 'plan',
         title: planTitle,
@@ -2517,21 +2581,8 @@ export async function startRunnerLoop({
         author: agentAuthorTag,
         payload: {
           ...(isAgentPlan ? { plan_scope: 'agent' } : {}),
+          ...(isUnreviewedPlan ? { unreviewed_plan: true } : {}),
           append_note: `${planHeading}\n\n${responseText}`,
-          chat_id: resolvedExternalSessionId || undefined,
-        },
-        postChatMessage: true,
-      };
-    } else if (!createProposal && needsApproval && !wasCancelled) {
-      createProposal = {
-        mode: 'approval',
-        title: `Approval Needed on ${item.id}`,
-        summary: deniedNames
-          ? `Headless permission denied for: ${deniedNames}. Fix Ubuntu AppArmor userns (\`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0\`) or allow rules in \`settings.json\`.`
-          : responseText.slice(0, 600),
-        author: agentAuthorTag,
-        payload: {
-          status: 'in_progress',
           chat_id: resolvedExternalSessionId || undefined,
         },
         postChatMessage: true,

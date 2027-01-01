@@ -7,9 +7,17 @@ import { fileURLToPath } from 'node:url';
 import { DbStore, applyPayloadToItem } from '../src/core/db-store.js';
 import { MemoryDbStore, startTestServer } from './helpers/memory-db-store.js';
 import {
+  DEFAULT_PIPELINE_PROFILE,
+  VALID_PIPELINE_PROFILES,
+  normalizePipelineProfile,
+  isAgentTargetId,
+  renderPipelineProfileOptionsHtml,
+  getPlanReviewHealth,
+  renderPlanReviewWarningHtml,
   formatAcpOptionLabel,
   getDispatchButtonLabel,
   isAgentPlanProposal,
+  isClarifyProposal,
   isProposalLiveBlocker,
   isProposalStale,
   partitionProposals,
@@ -1524,4 +1532,458 @@ test('FEAT-047: renderMergeProposalMetaHtml renders Layered Change Map, risk cal
     'utf8'
   );
   assert.ok(!/\son(?:click|change|input|keydown|submit|load|error)\s*=/i.test(changeMapSrc));
+});
+
+test('Clarify proposals classify as Live Blockers, render Answer Questions button, and prioritize clarify resolution labels', () => {
+  const clarifyProp = {
+    id: 'p-clarify-ui',
+    item_id: 'AGENT-HANDOFF',
+    mode: 'approval',
+    status: 'pending',
+    title: 'Clarify Scope',
+    payload: {
+      clarify: true,
+      clarify_round: 1,
+      clarify_spec: {
+        round: 1,
+        questions: [{ id: 'q1', kind: 'text', prompt: 'What is the target?', options: [] }],
+      },
+    },
+    created_at: new Date().toISOString(),
+  };
+
+  assert.equal(isClarifyProposal(clarifyProp), true);
+  assert.equal(isProposalLiveBlocker(clarifyProp), true);
+  const partitioned = partitionProposals([clarifyProp]);
+  assert.equal(partitioned.liveBlockers.length, 1);
+  assert.equal(partitioned.liveBlockers[0].id, 'p-clarify-ui');
+
+  const btnHtml = renderProposalActionButtonsHtml(clarifyProp, { sizeClass: 'btn-sm' });
+  assert.ok(btnHtml.includes('data-open-approval-detail="p-clarify-ui"'));
+  assert.ok(btnHtml.includes('data-open-approval-item="AGENT-HANDOFF"'));
+  assert.ok(btnHtml.includes('>Answer Questions<'));
+  assert.ok(btnHtml.includes('data-dismiss="p-clarify-ui"'));
+  assert.ok(!btnHtml.includes('Approve &amp; Continue'));
+
+  // Resolution status label prioritizes resolution.clarify ahead of resolution.continued
+  assert.equal(
+    formatProposalStatusLabel({
+      status: 'approved',
+      mode: 'approval',
+      payload: {
+        clarify: true,
+        resolution: { clarify: true, continued: true, stop_clarifying: false },
+      },
+    }),
+    'approved · answers submitted'
+  );
+  assert.equal(
+    formatProposalStatusLabel({
+      status: 'approved',
+      mode: 'approval',
+      payload: {
+        clarify: true,
+        resolution: { clarify: true, continued: true, stop_clarifying: true },
+      },
+    }),
+    'approved · proceeded to plan'
+  );
+  assert.equal(
+    formatProposalStatusLabel({
+      status: 'rejected',
+      mode: 'approval',
+      payload: {
+        clarify: true,
+        resolution: { outcome: 'dismissed' },
+      },
+    }),
+    'dismissed'
+  );
+});
+
+test('FEAT-112: pipelineProfile validates with HTTP 400 and flows end-to-end across REST routes, MemoryDbStore, and DbStore SQL parity', async () => {
+  const store = new MemoryDbStore();
+  const { server, baseUrl } = await startTestServer(store, {
+    auth: { passwordHash: '', password: '' },
+    runnerToken: '',
+  });
+
+  try {
+    await store.createProject({ name: 'Handoff', slug: 'handoff' });
+    const item = await store.createItem({
+      project: 'handoff',
+      type: 'feature',
+      title: 'Pipeline Profile Target',
+      status: 'todo',
+    });
+    const agent = await store.ensureProjectAgent('handoff');
+
+    // 1. HTTP 400 on invalid pipelineProfile across /messages, /dispatch, /proposals (top-level & nested payload/metadata), /approve, and /settings/harness
+    const badMsg = await fetch(`${baseUrl}/api/items/${item.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({ action: 'orchestrate', content: 'Go', pipelineProfile: 'auto' }),
+    });
+    assert.equal(badMsg.status, 400);
+    assert.equal((await badMsg.json()).code, 'INVALID_PIPELINE_PROFILE');
+
+    const badDispatch = await fetch(`${baseUrl}/api/items/${item.id}/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({ action: 'orchestrate', metadata: { pipeline_profile: 'turbo' } }),
+    });
+    assert.equal(badDispatch.status, 400);
+    assert.equal((await badDispatch.json()).code, 'INVALID_PIPELINE_PROFILE');
+
+    const badPropNested = await fetch(`${baseUrl}/api/proposals`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({
+        mode: 'dispatch',
+        itemId: agent.id,
+        payload: { target_item_id: item.id, action: 'orchestrate', pipelineProfile: 'ultra' },
+      }),
+    });
+    assert.equal(badPropNested.status, 400);
+    assert.equal((await badPropNested.json()).code, 'INVALID_PIPELINE_PROFILE');
+
+    const badHarness = await fetch(`${baseUrl}/api/settings/harness`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({ orchestration: { pipelineProfile: 'invalid' } }),
+    });
+    assert.equal(badHarness.status, 400);
+    assert.equal((await badHarness.json()).code, 'INVALID_PIPELINE_PROFILE');
+
+    // 2. Valid PUT /api/settings/harness persists pipelineProfile & folds stages.plan
+    const okHarness = await fetch(`${baseUrl}/api/settings/harness`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({
+        orchestration: { pipeline_profile: 'thorough', stages: { plan: { force: true } } },
+      }),
+    });
+    assert.equal(okHarness.status, 200);
+    const harnessJson = await okHarness.json();
+    assert.equal(harnessJson.harnessSettings.orchestration.pipelineProfile, 'thorough');
+    assert.equal(harnessJson.harnessSettings.orchestration.stages.explore.force, true);
+
+    // 3. POST /api/items/:id/messages persists canonical session.metadata.pipeline_profile
+    const okMsg = await fetch(`${baseUrl}/api/items/${item.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({ action: 'orchestrate', content: 'Run fast', pipelineProfile: 'fast' }),
+    });
+    assert.equal(okMsg.status, 201);
+    const msgJson = await okMsg.json();
+    assert.equal(msgJson.session.metadata.pipeline_profile, 'fast');
+    assert.equal(msgJson.session.metadata.pipelineProfile, undefined);
+    assert.equal(msgJson.message.metadata.pipeline_profile, 'fast');
+
+    // 4. POST /api/items/:id/dispatch persists canonical session.metadata.pipeline_profile
+    const okDisp = await fetch(`${baseUrl}/api/items/${item.id}/dispatch`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({ action: 'orchestrate', message: 'Run thorough', pipeline_profile: 'thorough' }),
+    });
+    assert.equal(okDisp.status, 201);
+    const dispJson = await okDisp.json();
+    assert.equal(dispJson.session.metadata.pipeline_profile, 'thorough');
+    assert.equal(dispJson.message.metadata.pipeline_profile, 'thorough');
+
+    // 5. POST /api/proposals (mode='dispatch') merges top-level pipelineProfile even when body.payload is supplied
+    const okProp = await fetch(`${baseUrl}/api/proposals`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({
+        mode: 'dispatch',
+        itemId: agent.id,
+        pipelineProfile: 'fast',
+        payload: { target_item_id: item.id, action: 'orchestrate', message: 'Ship slice' },
+      }),
+    });
+    assert.equal(okProp.status, 201);
+    const propJson = await okProp.json();
+    assert.equal(propJson.proposal.payload.pipeline_profile, 'fast');
+    assert.equal(propJson.proposal.payload.pipelineProfile, undefined);
+
+    // 6. POST /api/proposals/:id/approve rejects invalid pipelineProfile with 400 and applies valid Dispatch Card override
+    const badApprove = await fetch(`${baseUrl}/api/proposals/${propJson.proposal.id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({ pipelineProfile: 'bogus' }),
+    });
+    assert.equal(badApprove.status, 400);
+    assert.equal((await badApprove.json()).code, 'INVALID_PIPELINE_PROFILE');
+
+    const okApprove = await fetch(`${baseUrl}/api/proposals/${propJson.proposal.id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Handoff-CSRF': '1' },
+      body: JSON.stringify({ pipelineProfile: 'thorough' }),
+    });
+    assert.equal(okApprove.status, 200);
+    const approveJson = await okApprove.json();
+    assert.equal(approveJson.dispatchedSession.metadata.pipeline_profile, 'thorough');
+    assert.equal(approveJson.proposal.payload.resolution.pipeline_profile, 'thorough');
+    assert.equal(approveJson.proposal.payload.resolution.requested_pipeline_profile, 'fast');
+    assert.equal(approveJson.proposal.payload.resolution.overridden, true);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+
+  // 7. DbStore SQL parity for Dispatch Card pipelineProfile override & 400-tagged invalid validation
+  const queries = [];
+  const fakePool = {
+    async connect() {
+      return {
+        async query(sql, params) {
+          queries.push({ sql, params });
+          if (/^BEGIN|^COMMIT|^ROLLBACK/i.test(sql.trim())) return { rows: [] };
+          if (sql.includes('FROM proposals WHERE id = $1 FOR UPDATE')) {
+            return {
+              rows: [
+                {
+                  id: 'prop-db-112',
+                  mode: 'dispatch',
+                  item_id: 'AGENT-HANDOFF',
+                  session_id: null,
+                  message_id: null,
+                  title: 'Dispatch FEAT-112',
+                  summary: 'Run pipeline',
+                  author: 'agent:project',
+                  status: 'pending',
+                  payload: {
+                    target_item_id: 'FEAT-112',
+                    action: 'orchestrate',
+                    message: 'Execute slice',
+                    pipeline_profile: 'fast',
+                    metadata: { batch_items: ['FEAT-112'] },
+                  },
+                },
+              ],
+            };
+          }
+          if (/FROM items\b[\s\S]*LOWER\((?:i\.)?id\)\s*=\s*LOWER\(\$1\)/i.test(sql)) {
+            const reqId = String(params[0] || '');
+            const isAgentRow = reqId.toUpperCase() === 'AGENT-HANDOFF';
+            return {
+              rows: [
+                {
+                  id: isAgentRow ? 'AGENT-HANDOFF' : 'FEAT-112',
+                  project_slug: 'handoff',
+                  type: isAgentRow ? 'agent' : 'feature',
+                  status: 'todo',
+                  priority: 'high',
+                  title: isAgentRow ? 'Handoff Agent' : 'FEAT-112',
+                  labels: [],
+                  body: '',
+                  code_branch: '',
+                  code_pr: '',
+                  chat_id: '',
+                  chat_harness: '',
+                  chat_pref_harness: '',
+                  chat_model: '',
+                  chat_effort: '',
+                  created_at: new Date().toISOString(),
+                  updated_at: new Date().toISOString(),
+                },
+              ],
+            };
+          }
+          if (sql.includes('FROM projects WHERE slug = $1')) {
+            return { rows: [{ default_harness: '', default_model: '', preferred_runner_id: '' }] };
+          }
+          if (sql.includes('FROM app_settings')) {
+            return { rows: [] };
+          }
+          if (sql.includes('INSERT INTO agent_sessions')) {
+            return {
+              rows: [
+                {
+                  id: params[0],
+                  item_id: params[1],
+                  project_slug: params[2],
+                  harness: params[3],
+                  external_session_id: params[4],
+                  agy_conversation_id: params[5],
+                  role: 'coordinator',
+                  model: params[6],
+                  action: params[7],
+                  user_message: params[8],
+                  mode: params[9],
+                  sandbox: params[10],
+                  status: 'queued',
+                  metadata: JSON.parse(params[11]),
+                  target_runner_id: params[12],
+                  reasoning_effort: params[13],
+                  created_at: new Date().toISOString(),
+                  updated_at: new Date().toISOString(),
+                },
+              ],
+            };
+          }
+          if (sql.includes('UPDATE proposals') && sql.includes("status = 'rejected'")) {
+            return { rows: [] };
+          }
+          if (sql.includes('INSERT INTO messages')) {
+            return {
+              rows: [
+                {
+                  id: 1,
+                  item_id: params[0],
+                  session_id: params[1],
+                  sender_type: params[2],
+                  sender_name: params[3],
+                  kind: params[4],
+                  content: params[5],
+                  metadata: JSON.parse(params[6]),
+                  created_at: new Date().toISOString(),
+                },
+              ],
+            };
+          }
+          if (sql.includes('UPDATE proposals') && sql.includes("status = 'approved'")) {
+            return {
+              rows: [
+                {
+                  id: params[0],
+                  mode: 'dispatch',
+                  item_id: 'AGENT-HANDOFF',
+                  status: 'approved',
+                  payload: JSON.parse(params[2]),
+                  decision_note: params[3],
+                  resolved_at: new Date().toISOString(),
+                },
+              ],
+            };
+          }
+          return { rows: [] };
+        },
+        release() {},
+      };
+    },
+    async query() {
+      return { rows: [] };
+    },
+  };
+
+  const dbStore = new DbStore(fakePool);
+  await assert.rejects(
+    () => dbStore.approveProposal('prop-db-112', { pipelineProfile: 'bad' }),
+    (err) => err.status === 400 && err.code === 'INVALID_PIPELINE_PROFILE'
+  );
+
+  const dbApproved = await dbStore.approveProposal('prop-db-112', {
+    pipelineProfile: 'thorough',
+    author: 'alice',
+  });
+  assert.equal(dbApproved.dispatchedSession.metadata.pipeline_profile, 'thorough');
+  assert.equal(dbApproved.proposal.payload.resolution.pipeline_profile, 'thorough');
+  assert.equal(dbApproved.proposal.payload.resolution.requested_pipeline_profile, 'fast');
+  assert.equal(dbApproved.proposal.payload.resolution.overridden, true);
+  const insertSess = queries.find((q) => q.sql.includes('INSERT INTO agent_sessions'));
+  assert.equal(JSON.parse(insertSess.params[11]).pipeline_profile, 'thorough');
+});
+
+test('FEAT-113: Dispatch Card profile selector (fast/standard/thorough), plan review health helper, resolved profile label, and app.js forwarding wiring', () => {
+  assert.deepEqual(VALID_PIPELINE_PROFILES, ['fast', 'standard', 'thorough']);
+  assert.equal(DEFAULT_PIPELINE_PROFILE, 'standard');
+  assert.equal(normalizePipelineProfile('FAST'), 'fast');
+  assert.equal(normalizePipelineProfile('invalid'), 'standard');
+  assert.equal(isAgentTargetId('AGENT-HANDOFF'), true);
+  assert.equal(isAgentTargetId('FEAT-113'), false);
+  const profileOptsHtml = renderPipelineProfileOptionsHtml({ selected: 'fast' });
+  assert.ok(profileOptsHtml.includes('<option value="fast" selected>Fast</option>'));
+  assert.ok(profileOptsHtml.includes('<option value="standard">Standard</option>'));
+  assert.ok(profileOptsHtml.includes('<option value="thorough">Thorough</option>'));
+
+  // 1. Ticket dispatch card renders compact fast | standard | thorough selector defaulting to standard
+  const defaultTicketDispatch = {
+    id: 'prop-disp-default',
+    mode: 'dispatch',
+    status: 'pending',
+    payload: { target_item_id: 'FEAT-113', action: 'orchestrate' },
+  };
+  const defaultBtns = renderProposalActionButtonsHtml(defaultTicketDispatch);
+  assert.ok(defaultBtns.includes('data-dispatch-profile="prop-disp-default"'));
+  assert.ok(defaultBtns.includes('<option value="fast">Fast</option>'));
+  assert.ok(defaultBtns.includes('<option value="standard" selected>Standard</option>'));
+  assert.ok(defaultBtns.includes('<option value="thorough">Thorough</option>'));
+  assert.ok(!/\son[a-z]+\s*=/i.test(defaultBtns));
+  assert.ok(!/\sstyle\s*=/i.test(defaultBtns));
+
+  // Explicit payload.pipeline_profile preselects the matching option
+  const thoroughDispatch = {
+    id: 'prop-disp-thorough',
+    mode: 'dispatch',
+    status: 'pending',
+    payload: { target_item_id: 'FEAT-113', action: 'orchestrate', pipeline_profile: 'thorough' },
+  };
+  const thoroughBtns = renderProposalActionButtonsHtml(thoroughDispatch);
+  assert.ok(thoroughBtns.includes('<option value="thorough" selected>Thorough</option>'));
+
+  // 2. Agent channel dispatch card omits [data-dispatch-profile]
+  const agentDispatch = {
+    id: 'prop-disp-agent',
+    mode: 'dispatch',
+    status: 'pending',
+    payload: { target_item_id: 'AGENT-HANDOFF', action: 'message', pipeline_profile: 'fast' },
+  };
+  const agentBtns = renderProposalActionButtonsHtml(agentDispatch);
+  assert.equal(agentBtns.includes('data-dispatch-profile='), false);
+
+  // 3. Resolved dispatch status label includes profile
+  const resolvedLabel = formatProposalStatusLabel({
+    mode: 'dispatch',
+    status: 'approved',
+    payload: {
+      resolution: {
+        action: 'orchestrate',
+        pipeline_profile: 'thorough',
+        harness: 'agy',
+        overridden: true,
+      },
+    },
+  });
+  assert.equal(resolvedLabel, 'approved · orchestrate · profile:thorough · agy (overridden)');
+
+  // 4. getPlanReviewHealth & renderPlanReviewWarningHtml
+  assert.equal(getPlanReviewHealth({ mode: 'plan', payload: { unreviewed_plan: true } }).status, 'unreviewed');
+  assert.equal(
+    getPlanReviewHealth(
+      { mode: 'plan', payload: {} },
+      { metadata: { orchestration: { reviewerVerdict: 'CHANGES_REQUESTED' } } }
+    ).status,
+    'changes_requested'
+  );
+  // Latest footer wins when an initial CHANGES_REQUESTED is superseded by APPROVE after revision
+  assert.equal(
+    getPlanReviewHealth({
+      mode: 'plan',
+      payload: {
+        append_note:
+          '> **Plan Review (`CHANGES_REQUESTED`):** fix A\n\n> **Plan Review (`APPROVE` after revision):** Verified.',
+      },
+    }).status,
+    'approved'
+  );
+  assert.equal(
+    renderPlanReviewWarningHtml({ mode: 'plan', payload: { plan_review_verdict: 'APPROVE' } }),
+    ''
+  );
+  assert.ok(
+    renderPlanReviewWarningHtml({ mode: 'plan', payload: { unreviewed_plan: true } }, null, {
+      compact: true,
+    }).includes('plan-review-pill is-unreviewed')
+  );
+
+  // 5. Static wiring verification in index.html & app.js
+  const indexHtml = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8');
+  const appJs = fs.readFileSync(path.join(ROOT, 'public/js/app.js'), 'utf8');
+  assert.ok(indexHtml.includes('id="chatPipelineProfileSelect"'));
+  assert.ok(indexHtml.includes('data-pane-role="profileSelect"'));
+  assert.ok(appJs.includes('data-dispatch-profile='));
+  assert.ok(appJs.includes('approveOpts.pipelineProfile = normalizePipelineProfile('));
+  assert.ok(appJs.includes('pipelineProfile: selectedPipelineProfile'));
+  assert.ok(appJs.includes('syncChatPipelineProfileSelect'));
 });

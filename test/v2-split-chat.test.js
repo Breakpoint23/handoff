@@ -218,16 +218,18 @@ function buildFakePaneTemplate() {
     'modePill',
     'modePillIcon',
     'modePillLabel',
+    'profileSelect',
     'input',
     'stopBtn',
     'sendBtn',
   ];
   roles.root = root;
   for (const name of roleNames) {
-    const child = makeFakeNode('DIV', {
+    const child = makeFakeNode(name === 'profileSelect' ? 'SELECT' : 'DIV', {
       classes: name === 'chatView' || name === 'streamingBubble' || name === 'modePopover' || name === 'stopBtn' ? ['hidden'] : [],
       dataset: { paneRole: name },
     });
+    if (name === 'profileSelect') child.value = 'standard';
     roles[name] = child;
     root.appendChild(child);
   }
@@ -627,6 +629,7 @@ test('chat-pane pure helpers & createChatPaneController lifecycle, rollback, str
   const { templateEl, roles } = buildFakePaneTemplate();
   const threadChanges = [];
   const approvalOpens = [];
+  const sentMessages = [];
   const toasts = [];
   let closeCalls = 0;
   let shouldFailNextChat = false;
@@ -636,8 +639,15 @@ test('chat-pane pure helpers & createChatPaneController lifecycle, rollback, str
       if (shouldFailNextChat) {
         throw new Error('Item deleted');
       }
+      const isAgent = /^AGENT-/i.test(id);
       return {
-        item: { id, project: 'handoff', type: 'feature', status: 'in_progress', title: `Title ${id}` },
+        item: {
+          id,
+          project: 'handoff',
+          type: isAgent ? 'agent' : 'feature',
+          status: 'in_progress',
+          title: `Title ${id}`,
+        },
         messages: [{ id: 10, sender_type: 'agent', sender_name: 'agy', kind: 'text', content: `Hello from ${id}` }],
         sessions: [{ id: 'sess-1', status: 'running', harness: 'agy' }],
         proposals: [{ id: 'prop-p2', item_id: id, mode: 'plan', title: 'Review plan', status: 'pending', payload: {} }],
@@ -645,6 +655,7 @@ test('chat-pane pure helpers & createChatPaneController lifecycle, rollback, str
       };
     },
     async sendItemMessage(id, payload) {
+      sentMessages.push({ id, payload });
       return { message: { id: 11, sender_type: 'user', sender_name: 'user', kind: 'text', content: payload.content } };
     },
     async cancelSession() {
@@ -696,6 +707,18 @@ test('chat-pane pure helpers & createChatPaneController lifecycle, rollback, str
   assert.deepEqual(threadChanges, ['FEAT-002']);
   assert.equal(roles.title.textContent, 'Title FEAT-002');
   assert.equal(roles.pendingStrip.classList.contains('hidden'), false);
+  assert.equal(roles.profileSelect.classList.contains('hidden'), false);
+  assert.equal(roles.profileSelect.value, 'standard');
+
+  // Changing Pane 2 profile selector forwards pipelineProfile to sendItemMessage on tickets
+  roles.profileSelect.value = 'thorough';
+  roles.profileSelect.dispatch('change', { target: { value: 'thorough' } });
+  roles.input.value = 'Ship carefully';
+  roles.sendBtn.dispatch('click');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(sentMessages.length, 1);
+  assert.equal(sentMessages[0].id, 'FEAT-002');
+  assert.equal(sentMessages[0].payload.pipelineProfile, 'thorough');
 
   // Stream event for Pane 1 (FEAT-001) is ignored; event for Pane 2 (FEAT-002) is processed
   assert.equal(controller.handleStreamEvent('delta', { itemId: 'FEAT-001', text: 'wrong-pane' }), false);
@@ -711,13 +734,26 @@ test('chat-pane pure helpers & createChatPaneController lifecycle, rollback, str
   });
   assert.deepEqual(approvalOpens, [{ queueMode: true }]);
 
-  // Error rollback: failing openThread('FEAT-999') restores FEAT-002 and notifies onThreadChanged('FEAT-002')
+  // Error rollback: failing openThread('FEAT-999') restores FEAT-002 and profile selection ('thorough')
   shouldFailNextChat = true;
   const failedOpen = await controller.openThread('FEAT-999');
   assert.equal(failedOpen, false);
   assert.equal(controller.getItemId(), 'FEAT-002', 'Failed openThread must roll back to previous Pane 2 thread');
+  assert.equal(roles.profileSelect.value, 'thorough', 'Failed openThread must roll back pipelineProfile');
   assert.deepEqual(threadChanges, ['FEAT-002', 'FEAT-999', 'FEAT-002']);
   assert.equal(toasts[toasts.length - 1]?.kind, 'error');
+
+  // Opening an Agent channel in Pane 2 hides profileSelect and omits pipelineProfile when sending
+  shouldFailNextChat = false;
+  const openedAgent = await controller.openThread('AGENT-HANDOFF');
+  assert.equal(openedAgent, true);
+  assert.equal(roles.profileSelect.classList.contains('hidden'), true);
+  roles.input.value = 'Check status';
+  roles.sendBtn.dispatch('click');
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(sentMessages.length, 2);
+  assert.equal(sentMessages[1].id, 'AGENT-HANDOFF');
+  assert.equal(Object.hasOwn(sentMessages[1].payload, 'pipelineProfile'), false);
 
   // Close button triggers onCloseSplit
   roles.closeBtn.dispatch('click');
@@ -751,6 +787,7 @@ test('FEAT-067 static invariants: zero duplicate IDs in template, strict CSP, li
   assert.ok(tplInner.includes('data-pane-role="root"'));
   assert.ok(tplInner.includes('data-pane-role="pickerInput"'));
   assert.ok(tplInner.includes('data-pane-role="timeline"'));
+  assert.ok(tplInner.includes('data-pane-role="profileSelect"'));
 
   // 3. Strict CSP in chat-pane.js
   assert.equal(/<[^>]*\son[a-z]+\s*=\s*['"]/i.test(paneMod), false);
@@ -760,6 +797,10 @@ test('FEAT-067 static invariants: zero duplicate IDs in template, strict CSP, li
   assert.match(css, /\.workbench-body\.is-canvas-over-split\s+\.chat-split-host\s*\{\s*display:\s*none;\s*\}/);
   assert.match(css, /\[data-theme-mode="light"\]\s+\.chat-split-host/);
   assert.match(css, /\[data-theme-mode="light"\]\s+\.sidebar-thread-row\.active-pane2/);
+  assert.match(css, /\[data-theme-mode="light"\]\s+\.decision-ledger-pill\.is-user-decided/);
+  assert.match(css, /\[data-theme-mode="light"\]\s+\.plan-review-warning-banner\.is-unreviewed/);
+  assert.match(css, /\[data-theme-mode="light"\]\s+\.composer-profile-select/);
+  assert.match(css, /\[data-theme-mode="light"\]\s+\.dispatch-profile-select/);
   assert.equal(/\[data-theme="light"\]\s+\.(split-chat|chat-split)/.test(css), false);
 
   // 5. app.js lifecycle & multiplexing wiring

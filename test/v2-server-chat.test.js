@@ -103,7 +103,18 @@ test('End-to-end auth, runner token gating, live SSE streaming, sub-agent tracki
       },
       once: true,
       logger: { log() {}, error() {}, warn() {} },
-      spawnFn: async ({ onSpawn, onEvents }) => {
+      spawnFn: async ({ env, onSpawn, onEvents }) => {
+        if (env?.HANDOFF_ORCHESTRATE_STAGE === 'stage-plan-review') {
+          return {
+            ok: true,
+            code: 0,
+            response: 'VERDICT: APPROVE\n- Plan verified.',
+            usage: { input_tokens: 100, output_tokens: 50, total_tokens: 150 },
+            numTurns: 1,
+            durationMs: 20,
+            deniedActions: [],
+          };
+        }
         onSpawn({ pid: 99999, kill() {} });
         onEvents([
           { type: 'conversation_id', conversationId: 'conv-live-001' },
@@ -132,7 +143,8 @@ test('End-to-end auth, runner token gating, live SSE streaming, sub-agent tracki
           ok: true,
           code: 0,
           conversationId: 'conv-live-001',
-          response: '1. Add DB pool\n2. Add SSE hub',
+          response:
+            '### Implementation Plan\n1. Add DB pool in `src/db/pool.js` and `src/core/db-store.js`.\n2. Add SSE hub in `src/core/sse-hub.js`.\n3. Verification: run `npm test` and syntax checks.',
           usage: { input_tokens: 1000, output_tokens: 300, cache_read_tokens: 500, total_tokens: 1300 },
           numTurns: 2,
           durationMs: 1200,

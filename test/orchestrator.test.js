@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  VALID_PIPELINE_PROFILES,
   hasExistingPlan,
+  hasApprovedAgentBrief,
+  shouldSkipTicketPlanStage,
+  normalizeOrchestrationConfig,
+  parsePipelineProfileInput,
+  validatePipelineProfileCandidates,
   buildOrchestratorPrompt,
   buildOrchestratePlanStagePrompt,
   buildExploreStagePrompt,
@@ -19,6 +25,7 @@ import {
   buildProjectAgentPrompt,
   buildCreateTicketsFromPlanPrompt,
 } from '../src/core/project-agent.js';
+import { hasApprovedAgentBrief as planContractHasApprovedAgentBrief } from '../src/core/plan-contract.js';
 import { getDesignRubric } from '../src/core/design-rubric.js';
 
 const sampleItem = {
@@ -391,12 +398,13 @@ test('Agent Plan review & revision prompts audit external citations and preserve
 
   const leadingSection =
     '## 1. External Research & State-of-the-Art Synthesis\n- Paper: RFC 9999 (2026) https://example.org/rfc9999\n';
+  const middleHeading = '\n## 3. Options & Trade-offs\n### Option B: Hybrid Streaming Gate\n';
   const trailingSection =
     '\n## 5. Proposed Ticket Breakdown\n1. Ticket #1 (branch_only): Core rubric\n2. Ticket #2 (pr_approval): Integration tests\n';
-  const longPlan = `${leadingSection}${'Detailed citation & benchmark analysis line.\n'.repeat(800)}${trailingSection}`;
-  assert.ok(longPlan.length > 30000);
+  const longPlan = `${leadingSection}${'Detailed citation & benchmark analysis line.\n'.repeat(650)}${middleHeading}${'Deep trade-off analysis line.\n'.repeat(800)}${trailingSection}`;
+  assert.ok(longPlan.length > 52000);
 
-  // Stage 2: Agent Plan Review (24,000 char head+tail budget)
+  // Stage 2: Agent Plan Review (48,000 char head+tail budget + middle heading outline)
   const reviewPrompt = buildPlanReviewStagePrompt({
     item: agentItem,
     project: { slug: 'general', name: 'General' },
@@ -410,16 +418,18 @@ test('Agent Plan review & revision prompts audit external citations and preserve
   assert.ok(reviewPrompt.includes(getDesignRubric('agent_plan_review')));
   assert.ok(reviewPrompt.includes('External Research & State-of-the-Art Synthesis'));
   assert.ok(reviewPrompt.includes('https://example.org/rfc9999'));
+  assert.ok(reviewPrompt.includes('Full Plan Heading Outline'));
+  assert.ok(reviewPrompt.includes('### Option B: Hybrid Streaming Gate'));
   assert.ok(reviewPrompt.includes('Proposed Ticket Breakdown'));
   assert.ok(reviewPrompt.includes('Ticket #2 (pr_approval): Integration tests'));
   assert.match(reviewPrompt, /chars omitted/);
 
-  // Extract plan snippet to confirm 24,000-char cap
+  // Extract plan snippet to confirm 48,000-char cap (G6)
   const reviewStart = reviewPrompt.indexOf('### Stage 1 Research & Plan Proposal\n') + '### Stage 1 Research & Plan Proposal\n'.length;
   const reviewEnd = reviewPrompt.indexOf('\n\n---\n\n### Agent Plan Review Instructions');
   const reviewSnippet = reviewPrompt.slice(reviewStart, reviewEnd);
-  assert.ok(reviewSnippet.length <= 24000, `Review snippet ${reviewSnippet.length} exceeded 24000`);
-  assert.ok(reviewSnippet.length > 20000, `Review snippet ${reviewSnippet.length} should use raised 24000 budget`);
+  assert.ok(reviewSnippet.length <= 48000, `Review snippet ${reviewSnippet.length} exceeded 48000`);
+  assert.ok(reviewSnippet.length > 42000, `Review snippet ${reviewSnippet.length} should use raised 48000 budget`);
 
   // Stage 2b: Agent Plan Revision without resumeChatId (16,000 char head+tail budget)
   const revisionPrompt = buildPlanRevisionStagePrompt({
@@ -553,4 +563,271 @@ test('FEAT-048: Scoped Two-Level Planning embeds Macro-to-Micro handoff, targete
   assert.match(createTicketsPrompt, /### Implementation Plan/);
   assert.match(createTicketsPrompt, /hasExistingPlan\(\)/);
   assert.match(createTicketsPrompt, /User note: Start with ticket 1/);
+});
+
+test('BUG-024: normalizeOrchestrationConfig preserves allowUnreviewedPlan, G3 uses >=12000 char head/tail findings budget, and G6 keeps 35k plans intact', () => {
+  // 1. allowUnreviewedPlan normalization
+  assert.equal(normalizeOrchestrationConfig({}).allowUnreviewedPlan, false);
+  assert.equal(normalizeOrchestrationConfig({ allowUnreviewedPlan: true }).allowUnreviewedPlan, true);
+  assert.equal(normalizeOrchestrationConfig({ allow_unreviewed_plan: true }).allowUnreviewedPlan, true);
+  assert.equal(normalizeOrchestrationConfig({ allow_unreviewed_plan: 'true' }).allowUnreviewedPlan, true);
+  assert.equal(normalizeOrchestrationConfig({ allowUnreviewedPlan: 'false' }).allowUnreviewedPlan, false);
+
+  // 2. G3: Findings > 4,000 chars (up to 12,000 chars) reach both plan reviser and code fix prompts intact,
+  //    and > 12,000 chars preserve both leading and trailing blocking findings via head/tail truncation
+  const midFindings = `VERDICT: CHANGES_REQUESTED\n- Leading blocking item #1\n${'x'.repeat(8500)}\n- Trailing blocking item #99 (must not be clipped at 4000 chars)`;
+  assert.ok(midFindings.length > 8500 && midFindings.length < 12000);
+
+  const ticketRevMid = buildPlanRevisionStagePrompt({
+    item: sampleItem,
+    project: sampleProject,
+    session: { id: 's-g3-t', action: 'plan' },
+    planReviewOutput: midFindings,
+    planScope: 'ticket',
+  });
+  assert.ok(ticketRevMid.includes('Leading blocking item #1'));
+  assert.ok(ticketRevMid.includes('Trailing blocking item #99'));
+
+  const agentRevMid = buildPlanRevisionStagePrompt({
+    item: { ...sampleItem, id: 'AGENT-HANDOFF', type: 'agent' },
+    project: sampleProject,
+    session: { id: 's-g3-a', action: 'plan' },
+    planReviewOutput: midFindings,
+    planScope: 'agent',
+  });
+  assert.ok(agentRevMid.includes('Leading blocking item #1'));
+  assert.ok(agentRevMid.includes('Trailing blocking item #99'));
+
+  const codeFixMid = buildReviewFixStagePrompt({
+    item: sampleItem,
+    project: sampleProject,
+    session: { id: 's-g3-c', action: 'orchestrate' },
+    reviewOutput: midFindings,
+  });
+  assert.ok(codeFixMid.includes('Leading blocking item #1'));
+  assert.ok(codeFixMid.includes('Trailing blocking item #99'));
+
+  const hugeFindings = `VERDICT: CHANGES_REQUESTED\n- FIRST_BLOCKER\n${'z'.repeat(16000)}\n- LAST_BLOCKER_TAIL`;
+  const ticketRevHuge = buildPlanRevisionStagePrompt({
+    item: sampleItem,
+    project: sampleProject,
+    session: { id: 's-g3-th', action: 'plan' },
+    planReviewOutput: hugeFindings,
+    planScope: 'ticket',
+  });
+  assert.ok(ticketRevHuge.includes('FIRST_BLOCKER'));
+  assert.ok(ticketRevHuge.includes('LAST_BLOCKER_TAIL'));
+  assert.match(ticketRevHuge, /chars omitted/);
+
+  const codeFixHuge = buildReviewFixStagePrompt({
+    item: sampleItem,
+    project: sampleProject,
+    session: { id: 's-g3-ch', action: 'orchestrate' },
+    reviewOutput: hugeFindings,
+  });
+  assert.ok(codeFixHuge.includes('FIRST_BLOCKER'));
+  assert.ok(codeFixHuge.includes('LAST_BLOCKER_TAIL'));
+  assert.match(codeFixHuge, /chars omitted/);
+
+  // 3. G6: 35,000-char plan passes completely intact without mid-plan truncation
+  const plan35k = `## 0. Intent\n${'Middle plan content line.\n'.repeat(1300)}## 5. Ticket Breakdown\n- Final ticket`;
+  assert.ok(plan35k.length > 30000 && plan35k.length < 48000);
+  const prompt35k = buildPlanReviewStagePrompt({
+    item: sampleItem,
+    project: sampleProject,
+    session: { id: 's-g6-35k', action: 'plan' },
+    proposedPlan: plan35k,
+    planScope: 'ticket',
+  });
+  assert.ok(prompt35k.includes(plan35k));
+  assert.doesNotMatch(prompt35k, /chars omitted/);
+});
+
+test('FEAT-112: vertical-slice prompts, hasApprovedAgentBrief, strict hasExistingPlan, shouldSkipTicketPlanStage, and native profile handling', () => {
+  // 1. Re-export identity between plan-contract.js and orchestrator.js
+  assert.equal(hasApprovedAgentBrief, planContractHasApprovedAgentBrief);
+
+  // 2. buildCreateTicketsFromPlanPrompt & buildProjectAgentPrompt enforce vertical-slice + Brief/acceptance carry-forward while banning finalized plan headings
+  const createTickets = buildCreateTicketsFromPlanPrompt({
+    title: 'Planning Pipeline',
+    itemId: 'AGENT-HANDOFF',
+    note: 'Keep slices tiny',
+  });
+  assert.match(createTickets, /small vertical-slice tickets/i);
+  assert.match(createTickets, /Brief \/ Macro Baseline/i);
+  assert.match(createTickets, /```acceptance```/);
+  assert.match(createTickets, /verbatim/i);
+  assert.match(createTickets, /Do NOT add `### Implementation Plan`, `### Proposed Plan`, or `### Approved Architecture Plan`/);
+  assert.match(createTickets, /hasExistingPlan\(\)/);
+
+  const agentPlanPrompt = buildProjectAgentPrompt({
+    item: { id: 'AGENT-HANDOFF', project: 'handoff', type: 'agent', title: 'Handoff Agent' },
+    project: sampleProject,
+    session: { id: 's-f112-agent', action: 'plan', sandbox: true, user_message: 'Plan feature' },
+  });
+  assert.match(agentPlanPrompt, /small vertical slice/i);
+  assert.match(agentPlanPrompt, /```acceptance```/);
+
+  // 3. NEEDS SPLIT: stop-signal guidance without leaking NEEDS APPROVAL: into standalone plan prompts
+  const stage1PlanPrompt = buildOrchestratePlanStagePrompt({
+    item: sampleItem,
+    project: sampleProject,
+    session: { id: 's-f112-p1', action: 'orchestrate', user_message: 'Plan FEAT-112' },
+  });
+  assert.match(stage1PlanPrompt, /NEEDS SPLIT:/);
+  assert.equal(stage1PlanPrompt.includes('NEEDS APPROVAL:'), false);
+
+  const standaloneRunnerPlan = buildRunnerPrompt({
+    item: sampleItem,
+    project: sampleProject,
+    session: { id: 's-f112-rp', action: 'plan', user_message: 'Plan FEAT-112' },
+  });
+  assert.match(standaloneRunnerPlan, /NEEDS SPLIT:/);
+  assert.equal(standaloneRunnerPlan.includes('NEEDS APPROVAL:'), false);
+
+  const implPrompt = buildImplementStagePrompt({
+    item: sampleItem,
+    project: sampleProject,
+    session: { id: 's-f112-impl', action: 'orchestrate' },
+  });
+  assert.match(implPrompt, /NEEDS SPLIT:/);
+
+  const qwPrompt = buildQuickWorkImplementPrompt({
+    item: sampleItem,
+    project: sampleProject,
+    session: { id: 's-f112-qw', action: 'work' },
+  });
+  assert.match(qwPrompt, /NEEDS SPLIT:/);
+
+  // 4. hasApprovedAgentBrief() matches Brief/Macro Baseline + closed non-empty fenced acceptance block (LF/CRLF, ``` or ~~~)
+  const validBriefBacktick = [
+    '## Macro Baseline & Approved Decisions',
+    '- Small vertical slice.',
+    '',
+    '```acceptance',
+    'test: unit tests pass',
+    'cmd: syntax-check',
+    '```',
+  ].join('\n');
+  assert.equal(hasApprovedAgentBrief(validBriefBacktick), true);
+  // Critical invariant: hasExistingPlan() MUST remain strictly false for Brief + acceptance bodies
+  assert.equal(hasExistingPlan(validBriefBacktick, []), false);
+
+  const validBriefTildeCrlf =
+    '## 0. Intent & Interaction Brief\r\nWorkflow notes.\r\n\r\n~~~acceptance\r\ntest: crlf works\r\n~~~\r\n';
+  assert.equal(hasApprovedAgentBrief(validBriefTildeCrlf), true);
+  assert.equal(hasExistingPlan(validBriefTildeCrlf, []), false);
+
+  assert.equal(
+    hasApprovedAgentBrief('### Approved Agent Brief\nNotes\n```acceptance\ntest: ok\n```'),
+    true
+  );
+  assert.equal(
+    hasApprovedAgentBrief('## Brief & Macro Baseline\nNotes\n```acceptance\ntest: ok\n```'),
+    true
+  );
+
+  // Negative cases for hasApprovedAgentBrief()
+  assert.equal(hasApprovedAgentBrief(''), false);
+  assert.equal(hasApprovedAgentBrief('## Macro Baseline\nNo acceptance fence.'), false);
+  assert.equal(hasApprovedAgentBrief('```acceptance\ntest: no brief heading\n```'), false);
+  assert.equal(hasApprovedAgentBrief('## Macro Baseline\n```acceptance\n   \n```'), false); // empty acceptance fence
+  assert.equal(hasApprovedAgentBrief('## Macro Baseline\n```acceptance\ntest: unclosed'), false); // unclosed fence
+  assert.equal(
+    hasApprovedAgentBrief('```md\n## Macro Baseline\n```\n```acceptance\ntest: fenced heading\n```'),
+    false
+  ); // brief heading inside fence
+  assert.equal(
+    hasApprovedAgentBrief('## Macro Baseline\n````md\n```acceptance\ntest: nested\n```\n````'),
+    false
+  ); // acceptance inside outer 4-backtick fence
+
+  // 5. normalizeOrchestrationConfig preserves pipelineProfile and folds stages.plan into stages.explore
+  const normDefault = normalizeOrchestrationConfig({});
+  assert.equal(normDefault.pipelineProfile, 'standard');
+
+  const normPlanFold = normalizeOrchestrationConfig({
+    pipeline_profile: 'thorough',
+    stages: {
+      explore: { enabled: true, harness: 'codex', model: 'm1', force: false },
+      plan: { force: true, model: 'm2' },
+    },
+  });
+  assert.equal(normPlanFold.pipelineProfile, 'thorough');
+  assert.equal(normPlanFold.stages.explore.force, true);
+  assert.equal(normPlanFold.stages.explore.harness, 'codex');
+  assert.equal(normPlanFold.stages.explore.model, 'm2');
+
+  // Validation helpers
+  assert.deepEqual(VALID_PIPELINE_PROFILES, ['fast', 'standard', 'thorough']);
+  assert.deepEqual(parsePipelineProfileInput(undefined), { ok: true, value: '' });
+  assert.deepEqual(parsePipelineProfileInput(''), { ok: true, value: '' });
+  assert.deepEqual(parsePipelineProfileInput('  FAST '), { ok: true, value: 'fast' });
+  assert.equal(parsePipelineProfileInput('auto').ok, false);
+  assert.equal(parsePipelineProfileInput(42).ok, false);
+  assert.equal(validatePipelineProfileCandidates('fast', 'bogus').ok, false);
+  assert.deepEqual(validatePipelineProfileCandidates('', 'thorough'), {
+    ok: true,
+    value: 'thorough',
+  });
+
+  // 6. shouldSkipTicketPlanStage covers fast / standard / thorough / forcePlan
+  assert.equal(shouldSkipTicketPlanStage({ profile: 'fast', body: 'Standalone ticket' }).skip, true);
+  assert.equal(
+    shouldSkipTicketPlanStage({ profile: 'fast', body: 'Standalone ticket', forcePlan: true }).skip,
+    false
+  );
+  assert.equal(
+    shouldSkipTicketPlanStage({ profile: 'standard', body: 'Standalone ticket without brief' }).skip,
+    false
+  );
+  const stdBriefSkip = shouldSkipTicketPlanStage({
+    profile: 'standard',
+    body: validBriefBacktick,
+  });
+  assert.equal(stdBriefSkip.skip, true);
+  assert.match(stdBriefSkip.reason, /Approved Agent Brief/i);
+
+  const stdPlanSkip = shouldSkipTicketPlanStage({
+    profile: 'standard',
+    body: '### Implementation Plan\n1. Step',
+  });
+  assert.equal(stdPlanSkip.skip, true);
+  assert.match(stdPlanSkip.reason, /Existing approved plan/i);
+
+  assert.equal(
+    shouldSkipTicketPlanStage({
+      profile: 'thorough',
+      body: validBriefBacktick,
+      recentMessages: [{ kind: 'plan', content: '### Proposed Plan\n1. Step' }],
+    }).skip,
+    false
+  );
+
+  // 7. Native buildOrchestratorPrompt respects fast / standard / thorough profiles
+  const nativeFastStandalone = buildOrchestratorPrompt({
+    item: sampleItem,
+    project: sampleProject,
+    session: { id: 's-nat-fast', action: 'orchestrate', metadata: { pipeline_profile: 'fast' } },
+    recentMessages: [],
+  });
+  assert.match(nativeFastStandalone, /SKIP REDUNDANT PLANNING/);
+  assert.match(nativeFastStandalone, /NEEDS SPLIT:/);
+
+  const nativeStdBrief = buildOrchestratorPrompt({
+    item: { ...sampleItem, body: validBriefBacktick },
+    project: sampleProject,
+    session: { id: 's-nat-std-brief', action: 'orchestrate', metadata: { pipeline_profile: 'standard' } },
+    recentMessages: [],
+  });
+  assert.match(nativeStdBrief, /SKIP REDUNDANT PLANNING/);
+
+  const nativeThoroughBrief = buildOrchestratorPrompt({
+    item: { ...sampleItem, body: validBriefBacktick },
+    project: sampleProject,
+    session: { id: 's-nat-thor', action: 'orchestrate', metadata: { pipeline_profile: 'thorough' } },
+    recentMessages: [{ kind: 'plan', content: '### Proposed Plan\n1. Done' }],
+  });
+  assert.doesNotMatch(nativeThoroughBrief, /SKIP REDUNDANT PLANNING/);
+  assert.match(nativeThoroughBrief, /Independent Plan Reviewer/);
 });

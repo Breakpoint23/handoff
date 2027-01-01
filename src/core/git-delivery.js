@@ -288,7 +288,6 @@ export async function checkPrMergeReadiness({
     checks.reviewerVerdict = true;
   } else if (
     verdict === 'APPROVE' ||
-    verdict === 'UNKNOWN' ||
     (verdict === 'CHANGES_REQUESTED' && Number(fixCyclesCompleted || 0) > 0)
   ) {
     checks.reviewerVerdict = true;
