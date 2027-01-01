@@ -10,14 +10,16 @@
 import { isDesktopChatSplit } from './chat-workspace.js';
 import { escapeHtml } from './minimal-views.js';
 import { renderIcon } from './icons.js';
+import { renderBreadboardHtml } from './clarify-card-ui.js';
 
 export const CANVAS_SHEET_TABS = Object.freeze(['review', 'artifact', 'details']);
 
 const VALID_TABS = new Set(CANVAS_SHEET_TABS);
-const VALID_ARTIFACT_KINDS = new Set([
+export const VALID_ARTIFACT_KINDS = new Set([
   'ui-preview',
   'mermaid',
   'flow-diff',
+  'breadboard',
   'diff',
   'code',
   'markdown',
@@ -55,9 +57,33 @@ export function normalizeCanvasArtifact(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const rawKind = String(raw.kind || 'code').trim().toLowerCase();
   const kind = VALID_ARTIFACT_KINDS.has(rawKind) ? rawKind : 'code';
-  const source = typeof raw.source === 'string' ? raw.source : '';
+  let source = typeof raw.source === 'string' ? raw.source : '';
   const markdown = typeof raw.markdown === 'string' ? raw.markdown : '';
-  if (!source.trim() && !markdown.trim()) return null;
+  let breadboard = null;
+
+  if (kind === 'breadboard') {
+    if (raw.breadboard && typeof raw.breadboard === 'object' && Array.isArray(raw.breadboard.places)) {
+      breadboard = raw.breadboard;
+      if (!source.trim()) {
+        try {
+          source = JSON.stringify(breadboard, null, 2);
+        } catch {
+          source = '';
+        }
+      }
+    } else if (source.trim()) {
+      try {
+        const parsed = JSON.parse(source.trim());
+        if (parsed && typeof parsed === 'object' && Array.isArray(parsed.places)) {
+          breadboard = parsed;
+        }
+      } catch {
+        // Leave breadboard null; renderer falls back to JSON code block
+      }
+    }
+  }
+
+  if (!source.trim() && !markdown.trim() && !breadboard) return null;
 
   const lang = String(raw.lang || (kind === 'diff' ? 'diff' : kind))
     .trim()
@@ -70,18 +96,36 @@ export function normalizeCanvasArtifact(raw) {
         ? 'Mermaid Diagram'
         : kind === 'flow-diff'
           ? 'Flow Diff'
-          : kind === 'diff'
-            ? 'Diff Preview'
-            : kind === 'markdown'
-              ? 'Document Preview'
-              : lang && lang !== 'text'
-                ? `Code (${lang})`
-                : 'Code Snippet';
+          : kind === 'breadboard'
+            ? 'Breadboard'
+            : kind === 'diff'
+              ? 'Diff Preview'
+              : kind === 'markdown'
+                ? 'Document Preview'
+                : lang && lang !== 'text'
+                  ? `Code (${lang})`
+                  : 'Code Snippet';
   const title = String(raw.title || defaultTitle).trim().slice(0, 140) || defaultTitle;
   const viewport = VALID_VIEWPORTS.has(String(raw.viewport || '')) ? String(raw.viewport) : 'desktop';
   const flowMode = VALID_FLOW_MODES.has(String(raw.flowMode || '')) ? String(raw.flowMode) : 'diff';
   const uiTheme =
     raw.uiTheme === 'light' || raw.uiTheme === 'dark' ? raw.uiTheme : '';
+
+  let selectionMeta = null;
+  if (raw.selectionMeta && typeof raw.selectionMeta === 'object') {
+    const proposalId = String(raw.selectionMeta.proposalId || '').trim();
+    const questionId = String(raw.selectionMeta.questionId || '').trim();
+    const optionId = String(raw.selectionMeta.optionId || '').trim();
+    if (proposalId && questionId && optionId) {
+      selectionMeta = {
+        proposalId,
+        questionId,
+        optionId,
+        optionLabel: String(raw.selectionMeta.optionLabel || '').trim().slice(0, 140),
+        selected: Boolean(raw.selectionMeta.selected),
+      };
+    }
+  }
 
   return {
     kind,
@@ -92,6 +136,8 @@ export function normalizeCanvasArtifact(raw) {
     viewport,
     flowMode,
     uiTheme,
+    ...(breadboard ? { breadboard } : {}),
+    ...(selectionMeta ? { selectionMeta } : {}),
   };
 }
 
@@ -252,6 +298,8 @@ function formatArtifactKindLabel(kind) {
       return 'Diagram';
     case 'flow-diff':
       return 'Flow Diff';
+    case 'breadboard':
+      return 'Breadboard';
     case 'diff':
       return 'Diff';
     case 'markdown':
@@ -261,7 +309,10 @@ function formatArtifactKindLabel(kind) {
   }
 }
 
-export function renderCanvasArtifactHtml(artifact, { renderMarkdown } = {}) {
+export function renderCanvasArtifactHtml(
+  artifact,
+  { renderMarkdown, renderBreadboard } = {}
+) {
   const normalized = normalizeCanvasArtifact(artifact);
   if (!normalized) {
     return renderCanvasEmptySlotHtml('artifact');
@@ -270,17 +321,44 @@ export function renderCanvasArtifactHtml(artifact, { renderMarkdown } = {}) {
     typeof renderMarkdown === 'function'
       ? renderMarkdown
       : (raw) => `<pre><code>${escapeHtml(raw)}</code></pre>`;
+  const bbRender =
+    typeof renderBreadboard === 'function' ? renderBreadboard : renderBreadboardHtml;
 
-  const bodyHtml =
-    normalized.kind === 'markdown'
-      ? mdRender(normalized.markdown || normalized.source)
-      : mdRender(buildSafeCodeFence(normalized.lang, normalized.source));
+  let bodyHtml = '';
+  if (normalized.kind === 'breadboard' && normalized.breadboard) {
+    bodyHtml = bbRender(normalized.breadboard);
+  } else if (normalized.kind === 'markdown') {
+    bodyHtml = mdRender(normalized.markdown || normalized.source);
+  } else {
+    bodyHtml = mdRender(
+      buildSafeCodeFence(
+        normalized.kind === 'breadboard' ? 'json' : normalized.lang,
+        normalized.source
+      )
+    );
+  }
 
   const kindLabel = formatArtifactKindLabel(normalized.kind);
   const showLangPill =
     normalized.lang &&
     normalized.lang !== normalized.kind &&
     normalized.lang !== 'text';
+
+  const sel = normalized.selectionMeta || null;
+  const selectActionHtml = sel
+    ? `
+      <div class="chat-artifact-actions">
+        <button
+          type="button"
+          class="btn ${sel.selected ? 'btn-secondary is-selected' : 'btn-primary'} btn-xs chat-artifact-select-btn"
+          data-canvas-select-option="true"
+          data-clarify-proposal-id="${escapeHtml(sel.proposalId)}"
+          data-clarify-question-id="${escapeHtml(sel.questionId)}"
+          data-clarify-option-id="${escapeHtml(sel.optionId)}"
+        >${sel.selected ? 'Selected ✓' : 'Select this option'}</button>
+      </div>
+    `
+    : '';
 
   return `
     <div class="chat-artifact-head">
@@ -289,6 +367,7 @@ export function renderCanvasArtifactHtml(artifact, { renderMarkdown } = {}) {
         ${showLangPill ? `<span class="approval-meta-pill is-code">${escapeHtml(normalized.lang)}</span>` : ''}
         <strong class="chat-artifact-title" title="${escapeHtml(normalized.title)}">${escapeHtml(normalized.title)}</strong>
       </div>
+      ${selectActionHtml}
     </div>
     <div class="chat-artifact-content md-preview">${bodyHtml}</div>
   `;

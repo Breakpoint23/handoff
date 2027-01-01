@@ -259,6 +259,7 @@
           "public/js/markdown-preview.js",
           "public/js/modules/canvas-sheet.js",
           "public/js/modules/change-map-ui.js",
+          "public/js/modules/clarify-card-ui.js",
           "public/js/modules/visual-preview.js",
           "public/js/modules/approvals.js"
         ],
@@ -274,10 +275,12 @@
             "codePaths": [
               "public/js/modules/canvas-sheet.js",
               "public/js/modules/change-map-ui.js",
+              "public/js/modules/clarify-card-ui.js",
               "public/js/modules/visual-preview.js"
             ],
             "testRefs": [
               "test/v2-canvas-sheet.test.js",
+              "test/v2-clarify-card-ui.test.js",
               "test/v2-visual-preview.test.js"
             ],
             "risk": "medium",

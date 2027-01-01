@@ -95,6 +95,7 @@ import {
 } from './terminal.js';
 import {
   isAcpPermissionProposal,
+  isClarifyProposal,
   getDispatchButtonLabel,
   partitionProposals,
   classifyInboxItemAttention,
@@ -102,6 +103,20 @@ import {
   renderProposalActionButtonsHtml,
   renderApprovalsSectionsHtml,
 } from './modules/approvals.js';
+import {
+  CLARIFY_OTHER_OPTION_ID,
+  getClarifySpec,
+  getOrInitClarifyDraft,
+  clearClarifyDraft,
+  applyClarifyOptionSelect,
+  applyClarifyTextAnswer,
+  applyClarifyNote,
+  applyAcceptAllRecommended,
+  toggleClarifyGroup,
+  computeClarifyProgress,
+  buildClarifySubmissionPayload,
+  buildClarifyCanvasArtifact,
+} from './modules/clarify-card-ui.js';
 import {
   extractPlanFlowDiffFiles,
   bindChangeMapEvents,
@@ -697,6 +712,7 @@ function applyTheme(themeId, { persist = true, syncSubsystems = true } = {}) {
       $('approvalDetailBody'),
       $('chatCanvasArtifactSlot'),
       $('drawerBodyPreview'),
+      document.getElementById('clarifyExpandOverlay'),
       ...(isChatDrawerDocked() ? [] : [$('mainContent')]),
     ].filter(Boolean);
     rethemeVisualPreviews(theme.id, previewRoots).catch(() => {});
@@ -2619,8 +2635,15 @@ function renderProposalsView() {
 
   const renderCardHtml = (p, { isBlocker = false, isStale = false } = {}) => {
     const isAcp = isAcpPermissionProposal(p);
+    const isClarify = isClarifyProposal(p);
     const isMerge = p.mode === 'merge';
-    const modeLabel = isAcp ? 'permission' : isMerge ? 'merge approval' : p.mode;
+    const modeLabel = isAcp
+      ? 'permission'
+      : isClarify
+        ? 'clarify'
+        : isMerge
+          ? 'merge approval'
+          : p.mode;
     const mergeMetaHtml = isMerge ? renderMergeProposalMetaHtml(p) : '';
     const diffsHtml = (p.itemDiffs || [])
       .map((d) => {
@@ -2656,7 +2679,7 @@ function renderProposalsView() {
             ${renderProposalActionButtons(p, {
               sizeClass: 'btn-sm',
               openItemId: p.item_id || '',
-              showNoteInput: (p.mode === 'approval' || p.mode === 'merge') && !isAcp,
+              showNoteInput: (p.mode === 'approval' || p.mode === 'merge') && !isAcp && !isClarify,
             })}
           </div>
         </div>
@@ -3353,6 +3376,32 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
     return noteEl ? String(noteEl.value || '').trim() : '';
   };
 
+  container.querySelectorAll('[data-open-approval-detail]').forEach((btn) => {
+    if (btn.closest('#chatPane, #chatSplitHost')) return;
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const propId = btn.dataset.openApprovalDetail || '';
+      const cardEl = btn.closest('[data-review-target-item], [data-inbox-item], [data-item-id]');
+      const propObj = (state.proposals || []).find((p) => p.id === propId) || null;
+      const targetItemId =
+        btn.dataset.openApprovalItem ||
+        cardEl?.dataset?.reviewTargetItem ||
+        cardEl?.dataset?.inboxItem ||
+        cardEl?.dataset?.itemId ||
+        propObj?.item_id ||
+        '';
+      if (targetItemId) {
+        openItemFromView(targetItemId, {
+          fromView: state.view,
+          initialPane: 'chat',
+          openProposalId: propId,
+        });
+      } else if (propId) {
+        openApprovalDetailModal({ proposalId: propId, queueMode: false });
+      }
+    });
+  });
+
   container.querySelectorAll('[data-open-item]').forEach((btn) => {
     btn.addEventListener('click', () => {
       if (state.view === 'proposals') {
@@ -3639,6 +3688,7 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
       setGroupDisabled(btn, true);
       try {
         await api.rejectProposal(propId, { dismiss: true, note });
+        clearClarifyDraft(propId);
         showToast('Proposal dismissed', 'info');
         await refreshData();
         await reloadOpenChatsAfterMutation();
@@ -3853,6 +3903,242 @@ function closeApprovalDetailModal() {
   }
 }
 
+function findClarifyProposalById(propId) {
+  const id = String(propId || '').trim();
+  if (!id) return null;
+  if (state.approvalModal.open) {
+    const { prop } = resolveModalProposalAndMessage(state.approvalModal);
+    if (prop?.id === id) return prop;
+  }
+  const activeMatch = (state.activeChat.proposals || []).find((p) => p.id === id);
+  if (activeMatch) return activeMatch;
+  const pane2Proposals = pane2Controller?.getState?.()?.proposals || [];
+  const pane2Match = pane2Proposals.find((p) => p.id === id);
+  if (pane2Match) return pane2Match;
+  return (state.proposals || []).find((p) => p.id === id) || null;
+}
+
+function syncClarifyCardDom(prop) {
+  if (!prop || !isClarifyProposal(prop)) return;
+  const bodyEl = $('approvalDetailBody');
+  const footerEl = $('approvalDetailFooter');
+  if (!bodyEl) return;
+  const cardBody = bodyEl.querySelector('.clarify-card-body');
+  if (!cardBody || cardBody.dataset.clarifyProposalId !== prop.id) return;
+
+  const spec = getClarifySpec(prop);
+  const draft = getOrInitClarifyDraft(prop);
+  const progress = computeClarifyProgress(spec, draft);
+
+  const progressEl = cardBody.querySelector('[data-clarify-progress]');
+  if (progressEl) {
+    progressEl.textContent = `Answered ${progress.answered} of ${progress.total}`;
+  }
+
+  cardBody.querySelectorAll('[data-clarify-group]').forEach((sectionEl) => {
+    const grpKey = sectionEl.dataset.clarifyGroup || '';
+    const isCollapsed = Boolean(draft.collapsedGroups?.[grpKey]);
+    sectionEl.classList.toggle('is-collapsed', isCollapsed);
+    const toggleBtn = sectionEl.querySelector('[data-clarify-group-toggle]');
+    if (toggleBtn) {
+      toggleBtn.setAttribute('aria-expanded', isCollapsed ? 'false' : 'true');
+      const chevEl = toggleBtn.querySelector('.clarify-group-chevron');
+      if (chevEl) {
+        chevEl.innerHTML = renderIcon(isCollapsed ? 'chevron-right' : 'chevron-down', { size: 14 });
+      }
+    }
+    const grpBody = sectionEl.querySelector('.clarify-group-body');
+    if (grpBody) grpBody.classList.toggle('hidden', isCollapsed);
+    const countEl = sectionEl.querySelector('[data-clarify-group-count]');
+    const gProg = progress.byGroup[grpKey];
+    if (countEl && gProg) {
+      countEl.textContent = `${gProg.answered}/${gProg.total}`;
+    }
+  });
+
+  const questions = Array.isArray(spec?.questions) ? spec.questions : [];
+  const qById = new Map(questions.map((q) => [String(q.id), q]));
+
+  cardBody
+    .querySelectorAll('[data-clarify-select-option], [data-clarify-option-card]')
+    .forEach((optEl) => {
+      const qId = optEl.dataset.clarifyQuestionId || '';
+      const optId = optEl.dataset.clarifyOptionId || '';
+      const q = qById.get(qId);
+      const entry = draft.answers?.[qId];
+      const selected =
+        q?.kind === 'multi'
+          ? Boolean(Array.isArray(entry?.optionIds) && entry.optionIds.includes(optId))
+          : String(entry?.optionId || '') === optId;
+      optEl.classList.toggle('is-selected', selected);
+      optEl.setAttribute('aria-checked', selected ? 'true' : 'false');
+    });
+
+  cardBody.querySelectorAll('[data-clarify-other-input]').forEach((inputEl) => {
+    const qId = inputEl.dataset.clarifyQuestionId || '';
+    const q = qById.get(qId);
+    const entry = draft.answers?.[qId];
+    const otherSelected =
+      q?.kind === 'multi'
+        ? Boolean(Array.isArray(entry?.optionIds) && entry.optionIds.includes(CLARIFY_OTHER_OPTION_ID))
+        : String(entry?.optionId || '') === CLARIFY_OTHER_OPTION_ID;
+    inputEl.classList.toggle('hidden', !otherSelected);
+    if (document.activeElement !== inputEl) {
+      inputEl.value = String(entry?.customText || '');
+    }
+  });
+
+  cardBody.querySelectorAll('[data-clarify-text-input]').forEach((textareaEl) => {
+    const qId = textareaEl.dataset.clarifyQuestionId || '';
+    const entry = draft.answers?.[qId];
+    if (document.activeElement !== textareaEl) {
+      textareaEl.value = String(entry?.text || '');
+    }
+  });
+
+  const submitBtn = footerEl?.querySelector('[data-clarify-submit]');
+  if (submitBtn) {
+    submitBtn.disabled = progress.answered === 0;
+  }
+}
+
+function isClarifyExpandedOverlayOpen() {
+  const overlay = document.getElementById('clarifyExpandOverlay');
+  return Boolean(overlay && !overlay.classList.contains('hidden'));
+}
+
+function closeClarifyExpandedOverlay() {
+  const overlay = document.getElementById('clarifyExpandOverlay');
+  if (!overlay) return;
+  overlay.classList.add('hidden');
+  overlay.setAttribute('aria-hidden', 'true');
+  const body = overlay.querySelector('.vp-expand-body');
+  if (body) body.innerHTML = '';
+}
+
+function handleClarifyCanvasSelectOption(btn, { inOverlay = false } = {}) {
+  const propId = btn?.dataset?.clarifyProposalId || '';
+  const qId = btn?.dataset?.clarifyQuestionId || '';
+  const optId = btn?.dataset?.clarifyOptionId || '';
+  if (!propId || !qId || !optId) return;
+
+  const prop = findClarifyProposalById(propId);
+  if (!prop) return;
+
+  applyClarifyOptionSelect(prop, qId, optId);
+  syncClarifyCardDom(prop);
+
+  if (inOverlay) {
+    closeClarifyExpandedOverlay();
+    return;
+  }
+
+  if (
+    state.canvasSheet.artifact?.selectionMeta &&
+    state.canvasSheet.artifact.selectionMeta.proposalId === propId &&
+    state.canvasSheet.artifact.selectionMeta.questionId === qId &&
+    state.canvasSheet.artifact.selectionMeta.optionId === optId
+  ) {
+    state.canvasSheet.artifact.selectionMeta.selected = true;
+  }
+  state.canvasSheet = setCanvasSheetTabState(state.canvasSheet, 'review');
+  syncCanvasSheetUi();
+}
+
+function openClarifyExpandedOverlay(artifact) {
+  if (!artifact || typeof document === 'undefined' || !document.body) return;
+  let overlay = document.getElementById('clarifyExpandOverlay');
+  if (!overlay) {
+    overlay = document.createElement('div');
+    overlay.id = 'clarifyExpandOverlay';
+    overlay.className = 'vp-expand-overlay clarify-expand-overlay hidden';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-label', 'Expanded clarify option');
+    overlay.innerHTML = `
+      <div class="vp-expand-dialog">
+        <div class="vp-expand-header">
+          <span class="vp-expand-title">Visual Option</span>
+          <button type="button" class="vp-btn vp-btn-close" data-clarify-close-expand="1" aria-label="Close expanded option">Close ×</button>
+        </div>
+        <div class="vp-expand-body"></div>
+      </div>
+    `;
+    overlay.addEventListener('click', (ev) => {
+      if (ev.target === overlay || ev.target?.closest?.('[data-clarify-close-expand]')) {
+        closeClarifyExpandedOverlay();
+        return;
+      }
+      const selectBtn = ev.target?.closest?.('[data-canvas-select-option]');
+      if (selectBtn) {
+        ev.preventDefault();
+        handleClarifyCanvasSelectOption(selectBtn, { inOverlay: true });
+      }
+    });
+    document.body.appendChild(overlay);
+  }
+
+  const titleEl = overlay.querySelector('.vp-expand-title');
+  const bodyEl = overlay.querySelector('.vp-expand-body');
+  if (titleEl) titleEl.textContent = artifact.title || 'Visual Option';
+  if (bodyEl) {
+    bodyEl.innerHTML = renderCanvasArtifactHtml(artifact, { renderMarkdown });
+    hydrateVisualPreviews(bodyEl).catch(() => {});
+  }
+  overlay.classList.remove('hidden');
+  overlay.setAttribute('aria-hidden', 'false');
+}
+
+async function submitClarifyProposalAction(prop, triggerBtn, { stopClarifying = false } = {}) {
+  if (!prop || !isClarifyProposal(prop)) return;
+  const spec = getClarifySpec(prop);
+  const draft = getOrInitClarifyDraft(prop);
+  const clarifyAnswers = buildClarifySubmissionPayload(spec, draft);
+  if (!stopClarifying && Object.keys(clarifyAnswers).length === 0) {
+    showToast('Answer at least one question or click Proceed to Plan Now', 'error');
+    return;
+  }
+
+  const group = triggerBtn?.closest?.('.chat-approval-actions');
+  group?.querySelectorAll('button, select, input').forEach((el) => {
+    el.disabled = true;
+  });
+
+  const noteInput = $('approvalDetailFooter')?.querySelector(
+    `[data-approval-note="${CSS.escape(prop.id)}"]`
+  );
+  const note = String(noteInput?.value ?? draft.note ?? '').trim();
+
+  try {
+    const opts = {
+      clarifyAnswers,
+      stopClarifying: Boolean(stopClarifying),
+    };
+    if (note) opts.note = note;
+    if (state.activeItemId) {
+      opts.harness = state.chatHarness || '';
+      opts.model = state.chatModel || '';
+      opts.effort = state.chatEffort || '';
+    }
+    await api.approveProposal(prop.id, opts);
+    clearClarifyDraft(prop.id);
+    showToast(
+      stopClarifying
+        ? 'Proceeding to Research & Plan!'
+        : 'Clarification answers submitted!',
+      'success'
+    );
+    await refreshData();
+    await reloadOpenChatsAfterMutation();
+  } catch (err) {
+    group?.querySelectorAll('button, select, input').forEach((el) => {
+      el.disabled = false;
+    });
+    syncClarifyCardDom(prop);
+    showToast(err.message, 'error');
+  }
+}
+
 function renderApprovalDetailModal({ queueNavOnly = false } = {}) {
   const backdrop = $('approvalDetailModal');
   if (!backdrop) return;
@@ -3886,6 +4172,7 @@ function renderApprovalDetailModal({ queueNavOnly = false } = {}) {
     harnessesCatalog: state.harnesses,
     activeSession,
     planFlowFiles,
+    theme: document.documentElement?.dataset?.themeMode || 'dark',
     formatRelative,
     renderMarkdown,
   });
@@ -3966,6 +4253,7 @@ function syncOpenApprovalModal() {
   );
 
   if (shouldClose) {
+    if (prevProposalId) clearClarifyDraft(prevProposalId);
     closeApprovalDetailModal();
     showToast('All pending approvals reviewed', 'success');
     return;
@@ -3973,6 +4261,15 @@ function syncOpenApprovalModal() {
 
   state.approvalModal = { ...nextState, sourcePane };
   const { prop, msg } = resolveModalProposalAndMessage(state.approvalModal);
+  if (prevProposalId) {
+    const prevProp = (sourceChat.proposals || []).find((p) => p.id === prevProposalId);
+    if (prevProp && prevProp.status !== 'pending') {
+      clearClarifyDraft(prevProposalId);
+    }
+  }
+  if (prop && prop.status !== 'pending') {
+    clearClarifyDraft(prop.id);
+  }
   const activeSession = findProposalActiveSession(prop, msg, sourceChat.sessions);
   const nextRenderKey = getApprovalRenderKey(prop, msg, activeSession);
   const activeChanged =
@@ -6319,6 +6616,12 @@ function bindEvents() {
   bindMarkdownEvents($('drawerBodyPreview'), mdEventOpts);
   bindMarkdownEvents($('mainContent'), mdEventOpts);
   bindMarkdownEvents($('chatCanvasArtifactSlot'), mdEventOpts);
+  $('chatCanvasArtifactSlot')?.addEventListener('click', (e) => {
+    const selectBtn = e.target.closest('[data-canvas-select-option]');
+    if (!selectBtn) return;
+    e.preventDefault();
+    handleClarifyCanvasSelectOption(selectBtn, { inOverlay: false });
+  });
   bindChangeMapEvents($('mainContent'));
   bindChangeMapEvents($('approvalDetailBody'));
   bindChangeMapEvents($('chatCanvasArtifactSlot'));
@@ -7378,9 +7681,136 @@ function bindEvents() {
       }
       return;
     }
+
+    // Clarify card interactive handlers (delegated on #approvalDetailCard so Canvas docking preserves bindings)
+    const expandOptBtn = e.target.closest('[data-clarify-expand-option]');
+    if (expandOptBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      const prop = findClarifyProposalById(expandOptBtn.dataset.clarifyProposalId);
+      if (!prop) return;
+      const artifact = buildClarifyCanvasArtifact(
+        prop,
+        expandOptBtn.dataset.clarifyQuestionId,
+        expandOptBtn.dataset.clarifyOptionId,
+        { theme: document.documentElement?.dataset?.themeMode || 'dark' }
+      );
+      if (!artifact) return;
+      if (isCanvasSheetEligibleNow()) {
+        openCanvasArtifact(artifact);
+      } else {
+        openClarifyExpandedOverlay(artifact);
+      }
+      return;
+    }
+
+    const groupToggleBtn = e.target.closest('[data-clarify-group-toggle]');
+    if (groupToggleBtn) {
+      const prop = findClarifyProposalById(groupToggleBtn.dataset.clarifyProposalId);
+      if (!prop) return;
+      toggleClarifyGroup(prop, groupToggleBtn.dataset.clarifyGroupToggle);
+      syncClarifyCardDom(prop);
+      return;
+    }
+
+    const selectOptEl =
+      e.target.closest('[data-clarify-select-option]') ||
+      e.target.closest('[data-clarify-option-card]');
+    if (selectOptEl && !e.target.closest('input, textarea, a, [data-clarify-expand-option]')) {
+      const propId = selectOptEl.dataset.clarifyProposalId || '';
+      const qId = selectOptEl.dataset.clarifyQuestionId || '';
+      const optId = selectOptEl.dataset.clarifyOptionId || '';
+      const prop = findClarifyProposalById(propId);
+      if (prop && qId && optId) {
+        applyClarifyOptionSelect(prop, qId, optId);
+        syncClarifyCardDom(prop);
+        if (optId === CLARIFY_OTHER_OPTION_ID) {
+          const otherInput = $('approvalDetailBody')?.querySelector(
+            `[data-clarify-other-input][data-clarify-question-id="${CSS.escape(qId)}"]`
+          );
+          if (otherInput && !otherInput.classList.contains('hidden')) {
+            otherInput.focus();
+          }
+        }
+      }
+      return;
+    }
+
+    const acceptRecBtn = e.target.closest('[data-clarify-accept-recommended]');
+    if (acceptRecBtn && !acceptRecBtn.disabled) {
+      const prop = findClarifyProposalById(acceptRecBtn.dataset.clarifyAcceptRecommended);
+      if (prop) {
+        applyAcceptAllRecommended(prop);
+        syncClarifyCardDom(prop);
+        showToast('Recommended defaults selected', 'info');
+      }
+      return;
+    }
+
+    const proceedPlanBtn = e.target.closest('[data-clarify-proceed-plan]');
+    if (proceedPlanBtn && !proceedPlanBtn.disabled) {
+      const prop = findClarifyProposalById(proceedPlanBtn.dataset.clarifyProceedPlan);
+      if (prop) {
+        submitClarifyProposalAction(prop, proceedPlanBtn, { stopClarifying: true });
+      }
+      return;
+    }
+
+    const submitClarifyBtn = e.target.closest('[data-clarify-submit]');
+    if (submitClarifyBtn && !submitClarifyBtn.disabled) {
+      const prop = findClarifyProposalById(submitClarifyBtn.dataset.clarifySubmit);
+      if (prop) {
+        submitClarifyProposalAction(prop, submitClarifyBtn, { stopClarifying: false });
+      }
+      return;
+    }
+
     const openItemBtn = e.target.closest('#approvalDetailBody [data-open-item]');
     if (openItemBtn) {
       openItemDrawer(openItemBtn.dataset.openItem, 'chat');
+    }
+  });
+
+  $('approvalDetailCard')?.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const cardEl = e.target.closest('[data-clarify-option-card]');
+    if (!cardEl || e.target !== cardEl) return;
+    e.preventDefault();
+    const prop = findClarifyProposalById(cardEl.dataset.clarifyProposalId);
+    if (!prop) return;
+    applyClarifyOptionSelect(prop, cardEl.dataset.clarifyQuestionId, cardEl.dataset.clarifyOptionId);
+    syncClarifyCardDom(prop);
+  });
+
+  $('approvalDetailCard')?.addEventListener('input', (e) => {
+    const otherInput = e.target.closest('[data-clarify-other-input]');
+    if (otherInput) {
+      const prop = findClarifyProposalById(otherInput.dataset.clarifyProposalId);
+      if (prop) {
+        applyClarifyTextAnswer(prop, otherInput.dataset.clarifyQuestionId, {
+          customText: otherInput.value,
+        });
+        syncClarifyCardDom(prop);
+      }
+      return;
+    }
+    const textInput = e.target.closest('[data-clarify-text-input]');
+    if (textInput) {
+      const prop = findClarifyProposalById(textInput.dataset.clarifyProposalId);
+      if (prop) {
+        applyClarifyTextAnswer(prop, textInput.dataset.clarifyQuestionId, {
+          text: textInput.value,
+        });
+        syncClarifyCardDom(prop);
+      }
+      return;
+    }
+    const noteInput = e.target.closest('[data-clarify-note-input]');
+    if (noteInput) {
+      const prop = findClarifyProposalById(noteInput.dataset.clarifyNoteInput);
+      if (prop) {
+        applyClarifyNote(prop, noteInput.value);
+      }
     }
   });
 
@@ -7575,6 +8005,11 @@ function bindEvents() {
           openChatSwitcher();
         }
       }
+      return;
+    }
+    if (e.key === 'Escape' && isClarifyExpandedOverlayOpen()) {
+      e.preventDefault();
+      closeClarifyExpandedOverlay();
       return;
     }
     if (isApprovalModalOverlayOpen()) {

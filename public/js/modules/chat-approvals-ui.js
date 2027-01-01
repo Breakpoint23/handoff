@@ -14,6 +14,7 @@
 import {
   isAcpPermissionProposal,
   isAgentPlanProposal,
+  isClarifyProposal,
   isProposalLiveBlocker,
   isNonMainBaseBranch,
   formatAcpOptionLabel,
@@ -29,6 +30,14 @@ import {
 import { escapeHtml, stripMarkdownPreview } from './minimal-views.js';
 import { renderIcon } from './icons.js';
 import { renderCompactChangeMapPillsHtml } from './change-map-ui.js';
+import {
+  getClarifyRound,
+  getClarifySpec,
+  getOrInitClarifyDraft,
+  renderClarifyCardBodyHtml,
+  renderClarifyCardFooterHtml,
+  renderClarifyResolvedAuditHtml,
+} from './clarify-card-ui.js';
 
 const EDITABLE_PAYLOAD_FIELDS = [
   'title',
@@ -108,6 +117,16 @@ export function getApprovalModeMeta(prop) {
       isBlocker: true,
     };
   }
+  if (isClarifyProposal(prop)) {
+    return {
+      key: 'clarify',
+      iconName: 'clipboard-list',
+      icon: renderIcon('clipboard-list', { size: 14 }),
+      label: 'Clarify',
+      pillClass: 'is-blocker is-clarify',
+      isBlocker: true,
+    };
+  }
   const mode = String(prop?.mode || 'update').toLowerCase();
   if (mode === 'merge') {
     return {
@@ -151,6 +170,23 @@ export function getApprovalModeMeta(prop) {
       isBlocker: false,
     };
   }
+  if (isClarifyProposal(prop)) {
+    const round = getClarifyRound(prop);
+    const spec = getClarifySpec(prop);
+    const questions = Array.isArray(spec?.questions) ? spec.questions : [];
+    const hasVisual = questions.some((q) => q?.kind === 'visual');
+    pills.push(`<span class="approval-meta-pill is-code">Round ${round}</span>`);
+    if (questions.length > 0) {
+      pills.push(
+        `<span class="approval-meta-pill">${questions.length} question${questions.length === 1 ? '' : 's'}</span>`
+      );
+    }
+    if (hasVisual) {
+      pills.push('<span class="approval-meta-pill">Visual choices</span>');
+    }
+    return pills.join('');
+  }
+
   if (mode === 'approval') {
     return {
       key: 'approval',
@@ -289,6 +325,23 @@ export function buildCompactApprovalMetaPillsHtml(prop) {
     return pills.join('');
   }
 
+  if (isClarifyProposal(prop)) {
+    const round = getClarifyRound(prop);
+    const spec = getClarifySpec(prop);
+    const questions = Array.isArray(spec?.questions) ? spec.questions : [];
+    const hasVisual = questions.some((q) => q?.kind === 'visual');
+    pills.push(`<span class="approval-meta-pill is-code">Round ${round}</span>`);
+    if (questions.length > 0) {
+      pills.push(
+        `<span class="approval-meta-pill">${questions.length} question${questions.length === 1 ? '' : 's'}</span>`
+      );
+    }
+    if (hasVisual) {
+      pills.push('<span class="approval-meta-pill">Visual choices</span>');
+    }
+    return pills.join('');
+  }
+
   if (mode === 'approval') {
     if (payload.status) {
       pills.push(`<span class="approval-meta-pill">${escapeHtml(String(payload.status))}</span>`);
@@ -301,6 +354,12 @@ export function buildCompactApprovalMetaPillsHtml(prop) {
 
 function getCompactPreviewText(prop, msg = null) {
   const payload = prop?.payload || {};
+  if (isClarifyProposal(prop)) {
+    const spec = getClarifySpec(prop);
+    const firstPrompt = Array.isArray(spec?.questions) ? spec.questions[0]?.prompt || '' : '';
+    const raw = firstPrompt || prop.summary || prop.title || '';
+    return stripMarkdownPreview(raw, 135);
+  }
   if (isAcpPermissionProposal(prop)) {
     const raw = payload.description || payload.command || payload.filePath || prop.summary || msg?.content || '';
     return stripMarkdownPreview(raw, 130);
@@ -372,6 +431,7 @@ export function renderCompactApprovalCardHtml(
   const status = effectiveProp.status;
   const mode = effectiveProp.mode;
   const isAcpPerm = isAcpPermissionProposal(effectiveProp);
+  const isClarify = isClarifyProposal(effectiveProp);
   const isMerge = mode === 'merge';
   const isDispatch = mode === 'dispatch';
   const isBlocker = isProposalLiveBlocker(effectiveProp);
@@ -395,6 +455,7 @@ export function renderCompactApprovalCardHtml(
     'is-inspectable',
     statusClass,
     isAcpPerm ? 'is-acp-permission' : '',
+    isClarify ? 'is-clarify-proposal' : '',
     isBlocker ? 'is-live-blocker' : '',
     isMerge ? 'is-merge-proposal' : '',
     isDispatch ? 'is-dispatch-proposal' : '',
@@ -744,6 +805,7 @@ export function renderApprovalDetailModalHtml({
   harnessesCatalog = null,
   activeSession = null,
   planFlowFiles = null,
+  theme = 'dark',
   formatRelative = () => '',
   renderMarkdown = defaultMarkdownFallback,
 } = {}) {
@@ -754,6 +816,7 @@ export function renderApprovalDetailModalHtml({
   const status = effectiveProp.status;
   const payload = effectiveProp.payload || {};
   const isAcpPerm = isAcpPermissionProposal(effectiveProp);
+  const isClarify = isClarifyProposal(effectiveProp);
   const isMerge = mode === 'merge';
   const isDispatch = mode === 'dispatch';
   const meta = getApprovalModeMeta(effectiveProp);
@@ -803,6 +866,28 @@ export function renderApprovalDetailModalHtml({
       </div>
     `
     : '';
+
+  const closeBtnHtml = `<button type="button" class="btn btn-ghost btn-sm" data-close-approval-detail="true">Close</button>`;
+
+  if (isClarify) {
+    if (status === 'pending' && propId) {
+      const draft = getOrInitClarifyDraft(effectiveProp);
+      const bodyHtml = renderClarifyCardBodyHtml(effectiveProp, { draft, theme });
+      const footerHtml = renderClarifyCardFooterHtml(effectiveProp, { draft });
+      return { headerHtml, queueNavHtml, bodyHtml, footerHtml };
+    }
+    const bodyHtml = renderClarifyResolvedAuditHtml(effectiveProp);
+    const postActionsHtml = renderResolvedPostActionsHtml(effectiveProp, msg, { activeSession });
+    const footerHtml = `
+      <div class="chat-approval-actions approval-detail-actions is-resolved-footer">
+        <span class="chat-action-tag ${escapeHtml(statusClass)}">${escapeHtml(statusLabel)}</span>
+        ${postActionsHtml}
+        <div class="spacer"></div>
+        ${closeBtnHtml}
+      </div>
+    `;
+    return { headerHtml, queueNavHtml, bodyHtml, footerHtml };
+  }
 
   const bodySections = [];
 
@@ -879,8 +964,6 @@ export function renderApprovalDetailModalHtml({
   const bodyHtml =
     bodySections.filter(Boolean).join('') ||
     `<p class="muted">${escapeHtml(effectiveProp.title)}</p>`;
-
-  const closeBtnHtml = `<button type="button" class="btn btn-ghost btn-sm" data-close-approval-detail="true">Close</button>`;
 
   let footerHtml = '';
   if (status === 'pending' && propId) {

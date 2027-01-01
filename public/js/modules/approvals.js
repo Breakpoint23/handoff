@@ -27,6 +27,10 @@ export function isAcpPermissionProposal(prop) {
   return prop?.payload?.kind === 'acp_permission';
 }
 
+export function isClarifyProposal(prop) {
+  return Boolean(prop && prop.mode === 'approval' && prop.payload?.clarify === true);
+}
+
 export function isAgentPlanProposal(prop) {
   if (!prop || prop.mode !== 'plan') return false;
   const payload = prop.payload || {};
@@ -70,7 +74,7 @@ export function getDispatchButtonLabel(action, targetId = '') {
 
 export function isProposalLiveBlocker(prop) {
   if (!prop) return false;
-  if (isAcpPermissionProposal(prop)) return true;
+  if (isAcpPermissionProposal(prop) || isClarifyProposal(prop)) return true;
   return prop.mode === 'approval' || prop.mode === 'merge';
 }
 
@@ -351,6 +355,11 @@ export function renderProposalActionButtonsHtml(
     return `${noteInputHtml}<button type="button" class="btn btn-primary ${sizeClass}" data-approve-merge="${propId}">Approve &amp; Merge</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-request-changes="${propId}">Request Changes</button>${openBtn}`;
   }
 
+  if (isClarifyProposal(prop)) {
+    const itemAttr = prop.item_id ? ` data-open-approval-item="${escapeHtml(prop.item_id)}"` : '';
+    return `<button type="button" class="btn btn-primary ${sizeClass}" data-open-approval-detail="${propId}"${itemAttr}>Answer Questions</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-dismiss="${propId}">Dismiss</button>${openBtn}`;
+  }
+
   if (prop.mode === 'approval') {
     const noteInputHtml = showNoteInput
       ? `<input type="text" class="approval-note-input" data-approval-note="${propId}" placeholder="Optional answer or guidance for the agent…" aria-label="Optional approval note" />`
@@ -398,6 +407,11 @@ export function formatProposalStatusLabel(prop, msg = null) {
   }
   if (resolution?.plan_only) {
     return 'approved · plan saved';
+  }
+  if (resolution?.clarify) {
+    return resolution.stop_clarifying
+      ? `${status} · proceeded to plan`
+      : `${status} · answers submitted`;
   }
   if (resolution?.continued) {
     return `${status} · continued`;

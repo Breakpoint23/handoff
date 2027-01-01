@@ -140,8 +140,19 @@ export const api = {
   listProposals: (status = 'pending') =>
     request(`./api/proposals?status=${encodeURIComponent(status)}`),
   createProposal: (data) => request('./api/proposals', { method: 'POST', body: data }),
-  approveProposal: (id, data = {}) =>
-    request(`./api/proposals/${encodeURIComponent(id)}/approve`, { method: 'POST', body: data }),
+  approveProposal: (id, data = {}) => {
+    const body = data && typeof data === 'object' ? { ...data } : {};
+    if (
+      body.clarifyAnswers !== undefined &&
+      (typeof body.clarifyAnswers !== 'object' || body.clarifyAnswers === null || Array.isArray(body.clarifyAnswers))
+    ) {
+      delete body.clarifyAnswers;
+    }
+    if (body.stopClarifying !== undefined) {
+      body.stopClarifying = Boolean(body.stopClarifying);
+    }
+    return request(`./api/proposals/${encodeURIComponent(id)}/approve`, { method: 'POST', body });
+  },
   rejectProposal: (id, data = {}) =>
     request(`./api/proposals/${encodeURIComponent(id)}/reject`, { method: 'POST', body: data }),
   dismissStaleProposals: (data = {}) =>

@@ -10,6 +10,7 @@ import {
   formatAcpOptionLabel,
   getDispatchButtonLabel,
   isAgentPlanProposal,
+  isClarifyProposal,
   isProposalLiveBlocker,
   isProposalStale,
   partitionProposals,
@@ -1524,4 +1525,71 @@ test('FEAT-047: renderMergeProposalMetaHtml renders Layered Change Map, risk cal
     'utf8'
   );
   assert.ok(!/\son(?:click|change|input|keydown|submit|load|error)\s*=/i.test(changeMapSrc));
+});
+
+test('Clarify proposals classify as Live Blockers, render Answer Questions button, and prioritize clarify resolution labels', () => {
+  const clarifyProp = {
+    id: 'p-clarify-ui',
+    item_id: 'AGENT-HANDOFF',
+    mode: 'approval',
+    status: 'pending',
+    title: 'Clarify Scope',
+    payload: {
+      clarify: true,
+      clarify_round: 1,
+      clarify_spec: {
+        round: 1,
+        questions: [{ id: 'q1', kind: 'text', prompt: 'What is the target?', options: [] }],
+      },
+    },
+    created_at: new Date().toISOString(),
+  };
+
+  assert.equal(isClarifyProposal(clarifyProp), true);
+  assert.equal(isProposalLiveBlocker(clarifyProp), true);
+  const partitioned = partitionProposals([clarifyProp]);
+  assert.equal(partitioned.liveBlockers.length, 1);
+  assert.equal(partitioned.liveBlockers[0].id, 'p-clarify-ui');
+
+  const btnHtml = renderProposalActionButtonsHtml(clarifyProp, { sizeClass: 'btn-sm' });
+  assert.ok(btnHtml.includes('data-open-approval-detail="p-clarify-ui"'));
+  assert.ok(btnHtml.includes('data-open-approval-item="AGENT-HANDOFF"'));
+  assert.ok(btnHtml.includes('>Answer Questions<'));
+  assert.ok(btnHtml.includes('data-dismiss="p-clarify-ui"'));
+  assert.ok(!btnHtml.includes('Approve &amp; Continue'));
+
+  // Resolution status label prioritizes resolution.clarify ahead of resolution.continued
+  assert.equal(
+    formatProposalStatusLabel({
+      status: 'approved',
+      mode: 'approval',
+      payload: {
+        clarify: true,
+        resolution: { clarify: true, continued: true, stop_clarifying: false },
+      },
+    }),
+    'approved · answers submitted'
+  );
+  assert.equal(
+    formatProposalStatusLabel({
+      status: 'approved',
+      mode: 'approval',
+      payload: {
+        clarify: true,
+        resolution: { clarify: true, continued: true, stop_clarifying: true },
+      },
+    }),
+    'approved · proceeded to plan'
+  );
+  assert.equal(
+    formatProposalStatusLabel({
+      status: 'rejected',
+      mode: 'approval',
+      payload: {
+        clarify: true,
+        resolution: { outcome: 'dismissed' },
+      },
+    }),
+    'dismissed'
+  );
 });
