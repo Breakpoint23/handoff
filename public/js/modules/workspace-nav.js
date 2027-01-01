@@ -6,6 +6,7 @@
  * - Sidebar rail collapse persistence, active filter summaries, and tab keyboard nav
  */
 
+import { isSystemChannelItem } from '../markdown-core.js';
 import {
   classifyInboxItemAttention,
   isProposalLiveBlocker,
@@ -323,7 +324,7 @@ export function buildMobileProjectStripItems({
     if (fallbackItemMap && item.id) fallbackItemMap.set(item.id, item);
 
     const slug = String(item.project || 'general').trim() || 'general';
-    if (item.type !== 'agent') {
+    if (!isSystemChannelItem(item)) {
       if (item.status !== 'done' && item.status !== 'wont_fix') {
         totalOpen += 1;
         openByProject.set(slug, (openByProject.get(slug) || 0) + 1);
@@ -483,7 +484,7 @@ export function groupInboxItemsByProject({
   const buckets = new Map();
 
   for (const item of items || []) {
-    if (!item || typeof item !== 'object' || item.type === 'agent') continue;
+    if (!item || typeof item !== 'object' || isSystemChannelItem(item)) continue;
     const slug = String(item.project || 'general').trim() || 'general';
     if (activeSlug !== 'all' && slug !== activeSlug) continue;
 

@@ -9,6 +9,7 @@ import {
   filterTreeByScopes,
 } from './functionality-tree.js';
 import { QA_MCP_TOOL_NAMES, extractMcpToolInvocation } from '../permissions/mcp-policy.js';
+import { normalizeQaBugReportFields } from './bug-report.js';
 import { normalizeQaExecutedBehaviors } from './workbench.js';
 
 export const QA_LENSES = Object.freeze([
@@ -544,7 +545,7 @@ Every reported finding MUST include concrete tool-observed evidence from an actu
 - **\`${QA_FINDING_TIERS.silence.id}\` -> \`${QA_FINDING_TIERS.silence.verdict}\`**: ${QA_FINDING_TIERS.silence.description}
 
 ### Required Structured Output
-End your response with a fenced \`\`\`qa-verdict JSON block. Populate \`executedBehaviors\` with each Functionality Tree L3 behavior \`nodeId\` you actually verified (\`"pass"\` / \`"fail"\` / \`"skipped"\`) using an observed \`handoff-qa\` MCP tool in this session (unverified/toolless entries are dropped):
+End your response with a fenced \`\`\`qa-verdict JSON block. Populate \`executedBehaviors\` with each Functionality Tree L3 behavior \`nodeId\` you actually verified (\`"pass"\` / \`"fail"\` / \`"skipped"\`) using an observed \`handoff-qa\` MCP tool in this session (unverified/toolless entries are dropped). For every reported finding, populate the structured ISO 29119-3 / Bettenburg defect fields (\`summary\`, \`expected\`, \`actual\`, \`impact\`, \`surface\`, \`suggestedPriority\`) alongside Proof-or-Silence \`tool\`, \`evidence\`, and \`repro\`:
 \`\`\`qa-verdict
 {
   "verdict": "PASS | PASS_WITH_NOTES | FAIL",
@@ -561,6 +562,12 @@ End your response with a fenced \`\`\`qa-verdict JSON block. Populate \`executed
     {
       "title": "Short factual title",
       "tier": "blocker | inconvenience | silence",
+      "summary": "Plain-English explanation of what broke and where",
+      "expected": "Expected behavior per contract or oracle assertion",
+      "actual": "Actual observed behavior in the live sandbox",
+      "impact": "User, operational, or security impact if unfixed",
+      "surface": "ui | api | cli | mcp | engine | security",
+      "suggestedPriority": "low | medium | high | critical",
       "tool": "qa_http_probe",
       "route": "/api/example",
       "moduleId": "optional-l1-module-id",
@@ -814,13 +821,13 @@ ${lensSection}
 ### Behavioral Oracle (.handoff/qa.json)
 ${oracleSection || '- (No additional surfaces declared beyond readiness probe.)'}
 
-### Deduplication & Proposal Rules (Proof-or-Silence)
-1. First call \`handoff_list\` for project \`${projectSlug}\` so you do NOT propose duplicate bugs already tracked in the backlog.
+### Deduplication & Reporting Rules (Proof-or-Silence)
+1. First call \`handoff_list\` for project \`${projectSlug}\` so you do NOT report duplicate bugs already tracked in the backlog.
 2. Probe the live sandbox across the lenses above using \`handoff-qa\` MCP tools.
-3. For each **reproduced, deduplicated** finding with concrete tool-observed evidence (never for speculation or declared \`intendedBehaviors\`):
-   - **Verified \`blocker\`** -> submit an inline bug proposal via \`handoff_propose_create\` with \`project: "${projectSlug}"\`, \`type: "bug"\`, \`priority: "high"\` (or \`"medium"\`), \`labels: "qa,bug-hunt"\`, and exact repro steps + tool evidence in \`body\`.
-   - **Verified \`inconvenience\`** -> submit a non-blocking low-priority UX card via \`handoff_propose_create\` with \`project: "${projectSlug}"\`, \`type: "bug"\`, \`priority: "low"\`, \`labels: "ux-friction,bug-hunt"\`, and exact observed evidence in \`body\`.
-   - **Unverified or \`intendedBehaviors\`** -> **SILENCE** (do NOT call \`handoff_propose_create\`).
+3. Report every **reproduced, deduplicated** finding with concrete tool-observed evidence **exclusively** inside your final structured \`qa-verdict\` JSON block (never create tickets or proposals directly via MCP/CLI — mutating Handoff tools are disabled in QA runs so the QA Workbench remains the single triage hub):
+   - **Verified \`blocker\`** -> include in \`findings\` with \`"tier": "blocker"\`, structured fields (\`summary\`, \`expected\`, \`actual\`, \`impact\`, \`surface\`, \`suggestedPriority\`), exact \`tool\`, \`route\`, \`evidence\`, \`repro\`, and module/feature/node tags when applicable.
+   - **Verified \`inconvenience\`** -> include in \`findings\` with \`"tier": "inconvenience"\`, structured fields (\`summary\`, \`expected\`, \`actual\`, \`impact\`, \`surface\`, \`suggestedPriority\`), exact \`tool\`, \`route\`, \`evidence\`, \`repro\`, and module/feature/node tags when applicable.
+   - **Unverified or \`intendedBehaviors\`** -> **SILENCE** (omit from \`findings\` completely).
 
 ---
 
@@ -945,8 +952,9 @@ export function parseQaVerdict(
     if (!f || typeof f !== 'object' || Array.isArray(f)) {
       return { verified: false, raw: f };
     }
-    const evidenceText = String(f.evidence || f.proof || f.observed || '').trim();
-    const reproText = String(f.repro || '').trim();
+    const normFields = normalizeQaBugReportFields(f);
+    const evidenceText = normFields.evidence;
+    const reproText = normFields.repro;
     const citedTools = extractCitedQaTools(f);
     const matchesObservedTool =
       !hasObservedTelemetry ||
@@ -958,18 +966,25 @@ export function parseQaVerdict(
       citedTools.length > 0 &&
       matchesObservedTool;
 
-    const moduleId = typeof f.moduleId === 'string' ? f.moduleId.trim() : '';
-    const featureId = typeof f.featureId === 'string' ? f.featureId.trim() : '';
-    const nodeId = typeof f.nodeId === 'string' ? f.nodeId.trim() : '';
+    const moduleId = normFields.moduleId;
+    const featureId = normFields.featureId;
+    const nodeId = normFields.nodeId;
 
     const normalized = {
       ...f,
-      tool: citedTools[0] || String(f.tool || '').trim(),
+      summary: normFields.summary,
+      expected: normFields.expected,
+      actual: normFields.actual,
+      impact: normFields.impact,
+      surface: normFields.surface,
+      suggestedPriority: normFields.suggestedPriority,
+      tool: citedTools[0] || normFields.tool,
       tools: citedTools,
       evidence: evidenceText,
       repro: reproText,
       verified: hasConcreteEvidence,
     };
+    delete normalized.suggested_priority;
     if (moduleId) normalized.moduleId = moduleId;
     else delete normalized.moduleId;
     if (featureId) normalized.featureId = featureId;

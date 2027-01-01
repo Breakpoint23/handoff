@@ -968,7 +968,10 @@ export function createAppServer({
       } catch (err) {
         if (!res.headersSent) {
           const status = err.status && err.status >= 400 && err.status < 600 ? err.status : 400;
-          return sendJson(res, status, { error: err.message || 'Unexpected error' });
+          return sendJson(res, status, {
+            error: err.message || 'Unexpected error',
+            ...(err.code ? { code: err.code } : {}),
+          });
         }
         return;
       }

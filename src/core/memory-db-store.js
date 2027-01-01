@@ -8,11 +8,14 @@ import {
 } from './db-store.js';
 import {
   ITEM_AGENT_TYPE,
+  ITEM_QA_AGENT_TYPE,
   VALID_DISPATCH_ACTIONS,
   DEFAULT_DELIVERY_POLICY,
   normalizeDeliveryPolicy,
   normalizeBatchItems,
+  isSystemChannelItem,
   getAgentItemId,
+  getQaAgentItemId,
   slugify,
   diffItems,
 } from './markdown.js';
@@ -47,6 +50,7 @@ import {
   evaluateClaimCandidate,
   buildActiveSiblingsSnapshot,
 } from './worktree-policy.js';
+import { buildQaFindingTicketSpec } from './qa/bug-report.js';
 import { computeTreeStaleness } from './qa/functionality-tree.js';
 import {
   QA_FINDING_STATUSES,
@@ -129,6 +133,45 @@ export class MemoryDbStore {
       labels: ['agent'],
       author: 'system',
       body: isWs ? 'Cross-project coordinator.' : `Coordinator for ${proj.name}.`,
+      code_branch: '',
+      code_pr: '',
+      chat_id: '',
+      chat_harness: '',
+      chat_pref_harness: '',
+      chat_model: '',
+      chat_effort: '',
+      created_at: now,
+      updated_at: now,
+    };
+    this.items.set(id, item);
+    return item;
+  }
+
+  _ensureQaAgentSync(slug) {
+    const rawSlug = String(slug || '').trim();
+    const clean = rawSlug ? slugify(rawSlug) : '';
+    if (!clean || clean === 'general') {
+      const err = new Error('QA Agent channels require a concrete project slug (not "general").');
+      err.status = 400;
+      throw err;
+    }
+    for (const item of this.items.values()) {
+      if (item.project === clean && item.type === ITEM_QA_AGENT_TYPE) return item;
+    }
+    const proj = this.projects.get(clean);
+    if (!proj) throw new Error(`Project "${clean}" not found.`);
+    const id = getQaAgentItemId(clean);
+    const now = new Date().toISOString();
+    const item = {
+      id,
+      project: clean,
+      type: ITEM_QA_AGENT_TYPE,
+      title: `${proj.name} QA Agent`,
+      status: 'in_progress',
+      priority: 'medium',
+      labels: ['qa_agent'],
+      author: 'system',
+      body: `Dedicated read-only QA Agent for ${proj.name}.`,
       code_branch: '',
       code_pr: '',
       chat_id: '',
@@ -258,6 +301,9 @@ export class MemoryDbStore {
     };
     this.projects.set(finalSlug, p);
     this._ensureAgentSync(finalSlug);
+    if (finalSlug !== 'general') {
+      this._ensureQaAgentSync(finalSlug);
+    }
     return this._hydrateProject(p);
   }
 
@@ -296,19 +342,34 @@ export class MemoryDbStore {
       updated_at: new Date().toISOString(),
     };
     this.projects.set(slug, next);
+    if (slug !== 'general' && next.name !== prev.name) {
+      for (const it of this.items.values()) {
+        if (it.project === slug && it.type === ITEM_AGENT_TYPE && it.title === `${prev.name} Agent`) {
+          it.title = `${next.name} Agent`;
+          it.updated_at = next.updated_at;
+        } else if (
+          it.project === slug &&
+          it.type === ITEM_QA_AGENT_TYPE &&
+          it.title === `${prev.name} QA Agent`
+        ) {
+          it.title = `${next.name} QA Agent`;
+          it.updated_at = next.updated_at;
+        }
+      }
+    }
     return this._hydrateProject(next);
   }
 
   async deleteProject(slug) {
     if (slug === 'general') throw new Error('Cannot delete general');
     const nonAgentCount = Array.from(this.items.values()).filter(
-      (i) => i.project === slug && i.type !== ITEM_AGENT_TYPE
+      (i) => i.project === slug && !isSystemChannelItem(i)
     ).length;
     if (nonAgentCount > 0) {
       throw new Error(`Project "${slug}" still has ${nonAgentCount} item(s).`);
     }
     for (const [id, it] of this.items.entries()) {
-      if (it.project === slug && it.type === ITEM_AGENT_TYPE) this.items.delete(id);
+      if (it.project === slug && isSystemChannelItem(it)) this.items.delete(id);
     }
     this.qaProjectStates.delete(slug);
     for (const [id, r] of this.qaRuns.entries()) {
@@ -429,6 +490,10 @@ export class MemoryDbStore {
     return this._hydrateItem(this._ensureAgentSync(slug));
   }
 
+  async ensureProjectQaAgent(slug) {
+    return this._hydrateItem(this._ensureQaAgentSync(slug));
+  }
+
   async listAgentChannels() {
     for (const slug of this.projects.keys()) this._ensureAgentSync(slug);
     return Array.from(this.items.values())
@@ -441,7 +506,7 @@ export class MemoryDbStore {
       .filter((i) => {
         if (filters.type && filters.type !== 'all') {
           if (i.type !== filters.type) return false;
-        } else if (!filters.includeAgents && i.type === ITEM_AGENT_TYPE) {
+        } else if (!filters.includeAgents && isSystemChannelItem(i)) {
           return false;
         }
         if (filters.project && filters.project !== 'all' && i.project !== filters.project) return false;
@@ -598,8 +663,12 @@ export class MemoryDbStore {
   async deleteItem(id) {
     const item = await this.getItem(id);
     if (!item) throw new Error(`Item "${id}" not found.`);
-    if (item.type === ITEM_AGENT_TYPE) {
-      throw new Error('Cannot delete a built-in Project/Workspace Agent channel.');
+    if (isSystemChannelItem(item)) {
+      throw new Error(
+        item.type === ITEM_QA_AGENT_TYPE
+          ? 'Cannot delete a built-in Project QA Agent channel.'
+          : 'Cannot delete a built-in Project/Workspace Agent channel.'
+      );
     }
     const nowIso = new Date().toISOString();
     for (const c of this.qaTreeComments.values()) {
@@ -803,15 +872,25 @@ export class MemoryDbStore {
       DEFAULT_HARNESS_ID;
 
     const isAgent = item.type === ITEM_AGENT_TYPE;
+    const isQaAgent = item.type === ITEM_QA_AGENT_TYPE;
+    if (isQaAgent && (action !== 'message' || sandbox === false)) {
+      const err = new Error(
+        'QA Agent channels (QA-<SLUG>) only support read-only sandboxed bug-hunt message sessions.'
+      );
+      err.status = 400;
+      err.code = 'QA_AGENT_READONLY_ONLY';
+      throw err;
+    }
     const isEphemeral = Boolean(
       metadata && typeof metadata === 'object' && !Array.isArray(metadata) && metadata.ephemeral === true
     );
+    const skipItemMutation = isEphemeral || isQaAgent;
     const modelSettings = await this.getModelSettings();
     const explicitModel = cleanModelId(model, { treatInheritAsEmpty: true });
     const rawExplicitEffort = reasoningEffort !== undefined && reasoningEffort !== '' ? reasoningEffort : effort;
     const explicitEffort = cleanReasoningEffort(rawExplicitEffort, { strict: Boolean(rawExplicitEffort) });
 
-    if (persistPreferences && !isEphemeral) {
+    if (persistPreferences && !skipItemMutation) {
       rawItem.chat_pref_harness = effectiveHarness;
       rawItem.chat_model = explicitModel;
       rawItem.chat_effort = explicitEffort;
@@ -848,13 +927,13 @@ export class MemoryDbStore {
     });
     const effectiveEffort = resolvedEffortInfo.effort;
 
-    if (!isEphemeral) {
+    if (!skipItemMutation) {
       if (codeBranch !== undefined) rawItem.code_branch = String(codeBranch || '').trim();
       if (codePr !== undefined) rawItem.code_pr = String(codePr || '').trim();
     }
 
     let resumeExternalId = '';
-    if (!isEphemeral) {
+    if (!skipItemMutation) {
       const rawChatParam = chatId !== undefined ? String(chatId || '').trim() : null;
       const isExplicitChatOverride = rawChatParam !== null && rawChatParam !== (rawItem.chat_id || '');
       if (isExplicitChatOverride) {
@@ -872,9 +951,9 @@ export class MemoryDbStore {
       }
     }
     const resumeAgyId =
-      !isEphemeral && effectiveHarness === DEFAULT_HARNESS_ID ? resumeExternalId : '';
+      !skipItemMutation && effectiveHarness === DEFAULT_HARNESS_ID ? resumeExternalId : '';
 
-    const isSandbox = isEphemeral
+    const isSandbox = isEphemeral || isQaAgent
       ? true
       : forceAgentSandbox && isAgent
         ? true
@@ -885,6 +964,10 @@ export class MemoryDbStore {
             : isAgent && action === 'message';
     const sessionMeta =
       metadata && typeof metadata === 'object' && !Array.isArray(metadata) ? { ...metadata } : {};
+    if (isQaAgent) {
+      sessionMeta.qa_mode = 'bug-hunt';
+      delete sessionMeta.qaMode;
+    }
     sessionMeta.model_source = resolvedModelInfo.source;
     if (explicitModel) {
       sessionMeta.explicit_model = explicitModel;
@@ -1126,7 +1209,7 @@ export class MemoryDbStore {
   async getAgentContextSnapshot(projectSlug, excludeSessionId = null) {
     const isWorkspace = projectSlug === 'general';
     const items = Array.from(this.items.values()).filter(
-      (i) => i.type !== ITEM_AGENT_TYPE && (isWorkspace || i.project === projectSlug)
+      (i) => !isSystemChannelItem(i) && (isWorkspace || i.project === projectSlug)
     );
     const activeSessions = Array.from(this.sessions.values())
       .filter(
@@ -1307,7 +1390,7 @@ export class MemoryDbStore {
       activeSessions: activeEntries,
       claimedProject: candidate.project,
       claimedItemId: candidate.item_id,
-      claimedIsAgent: isAgent,
+      claimedIsAgent: isSystemChannelItem(item),
       claimedIsEphemeral: isEphemeral,
     });
     const harnessSettings = await this.getHarnessSettings();
@@ -1621,7 +1704,7 @@ export class MemoryDbStore {
 
     for (const candidateId of targetIds) {
       const item = await this.getItem(candidateId);
-      if (!item || item.type === ITEM_AGENT_TYPE || CLOSED_ITEM_STATUSES.includes(item.status)) {
+      if (!item || isSystemChannelItem(item) || CLOSED_ITEM_STATUSES.includes(item.status)) {
         continue;
       }
       const updated = await this.updateItem(
@@ -1797,7 +1880,7 @@ export class MemoryDbStore {
 
       const rawItem = this.items.get(resolvedItem.id);
       if (rawItem) {
-        if (rawItem.type !== ITEM_AGENT_TYPE && ['backlog', 'todo'].includes(rawItem.status)) {
+        if (!isSystemChannelItem(rawItem) && ['backlog', 'todo'].includes(rawItem.status)) {
           rawItem.status = 'in_progress';
         }
         if (codeBranch) rawItem.code_branch = codeBranch;
@@ -3445,6 +3528,9 @@ export class MemoryDbStore {
       );
       if (existing) {
         existing.run_id = run.id;
+        existing.last_seen_run_id = run.id;
+        existing.occurrence_count =
+          Math.max(1, Number(existing.occurrence_count || 1) || 1) + 1;
         existing.tier = f.tier;
         if (f.moduleId) existing.module_id = f.moduleId;
         if (f.featureId) existing.feature_id = f.featureId;
@@ -3452,8 +3538,14 @@ export class MemoryDbStore {
         existing.title = f.title;
         existing.tool = f.tool;
         existing.route = f.route;
-        existing.evidence = f.evidence;
-        existing.repro = f.repro;
+        if (f.evidence) existing.evidence = f.evidence;
+        if (f.repro) existing.repro = f.repro;
+        if (f.summary) existing.summary = f.summary;
+        if (f.expected) existing.expected = f.expected;
+        if (f.actual) existing.actual = f.actual;
+        if (f.impact) existing.impact = f.impact;
+        if (f.surface) existing.surface = f.surface;
+        if (f.suggestedPriority) existing.suggested_priority = f.suggestedPriority;
         if (existing.status === 'reverify_requested' || existing.status === 'resolved') {
           existing.status = 'open';
         }
@@ -3471,10 +3563,18 @@ export class MemoryDbStore {
           feature_id: f.featureId,
           node_id: f.nodeId,
           title: f.title,
+          summary: f.summary || '',
+          expected: f.expected || '',
+          actual: f.actual || '',
+          impact: f.impact || '',
+          surface: f.surface || '',
+          suggested_priority: f.suggestedPriority || '',
           tool: f.tool,
           route: f.route,
           evidence: f.evidence,
           repro: f.repro,
+          last_seen_run_id: run.id,
+          occurrence_count: 1,
           linked_item_id: null,
           triage_note: '',
           created_at: now,
@@ -3581,7 +3681,18 @@ export class MemoryDbStore {
       )
       .sort((a, b) => Date.parse(b.updated_at || 0) - Date.parse(a.updated_at || 0))
       .slice(0, safeLimit)
-      .map((f) => structuredClone(f));
+      .map((f) => {
+        const copy = structuredClone(f);
+        copy.summary = copy.summary || '';
+        copy.expected = copy.expected || '';
+        copy.actual = copy.actual || '';
+        copy.impact = copy.impact || '';
+        copy.surface = copy.surface || '';
+        copy.suggested_priority = copy.suggested_priority || '';
+        copy.last_seen_run_id = copy.last_seen_run_id || copy.run_id || null;
+        copy.occurrence_count = Math.max(1, Number(copy.occurrence_count || 1) || 1);
+        return copy;
+      });
   }
 
   async triageQaFinding(
@@ -3590,6 +3701,11 @@ export class MemoryDbStore {
     {
       action,
       note = '',
+      title,
+      priority,
+      labels,
+      dispatchNow = false,
+      dispatchAction = 'orchestrate',
       author = 'user',
       qaPluginsEnabled = true,
       harness = '',
@@ -3618,7 +3734,8 @@ export class MemoryDbStore {
       err.status = 404;
       throw err;
     }
-    const trimmedNote = String(note || '').trim().slice(0, 1000);
+    let trimmedNote =
+      typeof note === 'string' ? note.trim().slice(0, 1000) : String(note ?? '').trim().slice(0, 1000);
     const now = new Date().toISOString();
 
     let createdItem = null;
@@ -3642,39 +3759,54 @@ export class MemoryDbStore {
         comment: commentText,
       });
     } else if (cleanAction === 'create_ticket') {
+      const spec = buildQaFindingTicketSpec(finding, {
+        title,
+        priority,
+        labels,
+        note,
+        dispatchNow,
+        dispatchAction,
+      });
+      trimmedNote = spec.note;
       if (finding.linked_item_id) {
         createdItem = await this.getItem(finding.linked_item_id);
       }
       if (!createdItem) {
-        const bodyParts = [
-          `## QA Finding (${finding.tier})`,
-          finding.route ? `- **Route:** \`${finding.route}\`` : '',
-          finding.tool ? `- **Observed Tool:** \`${finding.tool}\`` : '',
-          finding.module_id ? `- **Module:** \`${finding.module_id}\`` : '',
-          finding.feature_id ? `- **Feature:** \`${finding.feature_id}\`` : '',
-          finding.node_id ? `- **Tree Node:** \`${finding.node_id}\`` : '',
-          '',
-          '### Evidence',
-          finding.evidence || '(none)',
-          finding.repro ? `\n### Reproduction Steps\n${finding.repro}` : '',
-          trimmedNote ? `\n### Triage Note\n${trimmedNote}` : '',
-        ].filter(Boolean);
         createdItem = await this.createItem({
           project: cleanSlug,
-          type: 'bug',
-          title: finding.title || `QA Finding (${finding.tier})`,
-          priority: finding.tier === 'blocker' ? 'high' : 'low',
-          status: 'todo',
-          labels: finding.tier === 'blocker' ? ['qa', 'bug-hunt'] : ['qa', 'ux-friction'],
-          body: bodyParts.join('\n'),
+          type: spec.type,
+          title: spec.title,
+          priority: spec.priority,
+          status: spec.status,
+          labels: spec.labels,
+          body: spec.body,
           author: String(author || 'user'),
         });
+        if (spec.dispatchNow) {
+          const dispatched = await this.enqueueSession({
+            itemId: createdItem.id,
+            action: spec.dispatchAction,
+            message: spec.dispatchMessage,
+            deliveryPolicy: DEFAULT_DELIVERY_POLICY,
+            harness: String(harness || '').trim(),
+            model: String(model || '').trim(),
+            reasoningEffort: String(effort || '').trim(),
+            author: String(author || 'user'),
+            metadata: {
+              qa_finding_id: finding.id,
+            },
+          });
+          createdItem = dispatched?.item || createdItem;
+          dispatchedSession = dispatched?.session || null;
+          dispatchedMessage = dispatched?.message || null;
+        }
       }
       nextStatus = 'ticket_created';
       nextLinkedItemId = createdItem.id;
     } else if (cleanAction === 'reverify') {
       nextStatus = 'reverify_requested';
-      const agentItemId = getAgentItemId(cleanSlug);
+      const qaAgent = this._ensureQaAgentSync(cleanSlug);
+      const qaItemId = qaAgent?.id || getQaAgentItemId(cleanSlug);
       const reverifyMsg = [
         `Re-verify QA finding "${finding.title}" (${finding.tier}) against the live ephemeral sandbox.`,
         finding.route ? `Route: ${finding.route}` : '',
@@ -3685,7 +3817,7 @@ export class MemoryDbStore {
         .filter(Boolean)
         .join('\n');
       const dispatched = await this.enqueueSession({
-        itemId: agentItemId,
+        itemId: qaItemId,
         action: 'message',
         sandbox: true,
         message: reverifyMsg,
@@ -3714,8 +3846,18 @@ export class MemoryDbStore {
     if (trimmedNote) finding.triage_note = trimmedNote;
     finding.updated_at = now;
 
+    const findingCopy = structuredClone(finding);
+    findingCopy.summary = findingCopy.summary || '';
+    findingCopy.expected = findingCopy.expected || '';
+    findingCopy.actual = findingCopy.actual || '';
+    findingCopy.impact = findingCopy.impact || '';
+    findingCopy.surface = findingCopy.surface || '';
+    findingCopy.suggested_priority = findingCopy.suggested_priority || '';
+    findingCopy.last_seen_run_id = findingCopy.last_seen_run_id || findingCopy.run_id || null;
+    findingCopy.occurrence_count = Math.max(1, Number(findingCopy.occurrence_count || 1) || 1);
+
     return {
-      finding: structuredClone(finding),
+      finding: findingCopy,
       item: createdItem,
       comment: createdComment,
       session: dispatchedSession,
@@ -3889,7 +4031,7 @@ export class MemoryDbStore {
     if (createProposalOnly) {
       const propRes = await this.createProposal({
         mode: 'create',
-        itemId: getAgentItemId(cleanSlug),
+        itemId: null,
         title: spec.title,
         summary: spec.title,
         author: String(author || 'user'),
@@ -3902,7 +4044,7 @@ export class MemoryDbStore {
           labels: spec.labels,
           body: spec.body,
         },
-        postChatMessage: true,
+        postChatMessage: false,
       });
       for (const c of targetComments) {
         c.status = 'applying';

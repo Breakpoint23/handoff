@@ -8,6 +8,7 @@ import { HandoffApiClient, isTransientRequestError, requestWithRetry } from './a
 import { scanWorkspaceRootsForGitRepos, resolveProjectPath } from './repo-discovery.js';
 import {
   ITEM_AGENT_TYPE,
+  ITEM_QA_AGENT_TYPE,
   DEFAULT_DELIVERY_POLICY,
   normalizeDeliveryPolicy,
 } from './markdown.js';
@@ -1071,22 +1072,24 @@ export async function startRunnerLoop({
       resolvedModels = null,
     } = claimed;
     const isAgent = item?.type === ITEM_AGENT_TYPE;
+    const isQaAgent = item?.type === ITEM_QA_AGENT_TYPE;
     const isWorkspaceAgent = isAgent && item.project === 'general';
     const isEphemeralAsk = isEphemeralAskSession(session);
     const isFailureTriage = Boolean(session?.metadata?.is_failure_triage);
-    const isBugHunt =
-      isAgent &&
-      String(session?.metadata?.qa_mode ?? session?.metadata?.qaMode ?? '')
-        .trim()
-        .toLowerCase() === 'bug-hunt';
-    const isPlan = !isEphemeralAsk && !isBugHunt && session.action === 'plan';
+    const sessionQaMode = String(session?.metadata?.qa_mode ?? session?.metadata?.qaMode ?? '')
+      .trim()
+      .toLowerCase();
+    const isBugHunt = isQaAgent || (isAgent && sessionQaMode === 'bug-hunt');
+    const isPlan = !isEphemeralAsk && !isBugHunt && !isQaAgent && session.action === 'plan';
     const isAgentReadOnly =
-      isAgent && (Boolean(session.sandbox) || isPlan || isEphemeralAsk || isBugHunt);
+      isQaAgent ||
+      (isAgent && (Boolean(session.sandbox) || isPlan || isEphemeralAsk || isBugHunt));
     // Ticket Plan mode is prompt-driven (same execution permissions as Work/Orchestrate, differing in prompt & Plan card output);
-    // hard read-only sandboxing applies to Project/Workspace Agent Advisor mode, ephemeral asks, or explicitly sandboxed runs.
-    const isReadOnlySession = isAgentReadOnly || Boolean(session.sandbox) || isEphemeralAsk;
+    // hard read-only sandboxing applies to Project/Workspace Agent Advisor mode, dedicated QA Agents, ephemeral asks, or explicitly sandboxed runs.
+    const isReadOnlySession = isAgentReadOnly || isQaAgent || Boolean(session.sandbox) || isEphemeralAsk;
     const isWorktreeSession =
       !isAgent &&
+      !isQaAgent &&
       !isEphemeralAsk &&
       String(session?.metadata?.worktree_mode || '').trim().toLowerCase() === 'worktree';
     const isDetachedWorktree =
@@ -1094,7 +1097,7 @@ export async function startRunnerLoop({
       (session?.metadata?.worktree_detached === true ||
         String(session?.metadata?.worktree_detached || '').trim().toLowerCase() === 'true' ||
         session.action === 'plan');
-    const isMergeSession = !isAgent && session.action === 'merge';
+    const isMergeSession = !isAgent && !isQaAgent && session.action === 'merge';
     const cliPath = path.join(TOOL_ROOT, 'bin/handoff.js');
     const liveCfg = getLiveConfig();
     const mainRepoCwd =
@@ -1133,19 +1136,19 @@ export async function startRunnerLoop({
     const itemChatHarness = normalizeHarnessId(
       item.chat_harness || (item.chat_id ? DEFAULT_HARNESS_ID : '')
     );
-    const resumeChatId = isEphemeralAsk || isBugHunt
+    const resumeChatId = isEphemeralAsk || isBugHunt || isQaAgent
       ? ''
       : session.external_session_id ||
         (sessionHarness === DEFAULT_HARNESS_ID ? session.agy_conversation_id : '') ||
         (item.chat_id && itemChatHarness === sessionHarness ? item.chat_id : '') ||
         '';
-    const effectiveUnreadNotes = isEphemeralAsk
+    const effectiveUnreadNotes = isEphemeralAsk || isQaAgent
       ? []
       : Array.isArray(unreadAgentNotes)
         ? unreadAgentNotes
         : [];
     const effectiveActiveSiblings =
-      isAgent || isEphemeralAsk
+      isAgent || isQaAgent || isEphemeralAsk
         ? []
         : Array.isArray(activeSiblings)
           ? activeSiblings
@@ -1211,14 +1214,14 @@ export async function startRunnerLoop({
           ? resolvedModels.reviewModel
           : resolvedSubagentModels.reviewModel || config.runner?.reviewModel || 'flash';
 
-    const sessionMode = isAgentReadOnly ? 'plan' : session.mode || effectiveMode;
+    const sessionMode = isAgentReadOnly || isQaAgent ? 'plan' : session.mode || effectiveMode;
     const sessionAddDir = isPlan && !isAgent ? '' : TOOL_ROOT;
     const sessionAddDirs = isWorkspaceAgent
       ? Object.entries(cwdByProject)
           .filter(([slug, dir]) => slug !== 'general' && dir && dir !== cwd)
           .map(([, dir]) => dir)
       : [];
-    const sessionSandbox = isAgentReadOnly || Boolean(session.sandbox);
+    const sessionSandbox = isAgentReadOnly || isQaAgent || Boolean(session.sandbox);
     const sessionTransport =
       harnessOverride.transport ||
       (sessionHarness === DEFAULT_HARNESS_ID ? effectiveTransport : '') ||
@@ -1409,23 +1412,26 @@ export async function startRunnerLoop({
     const gitSnapshot = isAgent && !isWorkspaceAgent ? collectLocalGitSnapshot(cwd) : null;
     const workspaceSnapshots = isWorkspaceAgent ? collectWorkspaceGitSnapshots(cwdByProject) : [];
 
-    const prompt = buildRunnerPrompt({
-      item,
-      project,
-      session,
-      recentMessages,
-      unreadAgentNotes: effectiveUnreadNotes,
-      activeSiblings: effectiveActiveSiblings,
-      projectContext,
-      gitSnapshot,
-      workspaceSnapshots,
-      dispatchPolicy,
-      cliPath,
-      researchModel: effectiveResearchModel,
-      reviewModel: effectiveReviewModel,
-      resumeChatId,
-      mcpEnabled: sessionUsesAcp,
-    });
+    const prompt =
+      isQaAgent || isBugHunt
+        ? ''
+        : buildRunnerPrompt({
+            item,
+            project,
+            session,
+            recentMessages,
+            unreadAgentNotes: effectiveUnreadNotes,
+            activeSiblings: effectiveActiveSiblings,
+            projectContext,
+            gitSnapshot,
+            workspaceSnapshots,
+            dispatchPolicy,
+            cliPath,
+            researchModel: effectiveResearchModel,
+            reviewModel: effectiveReviewModel,
+            resumeChatId,
+            mcpEnabled: sessionUsesAcp,
+          });
 
     const logFile = path.join(logsDir, `${session.id}.log`);
     logger.log(
@@ -1509,9 +1515,18 @@ export async function startRunnerLoop({
       stageMeta = null,
     } = {}) => {
       if (!isAcpTarget(transport, turnAdapter)) return [];
+      const normalizedStageKey = String(stageKey || '').trim().toLowerCase();
+      const effectiveStageQaMode = String(
+        stageMeta?.qaMode ?? stageMeta?.qa_mode ?? (isQaAgent || isBugHunt ? 'bug-hunt' : '')
+      )
+        .trim()
+        .toLowerCase();
       const mcpEnv = {
         ...runEnv,
         HANDOFF_MCP_IS_AGENT: isAgent ? '1' : '0',
+        HANDOFF_MCP_IS_QA_AGENT: isQaAgent ? '1' : '0',
+        HANDOFF_MCP_QA_MODE: effectiveStageQaMode,
+        HANDOFF_MCP_STAGE_KEY: normalizedStageKey,
         HANDOFF_MCP_ACTION: String(session.action || 'message').trim().toLowerCase(),
         HANDOFF_MCP_MODE: String(stageMode || 'auto').trim().toLowerCase(),
         HANDOFF_MCP_SANDBOX: effectiveSandbox ? '1' : '0',
@@ -1601,7 +1616,7 @@ export async function startRunnerLoop({
     };
 
     const sessionMergeContext =
-      session.action === 'merge' && !isAgent
+      session.action === 'merge' && !isAgent && !isQaAgent
         ? {
             approved: true,
             mergeProposalId: String(session?.metadata?.merge_proposal_id || '').trim(),
@@ -1626,8 +1641,12 @@ export async function startRunnerLoop({
     ) => {
       const effectiveStageSandbox = Boolean(stageSandbox || sessionSandbox);
       const effectiveStageReadOnly = Boolean(stageSandbox || isReadOnlySession);
+      const effectiveQaMode = String(qaMode || (isQaAgent || isBugHunt ? 'bug-hunt' : ''))
+        .trim()
+        .toLowerCase();
       const sessionDeliveryContext =
         !isAgent &&
+        !isQaAgent &&
         session.action === 'orchestrate' &&
         !effectiveStageReadOnly &&
         stageKey === 'stage-deliver'
@@ -1646,6 +1665,7 @@ export async function startRunnerLoop({
           : null;
       const policyDecision = evaluatePermissionRequest(reqInfo, {
         isAgent,
+        isQaAgent,
         isEphemeralAsk,
         action: session.action,
         sandbox: effectiveStageSandbox,
@@ -1656,7 +1676,7 @@ export async function startRunnerLoop({
         dispatchPolicy,
         handoffMcpEnabled: Boolean(handoffMcpEnabled),
         qaMcpEnabled: Boolean(qaMcpEnabled),
-        qaMode: String(qaMode || '').trim().toLowerCase(),
+        qaMode: effectiveQaMode,
         cliPath,
         cwd,
       });
@@ -1688,7 +1708,7 @@ export async function startRunnerLoop({
           policyRule: baseDenyResolution?.policyRule || denyRule,
           reason: baseDenyResolution?.reason || denyReason,
         };
-        const denyDiag = `rule=${denyRule}${stageKey ? `, stage=${stageKey}` : ''}, ro=${effectiveStageReadOnly ? 1 : 0}${isAgent ? ', agent=1' : ''}`;
+        const denyDiag = `rule=${denyRule}${stageKey ? `, stage=${stageKey}` : ''}, ro=${effectiveStageReadOnly ? 1 : 0}${isAgent ? ', agent=1' : ''}${isQaAgent ? ', qa_agent=1' : ''}`;
         logger.log(
           `[runner] Auto-denied permission on ${item.id} (${reqInfo.title || reqInfo.toolName}) [${denyDiag}]: ${denyReason}`
         );
@@ -1777,10 +1797,10 @@ export async function startRunnerLoop({
     };
 
     const useCrossHarnessOrchestrator =
-      session.action === 'orchestrate' && !isAgent;
-    const isTicketPlan = isPlan && !isAgent;
-    const isAgentPlan = isPlan && isAgent;
-    const isTicketWork = session.action === 'work' && !isAgent;
+      !isQaAgent && !isBugHunt && session.action === 'orchestrate' && !isAgent;
+    const isTicketPlan = !isQaAgent && !isBugHunt && isPlan && !isAgent;
+    const isAgentPlan = !isQaAgent && !isBugHunt && isPlan && isAgent;
+    const isTicketWork = !isQaAgent && !isBugHunt && session.action === 'work' && !isAgent;
     const orchestrationPipeline =
       useCrossHarnessOrchestrator || isTicketPlan || isAgentPlan || isTicketWork
         ? resolveOrchestrationPipeline({
@@ -1838,7 +1858,42 @@ export async function startRunnerLoop({
     let stallRecoveryMeta = null;
     let recoveryMeta = null;
       try {
-        if (
+        if (isQaAgent || isBugHunt) {
+          runRes = await runBugHuntSessionFn({
+            session,
+            item,
+            project,
+            cwd,
+            logsDir,
+            env: runEnv,
+            liveCfg,
+            serverFeatures,
+            config,
+            harnessSettings,
+            modelSettings,
+            registry,
+            harnessDetectionCache,
+            harnessOverrides,
+            configuredDefaultHarness,
+            effectiveModel,
+            agentCommand,
+            allowUninstalled: Boolean(spawnFn || acpSpawnFn !== spawnAcpAgent),
+            timeoutSeconds: effectiveTimeout,
+            idleTimeoutSeconds: sessionIdleTimeout,
+            onSpawn: handleSpawn,
+            onEvents: handleEvents,
+            onPermissionRequest: handlePermissionRequest,
+            onDiscoveredConfig: handleDiscoveredConfig,
+            buildMcpServersForTurn,
+            isCancelled: () => Boolean(activeChildren.get(session.id)?.cancelled),
+            acpSpawnFn,
+            streamSpawnFn: effectiveSpawnFn,
+            bootQaSandboxFn,
+            loadQaManifestFn: loadQaManifestFn || loadQaManifest,
+            discoverQaBrowserFn,
+            logger,
+          });
+        } else if (
           useCrossHarnessOrchestrator &&
           orchestrationPipeline &&
           orchestrationPipeline.engine === 'runner'
@@ -1975,41 +2030,6 @@ export async function startRunnerLoop({
             isCancelled: () => Boolean(activeChildren.get(session.id)?.cancelled),
             acpSpawnFn,
             streamSpawnFn: effectiveSpawnFn,
-            logger,
-          });
-        } else if (isBugHunt) {
-          runRes = await runBugHuntSessionFn({
-            session,
-            item,
-            project,
-            cwd,
-            logsDir,
-            env: runEnv,
-            liveCfg,
-            serverFeatures,
-            config,
-            harnessSettings,
-            modelSettings,
-            registry,
-            harnessDetectionCache,
-            harnessOverrides,
-            configuredDefaultHarness,
-            effectiveModel,
-            agentCommand,
-            allowUninstalled: Boolean(spawnFn || acpSpawnFn !== spawnAcpAgent),
-            timeoutSeconds: effectiveTimeout,
-            idleTimeoutSeconds: sessionIdleTimeout,
-            onSpawn: handleSpawn,
-            onEvents: handleEvents,
-            onPermissionRequest: handlePermissionRequest,
-            onDiscoveredConfig: handleDiscoveredConfig,
-            buildMcpServersForTurn,
-            isCancelled: () => Boolean(activeChildren.get(session.id)?.cancelled),
-            acpSpawnFn,
-            streamSpawnFn: effectiveSpawnFn,
-            bootQaSandboxFn,
-            loadQaManifestFn: loadQaManifestFn || loadQaManifest,
-            discoverQaBrowserFn,
             logger,
           });
         } else {
@@ -2355,13 +2375,15 @@ export async function startRunnerLoop({
     const needsApproval =
       !quotaAlert && (deniedList.length > 0 || /(?:^|\n)NEEDS APPROVAL:/i.test(responseText));
 
-    const agentSenderName = isAgent
-      ? isWorkspaceAgent
-        ? 'Workspace Agent'
-        : `${project?.name || item.project} Agent`
-      : session.action === 'orchestrate'
-        ? `${sessionHarness}-orchestrator`
-        : sessionHarness;
+    const agentSenderName = isQaAgent
+      ? `${project?.name || item.project} QA Agent`
+      : isAgent
+        ? isWorkspaceAgent
+          ? 'Workspace Agent'
+          : `${project?.name || item.project} Agent`
+        : session.action === 'orchestrate'
+          ? `${sessionHarness}-orchestrator`
+          : sessionHarness;
     const agentAuthorTag =
       session.action === 'orchestrate'
         ? `agent:${sessionHarness}-orchestrator`
@@ -2378,6 +2400,7 @@ export async function startRunnerLoop({
     if (
       session.action === 'merge' &&
       !isAgent &&
+      !isQaAgent &&
       finalStatus === 'completed' &&
       !needsApproval &&
       !wasCancelled &&
@@ -2477,8 +2500,8 @@ export async function startRunnerLoop({
       }
     }
 
-    if (isEphemeralAsk) {
-      // Strictly suppress auto-proposals on ephemeral read-only ask sessions
+    if (isEphemeralAsk || isQaAgent || isBugHunt) {
+      // Strictly suppress auto-proposals on ephemeral ask and QA / bug-hunt sessions
       createProposal = null;
     } else if (isPlan && runRes.ok && hasRealResponse && deniedList.length === 0 && !wasCancelled) {
       const planTitle = isAgentPlan

@@ -385,22 +385,24 @@ function allowOnceOrAsk(options, rule, reason, { isEphemeralAsk = false } = {}) 
  */
 export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
   const isAgent = Boolean(context.isAgent);
+  const isQaAgent = Boolean(context.isQaAgent);
   const isEphemeralAsk = Boolean(context.isEphemeralAsk);
   const action = String(context.action || 'message').trim().toLowerCase();
   const isAgentPlan = isAgent && action === 'plan';
-  const isReadOnly = isEphemeralAsk
-    ? true
-    : context.readOnly !== undefined
-      ? Boolean(context.readOnly)
-      : Boolean(context.sandbox) || isAgentPlan;
+  const stageKey = String(context.stageKey || '').trim().toLowerCase();
+  const qaMode = String(context.qaMode || '').trim().toLowerCase();
+  const isReadOnly =
+    isEphemeralAsk || isQaAgent
+      ? true
+      : context.readOnly !== undefined
+        ? Boolean(context.readOnly)
+        : Boolean(context.sandbox) || isAgentPlan;
   const dispatchPolicy =
     String(context.dispatchPolicy || 'approval').trim().toLowerCase() === 'direct'
       ? 'direct'
       : 'approval';
-  const stageKey = String(context.stageKey || '').trim().toLowerCase();
-  const qaMode = String(context.qaMode || '').trim().toLowerCase();
   const isQaAuthorizedContext =
-    isReadOnly && !isEphemeralAsk && (stageKey === 'stage-qa' || qaMode === 'bug-hunt');
+    isReadOnly && !isEphemeralAsk && (isQaAgent || stageKey === 'stage-qa' || qaMode === 'bug-hunt');
   const mergeContext = normalizeMergeContext(context, { action, isReadOnly, isAgent });
   const deliveryContext = normalizeDeliveryContext(context, {
     action,
@@ -438,6 +440,9 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
         },
         {
           isAgent,
+          isQaAgent,
+          qaMode,
+          stageKey,
           isAgentPlan,
           isEphemeralAsk,
           isReadOnly,
@@ -776,6 +781,9 @@ export function evaluatePermissionRequest(reqInfo = {}, context = {}) {
       },
       {
         isAgent,
+        isQaAgent,
+        qaMode,
+        stageKey,
         isAgentPlan,
         isEphemeralAsk,
         isReadOnly,

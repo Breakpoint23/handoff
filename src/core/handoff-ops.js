@@ -7,7 +7,7 @@
  * - Zero stdout/stderr side effects.
  */
 
-import { getAgentItemId, slugify } from './markdown.js';
+import { getQaAgentItemId, slugify } from './markdown.js';
 
 function cleanStr(value) {
   return typeof value === 'string' ? value.trim() : '';
@@ -219,7 +219,7 @@ function cleanStringList(value) {
 
 /**
  * Dispatch (or propose when `--propose` is set or direct dispatch returns HTTP 403)
- * a dedicated read-only Bug-Hunt QA sweep targeting `AGENT-<SLUG>` (or `AGENT-WORKSPACE` for `general`).
+ * a dedicated read-only Bug-Hunt QA sweep targeting `QA-<SLUG>`.
  */
 export async function dispatchBugHunt(
   api,
@@ -240,9 +240,12 @@ export async function dispatchBugHunt(
     sessionId = null,
   } = {}
 ) {
-  const slug = slugify(projectSlug || '');
-  if (!slug) {
-    throw new Error('Project slug is required for bug-hunt (e.g., handoff bug-hunt handoff).');
+  const rawSlug = String(projectSlug || '').trim();
+  const slug = rawSlug ? slugify(rawSlug) : '';
+  if (!slug || slug === 'general') {
+    throw new Error(
+      'Bug-hunt requires a concrete project slug (not "general"), e.g.: handoff bug-hunt handoff.'
+    );
   }
   const cleanScopes = cleanStringList([
     ...cleanStringList(modules),
@@ -250,7 +253,7 @@ export async function dispatchBugHunt(
     ...cleanStringList(scopeNodeIds),
   ]);
   const cleanLenses = cleanStringList(lenses);
-  const targetItemId = getAgentItemId(slug);
+  const targetItemId = getQaAgentItemId(slug);
   const hasFeatureScopes = cleanScopes.some((s) => s.includes('/'));
   const scopeDesc = [
     cleanScopes.length > 0
@@ -262,7 +265,7 @@ export async function dispatchBugHunt(
     .join(' with ');
   const sweepMessage =
     cleanStr(message) ||
-    `Run an adversarial Bug-Hunt QA sweep for project "${slug}" across ${scopeDesc} and propose verified bugs.`;
+    `Run an adversarial Bug-Hunt QA sweep for project "${slug}" across ${scopeDesc} and report verified findings.`;
   const bugHuntMetadata = {
     qa_mode: 'bug-hunt',
     ...(cleanScopes.length > 0 ? { qa_modules: cleanScopes } : {}),

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { slugify } from '../markdown.js';
 import { QA_MCP_TOOL_NAMES, extractMcpToolInvocation } from '../permissions/mcp-policy.js';
+import { normalizeQaBugReportFields } from './bug-report.js';
 
 /**
  * Pure QA Workbench helpers shared by DbStore, MemoryDbStore, QA telemetry producers,
@@ -245,18 +246,22 @@ export function validateDeepenModuleTarget({ moduleId = '', unmappedPaths = null
  */
 export function serializeQaFindingTelemetry(entry, extra = {}) {
   const f = entry?.finding && typeof entry.finding === 'object' ? entry.finding : entry || {};
-  const moduleId = cleanStr(f.moduleId ?? f.module_id ?? '', 120);
-  const featureId = cleanStr(f.featureId ?? f.feature_id ?? '', 120);
-  const nodeId = cleanStr(f.nodeId ?? f.node_id ?? '', 240);
+  const norm = normalizeQaBugReportFields(f);
   return {
-    title: cleanStr(f.title || f.summary || '', 300),
-    tool: cleanStr(f.tool || '', 80),
-    route: cleanStr(f.route || '', 300),
-    evidence: cleanStr(f.evidence || '', 2000),
-    repro: cleanStr(f.repro || '', 2000),
-    moduleId,
-    featureId,
-    nodeId,
+    title: norm.title || cleanStr(norm.summary, 300),
+    summary: norm.summary,
+    expected: norm.expected,
+    actual: norm.actual,
+    impact: norm.impact,
+    surface: norm.surface,
+    suggestedPriority: norm.suggestedPriority,
+    tool: norm.tool,
+    route: norm.route,
+    evidence: norm.evidence,
+    repro: norm.repro,
+    moduleId: norm.moduleId,
+    featureId: norm.featureId,
+    nodeId: norm.nodeId,
     ...extra,
   };
 }

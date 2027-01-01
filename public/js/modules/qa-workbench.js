@@ -8,10 +8,13 @@
 
 import { escapeHtml, sanitizeHexColor } from './minimal-views.js';
 import { renderIcon } from './icons.js';
+import { getQaAgentItemId } from '../markdown-core.js';
 import {
   renderBlindSpotsDrawerHtml,
   renderVisualHierarchyMapHtml,
 } from './qa-tree-visuals.js';
+import { renderFindingsMasterDetailHtml } from './qa-findings-ui.js';
+import { renderQaAgentPaneHtml } from './qa-agent-pane.js';
 
 export const QA_WORKBENCH_LENSES = Object.freeze([
   Object.freeze({
@@ -1254,33 +1257,29 @@ function renderBehaviorExecutionBadge(beh) {
 
 function renderBehaviorBadges(beh) {
   const kind = String(beh.kind || 'assertion');
-  const execBadge = renderBehaviorExecutionBadge(beh);
   const unitBadge =
     Array.isArray(beh.testRefs) && beh.testRefs.length > 0
       ? `<span class="qa-pill qa-pill-accent" title="Unit tests: ${escapeHtml(beh.testRefs.join(', '))}">🧪 Unit</span>`
       : '';
-  const surfaceBadge = beh.surface
-    ? `<span class="qa-pill qa-pill-muted">${escapeHtml(beh.surface)}</span>`
-    : '';
+  const commentBadge =
+    beh.commentCounts.total > 0
+      ? `<span class="qa-pill qa-pill-accent">${beh.commentCounts.total} note${beh.commentCounts.total === 1 ? '' : 's'}</span>`
+      : '';
 
   if (kind === 'assertion') {
-    const sevClass = beh.severity === 'blocker' ? 'qa-pill-danger' : 'qa-pill-warn';
-    return `
-      ${execBadge}
-      ${unitBadge}
-      ${surfaceBadge}
-      <span class="qa-pill qa-pill-accent">assertion</span>
-      <span class="qa-pill qa-pill-muted">${escapeHtml(beh.partition || 'happy')}</span>
-      <span class="qa-pill ${sevClass}">${escapeHtml(beh.severity || 'blocker')}</span>
-    `;
+    const execBadge = renderBehaviorExecutionBadge(beh);
+    const thirdBadge =
+      commentBadge ||
+      (beh.severity === 'blocker' ? '<span class="qa-pill qa-pill-danger">blocker</span>' : '');
+    return `${execBadge}${unitBadge}${thirdBadge}`;
   }
-  if (kind === 'intended_behavior') {
-    return `${execBadge}${unitBadge}${surfaceBadge}<span class="qa-pill qa-pill-ok">intended_behavior</span>`;
-  }
-  if (kind === 'stubbed') {
-    return `${unitBadge}${surfaceBadge}<span class="qa-pill qa-pill-muted">stubbed</span>`;
-  }
-  return `${unitBadge}${surfaceBadge}<span class="qa-pill qa-pill-warn">not_testable</span>`;
+  const kindTone =
+    kind === 'intended_behavior'
+      ? 'qa-pill-ok'
+      : kind === 'not_testable'
+        ? 'qa-pill-warn'
+        : 'qa-pill-muted';
+  return `<span class="qa-pill ${kindTone}">${escapeHtml(kind)}</span>${unitBadge}${commentBadge}`;
 }
 
 function renderTreeNodeHtml(node, { selectedNodeId, focusedNodeId, expandedIds, qaPluginsEnabled }) {
@@ -1306,88 +1305,56 @@ function renderTreeNodeHtml(node, { selectedNodeId, focusedNodeId, expandedIds, 
       node.verifiedCount > 0 || node.failingExecutionCount > 0
         ? `Verified ${node.verifiedPct}%`
         : '0% (Untested)';
-    const riskClass =
-      node.risk === 'high' ? 'qa-pill-danger' : node.risk === 'low' ? 'qa-pill-muted' : 'qa-pill-warn';
-    const surfacePill = node.surface
-      ? `<span class="qa-pill qa-pill-accent">${escapeHtml(node.surface)}</span>`
-      : '';
-    const shallowPill = node.shallowWarning
-      ? '<span class="qa-pill qa-pill-warn" title="Catch-all / shallow module flagged by completeness auditor">Shallow</span>'
-      : '';
-    const failingPill =
-      node.failingCount > 0
-        ? `<span class="qa-pill qa-pill-danger">${node.failingCount} failing</span>`
-        : '';
     const danglingTotal =
       (node.danglingCodePaths?.length || 0) + (node.danglingTestRefs?.length || 0);
-    const danglingPill =
-      danglingTotal > 0
-        ? `<span class="qa-pill qa-pill-warn" title="Dangling codePaths or testRefs detected">${danglingTotal} dangling</span>`
-        : '';
-    const commentPill =
-      node.commentCounts.total > 0
-        ? `<span class="qa-pill qa-pill-accent">${node.commentCounts.total} note${node.commentCounts.total === 1 ? '' : 's'}</span>`
-        : '';
+    // Cap to 3 high-signal indicators per row
+    let alertPill = '';
+    if (node.failingCount > 0) {
+      alertPill = `<span class="qa-pill qa-pill-danger">${node.failingCount} failing</span>`;
+    } else if (node.shallowWarning) {
+      alertPill =
+        '<span class="qa-pill qa-pill-warn" title="Catch-all / shallow module flagged by completeness auditor">Shallow</span>';
+    } else if (danglingTotal > 0) {
+      alertPill = `<span class="qa-pill qa-pill-warn" title="Dangling codePaths or testRefs detected">${danglingTotal} dangling</span>`;
+    } else if (node.commentCounts.total > 0) {
+      alertPill = `<span class="qa-pill qa-pill-accent">${node.commentCounts.total} note${node.commentCounts.total === 1 ? '' : 's'}</span>`;
+    }
 
     metaHtml = `
-      ${surfacePill}
-      <span class="qa-pill ${riskClass}">${escapeHtml(node.risk)}</span>
       ${stalePill}
-      ${shallowPill}
       <span class="qa-tree-cov">${escapeHtml(verifiedLabel)}</span>
-      ${failingPill}
-      ${danglingPill}
-      ${commentPill}
+      ${alertPill}
     `;
     actionsHtml = `
-      <button type="button" class="btn btn-ghost btn-xs qa-tree-action" data-qa-deepen-module="${escapeHtml(node.id)}" tabindex="-1" title="Deepen this module's behaviors via PR">${renderIcon('sparkles', { size: 11 })} Deepen Module</button>
-      <button type="button" class="btn btn-ghost btn-xs qa-tree-action" data-qa-hunt-module="${escapeHtml(node.id)}" tabindex="-1" ${qaPluginsEnabled ? '' : 'disabled '}title="${qaPluginsEnabled ? 'Run module-scoped Bug Hunt' : 'QA plugins disabled'}">${renderIcon('play', { size: 11 })} Hunt Module</button>
-      <button type="button" class="btn btn-ghost btn-xs qa-tree-action" data-qa-comment-node="${escapeHtml(node.nodeId)}" tabindex="-1" title="Comment on this module">${renderIcon('message-square', { size: 11 })} Comment</button>
+      <button type="button" class="btn btn-ghost btn-xs qa-tree-action" data-qa-deepen-module="${escapeHtml(node.id)}" tabindex="-1" title="Deepen this module's behaviors via PR">${renderIcon('sparkles', { size: 11 })} Deepen</button>
+      <button type="button" class="btn btn-ghost btn-xs qa-tree-action" data-qa-hunt-module="${escapeHtml(node.id)}" tabindex="-1" ${qaPluginsEnabled ? '' : 'disabled '}title="${qaPluginsEnabled ? 'Run module-scoped Bug Hunt' : 'QA plugins disabled'}">${renderIcon('play', { size: 11 })} Hunt</button>
+      <button type="button" class="btn btn-ghost btn-xs qa-tree-action" data-qa-comment-node="${escapeHtml(node.nodeId)}" tabindex="-1" title="Comment on this module">${renderIcon('message-square', { size: 11 })}</button>
     `;
   } else if (node.level === 2) {
-    const surfaceTag = node.surface
-      ? `<span class="qa-pill qa-pill-muted">${escapeHtml(node.surface)}</span>`
-      : '';
-    const routeTag = node.routes[0] ? `<code class="qa-inline-code">${escapeHtml(node.routes[0])}</code>` : '';
-    const verifiedBadge =
-      node.verifiedCount > 0
-        ? `<span class="qa-pill qa-pill-ok">✓ ${node.verifiedCount}/${node.assertionsCount || node.verifiedCount}</span>`
-        : '';
+    const statusPill =
+      node.failingCount > 0 || node.failingExecutionCount > 0
+        ? `<span class="qa-pill qa-pill-danger">${node.failingCount || node.failingExecutionCount} failing</span>`
+        : node.verifiedCount > 0
+          ? `<span class="qa-pill qa-pill-ok">✓ ${node.verifiedCount}/${node.assertionsCount || node.verifiedCount}</span>`
+          : node.routes[0]
+            ? `<code class="qa-inline-code">${escapeHtml(node.routes[0])}</code>`
+            : '<span class="qa-pill qa-pill-muted">○ Untested</span>';
     const unitBadge = node.hasUnitTests ? '<span class="qa-pill qa-pill-accent">🧪 Unit</span>' : '';
-    const failingPill =
-      node.failingCount > 0
-        ? `<span class="qa-pill qa-pill-danger">${node.failingCount} failing</span>`
-        : '';
     const commentPill =
       node.commentCounts.total > 0
         ? `<span class="qa-pill qa-pill-accent">${node.commentCounts.total}</span>`
         : '';
     metaHtml = `
-      ${surfaceTag}
-      ${routeTag}
-      ${verifiedBadge}
+      ${statusPill}
       ${unitBadge}
-      ${failingPill}
       ${commentPill}
     `;
     actionsHtml = `
-      <button type="button" class="btn btn-ghost btn-xs qa-tree-action" data-qa-hunt-feature="${escapeHtml(node.nodeId)}" tabindex="-1" ${qaPluginsEnabled ? '' : 'disabled '}title="${qaPluginsEnabled ? 'Run feature-scoped Bug Hunt' : 'QA plugins disabled'}">${renderIcon('play', { size: 11 })} Hunt Feature</button>
+      <button type="button" class="btn btn-ghost btn-xs qa-tree-action" data-qa-hunt-feature="${escapeHtml(node.nodeId)}" tabindex="-1" ${qaPluginsEnabled ? '' : 'disabled '}title="${qaPluginsEnabled ? 'Run feature-scoped Bug Hunt' : 'QA plugins disabled'}">${renderIcon('play', { size: 11 })} Hunt</button>
       <button type="button" class="btn btn-ghost btn-xs qa-tree-action" data-qa-comment-node="${escapeHtml(node.nodeId)}" tabindex="-1" title="Comment on this feature">${renderIcon('message-square', { size: 11 })}</button>
     `;
   } else {
-    const failingPill =
-      node.failingCount > 0
-        ? `<span class="qa-pill qa-pill-danger">${node.failingCount} failing</span>`
-        : '';
-    const commentPill =
-      node.commentCounts.total > 0
-        ? `<span class="qa-pill qa-pill-accent">${node.commentCounts.total}</span>`
-        : '';
-    metaHtml = `
-      ${renderBehaviorBadges(node)}
-      ${failingPill}
-      ${commentPill}
-    `;
+    metaHtml = renderBehaviorBadges(node);
     actionsHtml = `
       <button type="button" class="btn btn-ghost btn-xs qa-tree-action" data-qa-comment-node="${escapeHtml(node.nodeId)}" tabindex="-1" title="Comment on this behavior">${renderIcon('message-square', { size: 11 })}</button>
     `;
@@ -1635,7 +1602,7 @@ function renderInspectorPaneHtml({
             ${selectedNode.findings
               .map(
                 (f) => `
-                  <button type="button" class="qa-linked-finding-row" data-qa-right-tab="findings" data-qa-focus-finding="${escapeHtml(f.id)}">
+                  <button type="button" class="qa-linked-finding-row" data-qa-focus-finding="${escapeHtml(f.id)}">
                     <span class="qa-pill ${f.tier === 'blocker' ? 'qa-pill-danger' : 'qa-pill-warn'}">${escapeHtml(f.tier)}</span>
                     <span class="qa-linked-finding-title">${escapeHtml(f.title)}</span>
                     <span class="qa-pill qa-pill-muted">${escapeHtml(f.status)}</span>
@@ -1659,6 +1626,47 @@ function renderInspectorPaneHtml({
           ${renderCommentCardsHtml(unmappedComments)}
         </div>`
       : '';
+
+  const hasTechWarnings = Boolean(
+    selectedNode &&
+      (selectedNode.danglingCodePaths.length > 0 ||
+        selectedNode.danglingTestRefs.length > 0 ||
+        selectedNode.staleStatus === 'stale_unknown_base')
+  );
+  const techCountsLabel = selectedNode
+    ? `${selectedNode.codePaths.length} path${selectedNode.codePaths.length === 1 ? '' : 's'} · ${(selectedNode.testRefs || []).length} test ref${(selectedNode.testRefs || []).length === 1 ? '' : 's'} · ${selectedNode.lenses.length} lens${selectedNode.lenses.length === 1 ? '' : 'es'}`
+    : '';
+
+  const technicalDetailsHtml = selectedNode
+    ? `<details class="qa-tech-details" data-qa-tech-details="true"${hasTechWarnings ? ' open' : ''}>
+        <summary class="qa-tech-details-summary">
+          <span>Technical Metadata</span>
+          <span class="muted small">${escapeHtml(techCountsLabel)}</span>
+          ${hasTechWarnings ? '<span class="qa-pill qa-pill-warn">Attention</span>' : ''}
+        </summary>
+        <div class="qa-tech-details-body">
+          ${testRefsHtml}
+          ${danglingTestRefsHtml}
+          <div class="qa-inspector-section">
+            <div class="qa-inspector-heading">Code Paths</div>
+            ${codePathsHtml}
+          </div>
+          <div class="qa-inspector-section">
+            <div class="qa-inspector-heading">Routes</div>
+            ${routesHtml}
+          </div>
+          <div class="qa-inspector-section">
+            <div class="qa-inspector-heading">Adversarial Lenses</div>
+            ${lensesHtml}
+          </div>
+          <div class="qa-inspector-section">
+            <div class="qa-inspector-heading">Changed Files Since Last QA</div>
+            ${changedHtml}
+          </div>
+          ${danglingHtml}
+        </div>
+      </details>`
+    : '';
 
   return `
     <div class="qa-inspector-pane">
@@ -1684,28 +1692,10 @@ function renderInspectorPaneHtml({
         ${verificationHtml}
         ${stepsHtml}
         ${expectedHtml}
-        ${testRefsHtml}
-        ${danglingTestRefsHtml}
-        <div class="qa-inspector-section">
-          <div class="qa-inspector-heading">Code Paths</div>
-          ${codePathsHtml}
-        </div>
-        <div class="qa-inspector-section">
-          <div class="qa-inspector-heading">Routes</div>
-          ${routesHtml}
-        </div>
-        <div class="qa-inspector-section">
-          <div class="qa-inspector-heading">Adversarial Lenses</div>
-          ${lensesHtml}
-        </div>
-        <div class="qa-inspector-section">
-          <div class="qa-inspector-heading">Changed Files Since Last QA</div>
-          ${changedHtml}
-        </div>
-        ${danglingHtml}
         ${linkedFindingsHtml}
+        ${technicalDetailsHtml}
       `
-          : '<p class="muted small">Select any Module, Feature, or Behavior node in the tree to inspect its steps, expected outcome, testRefs, codePaths, routes, staleness, and linked findings.</p>'
+          : '<p class="muted small">Select any Module, Feature, or Behavior node in the tree to inspect its steps, expected outcome, verification status, linked findings, and technical metadata.</p>'
       }
 
       <div class="qa-inspector-section">
@@ -1733,244 +1723,19 @@ function renderInspectorPaneHtml({
   `;
 }
 
-function renderFindingCardHtml(f, { qaPluginsEnabled }) {
-  const isClosed = ['dismissed', 'intended_behavior', 'resolved'].includes(String(f.status || ''));
-  const statusTone =
-    f.status === 'open'
-      ? 'qa-pill-danger'
-      : f.status === 'reverify_requested'
-        ? 'qa-pill-warn'
-        : f.status === 'ticket_created'
-          ? 'qa-pill-accent'
-          : 'qa-pill-ok';
-
-  const jumpNodeId = f.node_id || (f.module_id && f.feature_id ? `${f.module_id}/${f.feature_id}` : f.module_id);
-  const jumpBtn = jumpNodeId
-    ? `<button type="button" class="btn btn-ghost btn-xs" data-qa-jump-node="${escapeHtml(jumpNodeId)}">Jump to Node</button>`
-    : '';
-  const ticketLinkBtn = f.linked_item_id
-    ? `<button type="button" class="btn btn-ghost btn-xs" data-qa-open-item="${escapeHtml(f.linked_item_id)}">Ticket ${escapeHtml(f.linked_item_id)}</button>`
-    : '';
-
-  return `
-    <article class="qa-finding-card" data-qa-finding-id="${escapeHtml(f.id)}">
-      <div class="qa-finding-head">
-        <div class="qa-finding-title-wrap">
-          <strong class="qa-finding-title">${escapeHtml(f.title || 'Untitled finding')}</strong>
-          <div class="qa-finding-badges">
-            <span class="qa-pill ${statusTone}">${escapeHtml(f.status || 'open')}</span>
-            ${f.tool ? `<code class="qa-inline-code">${escapeHtml(f.tool)}</code>` : ''}
-            ${f.route ? `<code class="qa-inline-code">${escapeHtml(f.route)}</code>` : ''}
-          </div>
-        </div>
-        <div class="qa-finding-links">
-          ${jumpBtn}
-          ${ticketLinkBtn}
-        </div>
-      </div>
-
-      ${
-        f.evidence
-          ? `<div class="qa-finding-block">
-              <span class="qa-finding-block-label">Observed Evidence</span>
-              <pre class="qa-evidence-pre">${escapeHtml(f.evidence)}</pre>
-            </div>`
-          : ''
-      }
-      ${
-        f.repro
-          ? `<div class="qa-finding-block">
-              <span class="qa-finding-block-label">Reproduction</span>
-              <pre class="qa-evidence-pre">${escapeHtml(f.repro)}</pre>
-            </div>`
-          : ''
-      }
-
-      <div class="qa-finding-actions">
-        ${
-          !f.linked_item_id
-            ? `<button type="button" class="btn btn-primary btn-xs" data-qa-triage-id="${escapeHtml(f.id)}" data-qa-triage-action="create_ticket">${renderIcon('bug', { size: 11 })} Create Bug Ticket</button>`
-            : ''
-        }
-        <button type="button" class="btn btn-ghost btn-xs" data-qa-triage-id="${escapeHtml(f.id)}" data-qa-triage-action="mark_intended_behavior">${renderIcon('check', { size: 11 })} Mark Intended Behavior</button>
-        <button type="button" class="btn btn-ghost btn-xs" data-qa-triage-id="${escapeHtml(f.id)}" data-qa-triage-action="reverify" ${qaPluginsEnabled ? '' : 'disabled title="QA plugins disabled"'}>${renderIcon('refresh-cw', { size: 11 })} Re-verify Module</button>
-        ${
-          isClosed
-            ? `<button type="button" class="btn btn-ghost btn-xs" data-qa-triage-id="${escapeHtml(f.id)}" data-qa-triage-action="reopen">Reopen</button>`
-            : `<button type="button" class="btn btn-ghost btn-xs" data-qa-triage-id="${escapeHtml(f.id)}" data-qa-triage-action="dismiss">${renderIcon('x', { size: 11 })} Dismiss</button>`
-        }
-      </div>
-    </article>
-  `;
-}
-
-function renderFindingsPaneHtml({ findings = [], qaPluginsEnabled = true }) {
-  const list = Array.isArray(findings) ? findings : [];
-  const blockers = list.filter((f) => f && f.tier === 'blocker');
-  const inconveniences = list.filter((f) => f && f.tier !== 'blocker');
-
-  if (list.length === 0) {
-    return `
-      <div class="qa-empty-card">
-        ${renderIcon('check', { size: 20 })}
-        <div class="qa-empty-title">No persisted QA findings</div>
-        <p class="muted small">Proof-or-Silence verified findings from Bug Hunts and Stage QA runs appear here grouped by tier.</p>
-      </div>
-    `;
+function resolveMainTab(uiState = {}, openFindingsCount = 0) {
+  if (['findings', 'tree', 'agent'].includes(uiState.activeTab)) {
+    return uiState.activeTab;
   }
-
-  return `
-    <div class="qa-findings-pane">
-      <section class="qa-findings-group">
-        <div class="qa-inspector-heading qa-text-danger">${renderIcon('bug', { size: 13 })} Confirmed Blockers (${blockers.length})</div>
-        ${
-          blockers.length > 0
-            ? blockers.map((f) => renderFindingCardHtml(f, { qaPluginsEnabled })).join('')
-            : '<p class="muted small">No confirmed blockers recorded.</p>'
-        }
-      </section>
-      <section class="qa-findings-group">
-        <div class="qa-inspector-heading qa-text-warn">${renderIcon('alert-triangle', { size: 13 })} UX Inconveniences (${inconveniences.length})</div>
-        ${
-          inconveniences.length > 0
-            ? inconveniences.map((f) => renderFindingCardHtml(f, { qaPluginsEnabled })).join('')
-            : '<p class="muted small">No UX inconveniences recorded.</p>'
-        }
-      </section>
-    </div>
-  `;
-}
-
-function renderQaChatAndRunsPaneHtml({
-  runs = [],
-  liveFeed = [],
-  allModules = [],
-  selectedModules = [],
-  selectedLenses = [],
-  composerText = '',
-  qaPluginsEnabled = true,
-  projectSlug = '',
-}) {
-  const selectedModSet = new Set(selectedModules || []);
-  const selectedLensSet = new Set(selectedLenses || []);
-
-  const moduleChipsHtml =
-    allModules.length > 0
-      ? allModules
-          .map((m) => {
-            const active = selectedModSet.has(m.id);
-            return `<button type="button" class="qa-chip-toggle ${active ? 'is-active' : ''}" data-qa-toggle-composer-module="${escapeHtml(m.id)}" aria-pressed="${active ? 'true' : 'false'}">${escapeHtml(m.name)}</button>`;
-          })
-          .join('')
-      : '<span class="muted small">All configured surfaces</span>';
-
-  const lensChipsHtml = QA_WORKBENCH_LENSES.map((l) => {
-    const active = selectedLensSet.has(l.id);
-    return `<button type="button" class="qa-chip-toggle ${active ? 'is-active' : ''}" data-qa-toggle-composer-lens="${escapeHtml(l.id)}" aria-pressed="${active ? 'true' : 'false'}" title="${escapeHtml(l.label)}">${escapeHtml(l.shortLabel)}</button>`;
-  }).join('');
-
-  const liveFeedHtml =
-    Array.isArray(liveFeed) && liveFeed.length > 0
-      ? `<div class="qa-inspector-section">
-          <div class="qa-inspector-heading">${renderIcon('sparkles', { size: 13 })} Live QA Stream</div>
-          <div class="qa-live-feed">
-            ${liveFeed
-              .slice(-15)
-              .map(
-                (ev) => `
-                  <div class="qa-feed-entry qa-feed-${escapeHtml(ev.kind || 'status')}">
-                    <div class="qa-feed-meta">
-                      <strong>${escapeHtml(ev.sender || 'QA Agent')}</strong>
-                      <span class="muted small">${escapeHtml(formatShortTime(ev.at))}</span>
-                    </div>
-                    <div class="qa-feed-body">${escapeHtml(ev.text || '')}</div>
-                  </div>
-                `
-              )
-              .join('')}
-          </div>
-        </div>`
-      : '';
-
-  const runsHtml =
-    Array.isArray(runs) && runs.length > 0
-      ? `<div class="qa-runs-list">
-          ${runs
-            .map((run) => {
-              const verdict = String(run.verdict || '').toUpperCase();
-              const verdictTone =
-                verdict === 'FAIL'
-                  ? 'qa-pill-danger'
-                  : verdict === 'PASS_WITH_NOTES'
-                    ? 'qa-pill-warn'
-                    : 'qa-pill-ok';
-              const modeLabel = run.mode === 'bug_hunt' ? 'Bug Hunt' : 'Stage QA';
-              const covSummaryText = run.coverage_summary?.summary || '';
-              const scopeMods = Array.isArray(run.scope_module_ids) ? run.scope_module_ids : [];
-              return `
-                <article class="qa-run-card" data-qa-run-id="${escapeHtml(run.id)}">
-                  <div class="qa-run-head">
-                    <div class="qa-run-badges">
-                      <span class="qa-pill qa-pill-accent">${escapeHtml(modeLabel)}</span>
-                      <span class="qa-pill ${verdictTone}">${escapeHtml(verdict || 'UNKNOWN')}</span>
-                      ${run.branch ? `<code class="qa-inline-code">${escapeHtml(run.branch)}</code>` : ''}
-                    </div>
-                    <div class="qa-run-meta muted small">
-                      ${run.item_id ? `<button type="button" class="btn btn-ghost btn-xs" data-qa-open-item="${escapeHtml(run.item_id)}">${escapeHtml(run.item_id)}</button>` : ''}
-                      <span>${renderIcon('clock', { size: 11 })} ${escapeHtml(formatShortTime(run.completed_at || run.created_at))}</span>
-                    </div>
-                  </div>
-                  ${run.summary ? `<p class="qa-run-summary">${escapeHtml(run.summary)}</p>` : ''}
-                  <div class="qa-run-details muted small">
-                    ${scopeMods.length > 0 ? `<span>Modules: <code>${escapeHtml(scopeMods.join(', '))}</code></span>` : '<span>Scope: full manifest</span>'}
-                    ${covSummaryText ? `<span>· ${escapeHtml(covSummaryText)}</span>` : ''}
-                  </div>
-                </article>
-              `;
-            })
-            .join('')}
-        </div>`
-      : '<p class="muted small">No persisted QA runs yet. Use Hunt Module or the QA Composer below to start a live verification sweep.</p>';
-
-  return `
-    <div class="qa-chat-pane">
-      ${liveFeedHtml}
-
-      <div class="qa-inspector-section">
-        <div class="qa-inspector-heading">${renderIcon('clock', { size: 13 })} Recent QA Runs (${runs.length})</div>
-        ${runsHtml}
-      </div>
-
-      <form class="qa-composer-card" data-qa-composer-form="true" data-qa-project="${escapeHtml(projectSlug)}">
-        <div class="qa-inspector-heading">${renderIcon('sparkles', { size: 13 })} QA Agent Composer</div>
-        <div class="qa-composer-chips-row">
-          <span class="qa-composer-chips-label">Modules</span>
-          <div class="qa-chip-list">${moduleChipsHtml}</div>
-        </div>
-        <div class="qa-composer-chips-row">
-          <span class="qa-composer-chips-label">Lenses</span>
-          <div class="qa-chip-list">${lensChipsHtml}</div>
-        </div>
-        <textarea
-          class="qa-composer-input"
-          name="prompt"
-          rows="3"
-          data-qa-composer-input="true"
-          placeholder="Ask the QA agent to probe an edge case, verify a regression, or re-test selected modules…"
-          aria-label="QA agent instruction"
-          ${qaPluginsEnabled ? '' : 'disabled'}
-        >${escapeHtml(composerText)}</textarea>
-        <div class="qa-composer-foot">
-          <span class="muted small">${qaPluginsEnabled ? 'Dispatches a sandboxed read-only bug-hunt turn without opening the agent drawer.' : 'Disabled because qaPlugins is turned off in server config.'}</span>
-          <button type="submit" class="btn btn-primary btn-xs" ${qaPluginsEnabled ? '' : 'disabled'}>${renderIcon('play', { size: 11 })} Run QA Check</button>
-        </div>
-      </form>
-    </div>
-  `;
+  if (uiState.rightTab === 'findings') return 'findings';
+  if (uiState.rightTab === 'chat') return 'agent';
+  if (uiState.rightTab === 'inspector') return 'tree';
+  return openFindingsCount > 0 ? 'findings' : 'tree';
 }
 
 /**
- * Render single-project QA Workbench (Onboarding/Upgrade banner + W3C APG Functionality Tree + Inspector/Findings/QA Chat).
+ * Render single-project QA Workbench with compact single-row header and
+ * 3 focused top-level sub-tabs (`Findings & Tickets`, `Functionality Tree`, `QA Agent`).
  */
 export function renderProjectQaWorkbenchHtml({
   projectQa = null,
@@ -1989,14 +1754,23 @@ export function renderProjectQaWorkbenchHtml({
   const runs = Array.isArray(projectQa?.runs) ? projectQa.runs : [];
   const findings = Array.isArray(projectQa?.findings) ? projectQa.findings : [];
   const comments = Array.isArray(projectQa?.comments) ? projectQa.comments : [];
+  const qaMessages = Array.isArray(projectQa?.qaMessages) ? projectQa.qaMessages : [];
+  const qaAgentItemId = String(projectQa?.qaAgentItemId || getQaAgentItemId(slug) || '').trim();
   const latestRun = projectQa?.latestRun || runs[0] || null;
   const pluginsOn = projectQa?.qaPluginsEnabled !== false && qaPluginsEnabled !== false;
   const badge = normalizeQaOnboardingBadge(projectQa?.onboardingStatus, state);
   const openCommentsCount = comments.filter((c) => (c.status || 'open') === 'open').length;
   const applyingCommentsCount = comments.filter((c) => c.status === 'applying').length;
+  const openFindingsCount = findings.filter((f) => ACTIVE_FINDING_STATUSES.has(f.status)).length;
   const openBlockersCount = findings.filter(
     (f) => f.tier === 'blocker' && ACTIVE_FINDING_STATUSES.has(f.status)
   ).length;
+  const isLiveRunning =
+    typeof uiState.isLiveRunning === 'boolean'
+      ? uiState.isLiveRunning
+      : (Array.isArray(runners?.active) ? runners.active : []).some(
+          (sess) => isLiveQaSession(sess) && (!sess.project || sess.project === slug)
+        );
 
   const treeVm = buildFunctionalityTreeViewModel({
     treeSnapshot: state?.tree_snapshot || null,
@@ -2013,9 +1787,13 @@ export function renderProjectQaWorkbenchHtml({
   });
 
   const viewMode = uiState.viewMode === 'visual-map' ? 'visual-map' : 'outline';
+  const activeFilter = QA_TREE_FILTERS.some((f) => f.id === uiState.filter)
+    ? uiState.filter
+    : 'all';
   const activeSurface = QA_SURFACE_FILTERS.some((s) => s.id === uiState.surfaceFilter)
     ? uiState.surfaceFilter
     : 'all';
+  const activeTab = resolveMainTab(uiState, openFindingsCount);
 
   const expandedIds =
     uiState.expandedIds instanceof Set
@@ -2031,9 +1809,6 @@ export function renderProjectQaWorkbenchHtml({
       ? uiState.focusedNodeId
       : selectedNodeId || visibleNodes[0]?.nodeId || '';
   const selectedNode = selectedNodeId ? treeVm.byNodeId[selectedNodeId] || null : null;
-  const rightTab = ['inspector', 'findings', 'chat'].includes(uiState.rightTab)
-    ? uiState.rightTab
-    : 'inspector';
 
   const rollup = computeProjectQaRollup({
     project,
@@ -2042,7 +1817,7 @@ export function renderProjectQaWorkbenchHtml({
     latestRun,
     runs,
     counts: {
-      openFindings: findings.filter((f) => ACTIVE_FINDING_STATUSES.has(f.status)).length,
+      openFindings: openFindingsCount,
       openBlockers: openBlockersCount,
       openComments: openCommentsCount,
       applyingComments: applyingCommentsCount,
@@ -2050,13 +1825,13 @@ export function renderProjectQaWorkbenchHtml({
     staleness,
   });
 
-  // Top onboarding / upgrade / ready action banner
-  let statusBannerHtml = '';
+  // Compact single-row QA header for ready projects, or onboarding/upgrade banner
+  let headerHtml = '';
   if (badge.status === 'unconfigured') {
     const stackText = state?.detected_adapter
       ? `Detected runtime stack: <code>${escapeHtml(state.detected_adapter)}</code>.`
       : 'Stack auto-detection will run on your host runner via <code>handoff qa-seed --json</code>.';
-    statusBannerHtml = `
+    headerHtml = `
       <div class="qa-banner qa-banner-accent">
         <div class="qa-banner-body">
           <div class="qa-banner-title">${renderIcon('sparkles', { size: 15 })} Onboard ${escapeHtml(projectName)} to QA Workbench</div>
@@ -2073,7 +1848,7 @@ export function renderProjectQaWorkbenchHtml({
       errs.length > 0
         ? `<ul class="qa-error-list">${errs.slice(0, 5).map((e) => `<li>${escapeHtml(e)}</li>`).join('')}</ul>`
         : '';
-    statusBannerHtml = `
+    headerHtml = `
       <div class="qa-banner ${badge.status === 'invalid' ? 'qa-banner-danger' : 'qa-banner-warn'}">
         <div class="qa-banner-body">
           <div class="qa-banner-title">${renderIcon('alert-triangle', { size: 15 })} ${badge.status === 'invalid' ? 'Fix & Upgrade' : 'Upgrade'} to v2 Functionality Tree</div>
@@ -2086,16 +1861,6 @@ export function renderProjectQaWorkbenchHtml({
       </div>
     `;
   } else {
-    const applyCommentsLabel =
-      openCommentsCount > 0 ? `Apply ${openCommentsCount} Comment${openCommentsCount === 1 ? '' : 's'} (PR)` : 'Apply Comments (PR)';
-    const applyingNote =
-      applyingCommentsCount > 0
-        ? `<span class="qa-pill qa-pill-warn">${applyingCommentsCount} applying</span>`
-        : '';
-    const completenessPill =
-      rollup.completenessPct !== null
-        ? `<span class="qa-pill ${rollup.completenessPct >= 80 ? 'qa-pill-ok' : rollup.completenessPct >= 50 ? 'qa-pill-warn' : 'qa-pill-danger'}">Tree Completeness ${rollup.completenessPct}%</span>`
-        : '';
     const verifiedText =
       rollup.verificationSource === 'untested'
         ? 'QA Verified 0% (Untested)'
@@ -2106,28 +1871,65 @@ export function renderProjectQaWorkbenchHtml({
         : rollup.verifiedPct >= 80
           ? 'qa-pill-ok'
           : 'qa-pill-warn';
-    statusBannerHtml = `
-      <div class="qa-ready-bar">
-        <div class="qa-ready-summary">
-          <span class="qa-pill qa-pill-ok">${escapeHtml(badge.label)}</span>
+    const completenessPill =
+      rollup.completenessPct !== null
+        ? `<span class="qa-pill ${rollup.completenessPct >= 80 ? 'qa-pill-ok' : rollup.completenessPct >= 50 ? 'qa-pill-warn' : 'qa-pill-danger'}">Tree Completeness ${rollup.completenessPct}%</span>`
+        : '';
+    const staleCue = rollup.staleUnknownBase
+      ? '<span class="qa-pill qa-pill-warn">Unknown Base</span>'
+      : rollup.staleModules > 0
+        ? `<span class="qa-pill qa-pill-warn">${rollup.staleModules} stale</span>`
+        : '';
+    const applyingCue =
+      applyingCommentsCount > 0
+        ? `<span class="qa-pill qa-pill-warn">${applyingCommentsCount} applying</span>`
+        : '';
+    const blindSpotsToggle =
+      rollup.blindSpotCount > 0
+        ? `<button type="button" class="btn btn-ghost btn-xs" data-qa-toggle-blind-spots="true" aria-expanded="${uiState.blindSpotsOpen ? 'true' : 'false'}">${renderIcon('alert-triangle', { size: 12 })} Blind Spots (${rollup.blindSpotCount})</button>`
+        : '';
+    const applyCommentsBtn =
+      openCommentsCount > 0
+        ? `<button type="button" class="btn btn-ghost btn-xs" data-qa-apply-project="${escapeHtml(slug)}" data-qa-apply-mode="apply_comments">${renderIcon('sparkles', { size: 12 })} Apply ${openCommentsCount} Comment${openCommentsCount === 1 ? '' : 's'}</button>`
+        : '';
+
+    headerHtml = `
+      <header class="qa-project-header" data-qa-project-header="true">
+        <div class="qa-project-header-metrics">
+          <button
+            type="button"
+            class="qa-status-pill ${isLiveRunning ? 'is-running' : ''}"
+            data-qa-main-tab="agent"
+            title="Open dedicated QA Agent stream"
+          >
+            <span class="qa-status-dot" aria-hidden="true"></span>
+            <code>${escapeHtml(qaAgentItemId || 'QA')}</code>
+            <span>${isLiveRunning ? 'Running' : 'Idle'}</span>
+          </button>
           ${completenessPill}
           <span class="qa-pill ${verifiedTone}">${escapeHtml(verifiedText)}</span>
-          ${rollup.staleUnknownBase ? '<span class="qa-pill qa-pill-warn">Unknown QA Base SHA</span>' : rollup.staleModules > 0 ? `<span class="qa-pill qa-pill-warn">${rollup.staleModules} stale module${rollup.staleModules === 1 ? '' : 's'}</span>` : ''}
-          ${applyingNote}
+          <button
+            type="button"
+            class="qa-pill qa-pill-btn ${openBlockersCount > 0 ? 'qa-pill-danger' : openFindingsCount > 0 ? 'qa-pill-warn' : 'qa-pill-muted'}"
+            data-qa-main-tab="findings"
+          >Open Findings (${openFindingsCount})</button>
+          ${staleCue}
+          ${applyingCue}
         </div>
-        <div class="qa-ready-actions">
+        <div class="qa-project-header-controls">
+          ${blindSpotsToggle}
+          ${applyCommentsBtn}
           <button type="button" class="btn btn-ghost btn-xs" data-qa-apply-project="${escapeHtml(slug)}" data-qa-apply-mode="refresh">${renderIcon('refresh-cw', { size: 12 })} Refresh Tree</button>
-          <button type="button" class="btn btn-primary btn-xs" data-qa-apply-project="${escapeHtml(slug)}" data-qa-apply-mode="apply_comments" ${openCommentsCount === 0 ? 'disabled title="No open comments to apply"' : ''}>${renderIcon('sparkles', { size: 12 })} ${escapeHtml(applyCommentsLabel)}</button>
-          <button type="button" class="btn btn-ghost btn-xs" data-qa-hunt-project="${escapeHtml(slug)}" ${pluginsOn ? '' : 'disabled title="QA plugins disabled"'}>${renderIcon('play', { size: 12 })} Bug Hunt</button>
+          <button type="button" class="btn btn-primary btn-xs" data-qa-hunt-project="${escapeHtml(slug)}" ${pluginsOn ? '' : 'disabled title="QA plugins disabled"'}>${renderIcon('play', { size: 12 })} Run Bug Hunt</button>
         </div>
-      </div>
+      </header>
     `;
   }
 
   const killSwitchHtml = !pluginsOn
     ? `<div class="qa-banner qa-banner-warn" role="status">
         ${renderIcon('alert-triangle', { size: 14 })}
-        <span><strong>QA Plugins Disabled:</strong> Live bug-hunt, re-verify, and QA Composer execution are disabled by server security profile.</span>
+        <span><strong>QA Plugins Disabled:</strong> Live bug-hunt, re-verify, and targeted QA Agent execution are disabled by server security profile.</span>
       </div>`
     : '';
 
@@ -2135,14 +1937,18 @@ export function renderProjectQaWorkbenchHtml({
     ? `<div class="qa-banner qa-banner-danger" role="alert">${renderIcon('alert-triangle', { size: 14 })}<span>${escapeHtml(error)}</span></div>`
     : '';
 
-  const blindSpotsHtml = renderBlindSpotsDrawerHtml({
-    completeness: state?.tree_snapshot?.completeness || null,
-    open: Boolean(uiState.blindSpotsOpen),
-    projectSlug: slug,
-  });
+  // Progressive disclosure: only expand the full Blind-Spots panel when toggled open
+  const blindSpotsHtml = uiState.blindSpotsOpen
+    ? renderBlindSpotsDrawerHtml({
+        completeness: state?.tree_snapshot?.completeness || null,
+        open: true,
+        projectSlug: slug,
+      })
+    : '';
 
+  const activeFilterCount = (activeFilter !== 'all' ? 1 : 0) + (activeSurface !== 'all' ? 1 : 0);
   const filterPillsHtml = QA_TREE_FILTERS.map((f) => {
-    const active = (uiState.filter || 'all') === f.id;
+    const active = activeFilter === f.id;
     return `<button type="button" class="qa-filter-pill ${active ? 'is-active' : ''}" data-qa-tree-filter="${escapeHtml(f.id)}" aria-pressed="${active ? 'true' : 'false'}">${escapeHtml(f.label)}</button>`;
   }).join('');
 
@@ -2150,6 +1956,30 @@ export function renderProjectQaWorkbenchHtml({
     const active = activeSurface === s.id;
     return `<button type="button" class="qa-filter-pill qa-surface-pill ${active ? 'is-active' : ''}" data-qa-surface-filter="${escapeHtml(s.id)}" aria-pressed="${active ? 'true' : 'false'}">${escapeHtml(s.label)}</button>`;
   }).join('');
+
+  const activeFilterChips = [];
+  if (activeFilter !== 'all') {
+    const label = QA_TREE_FILTERS.find((f) => f.id === activeFilter)?.label || activeFilter;
+    activeFilterChips.push(`
+      <span class="qa-active-chip">
+        <span>Status: <strong>${escapeHtml(label)}</strong></span>
+        <button type="button" class="qa-active-chip-clear" data-qa-clear-filter="true" aria-label="Clear status filter">${renderIcon('x', { size: 11 })}</button>
+      </span>
+    `);
+  }
+  if (activeSurface !== 'all') {
+    const label = QA_SURFACE_FILTERS.find((s) => s.id === activeSurface)?.label || activeSurface;
+    activeFilterChips.push(`
+      <span class="qa-active-chip">
+        <span>Surface: <strong>${escapeHtml(label)}</strong></span>
+        <button type="button" class="qa-active-chip-clear" data-qa-clear-surface="true" aria-label="Clear surface filter">${renderIcon('x', { size: 11 })}</button>
+      </span>
+    `);
+  }
+  const activeFilterChipsHtml =
+    activeFilterChips.length > 0
+      ? `<div class="qa-active-filters" data-qa-active-filters="true">${activeFilterChips.join('')}</div>`
+      : '';
 
   const showDomainHeaders =
     treeVm.domainGroups.length > 1 ||
@@ -2160,7 +1990,7 @@ export function renderProjectQaWorkbenchHtml({
       ? `<div class="qa-tree" role="tree" aria-label="Living Functionality Tree" data-qa-tree="true">
           ${treeVm.domainGroups
             .map((group) => {
-              const headerHtml = showDomainHeaders
+              const headerHtmlInner = showDomainHeaders
                 ? `<div class="qa-domain-group-header" data-qa-domain-header="${escapeHtml(group.domain)}">
                     <span>${escapeHtml(group.label)}</span>
                     <span class="qa-pill qa-pill-muted">${group.modules.length}</span>
@@ -2176,14 +2006,14 @@ export function renderProjectQaWorkbenchHtml({
                   })
                 )
                 .join('');
-              return `${headerHtml}${nodesHtml}`;
+              return `${headerHtmlInner}${nodesHtml}`;
             })
             .join('')}
         </div>`
       : `<div class="qa-empty-card">
           ${renderIcon('flask-conical', { size: 18 })}
           <div class="qa-empty-title">${loading ? 'Loading Functionality Tree…' : treeVm.totalNodes > 0 ? 'No matching tree nodes' : 'No tree nodes available'}</div>
-          <p class="muted small">${loading ? 'Fetching project QA state…' : treeVm.totalNodes > 0 ? 'Clear or adjust the search query, status filter, or surface filter to view all modules.' : 'Generate or upgrade .handoff/qa.json to populate the Living Functionality Tree.'}</p>
+          <p class="muted small">${loading ? 'Fetching project QA state…' : treeVm.totalNodes > 0 ? 'Clear or adjust the search query or filters to view all modules.' : 'Generate or upgrade .handoff/qa.json to populate the Living Functionality Tree.'}</p>
         </div>`;
 
   const treeContentHtml =
@@ -2195,37 +2025,45 @@ export function renderProjectQaWorkbenchHtml({
         })
       : outlineTreeHtml;
 
-  let rightPaneHtml = '';
-  if (rightTab === 'findings') {
-    rightPaneHtml = renderFindingsPaneHtml({ findings, qaPluginsEnabled: pluginsOn });
-  } else if (rightTab === 'chat') {
-    rightPaneHtml = renderQaChatAndRunsPaneHtml({
-      runs,
+  let tabBodyHtml = '';
+  if (activeTab === 'findings') {
+    const draftsMap = uiState.ticketDraftsByFinding || {};
+    const activeFindingId = String(uiState.selectedFindingId || '');
+    tabBodyHtml = renderFindingsMasterDetailHtml({
+      findings,
+      selectedFindingId: activeFindingId,
+      segment: uiState.findingsSegment || 'open',
+      runFilterId: uiState.findingsRunFilter || '',
+      draftsByFinding: draftsMap,
+      qaPluginsEnabled: pluginsOn,
+      projectSlug: slug,
+    });
+  } else if (activeTab === 'agent') {
+    tabBodyHtml = renderQaAgentPaneHtml({
+      qaAgentItemId,
+      qaMessages,
       liveFeed,
+      runs,
+      findings,
       allModules: treeVm.allModules,
       selectedModules: uiState.composerModules || [],
       selectedLenses: uiState.composerLenses || [],
+      lenses: QA_WORKBENCH_LENSES,
       composerText: uiState.composerText || '',
+      scopeOpen: Boolean(uiState.agentScopeOpen),
+      isLiveRunning,
       qaPluginsEnabled: pluginsOn,
       projectSlug: slug,
     });
   } else {
-    rightPaneHtml = renderInspectorPaneHtml({
+    const inspectorHtml = renderInspectorPaneHtml({
       selectedNode,
       comments,
       byNodeId: treeVm.byNodeId,
       projectSlug: slug,
       qaPluginsEnabled: pluginsOn,
     });
-  }
-
-  return `
-    <div class="qa-workbench-root qa-project-root" data-qa-scope="${escapeHtml(slug)}">
-      ${statusBannerHtml}
-      ${killSwitchHtml}
-      ${errorHtml}
-      ${blindSpotsHtml}
-
+    tabBodyHtml = `
       <div class="qa-workbench-grid">
         <section class="qa-tree-pane" aria-label="Functionality Tree Explorer">
           <div class="qa-tree-toolbar">
@@ -2242,6 +2080,26 @@ export function renderProjectQaWorkbenchHtml({
                 />
               </div>
               <div class="qa-tree-view-controls">
+                <details class="qa-filter-popover" data-qa-filter-popover="true">
+                  <summary class="qa-filter-trigger">
+                    <span>Filters</span>
+                    ${activeFilterCount > 0 ? `<span class="qa-pill qa-pill-accent">${activeFilterCount}</span>` : ''}
+                  </summary>
+                  <div class="qa-filter-popover-panel">
+                    <div class="qa-filter-group">
+                      <span class="qa-filter-group-label">Status</span>
+                      <div class="qa-filter-pills" role="group" aria-label="Filter functionality tree by status">
+                        ${filterPillsHtml}
+                      </div>
+                    </div>
+                    <div class="qa-filter-group">
+                      <span class="qa-filter-group-label">Surface</span>
+                      <div class="qa-filter-pills" role="group" aria-label="Filter functionality tree by surface">
+                        ${surfacePillsHtml}
+                      </div>
+                    </div>
+                  </div>
+                </details>
                 <div class="qa-view-toggle" role="group" aria-label="Functionality tree view mode">
                   <button type="button" class="qa-view-toggle-btn ${viewMode === 'outline' ? 'is-active' : ''}" data-qa-view-mode="outline" aria-pressed="${viewMode === 'outline' ? 'true' : 'false'}">Outline</button>
                   <button type="button" class="qa-view-toggle-btn ${viewMode === 'visual-map' ? 'is-active' : ''}" data-qa-view-mode="visual-map" aria-pressed="${viewMode === 'visual-map' ? 'true' : 'false'}">${renderIcon('map', { size: 12 })} Visual Map</button>
@@ -2254,34 +2112,67 @@ export function renderProjectQaWorkbenchHtml({
                 }
               </div>
             </div>
-            <div class="qa-filter-pills" role="group" aria-label="Filter functionality tree by status">
-              ${filterPillsHtml}
-            </div>
-            <div class="qa-filter-pills qa-surface-pills" role="group" aria-label="Filter functionality tree by surface">
-              ${surfacePillsHtml}
-            </div>
+            ${activeFilterChipsHtml}
           </div>
           <div class="qa-tree-scroll">
             ${treeContentHtml}
           </div>
         </section>
 
-        <section class="qa-detail-pane" aria-label="QA Inspector, Findings, and Chat">
-          <div class="qa-detail-tabs" role="tablist" aria-label="QA details tabs">
-            <button type="button" class="qa-detail-tab ${rightTab === 'inspector' ? 'is-active' : ''}" role="tab" aria-selected="${rightTab === 'inspector' ? 'true' : 'false'}" data-qa-right-tab="inspector">Inspector</button>
-            <button type="button" class="qa-detail-tab ${rightTab === 'findings' ? 'is-active' : ''}" role="tab" aria-selected="${rightTab === 'findings' ? 'true' : 'false'}" data-qa-right-tab="findings">
-              Findings
-              ${findings.length > 0 ? `<span class="qa-pill ${openBlockersCount > 0 ? 'qa-pill-danger' : 'qa-pill-muted'}">${findings.length}</span>` : ''}
-            </button>
-            <button type="button" class="qa-detail-tab ${rightTab === 'chat' ? 'is-active' : ''}" role="tab" aria-selected="${rightTab === 'chat' ? 'true' : 'false'}" data-qa-right-tab="chat">
-              QA Chat &amp; Runs
-              ${runs.length > 0 ? `<span class="qa-pill qa-pill-muted">${runs.length}</span>` : ''}
-            </button>
-          </div>
+        <section class="qa-detail-pane" aria-label="Node Inspector">
           <div class="qa-detail-body">
-            ${rightPaneHtml}
+            ${inspectorHtml}
           </div>
         </section>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="qa-workbench-root qa-project-root" data-qa-scope="${escapeHtml(slug)}" data-qa-active-tab="${escapeHtml(activeTab)}">
+      ${headerHtml}
+      ${killSwitchHtml}
+      ${errorHtml}
+      ${blindSpotsHtml}
+
+      <nav class="qa-main-tabs" role="tablist" aria-label="Project QA sections">
+        <button
+          type="button"
+          class="qa-main-tab ${activeTab === 'findings' ? 'is-active' : ''}"
+          role="tab"
+          aria-selected="${activeTab === 'findings' ? 'true' : 'false'}"
+          data-qa-main-tab="findings"
+        >
+          ${renderIcon('bug', { size: 13 })}
+          <span>Findings &amp; Tickets</span>
+          ${openFindingsCount > 0 ? `<span class="qa-pill ${openBlockersCount > 0 ? 'qa-pill-danger' : 'qa-pill-warn'}">${openFindingsCount}</span>` : findings.length > 0 ? `<span class="qa-pill qa-pill-muted">${findings.length}</span>` : ''}
+        </button>
+        <button
+          type="button"
+          class="qa-main-tab ${activeTab === 'tree' ? 'is-active' : ''}"
+          role="tab"
+          aria-selected="${activeTab === 'tree' ? 'true' : 'false'}"
+          data-qa-main-tab="tree"
+        >
+          ${renderIcon('map', { size: 13 })}
+          <span>Functionality Tree</span>
+          ${treeVm.summary.totalModules > 0 ? `<span class="qa-pill qa-pill-muted">${treeVm.summary.totalModules}</span>` : ''}
+        </button>
+        <button
+          type="button"
+          class="qa-main-tab ${activeTab === 'agent' ? 'is-active' : ''}"
+          role="tab"
+          aria-selected="${activeTab === 'agent' ? 'true' : 'false'}"
+          data-qa-main-tab="agent"
+        >
+          ${renderIcon('sparkles', { size: 13 })}
+          <span>QA Agent</span>
+          ${isLiveRunning ? '<span class="qa-status-dot is-running" aria-label="QA Agent running"></span>' : runs.length > 0 ? `<span class="qa-pill qa-pill-muted">${runs.length}</span>` : ''}
+        </button>
+      </nav>
+
+      <div class="qa-tab-panel" role="tabpanel">
+        ${tabBodyHtml}
       </div>
     </div>
   `;
@@ -2289,8 +2180,9 @@ export function renderProjectQaWorkbenchHtml({
 
 /**
  * Bind delegated DOM events onto the rendered `.qa-workbench-root` element.
- * Zero inline handlers; handles W3C APG tree keyboard navigation, search/filter,
- * comments, finding triage, tree apply, bug-hunt, and QA composer dispatch.
+ * Zero inline handlers; handles 3-tab switching, findings master-detail & ticket
+ * generation, W3C APG tree keyboard navigation, search/filter, comments,
+ * finding triage, tree apply, bug-hunt, and QA Agent dispatch.
  */
 export function bindQaWorkbenchEvents(container, callbacks = {}) {
   if (!container || typeof container.addEventListener !== 'function') return;
@@ -2300,6 +2192,60 @@ export function bindQaWorkbenchEvents(container, callbacks = {}) {
   root.addEventListener('click', (e) => {
     const target = e.target;
     if (!target || typeof target.closest !== 'function') return;
+
+    const mainTabBtn = target.closest('[data-qa-main-tab]');
+    if (mainTabBtn) {
+      callbacks.onMainTabChange?.(mainTabBtn.dataset.qaMainTab);
+      return;
+    }
+
+    const segBtn = target.closest('[data-qa-findings-segment]');
+    if (segBtn) {
+      callbacks.onFindingsSegmentChange?.(segBtn.dataset.qaFindingsSegment);
+      return;
+    }
+
+    const selectFindingBtn = target.closest('[data-qa-select-finding]');
+    if (selectFindingBtn) {
+      callbacks.onSelectFinding?.(selectFindingBtn.dataset.qaSelectFinding);
+      return;
+    }
+
+    const clearRunFilterBtn = target.closest('[data-qa-clear-run-filter]');
+    if (clearRunFilterBtn) {
+      callbacks.onClearRunFilter?.();
+      return;
+    }
+
+    const runFindingsBtn = target.closest('[data-qa-filter-run-findings]');
+    if (runFindingsBtn) {
+      callbacks.onFilterRunFindings?.(runFindingsBtn.dataset.qaFilterRunFindings);
+      return;
+    }
+
+    const focusFindingBtn = target.closest('[data-qa-focus-finding]');
+    if (focusFindingBtn) {
+      callbacks.onFocusFinding?.(focusFindingBtn.dataset.qaFocusFinding);
+      return;
+    }
+
+    const clearFilterBtn = target.closest('[data-qa-clear-filter]');
+    if (clearFilterBtn) {
+      callbacks.onClearFilter?.();
+      return;
+    }
+
+    const clearSurfaceBtn = target.closest('[data-qa-clear-surface]');
+    if (clearSurfaceBtn) {
+      callbacks.onClearSurfaceFilter?.();
+      return;
+    }
+
+    const toggleScopeBtn = target.closest('[data-qa-toggle-scope]');
+    if (toggleScopeBtn) {
+      callbacks.onToggleAgentScope?.();
+      return;
+    }
 
     const refreshBtn = target.closest('[data-qa-refresh]');
     if (refreshBtn) {
@@ -2433,14 +2379,6 @@ export function bindQaWorkbenchEvents(container, callbacks = {}) {
       return;
     }
 
-    const rightTabBtn = target.closest('[data-qa-right-tab]');
-    if (rightTabBtn) {
-      callbacks.onRightTabChange?.(rightTabBtn.dataset.qaRightTab, {
-        focusFindingId: rightTabBtn.dataset.qaFocusFinding || '',
-      });
-      return;
-    }
-
     const jumpNodeBtn = target.closest('[data-qa-jump-node]');
     if (jumpNodeBtn) {
       callbacks.onJumpToNode?.(jumpNodeBtn.dataset.qaJumpNode);
@@ -2484,6 +2422,26 @@ export function bindQaWorkbenchEvents(container, callbacks = {}) {
       callbacks.onSearchChange?.(target.value || '');
     } else if (target.matches('[data-qa-composer-input]')) {
       callbacks.onComposerInput?.(target.value || '');
+    } else if (target.matches('[data-qa-ticket-field]')) {
+      const form = target.closest?.('[data-qa-ticket-form]');
+      const findingId = form?.dataset?.qaFindingId || '';
+      const field = target.dataset?.qaTicketField || '';
+      if (findingId && field && target.type !== 'checkbox') {
+        callbacks.onTicketDraftChange?.(findingId, field, target.value || '');
+      }
+    }
+  });
+
+  root.addEventListener('change', (e) => {
+    const target = e.target;
+    if (!target || typeof target.matches !== 'function') return;
+    if (target.matches('[data-qa-ticket-field]')) {
+      const form = target.closest?.('[data-qa-ticket-form]');
+      const findingId = form?.dataset?.qaFindingId || '';
+      const field = target.dataset?.qaTicketField || '';
+      if (!findingId || !field) return;
+      const value = target.type === 'checkbox' ? Boolean(target.checked) : target.value || '';
+      callbacks.onTicketDraftChange?.(findingId, field, value);
     }
   });
 
@@ -2530,6 +2488,32 @@ export function bindQaWorkbenchEvents(container, callbacks = {}) {
       const fd = new FormData(form);
       const prompt = String(fd.get('prompt') || '').trim();
       callbacks.onSubmitComposer?.({ prompt });
+    } else if (form.matches('[data-qa-ticket-form]')) {
+      e.preventDefault();
+      const findingId = String(form.dataset?.qaFindingId || '').trim();
+      if (!findingId) return;
+      const fd = new FormData(form);
+      const title = String(fd.get('title') || '').trim();
+      const priority = String(fd.get('priority') || '').trim().toLowerCase();
+      const labels = String(fd.get('labels') || '').trim();
+      const note = String(fd.get('note') || '').trim();
+      const dispatchCheckbox = form.querySelector?.('[name="dispatchNow"]');
+      const dispatchNow = dispatchCheckbox ? Boolean(dispatchCheckbox.checked) : fd.get('dispatchNow') === 'on';
+      const dispatchActionEl = form.querySelector?.('[name="dispatchAction"]');
+      const dispatchAction = String(
+        (dispatchActionEl ? dispatchActionEl.value : fd.get('dispatchAction')) || 'orchestrate'
+      )
+        .trim()
+        .toLowerCase();
+      callbacks.onCreateFindingTicket?.({
+        findingId,
+        title,
+        priority,
+        labels,
+        note,
+        dispatchNow,
+        dispatchAction,
+      });
     }
   });
 }

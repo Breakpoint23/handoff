@@ -11,6 +11,7 @@ import { requireOperatorSession } from '../core/security.js';
 import { getClientIp } from '../core/auth.js';
 import { isFeatureEnabled, sendFeatureDisabled } from '../core/hardening.js';
 import { isEphemeralAskSession } from '../core/agent-bus.js';
+import { ITEM_AGENT_TYPE, ITEM_QA_AGENT_TYPE } from '../core/markdown.js';
 
 function coerceAgentPolicy(policy, directDispatchEnabled) {
   const base = policy || { defaultDispatchPolicy: 'approval', byProject: {} };
@@ -629,14 +630,11 @@ export function createBoardHandlers({
         const dispatch = body.dispatch !== false;
         if (dispatch) {
           const forceAgentSandbox = !isFeatureEnabled(effectiveCfg, 'handsOnAgents');
-          if (forceAgentSandbox) {
-            const targetItem = await store.getItem(itemId);
-            const reqAction = String(body.action || 'message').trim();
-            if (
-              targetItem?.type === 'agent' &&
-              (body.sandbox === false || ['work', 'orchestrate', 'merge'].includes(reqAction))
-            ) {
-              return sendFeatureDisabled(res, sendJson, 'handsOnAgents', {
+          const targetItem = await store.getItem(itemId);
+          const reqAction = String(body.action || 'message').trim().toLowerCase();
+          if (targetItem?.type === ITEM_QA_AGENT_TYPE) {
+            if (!isFeatureEnabled(effectiveCfg, 'qaPlugins')) {
+              return sendFeatureDisabled(res, sendJson, 'qaPlugins', {
                 cfg: effectiveCfg,
                 req,
                 authState: effectiveAuth,
@@ -644,9 +642,34 @@ export function createBoardHandlers({
                 ip: getClientIp(req, { trustProxy: effectiveCfg?.trustProxy }),
                 logger: auditLogger,
                 nowFn,
-                message: 'Hands-on / mutating agent sessions are disabled by server security profile.',
+                message:
+                  'QA Agent sessions are disabled because qaPlugins is disabled by server security profile.',
               });
             }
+            if (reqAction !== 'message' || body.sandbox === false) {
+              sendJson(res, 400, {
+                error:
+                  'QA Agent channels (QA-<SLUG>) only support read-only sandboxed bug-hunt message sessions.',
+                code: 'QA_AGENT_READONLY_ONLY',
+              });
+              return true;
+            }
+          }
+          if (
+            forceAgentSandbox &&
+            targetItem?.type === ITEM_AGENT_TYPE &&
+            (body.sandbox === false || ['work', 'orchestrate', 'merge'].includes(reqAction))
+          ) {
+            return sendFeatureDisabled(res, sendJson, 'handsOnAgents', {
+              cfg: effectiveCfg,
+              req,
+              authState: effectiveAuth,
+              pathname,
+              ip: getClientIp(req, { trustProxy: effectiveCfg?.trustProxy }),
+              logger: auditLogger,
+              nowFn,
+              message: 'Hands-on / mutating agent sessions are disabled by server security profile.',
+            });
           }
           const result = await store.enqueueSession({
             itemId,
@@ -778,14 +801,11 @@ export function createBoardHandlers({
       const itemId = dispatchMatch[1];
       const body = await readJsonBody(req);
       const forceAgentSandbox = !isFeatureEnabled(effectiveCfg, 'handsOnAgents');
-      if (forceAgentSandbox) {
-        const targetItem = await store.getItem(itemId);
-        const reqAction = String(body.action || 'plan').trim();
-        if (
-          targetItem?.type === 'agent' &&
-          (body.sandbox === false || ['work', 'orchestrate', 'merge'].includes(reqAction))
-        ) {
-          return sendFeatureDisabled(res, sendJson, 'handsOnAgents', {
+      const targetItem = await store.getItem(itemId);
+      const reqAction = String(body.action || 'plan').trim().toLowerCase();
+      if (targetItem?.type === ITEM_QA_AGENT_TYPE) {
+        if (!isFeatureEnabled(effectiveCfg, 'qaPlugins')) {
+          return sendFeatureDisabled(res, sendJson, 'qaPlugins', {
             cfg: effectiveCfg,
             req,
             authState: effectiveAuth,
@@ -793,9 +813,34 @@ export function createBoardHandlers({
             ip: getClientIp(req, { trustProxy: effectiveCfg?.trustProxy }),
             logger: auditLogger,
             nowFn,
-            message: 'Hands-on / mutating agent sessions are disabled by server security profile.',
+            message:
+              'QA Agent sessions are disabled because qaPlugins is disabled by server security profile.',
           });
         }
+        if (reqAction !== 'message' || body.sandbox === false) {
+          sendJson(res, 400, {
+            error:
+              'QA Agent channels (QA-<SLUG>) only support read-only sandboxed bug-hunt message sessions.',
+            code: 'QA_AGENT_READONLY_ONLY',
+          });
+          return true;
+        }
+      }
+      if (
+        forceAgentSandbox &&
+        targetItem?.type === ITEM_AGENT_TYPE &&
+        (body.sandbox === false || ['work', 'orchestrate', 'merge'].includes(reqAction))
+      ) {
+        return sendFeatureDisabled(res, sendJson, 'handsOnAgents', {
+          cfg: effectiveCfg,
+          req,
+          authState: effectiveAuth,
+          pathname,
+          ip: getClientIp(req, { trustProxy: effectiveCfg?.trustProxy }),
+          logger: auditLogger,
+          nowFn,
+          message: 'Hands-on / mutating agent sessions are disabled by server security profile.',
+        });
       }
       const result = await store.enqueueSession({
         itemId,

@@ -1083,6 +1083,8 @@ test('FEAT-095 QA HTTP API: auth/runner isolation, qaPlugins kill-switch, runner
     });
     assert.equal(bhDispatchRes.status, 201);
     const bhDispatch = await bhDispatchRes.json();
+    assert.equal(bhDispatch.targetItemId, 'QA-WEBAPP');
+    assert.equal(bhDispatch.session.item_id, 'QA-WEBAPP');
     assert.equal(bhDispatch.session.metadata.qa_mode, 'bug-hunt');
     assert.deepEqual(bhDispatch.session.metadata.qa_modules, ['auth']);
     assert.deepEqual(bhDispatch.session.metadata.qa_lenses, ['api-auth-sse-fuzzer']);
@@ -1170,6 +1172,7 @@ test('FEAT-095 QA HTTP API: auth/runner isolation, qaPlugins kill-switch, runner
       })
     ).json();
     assert.equal(tReverify.finding.status, 'reverify_requested');
+    assert.equal(tReverify.session.item_id, 'QA-WEBAPP');
     assert.equal(tReverify.session.metadata.qa_mode, 'bug-hunt');
 
     const tDismiss = await (

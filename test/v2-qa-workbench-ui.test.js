@@ -21,9 +21,19 @@ import {
   renderVisualHierarchyMapHtml,
 } from '../public/js/modules/qa-tree-visuals.js';
 import {
+  QA_FINDING_SEGMENTS,
+  classifyFindingSegment,
+  filterQaFindings,
+  computeDefaultTicketDraft,
+  renderFindingsMasterDetailHtml,
+} from '../public/js/modules/qa-findings-ui.js';
+import {
+  mergeQaAgentMessages,
+  renderQaAgentPaneHtml,
+} from '../public/js/modules/qa-agent-pane.js';
+import {
   createQaWorkbenchState,
   resolveQaStreamItemIds,
-  shouldIncludeQaLiveMessage,
   createQaWorkbenchController,
 } from '../public/js/modules/qa-workbench-controller.js';
 
@@ -582,14 +592,14 @@ test('FEAT-096 Project QA Workbench comments (open/applying/applied), findings t
     ],
   };
 
-  // 1. Inspector tab: comment states (open deletable, applying locked with item jump, applied resolved) + Apply 1 Comment (PR) + 1 applying
+  // 1. Functionality Tree tab: comment states (open deletable, applying locked with item jump, applied resolved) + Apply 1 Comment + 1 applying + collapsible technical metadata
   const inspectorHtml = renderProjectQaWorkbenchHtml({
     projectQa,
     uiState: {
       selectedNodeId: 'auth',
       focusedNodeId: 'auth',
       expandedIds: new Set(['auth', 'auth/login']),
-      rightTab: 'inspector',
+      activeTab: 'tree',
     },
     runners: { onlineRunners: 1 },
   });
@@ -597,7 +607,7 @@ test('FEAT-096 Project QA Workbench comments (open/applying/applied), findings t
   assert.ok(inspectorHtml.includes('role="treeitem"'));
   assert.ok(inspectorHtml.includes('aria-expanded="true"'));
   assert.ok(inspectorHtml.includes('aria-selected="true"'));
-  assert.ok(inspectorHtml.includes('Apply 1 Comment (PR)'));
+  assert.ok(inspectorHtml.includes('Apply 1 Comment'));
   assert.ok(inspectorHtml.includes('1 applying'));
   assert.ok(inspectorHtml.includes('Unknown Base'));
   assert.ok(inspectorHtml.includes('data-qa-delete-comment="c-open"'));
@@ -605,44 +615,68 @@ test('FEAT-096 Project QA Workbench comments (open/applying/applied), findings t
   assert.ok(inspectorHtml.includes('data-qa-open-item="FEAT-101"'));
   assert.ok(inspectorHtml.includes('qa-comment-status-applied'));
   assert.ok(inspectorHtml.includes('Dangling Code Paths'));
+  assert.ok(inspectorHtml.includes('data-qa-tech-details="true" open'));
   assert.equal(inspectorHtml.includes('<script>evil()</script>'), false);
   assert.equal(inspectorHtml.includes('<img src=x'), false);
   assert.equal(/<[^>]*\son[a-z]+\s*=/i.test(inspectorHtml), false, 'Rendered HTML must have zero inline on* handlers');
 
-  // 2. Findings tab: grouped Confirmed Blockers & UX Inconveniences + Proof-or-Silence + triage buttons
+  // 2. Findings & Tickets tab: segmented master-detail + structured Bug Report + Ticket Generator + secondary actions
   const findingsHtml = renderProjectQaWorkbenchHtml({
     projectQa,
-    uiState: { selectedNodeId: 'auth', expandedIds: new Set(['auth']), rightTab: 'findings' },
-    runners: { onlineRunners: 1 },
-  });
-  assert.ok(findingsHtml.includes('Confirmed Blockers (1)'));
-  assert.ok(findingsHtml.includes('UX Inconveniences (1)'));
-  assert.ok(findingsHtml.includes('Create Bug Ticket'));
-  assert.ok(findingsHtml.includes('Mark Intended Behavior'));
-  assert.ok(findingsHtml.includes('Re-verify Module'));
-  assert.ok(findingsHtml.includes('Dismiss'));
-  assert.ok(findingsHtml.includes('Reopen'));
-  assert.ok(findingsHtml.includes('data-qa-jump-node="auth/login/valid-login"'));
-  assert.equal(findingsHtml.includes('<script>evil()</script>'), false);
-  assert.equal(findingsHtml.includes('<img src=x'), false);
-  assert.equal(/<[^>]*\son[a-z]+\s*=/i.test(findingsHtml), false);
-
-  // 3. QA Chat & Runs tab + kill-switch disabled state
-  const chatHtml = renderProjectQaWorkbenchHtml({
-    projectQa: { ...projectQa, qaPluginsEnabled: false },
     uiState: {
       selectedNodeId: 'auth',
       expandedIds: new Set(['auth']),
-      rightTab: 'chat',
+      activeTab: 'findings',
+      findingsSegment: 'open',
+    },
+    runners: { onlineRunners: 1 },
+  });
+  assert.ok(findingsHtml.includes('data-qa-findings-segment="open"'));
+  assert.ok(findingsHtml.includes('data-qa-findings-segment="ticketed"'));
+  assert.ok(findingsHtml.includes('data-qa-findings-segment="triaged"'));
+  assert.ok(findingsHtml.includes('Bug Explanation &amp; Impact'));
+  assert.ok(findingsHtml.includes('Expected vs. Actual'));
+  assert.ok(findingsHtml.includes('Reproduction Steps'));
+  assert.ok(findingsHtml.includes('Verified Tool Evidence'));
+  assert.ok(findingsHtml.includes('Unified Ticket Generator'));
+  assert.ok(findingsHtml.includes('Create Bug Ticket'));
+  assert.ok(findingsHtml.includes('Mark Intended Behavior'));
+  assert.ok(findingsHtml.includes('Re-verify'));
+  assert.ok(findingsHtml.includes('Dismiss'));
+  assert.ok(findingsHtml.includes('data-qa-jump-node="auth/login/valid-login"'));
+  assert.equal(findingsHtml.includes('<script>evil()</script>'), false);
+  assert.equal(findingsHtml.includes('<img src=x'), false);
+  assert.equal(/<[^>]*\son[a-z]+\s*=/i.test(findingsHtml.replace(/"[^"]*"/g, '""')), false);
+
+  // Triaged segment exposes Reopen action on dismissed finding
+  const triagedHtml = renderProjectQaWorkbenchHtml({
+    projectQa,
+    uiState: {
+      selectedNodeId: 'auth',
+      activeTab: 'findings',
+      findingsSegment: 'triaged',
+    },
+    runners: { onlineRunners: 1 },
+  });
+  assert.ok(triagedHtml.includes('Reopen'));
+
+  // 3. Dedicated QA Agent tab + kill-switch disabled state
+  const chatHtml = renderProjectQaWorkbenchHtml({
+    projectQa: { ...projectQa, qaAgentItemId: 'QA-HANDOFF', qaPluginsEnabled: false },
+    uiState: {
+      selectedNodeId: 'auth',
+      expandedIds: new Set(['auth']),
+      activeTab: 'agent',
+      agentScopeOpen: true,
       composerModules: ['auth'],
       composerLenses: ['api-auth-sse-fuzzer'],
     },
     liveFeed: [{ sender: 'QA Agent', kind: 'text', text: `Live event ${xss}` }],
     qaPluginsEnabled: false,
   });
-  assert.ok(chatHtml.includes('Live QA Stream'));
-  assert.ok(chatHtml.includes('Recent QA Runs (1)'));
-  assert.ok(chatHtml.includes('QA Agent Composer'));
+  assert.ok(chatHtml.includes('Live QA-HANDOFF Stream'));
+  assert.ok(chatHtml.includes('Run History (1)'));
+  assert.ok(chatHtml.includes('Ask QA Agent / Run Targeted Check'));
   assert.ok(chatHtml.includes('QA Plugins Disabled'));
   assert.ok(chatHtml.includes('data-qa-toggle-composer-module="auth"'));
   assert.ok(chatHtml.includes('data-qa-toggle-composer-lens="api-auth-sse-fuzzer"'));
@@ -655,6 +689,8 @@ test('FEAT-096 static wiring checks: index.html QA nav, api.js QA endpoints, and
   const indexHtml = fs.readFileSync(path.resolve('public/index.html'), 'utf8');
   const apiJs = fs.readFileSync(path.resolve('public/js/api.js'), 'utf8');
   const qaJs = fs.readFileSync(path.resolve('public/js/modules/qa-workbench.js'), 'utf8');
+  const findingsJs = fs.readFileSync(path.resolve('public/js/modules/qa-findings-ui.js'), 'utf8');
+  const agentPaneJs = fs.readFileSync(path.resolve('public/js/modules/qa-agent-pane.js'), 'utf8');
 
   assert.ok(indexHtml.includes('id="navQa"'));
   assert.ok(indexHtml.includes('data-view="qa"'));
@@ -674,8 +710,15 @@ test('FEAT-096 static wiring checks: index.html QA nav, api.js QA endpoints, and
   ]) {
     assert.ok(apiJs.includes(`${method}:`), `public/js/api.js must expose api.${method}`);
   }
+  assert.ok(apiJs.includes('qaMessagesLimit'), 'api.getProjectQa must support qaMessagesLimit');
 
-  assert.equal(/<[^>]*\son[a-z]+\s*=\s*['"]/i.test(qaJs), false, 'qa-workbench.js must have zero inline on* handlers');
+  for (const [name, src] of [
+    ['qa-workbench.js', qaJs],
+    ['qa-findings-ui.js', findingsJs],
+    ['qa-agent-pane.js', agentPaneJs],
+  ]) {
+    assert.equal(/<[^>]*\son[a-z]+\s*=\s*['"]/i.test(src), false, `${name} must have zero inline on* handlers`);
+  }
 });
 
 test('FEAT-096 review fix: unmapped/root-level comments stay visible when a tree node is selected', () => {
@@ -699,7 +742,7 @@ test('FEAT-096 review fix: unmapped/root-level comments stay visible when a tree
       selectedNodeId: 'auth',
       focusedNodeId: 'auth',
       expandedIds: new Set(['auth']),
-      rightTab: 'inspector',
+      activeTab: 'tree',
     },
   });
 
@@ -711,39 +754,29 @@ test('FEAT-096 review fix: unmapped/root-level comments stay visible when a tree
   assert.ok(html.includes('data-qa-delete-comment="c-orphan"'));
 });
 
-test('FEAT-096 review fix: QA stream subscribes to stage-qa ticket items + AGENT-<SLUG> and filters out non-QA agent messages', async () => {
+test('FEAT-108 dedicated QA-<SLUG> streaming: subscribes strictly to QA-<SLUG> + stage-qa tickets (never AGENT-<SLUG>) and preserves focus', async () => {
   assert.equal(isQaSession({ metadata: { qa_mode: 'bug-hunt' } }), true);
   assert.equal(isQaSession({ metadata: { stage: 'qa' } }), true);
   assert.equal(isQaSession({ metadata: { stage: 'implement' } }), false);
 
   const itemIds = resolveQaStreamItemIds({
     projectSlug: 'handoff',
-    canonicalAgentId: 'AGENT-HANDOFF',
+    qaAgentItemId: 'QA-HANDOFF',
     activeSessions: [
       { id: 's-qa-ticket', project: 'handoff', item_id: 'FEAT-096', status: 'running', metadata: { stage: 'qa' } },
+      { id: 's-legacy-agent', project: 'handoff', item_id: 'AGENT-HANDOFF', status: 'running', metadata: { qa_mode: 'bug-hunt' } },
       { id: 's-other-proj', project: 'other', item_id: 'FEAT-100', status: 'running', metadata: { stage: 'qa' } },
       { id: 's-non-qa', project: 'handoff', item_id: 'FEAT-097', status: 'running', metadata: { stage: 'implement' } },
     ],
   });
-  assert.deepEqual(itemIds, ['AGENT-HANDOFF', 'FEAT-096']);
+  assert.deepEqual(itemIds, ['FEAT-096', 'QA-HANDOFF']);
+  assert.equal(itemIds.includes('AGENT-HANDOFF'), false, 'QA stream must never subscribe to AGENT-<SLUG>');
 
-  // Non-QA AGENT message must be excluded; active QA session message must be included
-  assert.equal(
-    shouldIncludeQaLiveMessage({
-      message: { session_id: 's-advisor-chat', content: 'Regular advisor chat' },
-      activeQaSessionIds: new Set(['s-qa-1']),
-    }),
-    false
-  );
-  assert.equal(
-    shouldIncludeQaLiveMessage({
-      message: { session_id: 's-qa-1', content: 'Probing /api/health' },
-      activeQaSessionIds: new Set(['s-qa-1']),
-    }),
-    true
-  );
+  // Falls back cleanly to getQaAgentItemId(slug) when qaAgentItemId omitted
+  assert.deepEqual(resolveQaStreamItemIds({ projectSlug: 'my-app', activeSessions: [] }), ['QA-MY-APP']);
+  assert.deepEqual(resolveQaStreamItemIds({ projectSlug: 'general', activeSessions: [] }), []);
 
-  // Full controller verification: stream filtering, focus restoration on Enter/SSE, and single-fetch qa_updated
+  // Full controller verification: QA-<SLUG> direct stream, non-QA ticket filtering, focus restoration on Enter/SSE, and single-fetch qa_updated
   let overviewCalls = 0;
   let projectQaCalls = 0;
   let streamSubscriptions = [];
@@ -783,6 +816,8 @@ test('FEAT-096 review fix: QA stream subscribes to stage-qa ticket items + AGENT
     project: { slug: 'handoff', name: 'Handoff' },
     qaPluginsEnabled: true,
     onboardingStatus: 'ready',
+    qaAgentItemId: 'QA-HANDOFF',
+    qaMessages: [],
     state: {
       manifest_present: true,
       manifest_valid: true,
@@ -811,28 +846,35 @@ test('FEAT-096 review fix: QA stream subscribes to stage-qa ticket items + AGENT
       latestStreamHandlers = handlers;
       return { close: () => {}, isClosed: () => false, reconnect: () => {} };
     },
-    canonicalAgentIdForProject: (s) => `AGENT-${s.toUpperCase()}`,
     getState: () => appState,
     getContainer: () => mockContainer,
   });
 
   await controller.refreshView({ slug: 'handoff' });
-  assert.deepEqual(streamSubscriptions[0], ['AGENT-HANDOFF', 'FEAT-096']);
+  assert.deepEqual(streamSubscriptions[0], ['FEAT-096', 'QA-HANDOFF']);
+  assert.equal(appState.qa.activeTab, 'tree', 'Zero open findings defaults to Functionality Tree tab');
   assert.equal(overviewCalls, 1);
   assert.equal(projectQaCalls, 1);
 
-  // Incoming non-QA message on AGENT-HANDOFF must NOT enter liveFeed
+  // Incoming message on dedicated QA-HANDOFF channel enters liveFeed directly without metadata filter
   latestStreamHandlers.message({
-    message: { session_id: 'unrelated-advisor', sender_name: 'agy', content: 'Private advisor reply' },
+    message: { id: 'm-qa-1', item_id: 'QA-HANDOFF', sender_name: 'qa-agent', content: 'Checking /api/health' },
   });
-  assert.equal((appState.qa.liveFeedByProject.handoff || []).length, 0);
+  assert.equal(appState.qa.liveFeedByProject.handoff.length, 1);
+  assert.equal(appState.qa.liveFeedByProject.handoff[0].id, 'm-qa-1');
+
+  // Incoming unrelated ticket message must NOT enter liveFeed
+  latestStreamHandlers.message({
+    message: { id: 'm-other', item_id: 'FEAT-096', session_id: 'unrelated-impl', sender_name: 'agy', content: 'Implementer note' },
+  });
+  assert.equal(appState.qa.liveFeedByProject.handoff.length, 1);
 
   // Incoming live stage-qa message on FEAT-096 MUST enter liveFeed
   latestStreamHandlers.message({
-    message: { session_id: 's-stage-qa', sender_name: 'qa-verifier', content: 'Running qa_http_probe' },
+    message: { id: 'm-stage-1', item_id: 'FEAT-096', session_id: 's-stage-qa', sender_name: 'qa-verifier', content: 'Running qa_http_probe' },
   });
-  assert.equal(appState.qa.liveFeedByProject.handoff.length, 1);
-  assert.ok(appState.qa.liveFeedByProject.handoff[0].text.includes('Running qa_http_probe'));
+  assert.equal(appState.qa.liveFeedByProject.handoff.length, 2);
+  assert.ok(appState.qa.liveFeedByProject.handoff[1].text.includes('Running qa_http_probe'));
 
   // W3C APG focus preserved across background SSE re-render when a treeitem has focus
   focusedIds = [];
@@ -1125,7 +1167,7 @@ test('FEAT-103 Blind-Spots Drawer, Dual Outline/Visual Map, Surface Filters, Ric
       blindSpotsOpen: true,
       selectedNodeId: 'auth/login/valid-login',
       expandedIds: new Set(['auth', 'auth/login', 'board', 'board/cards']),
-      rightTab: 'inspector',
+      activeTab: 'tree',
     },
   });
 
@@ -1181,7 +1223,7 @@ test('FEAT-103 Blind-Spots Drawer, Dual Outline/Visual Map, Surface Filters, Ric
     uiState: {
       viewMode: 'visual-map',
       selectedNodeId: 'board',
-      rightTab: 'inspector',
+      activeTab: 'tree',
     },
   });
   assert.ok(vmapHtml.includes('data-qa-visual-map="true"'));
@@ -1262,7 +1304,6 @@ test('FEAT-103 controller wires L2 Hunt Feature, L1 Deepen Module, Cover Blind S
       },
     },
     connectMultiItemStream: () => ({ close: () => {}, isClosed: () => false, reconnect: () => {} }),
-    canonicalAgentIdForProject: (s) => `AGENT-${s.toUpperCase()}`,
     getState: () => appState,
     getContainer: () => mockContainer,
   });
@@ -1321,9 +1362,9 @@ test('FEAT-103 controller wires L2 Hunt Feature, L1 Deepen Module, Cover Blind S
   assert.equal(applyTreeCalls[1].data.moduleId, 'board');
   assert.deepEqual(applyTreeCalls[1].data.unmappedPaths, ['src/core/foo.js', 'public/index.html']);
 
-  // Prefill comment fallback populates inspector textarea
+  // Prefill comment fallback switches to tree tab and populates inspector textarea
   dispatchClick({ qaPrefillComment: 'Add MCP tool coverage' }, '[data-qa-prefill-comment]');
-  assert.equal(appState.qa.rightTab, 'inspector');
+  assert.equal(appState.qa.activeTab, 'tree');
   assert.equal(commentInput.value, 'Add MCP tool coverage');
 });
 
@@ -1425,7 +1466,7 @@ test('FEAT-103 review fix: W3C APG keyboard order matches domain-grouped Outline
     uiState: {
       viewMode: 'outline',
       expandedIds: new Set(['ui-mod']),
-      rightTab: 'inspector',
+      activeTab: 'tree',
     },
     qaPluginsEnabled: false,
   });
@@ -1464,4 +1505,558 @@ test('FEAT-103 review fix: W3C APG keyboard order matches domain-grouped Outline
   });
   assert.equal(drawerHtml.includes('data-qa-cover-path='), false);
   assert.ok(drawerHtml.includes('data-qa-prefill-comment='));
+});
+
+
+test('FEAT-108 qa-findings-ui: master-detail segments, structured Bug Report, legacy fallback, inline Ticket Generator & XSS safety', () => {
+  assert.deepEqual(
+    QA_FINDING_SEGMENTS.map((s) => s.id),
+    ['open', 'ticketed', 'triaged']
+  );
+
+  const xss = '<img src=x onerror="alert(1)"><script>steal()</script>';
+  const findings = [
+    {
+      id: 'f-open-ux',
+      tier: 'inconvenience',
+      status: 'open',
+      run_id: 'run-1',
+      last_seen_run_id: 'run-2',
+      occurrence_count: 1,
+      title: 'Minor tooltip overlap',
+      tool: 'qa_browser_snapshot',
+      route: '/board',
+      evidence: 'Tooltip overlaps border',
+      repro: 'Hover card badge',
+    },
+    {
+      id: 'f-open-blocker',
+      tier: 'blocker',
+      status: 'open',
+      run_id: 'run-1',
+      last_seen_run_id: 'run-2',
+      occurrence_count: 3,
+      module_id: 'auth',
+      feature_id: 'login',
+      node_id: 'auth/login/valid-login',
+      surface: 'api',
+      suggested_priority: 'critical',
+      title: `Login returns 500 ${xss}`,
+      summary: `POST /api/auth/login crashes on valid body ${xss}`,
+      expected: 'Returns 200 with HttpOnly session cookie',
+      actual: 'Returns 500 Internal Server Error',
+      impact: 'Operators cannot sign in',
+      repro: '1. POST /api/auth/login\n2. Observe 500',
+      evidence: 'status=500 body={"error":"boom"}',
+      tool: 'qa_http_probe',
+      route: '/api/auth/login',
+    },
+    {
+      id: 'f-ticketed',
+      tier: 'blocker',
+      status: 'ticket_created',
+      linked_item_id: 'BUG-042',
+      triage_note: 'Confirmed on staging',
+      run_id: 'run-1',
+      title: 'SSE drops after 30s',
+      tool: 'qa_sse_probe',
+      route: '/api/events',
+    },
+    {
+      id: 'f-triaged',
+      tier: 'inconvenience',
+      status: 'intended_behavior',
+      run_id: 'run-2',
+      title: 'Rate limit returns 429',
+    },
+  ];
+
+  assert.equal(classifyFindingSegment(findings[0]), 'open');
+  assert.equal(classifyFindingSegment(findings[2]), 'ticketed');
+  assert.equal(classifyFindingSegment(findings[3]), 'triaged');
+
+  // Open findings sort blockers ahead of UX inconveniences
+  const openList = filterQaFindings(findings, { segment: 'open' });
+  assert.deepEqual(
+    openList.map((f) => f.id),
+    ['f-open-blocker', 'f-open-ux']
+  );
+
+  // Run filter matches run_id OR last_seen_run_id
+  const run2Open = filterQaFindings(findings, { segment: 'open', runId: 'run-2' });
+  assert.equal(run2Open.length, 2);
+  const run2Ticketed = filterQaFindings(findings, { segment: 'ticketed', runId: 'run-2' });
+  assert.equal(run2Ticketed.length, 0);
+
+  // Default draft honors suggested_priority and tier labels
+  const draft = computeDefaultTicketDraft(findings[1]);
+  assert.equal(draft.priority, 'critical');
+  assert.equal(draft.labels, 'qa, bug-hunt');
+  assert.equal(draft.dispatchNow, false);
+  assert.equal(draft.dispatchAction, 'orchestrate');
+
+  const uxDraft = computeDefaultTicketDraft(findings[0]);
+  assert.equal(uxDraft.priority, 'low');
+  assert.equal(uxDraft.labels, 'qa, ux-friction');
+
+  // Structured Bug Report + Ticket Generator with opt-in dispatchNow=true
+  const openHtml = renderFindingsMasterDetailHtml({
+    findings,
+    selectedFindingId: 'f-open-blocker',
+    segment: 'open',
+    runFilterId: 'run-2',
+    draft: { ...draft, dispatchNow: true, dispatchAction: 'plan', note: 'Urgent fix' },
+    qaPluginsEnabled: false,
+    projectSlug: 'handoff',
+  });
+  assert.ok(openHtml.includes('×3'));
+  assert.ok(openHtml.includes('Bug Explanation &amp; Impact'));
+  assert.ok(openHtml.includes('Operators cannot sign in'));
+  assert.ok(openHtml.includes('Expected vs. Actual'));
+  assert.ok(openHtml.includes('Returns 200 with HttpOnly session cookie'));
+  assert.ok(openHtml.includes('Returns 500 Internal Server Error'));
+  assert.ok(openHtml.includes('Reproduction Steps'));
+  assert.ok(openHtml.includes('Verified Tool Evidence'));
+  assert.ok(openHtml.includes('Jump to Tree'));
+  assert.ok(openHtml.includes('data-qa-clear-run-filter="true"'));
+  assert.ok(openHtml.includes('Create &amp; Dispatch Bug Ticket'));
+  assert.ok(openHtml.includes('disabled title="QA plugins disabled"'));
+  assert.equal(openHtml.includes('<script>steal()</script>'), false);
+  assert.equal(openHtml.includes('<img src=x'), false);
+  assert.equal(/<[^>]*\son[a-z]+\s*=/i.test(openHtml.replace(/"[^"]*"/g, '""')), false);
+
+  // Legacy finding without structured fields renders graceful fallbacks
+  const legacyHtml = renderFindingsMasterDetailHtml({
+    findings,
+    selectedFindingId: 'f-open-ux',
+    segment: 'open',
+    qaPluginsEnabled: true,
+    projectSlug: 'handoff',
+  });
+  assert.ok(legacyHtml.includes('Non-blocking UX or usability friction.'));
+  assert.ok(legacyHtml.includes('Behavior matches the declared contract'));
+  assert.ok(legacyHtml.includes('Create Bug Ticket'));
+
+  // Ticketed finding shows linked BUG-042 card instead of duplicate ticket form
+  const ticketedHtml = renderFindingsMasterDetailHtml({
+    findings,
+    selectedFindingId: 'f-ticketed',
+    segment: 'ticketed',
+    qaPluginsEnabled: true,
+    projectSlug: 'handoff',
+  });
+  assert.ok(ticketedHtml.includes('Ticket Created'));
+  assert.ok(ticketedHtml.includes('data-qa-open-item="BUG-042"'));
+  assert.ok(ticketedHtml.includes('Confirmed on staging'));
+  assert.equal(ticketedHtml.includes('data-qa-ticket-form="true"'), false);
+});
+
+test('FEAT-108 qa-agent-pane: message deduplication, dedicated QA-<SLUG> channel, collapsible scope, run drilldown & XSS safety', () => {
+  const xss = '<img src=x onerror="alert(1)"><script>x()</script>';
+  const merged = mergeQaAgentMessages(
+    [
+      { id: 'm1', sender_name: 'qa-agent', kind: 'text', content: 'Persisted start', created_at: '2027-01-01T00:00:00Z' },
+      { id: 'm2', sender_name: 'qa-agent', kind: 'text', content: 'Persisted probe', created_at: '2027-01-01T00:01:00Z' },
+    ],
+    [
+      { id: 'm2', sender: 'qa-agent', kind: 'text', text: 'Duplicate SSE probe', at: '2027-01-01T00:01:00Z' },
+      { id: 'm3', sender: 'qa-agent', kind: 'status', text: 'Live finish', at: '2027-01-01T00:02:00Z' },
+    ]
+  );
+  assert.deepEqual(
+    merged.map((m) => m.id),
+    ['m1', 'm2', 'm3']
+  );
+
+  const html = renderQaAgentPaneHtml({
+    qaAgentItemId: 'QA-HANDOFF',
+    qaMessages: [{ id: 'm1', sender_name: 'qa-agent', content: `Probing /api/health ${xss}` }],
+    liveFeed: [{ id: 'm1', sender: 'qa-agent', text: 'Duplicate' }],
+    runs: [
+      {
+        id: 'run-42',
+        mode: 'bug_hunt',
+        verdict: 'FAIL',
+        branch: 'feat/test',
+        item_id: 'QA-HANDOFF',
+        scope_module_ids: ['auth'],
+        summary: `Found login blocker ${xss}`,
+      },
+    ],
+    findings: [
+      { id: 'f1', run_id: 'run-42', status: 'open', tier: 'blocker', title: 'Login 500' },
+      { id: 'f2', last_seen_run_id: 'run-42', status: 'open', tier: 'inconvenience', title: 'Toast clip' },
+    ],
+    allModules: [{ id: 'auth', name: 'Authentication' }],
+    selectedModules: ['auth'],
+    selectedLenses: ['api-auth-sse-fuzzer'],
+    lenses: QA_WORKBENCH_LENSES,
+    scopeOpen: true,
+    isLiveRunning: true,
+    qaPluginsEnabled: true,
+    projectSlug: 'handoff',
+  });
+
+  assert.ok(html.includes('data-qa-agent-channel="QA-HANDOFF"'));
+  assert.ok(html.includes('qa-status-pill is-running'));
+  assert.ok(html.includes('Scope (2)'));
+  assert.ok(html.includes('data-qa-agent-scope-drawer="true"'));
+  assert.ok(html.includes('Live QA-HANDOFF Stream (1)'));
+  assert.ok(html.includes('data-qa-filter-run-findings="run-42"'));
+  assert.ok(html.includes('2 findings'));
+  assert.equal(html.includes('data-qa-open-item="QA-HANDOFF"'), false, 'Run cards should not link back to QA-<SLUG> drawer');
+  assert.equal(html.includes('<script>x()</script>'), false);
+  assert.equal(html.includes('<img src=x'), false);
+  assert.equal(/<[^>]*\son[a-z]+\s*=/i.test(html), false);
+});
+
+test('FEAT-108 progressive disclosure: single-row header, 3 top-level sub-tabs, filter popover + active chips & collapsible tech metadata', () => {
+  const html = renderProjectQaWorkbenchHtml({
+    projectQa: {
+      project: { slug: 'handoff', name: 'Handoff' },
+      onboardingStatus: 'ready',
+      qaAgentItemId: 'QA-HANDOFF',
+      qaPluginsEnabled: true,
+      state: {
+        manifest_present: true,
+        manifest_valid: true,
+        schema_version: 2,
+        tree_snapshot: {
+          ...makeSampleTreeSnapshot(),
+          completeness: { completenessPct: 80, blindSpotCount: 2, unmappedFiles: ['src/a.js', 'src/b.js'] },
+        },
+      },
+      staleness: { summary: { total: 2, stale: 0, fresh: 2 }, modulesById: {} },
+      runs: [],
+      findings: [{ id: 'f-1', tier: 'blocker', status: 'open', title: 'Crash on submit' }],
+      comments: [{ id: 'c-1', node_id: 'auth', status: 'open', comment: 'Add edge case' }],
+    },
+    uiState: {
+      activeTab: 'tree',
+      filter: 'failing',
+      surfaceFilter: 'api',
+      blindSpotsOpen: false,
+      selectedNodeId: 'auth',
+      expandedIds: new Set(['auth']),
+    },
+    runners: {
+      onlineRunners: 1,
+      active: [{ id: 's-qa', project: 'handoff', status: 'running', metadata: { qa_mode: 'bug-hunt' } }],
+    },
+  });
+
+  // Single-row header elements
+  assert.ok(html.includes('data-qa-project-header="true"'));
+  assert.ok(html.includes('QA-HANDOFF'));
+  assert.ok(html.includes('Running'));
+  assert.ok(html.includes('Open Findings (1)'));
+  assert.ok(html.includes('Blind Spots (2)'));
+  assert.ok(html.includes('Apply 1 Comment'));
+  assert.ok(html.includes('Refresh Tree'));
+  assert.ok(html.includes('Run Bug Hunt'));
+  // Blind-spots drawer stays collapsed until toggled open
+  assert.equal(html.includes('data-qa-blind-spots-drawer="true"'), false);
+
+  // 3 top-level sub-tabs
+  assert.ok(html.includes('data-qa-main-tab="findings"'));
+  assert.ok(html.includes('data-qa-main-tab="tree"'));
+  assert.ok(html.includes('data-qa-main-tab="agent"'));
+
+  // Compact filter popover + active removable chips
+  assert.ok(html.includes('data-qa-filter-popover="true"'));
+  assert.ok(html.includes('data-qa-active-filters="true"'));
+  assert.ok(html.includes('data-qa-clear-filter="true"'));
+  assert.ok(html.includes('data-qa-clear-surface="true"'));
+
+  // Technical metadata is collapsed by default when there are no dangling warnings
+  assert.ok(html.includes('<details class="qa-tech-details" data-qa-tech-details="true">'));
+});
+
+test('FEAT-108 controller: defaults to Findings when open findings > 0, submits inline Ticket Generator, filters by run & clears filter chips', async () => {
+  const triageCalls = [];
+  let dataChangedCalls = 0;
+  let runnersChangedCalls = 0;
+  const listeners = new Map();
+  const mockContainer = {
+    innerHTML: '',
+    ownerDocument: { activeElement: null },
+    contains: () => false,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => listeners.set(ev, fn),
+  };
+
+  const appState = {
+    view: 'qa',
+    project: 'handoff',
+    projects: [{ slug: 'handoff', name: 'Handoff' }],
+    config: { features: { qaPlugins: true } },
+    runners: { onlineRunners: 1, active: [] },
+    qa: createQaWorkbenchState(),
+  };
+
+  const findings = [
+    {
+      id: 'f-1',
+      tier: 'blocker',
+      status: 'open',
+      run_id: 'run-9',
+      module_id: 'auth',
+      feature_id: 'login',
+      node_id: 'auth/login/valid-login',
+      title: 'Auth 500 error',
+      suggested_priority: 'high',
+    },
+  ];
+
+  const controller = createQaWorkbenchController({
+    api: {
+      getQaOverview: async () => ({ ok: true, qaPluginsEnabled: true, projects: [] }),
+      getProjectQa: async () => ({
+        project: { slug: 'handoff', name: 'Handoff' },
+        qaPluginsEnabled: true,
+        onboardingStatus: 'ready',
+        qaAgentItemId: 'QA-HANDOFF',
+        qaMessages: [],
+        state: {
+          manifest_present: true,
+          manifest_valid: true,
+          schema_version: 2,
+          tree_snapshot: makeSampleTreeSnapshot(),
+        },
+        staleness: { summary: { total: 2, stale: 0, fresh: 2 }, modulesById: {} },
+        runs: [{ id: 'run-9', mode: 'bug_hunt', verdict: 'FAIL' }],
+        findings,
+        comments: [],
+      }),
+      triageQaFinding: async (slug, findingId, data) => {
+        triageCalls.push({ slug, findingId, data });
+        return { ok: true, item: { id: 'BUG-108' }, finding: { ...findings[0], status: 'ticket_created', linked_item_id: 'BUG-108' } };
+      },
+    },
+    connectMultiItemStream: () => ({ close: () => {}, isClosed: () => false, reconnect: () => {} }),
+    getState: () => appState,
+    getContainer: () => mockContainer,
+    onDataChanged: async () => {
+      dataChangedCalls += 1;
+    },
+    onRunnersChanged: async () => {
+      runnersChangedCalls += 1;
+    },
+  });
+
+  await controller.refreshView({ slug: 'handoff' });
+  assert.equal(appState.qa.activeTab, 'findings', 'Open findings > 0 must default activeTab to findings');
+
+  const dispatchClick = (dataset, attrSelector) => {
+    const fn = listeners.get('click');
+    const el = { dataset };
+    fn({
+      stopPropagation: () => {},
+      target: { closest: (sel) => (sel === attrSelector ? el : null) },
+    });
+  };
+
+  // Toggle QA Agent scope drawer & filter findings by run from Run History card
+  dispatchClick({ qaMainTab: 'agent' }, '[data-qa-main-tab]');
+  assert.equal(appState.qa.activeTab, 'agent');
+  dispatchClick({}, '[data-qa-toggle-scope]');
+  assert.equal(appState.qa.agentScopeOpen, true);
+  dispatchClick({ qaFilterRunFindings: 'run-9' }, '[data-qa-filter-run-findings]');
+  assert.equal(appState.qa.activeTab, 'findings');
+  assert.equal(appState.qa.findingsRunFilter, 'run-9');
+  assert.equal(appState.qa.findingsSegment, 'open');
+
+  // Clear run filter chip
+  dispatchClick({}, '[data-qa-clear-run-filter]');
+  assert.equal(appState.qa.findingsRunFilter, '');
+
+  // Inline Ticket Generator draft edit + submit with dispatchNow=true
+  const changeFn = listeners.get('change');
+  changeFn({
+    target: {
+      type: 'checkbox',
+      checked: true,
+      dataset: { qaTicketField: 'dispatchNow' },
+      matches: (sel) => sel === '[data-qa-ticket-field]',
+      closest: (sel) => (sel === '[data-qa-ticket-form]' ? { dataset: { qaFindingId: 'f-1' } } : null),
+    },
+  });
+  assert.equal(appState.qa.ticketDraftsByFinding['f-1'].dispatchNow, true);
+
+  // Submit ticket form with FormData-compatible mock
+  const origFormData = globalThis.FormData;
+  globalThis.FormData = class MockFormData {
+    constructor(form) {
+      this._map = form._values;
+    }
+    get(k) {
+      return this._map[k] ?? null;
+    }
+  };
+  try {
+    const submitFn = listeners.get('submit');
+    submitFn({
+      preventDefault: () => {},
+      target: {
+        dataset: { qaFindingId: 'f-1' },
+        _values: {
+          title: 'Custom Login 500 Ticket',
+          priority: 'critical',
+          labels: 'qa, auth',
+          note: 'Repro verified locally',
+          dispatchAction: 'plan',
+        },
+        matches: (sel) => sel === '[data-qa-ticket-form]',
+        querySelector: (sel) =>
+          sel === '[name="dispatchNow"]'
+            ? { checked: true }
+            : sel === '[name="dispatchAction"]'
+              ? { value: 'plan' }
+              : null,
+      },
+    });
+    await new Promise((r) => setTimeout(r, 15));
+  } finally {
+    globalThis.FormData = origFormData;
+  }
+
+  assert.equal(triageCalls.length, 1);
+  assert.deepEqual(triageCalls[0], {
+    slug: 'handoff',
+    findingId: 'f-1',
+    data: {
+      action: 'create_ticket',
+      title: 'Custom Login 500 Ticket',
+      priority: 'critical',
+      labels: 'qa, auth',
+      note: 'Repro verified locally',
+      dispatchNow: true,
+      dispatchAction: 'plan',
+    },
+  });
+  assert.equal(appState.qa.findingsSegment, 'ticketed');
+  assert.equal(appState.qa.selectedFindingId, 'f-1');
+  assert.equal(appState.qa.ticketDraftsByFinding['f-1'], undefined);
+  assert.equal(dataChangedCalls, 1);
+  assert.equal(runnersChangedCalls, 1);
+
+  // Active tree filter chip clearing
+  appState.qa.filter = 'stale';
+  appState.qa.surfaceFilter = 'ui';
+  dispatchClick({}, '[data-qa-clear-filter]');
+  assert.equal(appState.qa.filter, 'all');
+  dispatchClick({}, '[data-qa-clear-surface]');
+  assert.equal(appState.qa.surfaceFilter, 'all');
+});
+
+
+test('FEAT-108 review fix: Tree Filter Popover anchors left with overflow visible on .qa-tree-pane (never clipped off-left or bottom)', () => {
+  const stylesCss = fs.readFileSync(path.resolve('public/styles.css'), 'utf8');
+
+  // .qa-tree-pane must keep overflow: visible so the filter popover is not clipped on wrapped rows or short trees
+  assert.match(stylesCss, /\.qa-tree-pane\s*\{[^}]*overflow:\s*visible;/);
+  // .qa-tree-toolbar preserves rounded top corners now that .qa-tree-pane is overflow: visible
+  assert.match(stylesCss, /\.qa-tree-toolbar\s*\{[^}]*border-radius:/);
+  // .qa-filter-popover-panel anchors to left: 0; right: auto (not right: 0) with responsive width
+  const panelBlock = stylesCss.match(/\.qa-filter-popover-panel\s*\{[^}]*\}/);
+  assert.ok(panelBlock, '.qa-filter-popover-panel CSS rule must exist');
+  assert.match(panelBlock[0], /left:\s*0;/);
+  assert.match(panelBlock[0], /right:\s*auto;/);
+  assert.equal(/right:\s*0;/.test(panelBlock[0]), false, '.qa-filter-popover-panel must not anchor to right: 0');
+});
+
+test('FEAT-108 review fix: QA-<SLUG> live Idle/Running status pill re-renders on runners.active and session_update across all 3 tabs', async () => {
+  let latestStreamHandlers = null;
+  let runnersChangedCalls = 0;
+  const mockContainer = {
+    innerHTML: '',
+    ownerDocument: { activeElement: null },
+    contains: () => false,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  };
+
+  const appState = {
+    view: 'qa',
+    project: 'handoff',
+    projects: [{ slug: 'handoff', name: 'Handoff' }],
+    config: { features: { qaPlugins: true } },
+    runners: { onlineRunners: 1, active: [] },
+    qa: createQaWorkbenchState(),
+  };
+
+  const controller = createQaWorkbenchController({
+    api: {
+      getQaOverview: async () => ({ ok: true, qaPluginsEnabled: true, projects: [] }),
+      getProjectQa: async () => ({
+        project: { slug: 'handoff', name: 'Handoff' },
+        qaPluginsEnabled: true,
+        onboardingStatus: 'ready',
+        qaAgentItemId: 'QA-HANDOFF',
+        qaMessages: [],
+        state: {
+          manifest_present: true,
+          manifest_valid: true,
+          schema_version: 2,
+          tree_snapshot: makeSampleTreeSnapshot(),
+        },
+        staleness: { summary: { total: 2, stale: 0, fresh: 2 }, modulesById: {} },
+        runs: [],
+        findings: [{ id: 'f-open', tier: 'blocker', status: 'open', title: 'Open blocker' }],
+        comments: [],
+      }),
+    },
+    connectMultiItemStream: (_ids, handlers) => {
+      latestStreamHandlers = handlers;
+      return { close: () => {}, isClosed: () => false, reconnect: () => {} };
+    },
+    getState: () => appState,
+    getContainer: () => mockContainer,
+    onRunnersChanged: async () => {
+      runnersChangedCalls += 1;
+    },
+  });
+
+  // Initial load with open finding starts on Findings & Tickets tab in Idle state
+  await controller.refreshView({ slug: 'handoff' });
+  assert.equal(appState.qa.activeTab, 'findings');
+  assert.ok(mockContainer.innerHTML.includes('<span>Idle</span>'));
+  assert.equal(mockContainer.innerHTML.includes('qa-status-pill is-running'), false);
+
+  // 1. runners.active updates (simulating refreshRunners() calling syncStream()) while on Findings tab -> Idle -> Running
+  appState.runners.active = [
+    { id: 'sess-qa-1', project: 'handoff', item_id: 'QA-HANDOFF', status: 'running', metadata: { qa_mode: 'bug-hunt' } },
+  ];
+  controller.syncStream();
+  assert.ok(mockContainer.innerHTML.includes('qa-status-pill is-running'), 'Header pill must flip to Running on Findings tab');
+  assert.ok(mockContainer.innerHTML.includes('<span>Running</span>'));
+
+  // 2. runners.active clears on completion -> Running -> Idle
+  appState.runners.active = [];
+  controller.syncStream();
+  assert.equal(mockContainer.innerHTML.includes('qa-status-pill is-running'), false, 'Header pill must flip back to Idle when runners.active clears');
+  assert.ok(mockContainer.innerHTML.includes('<span>Idle</span>'));
+
+  // 3. Switch to Tree tab and verify SSE session_update flips Idle -> Running -> Idle even if runners.active lags behind
+  appState.qa.activeTab = 'tree';
+  controller.render();
+  assert.ok(mockContainer.innerHTML.includes('<span>Idle</span>'));
+
+  latestStreamHandlers.session_update({
+    session: { id: 'sess-qa-2', project: 'handoff', item_id: 'QA-HANDOFF', status: 'running', metadata: { qa_mode: 'bug-hunt' } },
+  });
+  assert.ok(mockContainer.innerHTML.includes('qa-status-pill is-running'), 'SSE session_update running must update header pill on Tree tab');
+
+  // Even if stale runners.active still contains sess-qa-2 when completed SSE arrives, header flips immediately to Idle
+  appState.runners.active = [
+    { id: 'sess-qa-2', project: 'handoff', item_id: 'QA-HANDOFF', status: 'running', metadata: { qa_mode: 'bug-hunt' } },
+  ];
+  latestStreamHandlers.session_update({
+    session: { id: 'sess-qa-2', project: 'handoff', item_id: 'QA-HANDOFF', status: 'completed', metadata: { qa_mode: 'bug-hunt' } },
+  });
+  assert.equal(mockContainer.innerHTML.includes('qa-status-pill is-running'), false, 'Terminal SSE session_update must flip header pill to Idle immediately');
+  assert.ok(mockContainer.innerHTML.includes('<span>Idle</span>'));
+  assert.ok(runnersChangedCalls >= 1, 'Terminal SSE session_update should trigger runner refresh');
 });
