@@ -1939,7 +1939,7 @@ export async function startRunnerLoop({
             streamSpawnFn: effectiveSpawnFn,
             logger,
           });
-        } else if ((isTicketPlan || isAgentPlan) && orchestrationPipeline?.stages?.review?.enabled) {
+        } else if (isTicketPlan || isAgentPlan) {
           runRes = await runPlanWithReview({
             plannerTarget: {
               stage: 'plan',
@@ -1953,7 +1953,7 @@ export async function startRunnerLoop({
               adapter,
               fallbackReason: '',
             },
-            reviewTarget: orchestrationPipeline.stages.review,
+            reviewTarget: orchestrationPipeline?.stages?.review || { enabled: false },
             planPrompt: prompt,
             planScope: isAgentPlan ? 'agent' : 'ticket',
             activeSiblings: isAgentPlan ? [] : effectiveActiveSiblings,
@@ -2331,8 +2331,9 @@ export async function startRunnerLoop({
       }
     }
 
+    const clarifyMeta = runRes?.orchestrationMeta?.clarify || null;
     let responseText = runRes.response || '';
-    let messageKind = isEphemeralAsk ? 'agent_answer' : isPlan ? 'plan' : 'text';
+    let messageKind = isEphemeralAsk ? 'agent_answer' : isPlan && !clarifyMeta ? 'plan' : 'text';
     if (!hasRealResponse) {
       if (wasCancelled) {
         responseText = 'Run stopped by user.';
@@ -2503,6 +2504,34 @@ export async function startRunnerLoop({
     if (isEphemeralAsk || isQaAgent || isBugHunt) {
       // Strictly suppress auto-proposals on ephemeral ask and QA / bug-hunt sessions
       createProposal = null;
+    } else if (
+      clarifyMeta &&
+      !wasCancelled &&
+      !quotaAlert &&
+      runRes.ok &&
+      hasRealResponse &&
+      deniedList.length === 0
+    ) {
+      const clarifyRound = Number(clarifyMeta.round || 1);
+      const clarifyTitle = isWorkspaceAgent
+        ? `Clarification Needed (Round ${clarifyRound})`
+        : `Clarification Needed for ${project?.name || item.project} (Round ${clarifyRound})`;
+      createProposal = {
+        mode: 'approval',
+        title: clarifyTitle,
+        summary: responseText.slice(0, 600),
+        author: agentAuthorTag,
+        payload: {
+          clarify: true,
+          clarify_round: clarifyRound,
+          clarify_spec: clarifyMeta.spec,
+          clarify_original_request:
+            clarifyMeta.originalRequest || session.user_message || '',
+          ...(clarifyMeta.priorQa ? { clarify_prior_qa: clarifyMeta.priorQa } : {}),
+          chat_id: resolvedExternalSessionId || undefined,
+        },
+        postChatMessage: true,
+      };
     } else if (isPlan && runRes.ok && hasRealResponse && deniedList.length === 0 && !wasCancelled) {
       const planTitle = isAgentPlan
         ? isWorkspaceAgent

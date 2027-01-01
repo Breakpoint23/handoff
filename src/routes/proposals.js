@@ -2,6 +2,10 @@ import { requireOperatorSession } from '../core/security.js';
 import { isFeatureEnabled } from '../core/hardening.js';
 import { isEphemeralAskSession } from '../core/agent-bus.js';
 import { ITEM_AGENT_TYPE, ITEM_QA_AGENT_TYPE } from '../core/markdown.js';
+import {
+  stripReservedProposalKeys,
+  validateClarifyAnswers,
+} from '../core/clarify-contract.js';
 
 function collectProposalSessionIds(body, headers) {
   const sessionIds = new Set();
@@ -131,7 +135,7 @@ export function createProposalHandlers({
         sendJson(res, guardRejection.status, guardRejection.body);
         return true;
       }
-      const payload = body.payload || {
+      const rawPayload = body.payload || {
         project: body.project,
         type: body.type,
         title: body.title,
@@ -160,6 +164,7 @@ export function createProposalHandlers({
           ? { metadata: body.metadata }
           : {}),
       };
+      const payload = stripReservedProposalKeys(rawPayload);
       const result = await store.createProposal({
         mode: body.mode || 'update',
         itemId: body.itemId || body.item_id || body.fromItemId || body.from_item_id || null,
@@ -269,6 +274,41 @@ export function createProposalHandlers({
       const createTickets = Boolean(body.createTickets ?? body.create_tickets);
       const rawFollowUpAction = body.followUpAction ?? body.follow_up_action ?? '';
       const rawDeliveryPolicy = body.deliveryPolicy ?? body.delivery_policy ?? '';
+      const hasClarifyAnswers =
+        body.clarifyAnswers !== undefined || body.clarify_answers !== undefined;
+      const clarifyAnswers =
+        body.clarifyAnswers !== undefined ? body.clarifyAnswers : body.clarify_answers;
+      const stopClarifying = Boolean(body.stopClarifying ?? body.stop_clarifying);
+      const trimmedApproveNote = String(body.note || '').trim();
+      if (typeof store.getProposal === 'function') {
+        const existingProp = await store.getProposal(approveMatch[1]);
+        if (existingProp?.mode === 'approval' && existingProp?.payload?.clarify === true) {
+          const allowEmpty =
+            stopClarifying || (!hasClarifyAnswers && Boolean(trimmedApproveNote));
+          const validation = validateClarifyAnswers(
+            existingProp.payload.clarify_spec,
+            clarifyAnswers,
+            { allowEmpty }
+          );
+          if (!validation.ok) {
+            sendJson(res, 400, {
+              error: validation.error || 'Invalid clarifyAnswers payload.',
+              code: 'INVALID_CLARIFY_ANSWERS',
+            });
+            return true;
+          }
+        } else if (
+          hasClarifyAnswers &&
+          clarifyAnswers !== null &&
+          (typeof clarifyAnswers !== 'object' || Array.isArray(clarifyAnswers))
+        ) {
+          sendJson(res, 400, {
+            error: 'clarifyAnswers must be a JSON object keyed by question id.',
+            code: 'INVALID_CLARIFY_ANSWERS',
+          });
+          return true;
+        }
+      }
       const forceAgentSandbox = !isFeatureEnabled(effectiveCfg, 'handsOnAgents');
       const result = await store.approveProposal(approveMatch[1], {
         note: body.note || '',
@@ -283,6 +323,8 @@ export function createProposalHandlers({
         followUpAction: rawFollowUpAction,
         deliveryPolicy: rawDeliveryPolicy,
         forceAgentSandbox,
+        clarifyAnswers,
+        stopClarifying,
         harness: body.harness !== undefined ? String(body.harness || '') : undefined,
         model: body.model !== undefined ? String(body.model || '') : undefined,
         effort:

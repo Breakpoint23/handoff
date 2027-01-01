@@ -1846,6 +1846,7 @@
         "codePaths": [
           "src/core/orchestrator.js",
           "src/core/cross-harness-orchestrator.js",
+          "src/core/clarify-contract.js",
           "src/core/design-rubric.js",
           "src/core/agent-tools-prompt.js",
           "src/core/failure-triage.js",
@@ -1866,12 +1867,14 @@
             "codePaths": [
               "src/core/orchestrator.js",
               "src/core/cross-harness-orchestrator.js",
+              "src/core/clarify-contract.js",
               "src/core/design-rubric.js",
               "src/core/agent-tools-prompt.js"
             ],
             "testRefs": [
               "test/orchestrator.test.js",
               "test/cross-harness-orchestrator.test.js",
+              "test/v2-clarify-contract.test.js",
               "test/design-rubric.test.js",
               "test/v2-agent-tools-prompt.test.js"
             ],
@@ -1888,6 +1891,15 @@
                   "test/cross-harness-orchestrator.test.js",
                   "test/orchestrator.test.js"
                 ]
+              },
+              {
+                "id": "clarify-contract-validates-and-enforces-security-guards",
+                "title": "clarify-contract parses NEEDS CLARIFICATION specs with safety ceilings, secret-prompt blocking, reserved-key stripping, and <=32KB verbatim Q&A loop formatting",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-clarify-contract.test.js"]
               },
               {
                 "id": "design-rubric-and-tool-prompts-inject-contracts",

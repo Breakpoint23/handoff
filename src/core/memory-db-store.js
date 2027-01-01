@@ -23,6 +23,11 @@ import { DEFAULT_HARNESS_ID, normalizeHarnessId } from './harnesses/base.js';
 import { normalizeOrchestrationConfig } from './orchestrator.js';
 import { buildCreateTicketsFromPlanPrompt } from './project-agent.js';
 import { normalizeChangeMap } from './git-delivery.js';
+import {
+  stripReservedProposalKeys,
+  validateClarifyAnswers,
+  formatClarifyFollowUpMessage,
+} from './clarify-contract.js';
 import { truncateBusAnswer, MAX_BUS_ANSWER_CHARS } from './agent-bus.js';
 import { aggregateUsageSessions } from './quota.js';
 import {
@@ -1765,6 +1770,7 @@ export class MemoryDbStore {
     author = 'agent',
     payload = {},
     postChatMessage = true,
+    allowInternalClarify = false,
   }) {
     let normalizedPayload = { ...payload };
     let resolvedItem = itemId ? await this.getItem(itemId) : null;
@@ -1891,6 +1897,14 @@ export class MemoryDbStore {
       }
     }
 
+    const allowClarifyPayload =
+      allowInternalClarify === true &&
+      mode === 'approval' &&
+      resolvedItem?.type === ITEM_AGENT_TYPE;
+    normalizedPayload = stripReservedProposalKeys(normalizedPayload, {
+      preserveInternalClarify: allowClarifyPayload,
+    });
+
     if (mode === 'plan') {
       const rawPlanScope = String(
         normalizedPayload.plan_scope ?? normalizedPayload.planScope ?? ''
@@ -1947,7 +1961,8 @@ export class MemoryDbStore {
       mode !== 'dispatch' &&
       mode !== 'merge' &&
       mode !== 'create' &&
-      normalizedPayload.kind !== 'acp_permission'
+      normalizedPayload.kind !== 'acp_permission' &&
+      normalizedPayload.clarify !== true
         ? [diffItems(resolvedItem, applyPayloadToItem(resolvedItem, normalizedPayload))]
         : [];
 
@@ -2158,6 +2173,8 @@ export class MemoryDbStore {
       followUpAction = '',
       deliveryPolicy = '',
       forceAgentSandbox = false,
+      clarifyAnswers,
+      stopClarifying = false,
       harness,
       model,
       effort,
@@ -2169,6 +2186,8 @@ export class MemoryDbStore {
     if (prop.status !== 'pending') throw new Error(`Already ${prop.status}`);
 
     const isAcp = prop.payload?.kind === 'acp_permission';
+    const isClarifyApproval =
+      !isAcp && prop.mode === 'approval' && prop.payload?.clarify === true;
     const trimmedNote = String(note || '').trim();
     let resultItem = null;
     const sourceItem = prop.item_id ? await this.getItem(prop.item_id) : null;
@@ -2385,6 +2404,8 @@ export class MemoryDbStore {
         decidedAt: new Date().toISOString(),
       };
       prop.payload = { ...prop.payload, resolution };
+    } else if (isClarifyApproval) {
+      resultItem = sourceItem;
     } else {
       resultItem = prop.item_id
         ? await this.updateItem(
@@ -2526,7 +2547,104 @@ export class MemoryDbStore {
       }
     }
 
-    if (!isAcp && prop.mode === 'approval' && resultItem) {
+    if (isClarifyApproval) {
+      if (!resultItem || resultItem.type !== ITEM_AGENT_TYPE) {
+        const err = new Error('Clarify proposals may only be approved on Agent channels.');
+        err.status = 403;
+        err.code = 'CLARIFY_AGENT_ONLY';
+        throw err;
+      }
+      const origSess = prop.session_id ? this.sessions.get(prop.session_id) : null;
+      if (!origSess || origSess.action !== 'plan') {
+        const err = new Error(
+          'Clarify proposals require an originating Agent Research & Plan session (action="plan").'
+        );
+        err.status = 403;
+        err.code = 'CLARIFY_PLAN_SESSION_REQUIRED';
+        throw err;
+      }
+
+      const hasClarifyAnswers = clarifyAnswers !== undefined;
+      const allowEmptyAnswers =
+        Boolean(stopClarifying) || (!hasClarifyAnswers && Boolean(trimmedNote));
+      const validation = validateClarifyAnswers(prop.payload.clarify_spec, clarifyAnswers, {
+        allowEmpty: allowEmptyAnswers,
+      });
+      if (!validation.ok) {
+        const err = new Error(validation.error || 'Invalid clarifyAnswers payload.');
+        err.status = 400;
+        err.code = 'INVALID_CLARIFY_ANSWERS';
+        throw err;
+      }
+
+      const currentRound = Math.max(
+        1,
+        Math.floor(Number(prop.payload.clarify_round || origSess.metadata?.clarify_round || 1) || 1)
+      );
+      const nextRound = currentRound + 1;
+      const originalRequest = String(
+        prop.payload.clarify_original_request ||
+          origSess.metadata?.clarify_original_request ||
+          origSess.user_message ||
+          ''
+      ).trim();
+      const priorQa = String(
+        prop.payload.clarify_prior_qa || origSess.metadata?.clarify_prior_qa || ''
+      ).trim();
+      const formatted = formatClarifyFollowUpMessage({
+        originalRequest,
+        priorQa,
+        round: currentRound,
+        spec: prop.payload.clarify_spec || null,
+        answers: validation.normalized,
+        note: trimmedNote,
+        stopClarifying: Boolean(stopClarifying),
+      });
+
+      const continued = await this.enqueueSession({
+        itemId: resultItem.id,
+        action: 'plan',
+        sandbox: true,
+        message: formatted.message,
+        forceAgentSandbox: true,
+        harness: harness || resultItem.chat_harness || '',
+        model: model || '',
+        reasoningEffort: (reasoningEffort !== undefined ? reasoningEffort : effort) || '',
+        author,
+        metadata: {
+          clarify_round: nextRound,
+          clarify_proposal_id: proposalId,
+          clarify_force_plan: Boolean(stopClarifying),
+          clarify_original_request: originalRequest,
+          clarify_prior_qa: formatted.qaHistory,
+        },
+        excludeProposalIds: [proposalId],
+      });
+      resultItem = continued.item;
+      followUp = {
+        item: continued.item,
+        session: continued.session,
+        message: continued.message,
+      };
+      if (continued.supersededProposals?.length) {
+        supersededProposals.push(...continued.supersededProposals);
+      }
+      resolution = {
+        outcome: Boolean(stopClarifying) ? 'clarify_proceed_to_plan' : 'clarify_answered',
+        clarify: true,
+        clarify_round: currentRound,
+        next_clarify_round: nextRound,
+        clarify_answers: validation.normalized,
+        stop_clarifying: Boolean(stopClarifying),
+        continued: true,
+        action: 'plan',
+        sandbox: true,
+        dispatched_session_id: continued.session.id,
+        decidedBy: String(author || 'user'),
+        decidedAt: new Date().toISOString(),
+      };
+      prop.payload = { ...prop.payload, resolution };
+    } else if (!isAcp && prop.mode === 'approval' && resultItem) {
       const shouldContinue = continueAgent !== false;
       if (shouldContinue) {
         let effectiveFollowUpAction = VALID_DISPATCH_ACTIONS.includes(followUpAction)
@@ -2627,6 +2745,10 @@ export class MemoryDbStore {
       sysContent = `Research plan saved to **${resultItem.id}** (no tickets created): ${prop.title}${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
     } else if (prop.mode === 'plan' && resolution?.plan_only && resultItem) {
       sysContent = `Plan saved to **${resultItem.id}** (no pipeline dispatched): ${prop.title}${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
+    } else if (prop.mode === 'approval' && resolution?.clarify) {
+      sysContent = resolution.stop_clarifying
+        ? `Clarification submitted (Round ${resolution.clarify_round}) — proceeding directly to Research & Plan on **${resultItem?.id || msgTarget?.id || ''}**.${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`
+        : `Clarification answers submitted (Round ${resolution.clarify_round}) — resuming Research & Plan on **${resultItem?.id || msgTarget?.id || ''}**.${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
     } else if (prop.mode === 'approval' && resolution?.continued) {
       sysContent = `Approved & continued agent: ${prop.title}${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
     } else if (prop.mode === 'approval' && resolution?.note_only) {

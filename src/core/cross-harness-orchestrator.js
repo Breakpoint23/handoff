@@ -65,6 +65,7 @@ import {
   resolveOrchestratorSubagentModels,
 } from './model-policy.js';
 import { isEphemeralAskSession } from './agent-bus.js';
+import { MAX_ROUNDS_SAFETY, detectAndParseClarify } from './clarify-contract.js';
 import {
   DEFAULT_ACP_IDLE_TIMEOUT_SECONDS,
   DEFAULT_ACP_MAX_STALL_RETRIES,
@@ -1021,6 +1022,8 @@ async function executePlanAndReviewStages({
   let revised = false;
   let reviewSkippedReason = '';
   let revisionSkippedReason = '';
+  let clarify = null;
+  let clarifyForceRetried = false;
 
   const effectivePlanPrompt = planPrompt || session?.user_message || item?.body || '';
   const planRes = await runStage({
@@ -1080,7 +1083,121 @@ async function executePlanAndReviewStages({
       revised,
       reviewSkippedReason,
       revisionSkippedReason,
+      clarify: null,
+      clarifyForceRetried,
     };
+  }
+
+  // Adaptive Clarify detection for Workspace/Project Agent Research & Plan sessions
+  if (isAgentPlan && !isCancelled()) {
+    const sessionMeta =
+      session?.metadata && typeof session.metadata === 'object' ? session.metadata : {};
+    const clarifyRound = Math.max(1, Math.floor(Number(sessionMeta.clarify_round || 1) || 1));
+    const forcePlan =
+      Boolean(sessionMeta.clarify_force_plan) || clarifyRound >= MAX_ROUNDS_SAFETY;
+    const clarifyOriginalRequest = String(
+      sessionMeta.clarify_original_request || session?.user_message || item?.body || ''
+    ).trim();
+    const clarifyPriorQa = String(sessionMeta.clarify_prior_qa || '').trim();
+    const parsedClarify = detectAndParseClarify(stage1Plan, { round: clarifyRound });
+
+    if (parsedClarify?.detected && !forcePlan && parsedClarify.valid && parsedClarify.spec) {
+      clarify = {
+        round: parsedClarify.round,
+        spec: parsedClarify.spec,
+        originalRequest: clarifyOriginalRequest,
+        priorQa: clarifyPriorQa,
+        fallback: Boolean(parsedClarify.fallback),
+        warnings: parsedClarify.warnings || [],
+      };
+      return {
+        ok: true,
+        planRes,
+        stage1Plan,
+        finalPlanText: stage1Plan,
+        plannerExternalSessionId,
+        lastExitCode: 0,
+        lastError: '',
+        lastStderr: '',
+        planReviewOutput: '',
+        planReviewVerdict: 'SKIPPED',
+        reviewAttempted: false,
+        revised: false,
+        reviewSkippedReason: '',
+        revisionSkippedReason: '',
+        clarify,
+        clarifyForceRetried,
+      };
+    }
+
+    if (parsedClarify?.detected && (forcePlan || !parsedClarify.valid)) {
+      clarifyForceRetried = true;
+      const forceReason = !parsedClarify.valid
+        ? 'Clarification questions were rejected because in-band clarify cards cannot solicit secrets/credentials or empty prompts.'
+        : Boolean(sessionMeta.clarify_force_plan)
+          ? 'The user selected "Proceed to Plan Now" (clarify_force_plan=true).'
+          : `Clarification round safety ceiling (${MAX_ROUNDS_SAFETY}) was reached.`;
+      logger.log(
+        `${logPrefix} Stage 1 emitted NEEDS CLARIFICATION for ${item.id} while forced-plan active (${forceReason}); running 1 recovery retry.`
+      );
+      const forcePrompt = [
+        `${forceReason} Do NOT emit \`NEEDS CLARIFICATION:\` or another \`clarify\` block.`,
+        'Emit the complete Markdown Research & Plan now using all context and user clarifications provided so far.',
+        'For any remaining unresolved choices, make sensible explicit defaults and record them as `UNRESOLVED-DEFAULTED` rows in the Section 0 Decision Ledger.',
+        '',
+        'Task context:',
+        effectivePlanPrompt,
+      ].join('\n');
+      const forceRes = await runStage({
+        stageKey: 'stage-plan-force',
+        role: 'Deep Researcher & Planner (Forced Plan)',
+        retryStageKey: 'stage-plan-force-retry',
+        retryRole: 'Deep Researcher & Planner (Forced Plan Retry)',
+        planScope: effectivePlanScope,
+        target: plannerTarget,
+        prompt: forcePrompt,
+        stageMode: effectiveStageMode,
+        stageSandbox: effectiveStageSandbox,
+        stageResumeId: plannerExternalSessionId,
+        stageAddDir: addDir,
+        stageAddDirs: addDirs,
+        requireNonEmptyResponse: true,
+      });
+
+      if (isCancelled()) {
+        return {
+          ok: false,
+          planRes,
+          stage1Plan,
+          finalPlanText,
+          plannerExternalSessionId,
+          lastExitCode,
+          lastError,
+          lastStderr,
+          planReviewOutput,
+          planReviewVerdict,
+          reviewAttempted,
+          revised,
+          reviewSkippedReason,
+          revisionSkippedReason,
+          clarify: null,
+          clarifyForceRetried,
+        };
+      }
+
+      const forcedText = (forceRes.response || '').trim();
+      if (forceRes.ok && !forceRes.stageQuota && forcedText) {
+        stage1Plan = forcedText;
+        finalPlanText = forcedText;
+        if (forceRes.externalSessionId) {
+          plannerExternalSessionId = forceRes.externalSessionId;
+        }
+      } else {
+        logger.log(
+          `${logPrefix} Forced-plan recovery retry did not yield replacement output for ${item.id}; continuing with Stage 1 output.`
+        );
+      }
+    }
   }
 
   // Stage 1b / 2: Independent Plan Reviewer (fresh read-only session)
@@ -1159,6 +1276,8 @@ async function executePlanAndReviewStages({
         revised,
         reviewSkippedReason,
         revisionSkippedReason,
+        clarify: null,
+        clarifyForceRetried,
       };
     }
 
@@ -1251,6 +1370,8 @@ async function executePlanAndReviewStages({
     revised,
     reviewSkippedReason,
     revisionSkippedReason,
+    clarify,
+    clarifyForceRetried,
   };
 }
 
@@ -1376,6 +1497,8 @@ export async function runPlanWithReview({
     primaryStageKeys: new Set([
       'stage-plan',
       'stage-plan-retry',
+      'stage-plan-force',
+      'stage-plan-force-retry',
       'stage-plan-revise',
       'stage-plan-revise-retry',
     ]),
@@ -1461,6 +1584,8 @@ export async function runPlanWithReview({
         (s) =>
           (s.stage === 'stage-plan' ||
             s.stage === 'stage-plan-retry' ||
+            s.stage === 'stage-plan-force' ||
+            s.stage === 'stage-plan-force-retry' ||
             s.stage === 'stage-plan-revise' ||
             s.stage === 'stage-plan-revise-retry') &&
           s.model
@@ -1503,6 +1628,8 @@ export async function runPlanWithReview({
       planScope: effectivePlanScope,
       reviewerVerdict: planRun.planReviewVerdict,
       revised: planRun.revised,
+      ...(planRun.clarify ? { clarify: planRun.clarify } : {}),
+      ...(planRun.clarifyForceRetried ? { clarifyForcePlanRetried: true } : {}),
       ...(planRun.reviewSkippedReason ? { reviewSkippedReason: planRun.reviewSkippedReason } : {}),
       ...(planRun.revisionSkippedReason
         ? { revisionSkippedReason: planRun.revisionSkippedReason }

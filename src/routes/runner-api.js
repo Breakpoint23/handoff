@@ -1,5 +1,5 @@
 import { DEFAULT_HARNESS_ID } from '../core/harnesses/base.js';
-import { ITEM_QA_AGENT_TYPE } from '../core/markdown.js';
+import { ITEM_AGENT_TYPE, ITEM_QA_AGENT_TYPE } from '../core/markdown.js';
 import { recommendFailoverHarnesses } from '../core/quota.js';
 import {
   isEphemeralAskSession,
@@ -912,8 +912,14 @@ export function createRunnerApiHandlers({
       // Optionally auto-create a DB proposal (strictly suppressed on ephemeral ask and QA / bug-hunt sessions)
       let proposal = null;
       if (body.createProposal && !isEphemeralAsk && !isQaSession) {
+        const requestedMode = body.createProposal.mode || 'plan';
+        const allowInternalClarify =
+          session.action === 'plan' &&
+          item?.type === ITEM_AGENT_TYPE &&
+          requestedMode === 'approval' &&
+          body.createProposal.payload?.clarify === true;
         const pRes = await store.createProposal({
-          mode: body.createProposal.mode || 'plan',
+          mode: requestedMode,
           itemId: session.item_id,
           sessionId: session.id,
           title: body.createProposal.title || '',
@@ -921,6 +927,7 @@ export function createRunnerApiHandlers({
           author: body.createProposal.author || 'agent:agy',
           payload: body.createProposal.payload || {},
           postChatMessage: body.createProposal.postChatMessage !== false,
+          allowInternalClarify,
         });
         proposal = pRes.proposal;
         hub?.emitItem(session.item_id, 'proposal_update', { proposal });

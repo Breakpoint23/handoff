@@ -613,7 +613,9 @@ test('Runner integration: ticket plan routes through runPlanWithReview when revi
       logger: { log() {}, error() {} },
     });
 
-    assert.deepEqual(calls2, ['single-turn:claude']);
+    // FEAT-110: action=plan runs unconditionally through runPlanWithReview even when review is disabled,
+    // executing Stage 1 (`stage-plan`) without invoking Stage 2 Plan Review or appending a Plan Review footer.
+    assert.deepEqual(calls2, ['stage-plan:claude']);
     const props2 = await store.listProposals({ itemId: item2.id, status: 'pending' });
     assert.equal(props2.length, 1);
     assert.equal(props2[0].mode, 'plan');
