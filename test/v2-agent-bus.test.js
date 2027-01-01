@@ -2089,3 +2089,389 @@ test('FEAT-051 DbStore SQL contract: countBusEventsForSession delegates (no doub
   assert.equal(msgMeta.delegate_proposal_id, 'prop-del-1');
   assert.equal(res.proposal.status, 'approved');
 });
+
+test('BUG-022 POST /api/proposals & /api/proposals/create fail closed for ephemeral ask and non-plan Research & Plan sessions while preserving bug-hunt & plan proposals', async () => {
+  const store = new MemoryDbStore();
+  await store.createProject({ name: 'Alpha', slug: 'alpha' });
+  await store.createProject({ name: 'Beta', slug: 'beta' });
+  const alphaTicket = await store.createItem({
+    project: 'alpha',
+    type: 'bug',
+    title: 'Alpha source bug',
+  });
+  const betaTicket = await store.createItem({
+    project: 'beta',
+    type: 'feature',
+    title: 'Beta target feature',
+  });
+  const alphaAgent = await store.ensureProjectAgent('alpha');
+  const betaAgent = await store.ensureProjectAgent('beta');
+  await seedOnlineRunner(store, { id: 'runner-1', projects: ['alpha', 'beta'] });
+
+  // Active ticket plan session on alphaTicket to source an ephemeral ask
+  const ticketPlanEnq = await store.enqueueSession({
+    itemId: alphaTicket.id,
+    action: 'plan',
+    sandbox: true,
+    message: 'Plan fix for alpha bug',
+  });
+  await store.claimNextSession({ runnerId: 'runner-1', projects: ['alpha'] });
+
+  const { server, baseUrl } = await startTestServer(store, {
+    auth: { passwordHash: '', password: '' },
+    runnerToken: 'tok-bus',
+  });
+
+  try {
+    // Enqueue and claim an ephemeral read-only ask session on AGENT-BETA
+    const askRes = await apiJson(baseUrl, '/api/agent-bus/ask', {
+      method: 'POST',
+      body: {
+        sourceSessionId: ticketPlanEnq.session.id,
+        targetItemId: betaAgent.id,
+        question: 'What is the API contract for Beta?',
+      },
+    });
+    assert.equal(askRes.status, 201);
+    const askSessionId = askRes.data.session.id;
+
+    const claimAskRes = await apiJson(baseUrl, '/api/runner/claim', {
+      method: 'POST',
+      body: { runnerId: 'runner-1', projects: ['alpha', 'beta'], askOnly: true },
+    });
+    assert.equal(claimAskRes.status, 200);
+    assert.equal(claimAskRes.data.claimed.session.id, askSessionId);
+
+    const beforeProposals = await store.listProposals({ status: 'pending' });
+    const beforeBetaChatRes = await apiJson(baseUrl, `/api/items/${betaTicket.id}/chat`);
+    assert.equal(beforeBetaChatRes.status, 200);
+    const beforeApprovalMsgs = (beforeBetaChatRes.data.messages || []).filter(
+      (m) => m.kind === 'approval_request'
+    );
+
+    // 1. Ephemeral ask rejected across body.sessionId (update/create/plan), body.session_id,
+    //    X-Handoff-Session-Id header, header + spoofed body.sessionId, comma-joined header,
+    //    and /api/proposals/create alias.
+    const askBlockedCases = [
+      {
+        label: 'body.sessionId mode=update',
+        path: '/api/proposals',
+        body: {
+          itemId: betaTicket.id,
+          mode: 'update',
+          sessionId: askSessionId,
+          status: 'done',
+          title: 'Ephemeral ask update probe',
+        },
+        headers: {},
+      },
+      {
+        label: 'body.sessionId mode=create',
+        path: '/api/proposals',
+        body: {
+          mode: 'create',
+          project: 'beta',
+          type: 'bug',
+          sessionId: askSessionId,
+          title: 'Ephemeral ask create probe',
+        },
+        headers: {},
+      },
+      {
+        label: 'body.sessionId mode=plan',
+        path: '/api/proposals',
+        body: {
+          itemId: betaTicket.id,
+          mode: 'plan',
+          sessionId: askSessionId,
+          title: 'Ephemeral ask plan probe',
+        },
+        headers: {},
+      },
+      {
+        label: 'body.session_id snake_case',
+        path: '/api/proposals',
+        body: {
+          itemId: betaTicket.id,
+          mode: 'update',
+          session_id: askSessionId,
+          status: 'done',
+          title: 'Snake case probe',
+        },
+        headers: {},
+      },
+      {
+        label: 'X-Handoff-Session-Id header only',
+        path: '/api/proposals',
+        body: {
+          itemId: betaTicket.id,
+          mode: 'update',
+          status: 'done',
+          title: 'Header only probe',
+        },
+        headers: { 'X-Handoff-Session-Id': askSessionId },
+      },
+      {
+        label: 'X-Handoff-Session-Id paired with spoofed body.sessionId',
+        path: '/api/proposals',
+        body: {
+          itemId: betaTicket.id,
+          mode: 'update',
+          sessionId: '00000000-0000-0000-0000-000000000000',
+          status: 'done',
+          title: 'Spoofed body bypass probe',
+        },
+        headers: { 'X-Handoff-Session-Id': askSessionId },
+      },
+      {
+        label: 'comma-joined duplicate X-Handoff-Session-Id header',
+        path: '/api/proposals',
+        body: {
+          itemId: betaTicket.id,
+          mode: 'update',
+          status: 'done',
+          title: 'Comma header probe',
+        },
+        headers: { 'X-Handoff-Session-Id': `nonexistent-sid, ${askSessionId}` },
+      },
+      {
+        label: 'POST /api/proposals/create alias',
+        path: '/api/proposals/create',
+        body: {
+          itemId: betaTicket.id,
+          mode: 'update',
+          sessionId: askSessionId,
+          status: 'done',
+          title: 'Alias route probe',
+        },
+        headers: {},
+      },
+    ];
+
+    for (const tc of askBlockedCases) {
+      const resp = await apiJson(baseUrl, tc.path, {
+        method: 'POST',
+        body: tc.body,
+        headers: tc.headers,
+      });
+      assert.equal(resp.status, 403, `${tc.label}: expected 403, got ${resp.status}`);
+      assert.equal(
+        resp.data.code,
+        'BUS_ASK_PROPOSAL_BLOCKED',
+        `${tc.label}: expected BUS_ASK_PROPOSAL_BLOCKED`
+      );
+    }
+
+    // Completed ephemeral ask session must also remain blocked
+    await store.completeSession(askSessionId, {
+      status: 'completed',
+      summary: 'Read-only answer',
+    });
+    const completedAskResp = await apiJson(baseUrl, '/api/proposals', {
+      method: 'POST',
+      body: {
+        itemId: betaTicket.id,
+        mode: 'update',
+        sessionId: askSessionId,
+        status: 'done',
+      },
+    });
+    assert.equal(completedAskResp.status, 403);
+    assert.equal(completedAskResp.data.code, 'BUS_ASK_PROPOSAL_BLOCKED');
+
+    // Verify zero proposals and zero approval_request messages leaked
+    const afterAskProposals = await store.listProposals({ status: 'pending' });
+    const afterAskBetaChatRes = await apiJson(baseUrl, `/api/items/${betaTicket.id}/chat`);
+    assert.equal(afterAskBetaChatRes.status, 200);
+    const afterAskApprovalMsgs = (afterAskBetaChatRes.data.messages || []).filter(
+      (m) => m.kind === 'approval_request'
+    );
+    assert.equal(afterAskProposals.length, beforeProposals.length);
+    assert.equal(afterAskApprovalMsgs.length, beforeApprovalMsgs.length);
+
+    // 2. Research & Plan (AGENT-*, action: 'plan') session:
+    //    reject non-plan modes (including uppercase 'PLAN' and omitted mode), preserve mode: 'plan'
+    const rpEnq = await store.enqueueSession({
+      itemId: alphaAgent.id,
+      action: 'plan',
+      sandbox: true,
+      message: 'Research & plan architecture',
+    });
+    const rpSessionId = rpEnq.session.id;
+
+    for (const badBody of [
+      { mode: 'create', project: 'alpha', type: 'bug', title: 'R&P create blocked', sessionId: rpSessionId },
+      { mode: 'update', itemId: alphaTicket.id, status: 'done', sessionId: rpSessionId },
+      { mode: 'PLAN', itemId: alphaAgent.id, title: 'Uppercase PLAN coerces to update', sessionId: rpSessionId },
+      { itemId: alphaTicket.id, status: 'done', sessionId: rpSessionId }, // omitted mode -> 'update'
+    ]) {
+      const rpBad = await apiJson(baseUrl, '/api/proposals', {
+        method: 'POST',
+        body: badBody,
+      });
+      assert.equal(rpBad.status, 403);
+      assert.equal(rpBad.data.code, 'BUS_PLAN_PROPOSAL_BLOCKED');
+    }
+
+    const rpHeaderBad = await apiJson(baseUrl, '/api/proposals/create', {
+      method: 'POST',
+      body: { mode: 'create', project: 'alpha', type: 'feature', title: 'Header R&P blocked' },
+      headers: { 'X-Handoff-Session-Id': rpSessionId },
+    });
+    assert.equal(rpHeaderBad.status, 403);
+    assert.equal(rpHeaderBad.data.code, 'BUS_PLAN_PROPOSAL_BLOCKED');
+
+    // Legitimate mode: 'plan' proposal from Research & Plan session must succeed
+    const rpPlanOk = await apiJson(baseUrl, '/api/proposals', {
+      method: 'POST',
+      body: {
+        mode: 'plan',
+        itemId: alphaAgent.id,
+        sessionId: rpSessionId,
+        title: 'Research & Plan proposal',
+        summary: 'Proposed architectural plan',
+      },
+      headers: { 'X-Handoff-Session-Id': rpSessionId },
+    });
+    assert.equal(rpPlanOk.status, 201);
+    assert.equal(rpPlanOk.data.proposal.mode, 'plan');
+    assert.equal(rpPlanOk.data.proposal.session_id, rpSessionId);
+
+    // 3. Legitimate qa_mode: 'bug-hunt' session (AGENT-*, action: 'message', sandbox: true)
+    //    must still be able to propose bugs via body.sessionId and X-Handoff-Session-Id
+    const bugHuntEnq = await store.enqueueSession({
+      itemId: betaAgent.id,
+      action: 'message',
+      sandbox: true,
+      message: 'Run bug-hunt QA sweep',
+      metadata: { qa_mode: 'bug-hunt', qa_modules: ['security'] },
+    });
+    const bugHuntSessionId = bugHuntEnq.session.id;
+
+    const bugHuntProposal = await apiJson(baseUrl, '/api/proposals', {
+      method: 'POST',
+      body: {
+        mode: 'create',
+        itemId: betaAgent.id,
+        project: 'beta',
+        type: 'bug',
+        title: 'Verified bug from bug-hunt sweep',
+        sessionId: bugHuntSessionId,
+      },
+      headers: { 'X-Handoff-Session-Id': bugHuntSessionId },
+    });
+    assert.equal(bugHuntProposal.status, 201);
+    assert.equal(bugHuntProposal.data.proposal.mode, 'create');
+    assert.equal(bugHuntProposal.data.proposal.session_id, bugHuntSessionId);
+
+    // 4. Legitimate ticket plan session (non-agent item) & operator call without sessionId
+    const ticketApprovalProposal = await apiJson(baseUrl, '/api/proposals', {
+      method: 'POST',
+      body: {
+        mode: 'approval',
+        itemId: alphaTicket.id,
+        sessionId: ticketPlanEnq.session.id,
+        title: 'Mid-run clarification',
+        appendNote: 'NEEDS APPROVAL: confirm scope',
+      },
+    });
+    assert.equal(ticketApprovalProposal.status, 201);
+
+    const noSessionProposal = await apiJson(baseUrl, '/api/proposals', {
+      method: 'POST',
+      body: {
+        mode: 'update',
+        itemId: betaTicket.id,
+        status: 'in_progress',
+        title: 'CLI update without session',
+      },
+    });
+    assert.equal(noSessionProposal.status, 201);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('BUG-022 POST /api/proposals handles PostgreSQL 22P02 invalid UUID errors safely while failing closed on real DB errors', async () => {
+  const store = new MemoryDbStore();
+  await store.createProject({ name: 'Alpha', slug: 'alpha' });
+  const ticket = await store.createItem({
+    project: 'alpha',
+    type: 'bug',
+    title: 'UUID safety bug',
+  });
+  const alphaAgent = await store.ensureProjectAgent('alpha');
+  const askEnq = await store.enqueueSession({
+    itemId: alphaAgent.id,
+    action: 'plan',
+    sandbox: true,
+    message: 'Ephemeral ask',
+    metadata: { ephemeral: true, bus_kind: 'agent_ask' },
+  });
+
+  const origGetSession = store.getSession.bind(store);
+  store.getSession = async (id) => {
+    if (id === 'not-a-valid-uuid') {
+      const err = new Error('invalid input syntax for type uuid');
+      err.code = '22P02';
+      throw err;
+    }
+    if (id === 'trigger-db-error') {
+      const err = new Error('connection terminated unexpectedly');
+      err.code = '57P01';
+      throw err;
+    }
+    return origGetSession(id);
+  };
+
+  const { server, baseUrl } = await startTestServer(store, {
+    auth: { passwordHash: '', password: '' },
+    runnerToken: 'tok-bus',
+  });
+
+  try {
+    // Malformed UUID in header alone does not crash a valid proposal
+    const okResp = await apiJson(baseUrl, '/api/proposals', {
+      method: 'POST',
+      body: {
+        mode: 'update',
+        itemId: ticket.id,
+        status: 'in_progress',
+      },
+      headers: { 'X-Handoff-Session-Id': 'not-a-valid-uuid' },
+    });
+    assert.equal(okResp.status, 201);
+
+    // Malformed UUID in header paired with real ephemeral ask session in body still fails closed (403)
+    const blockedResp = await apiJson(baseUrl, '/api/proposals', {
+      method: 'POST',
+      body: {
+        mode: 'update',
+        itemId: ticket.id,
+        sessionId: askEnq.session.id,
+        status: 'done',
+      },
+      headers: { 'X-Handoff-Session-Id': 'not-a-valid-uuid' },
+    });
+    assert.equal(blockedResp.status, 403);
+    assert.equal(blockedResp.data.code, 'BUS_ASK_PROPOSAL_BLOCKED');
+
+    // Non-22P02 DB errors propagate and fail closed (do not create proposal)
+    const beforeErrProposals = await store.listProposals({ status: 'pending' });
+    const errResp = await apiJson(baseUrl, '/api/proposals', {
+      method: 'POST',
+      body: {
+        mode: 'update',
+        itemId: ticket.id,
+        status: 'done',
+      },
+      headers: { 'X-Handoff-Session-Id': 'trigger-db-error' },
+    });
+    assert.equal(errResp.status >= 400, true);
+    assert.match(errResp.data.error || '', /connection terminated/i);
+    const afterErrProposals = await store.listProposals({ status: 'pending' });
+    assert.equal(afterErrProposals.length, beforeErrProposals.length);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
