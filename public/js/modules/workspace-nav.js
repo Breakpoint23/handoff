@@ -1,7 +1,7 @@
 /**
  * Scope x View Workspace Navigation & Proposal Scoping helpers (FEAT-054):
  * - Pure ESM with zero DOM dependencies so it stays directly unit-testable
- * - Resolves touched project slugs across all 6 VALID_PROPOSAL_MODES
+ * - Resolves touched project slugs across all 7 VALID_PROPOSAL_MODES
  * - Single-pass O(N) unique All Projects + per-project approval counts
  * - Sidebar rail collapse persistence, active filter summaries, and tab keyboard nav
  */
@@ -35,8 +35,8 @@ function getItemProject(itemMap, itemId) {
 }
 
 /**
- * Resolve the set of project slugs touched by a proposal across all 6
- * VALID_PROPOSAL_MODES (create, update, plan, approval, merge, dispatch).
+ * Resolve the set of project slugs touched by a proposal across all 7
+ * VALID_PROPOSAL_MODES (create, update, plan, approval, merge, dispatch, note_update).
  */
 export function resolveProposalProjects(proposal, itemMap = null) {
   const projects = new Set();
@@ -85,6 +85,21 @@ export function resolveProposalProjects(proposal, itemMap = null) {
       for (const batchItemId of payload.batch_items) {
         addProjectSlug(projects, getItemProject(itemMap, batchItemId));
       }
+    }
+  } else if (mode === 'note_update') {
+    if (payload.project) {
+      addProjectSlug(projects, payload.project);
+    }
+    const notePath = String(payload.note_path || payload.notePath || '')
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/^\.\//, '');
+    const pathMatch = notePath.match(/^(?:projects|_agent|_handoff)\/([^/]+)(?:\/|$)/);
+    if (pathMatch && pathMatch[1]) {
+      addProjectSlug(projects, pathMatch[1]);
+    }
+    if (projects.size === 0) {
+      addProjectSlug(projects, 'general');
     }
   }
 

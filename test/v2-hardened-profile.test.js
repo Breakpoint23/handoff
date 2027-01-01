@@ -100,6 +100,7 @@ test('FEAT-063: resolveSecurityProfile, getDefaultConfig, and sanitizeConfigForC
     orphanAutoResumeReadOnly: true,
     parallelWorktrees: true,
     verificationGate: true,
+    knowledgeVault: true,
   });
 
   const stdCfg = getDefaultConfig({ env: {} });
@@ -131,6 +132,7 @@ test('FEAT-063: resolveSecurityProfile, getDefaultConfig, and sanitizeConfigForC
     orphanAutoResumeReadOnly: false,
     parallelWorktrees: false,
     verificationGate: false,
+    knowledgeVault: false,
   });
 
   // Granular HANDOFF_FEATURE_* overrides in hardened profile
@@ -151,7 +153,35 @@ test('FEAT-063: resolveSecurityProfile, getDefaultConfig, and sanitizeConfigForC
   assert.equal(overridden.features.qaPlugins, false);
   assert.equal(overridden.features.orphanAutoResumeReadOnly, false);
   assert.equal(overridden.features.verificationGate, false);
+  assert.equal(overridden.features.knowledgeVault, false);
   assert.equal(overridden.securityAuditLog, false);
+
+  const knowledgeVaultEnabledInHardened = resolveSecurityProfile(
+    { profile: 'hardened' },
+    {
+      HANDOFF_PROFILE: 'hardened',
+      HANDOFF_FEATURE_KNOWLEDGE_VAULT: 'true',
+    }
+  );
+  assert.equal(knowledgeVaultEnabledInHardened.features.knowledgeVault, true);
+  assert.equal(isFeatureEnabled(hardCfg, 'knowledgeVault', {}), false);
+  assert.equal(
+    isFeatureEnabled(stdCfg, 'knowledgeVault', { HANDOFF_PROFILE: 'hardened' }),
+    false,
+    'HANDOFF_PROFILE=hardened must override pre-populated standard cfg.features.knowledgeVault=true'
+  );
+  assert.equal(
+    isFeatureEnabled(stdCfg, 'knowledgeVault', { HANDOFF_FEATURE_KNOWLEDGE_VAULT: '0' }),
+    false,
+    'Explicit HANDOFF_FEATURE_KNOWLEDGE_VAULT=0 must override pre-populated cfg.features.knowledgeVault=true'
+  );
+  assert.equal(
+    isFeatureEnabled(hardCfg, 'knowledgeVault', {
+      HANDOFF_PROFILE: 'hardened',
+      HANDOFF_FEATURE_KNOWLEDGE_VAULT: '1',
+    }),
+    true
+  );
 
   const verificationGateEnabledInHardened = resolveSecurityProfile(
     { profile: 'hardened' },
@@ -537,6 +567,7 @@ test('FEAT-063: Hardened server enforces all 7 fail-closed kill-switches across 
       orphanAutoResumeReadOnly: false,
       parallelWorktrees: false,
       verificationGate: false,
+      knowledgeVault: false,
     });
     assert.equal(boot.agentPolicy.defaultDispatchPolicy, 'approval');
     assert.equal(boot.agentPolicy.byProject.alpha, 'approval');

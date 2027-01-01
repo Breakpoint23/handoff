@@ -1,0 +1,792 @@
+import crypto from 'node:crypto';
+import { withTransaction } from '../../db/pool.js';
+import {
+  KNOWLEDGE_ZONES,
+  GRAPH_NODE_KINDS,
+  applyUnifiedPatch,
+  buildNoteGraphProjection,
+  computeContentSha,
+  inferVaultZoneAndProject,
+  normalizeVaultPath,
+  parseMarkdownNote,
+} from './markdown-graph.js';
+import {
+  MAX_K_HOP_DEPTH,
+  MAX_SUBGRAPH_EDGES,
+  MAX_SUBGRAPH_NODES,
+} from './ppr.js';
+
+/**
+ * PostgreSQL Knowledge Graph persistence helpers used by `DbStore` (FEAT-115).
+ * Mirrors `src/core/qa/qa-db-store.js` to keep `DbStore` thin and modular.
+ */
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const VALID_PENDING_WRITE_OPS = new Set(['upsert', 'delete']);
+const VALID_PENDING_WRITE_STATUSES = new Set(['pending', 'claimed', 'applied', 'failed']);
+
+function toIso(val) {
+  if (!val) return null;
+  return val instanceof Date ? val.toISOString() : String(val);
+}
+
+function httpError(status, message, code = '') {
+  const err = new Error(message);
+  err.status = status;
+  if (code) err.code = code;
+  return err;
+}
+
+function clampInt(val, min, max, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
+
+function mapKnowledgeNoteRow(r) {
+  if (!r) return null;
+  return {
+    path: r.path,
+    zone: r.zone || 'shared',
+    project: r.project || '',
+    title: r.title || '',
+    frontmatter:
+      r.frontmatter && typeof r.frontmatter === 'object' && !Array.isArray(r.frontmatter)
+        ? r.frontmatter
+        : {},
+    body: r.body || '',
+    rev_sha: r.rev_sha || '',
+    last_verified_commit: r.last_verified_commit || '',
+    created_at: toIso(r.created_at),
+    updated_at: toIso(r.updated_at),
+  };
+}
+
+function mapGraphNodeRow(r) {
+  if (!r) return null;
+  return {
+    id: r.id,
+    kind: r.kind || 'note',
+    project: r.project || '',
+    title: r.title || '',
+    path: r.path || '',
+    content_sha: r.content_sha || '',
+    body_excerpt: r.body_excerpt || '',
+    metadata:
+      r.metadata && typeof r.metadata === 'object' && !Array.isArray(r.metadata)
+        ? r.metadata
+        : {},
+    ...(r.rank !== undefined ? { rank: Number(r.rank) } : {}),
+    ...(r.depth !== undefined ? { depth: Number(r.depth) } : {}),
+    created_at: toIso(r.created_at),
+    updated_at: toIso(r.updated_at),
+  };
+}
+
+function mapGraphEdgeRow(r) {
+  if (!r) return null;
+  return {
+    src_id: r.src_id,
+    dst_id: r.dst_id,
+    rel_type: r.rel_type,
+    weight: Number(r.weight ?? 1.0),
+    provenance: r.provenance || 'parser',
+    created_at: toIso(r.created_at),
+  };
+}
+
+function mapKnowledgeSyncStateRow(r) {
+  if (!r) return null;
+  return {
+    vault_id: r.vault_id || 'default',
+    lease_runner_id: r.lease_runner_id || '',
+    lease_expires_at: toIso(r.lease_expires_at),
+    repo_head_shas:
+      r.repo_head_shas && typeof r.repo_head_shas === 'object' && !Array.isArray(r.repo_head_shas)
+        ? r.repo_head_shas
+        : {},
+    last_sync_at: toIso(r.last_sync_at),
+    last_sync_status: r.last_sync_status || 'idle',
+    last_error: r.last_error || '',
+    updated_at: toIso(r.updated_at),
+  };
+}
+
+function mapKnowledgePendingWriteRow(r) {
+  if (!r) return null;
+  return {
+    id: r.id,
+    note_path: r.note_path,
+    operation: r.operation || 'upsert',
+    content: r.content || '',
+    expected_rev_sha: r.expected_rev_sha || '',
+    new_rev_sha: r.new_rev_sha || '',
+    proposal_id: r.proposal_id || null,
+    status: r.status || 'pending',
+    claimed_by_runner_id: r.claimed_by_runner_id || '',
+    claimed_at: toIso(r.claimed_at),
+    applied_at: toIso(r.applied_at),
+    error: r.error || '',
+    created_at: toIso(r.created_at),
+    updated_at: toIso(r.updated_at),
+  };
+}
+
+function normalizeNoteInput(raw = {}) {
+  const notePath = normalizeVaultPath(raw.path ?? raw.note_path ?? raw.notePath ?? '', {
+    strict: true,
+  });
+  const body = String(raw.body ?? raw.content ?? '');
+  const inferred = inferVaultZoneAndProject(notePath);
+  const rawZone = String(raw.zone || '').trim().toLowerCase();
+  const zone = KNOWLEDGE_ZONES.includes(rawZone) ? rawZone : inferred.zone;
+  const project = String(raw.project ?? inferred.project ?? '').trim();
+  const title = String(raw.title ?? '').trim();
+  const frontmatter =
+    raw.frontmatter && typeof raw.frontmatter === 'object' && !Array.isArray(raw.frontmatter)
+      ? raw.frontmatter
+      : {};
+  const revSha = String(raw.rev_sha ?? raw.revSha ?? '').trim() || computeContentSha(body);
+  const lastVerifiedCommit = String(
+    raw.last_verified_commit ?? raw.lastVerifiedCommit ?? ''
+  ).trim();
+  return {
+    path: notePath,
+    zone,
+    project,
+    title,
+    frontmatter,
+    body,
+    rev_sha: revSha,
+    last_verified_commit: lastVerifiedCommit,
+  };
+}
+
+function normalizeNodeInput(raw = {}) {
+  const id = String(raw.id || '').trim();
+  if (!id) throw httpError(400, 'graph_nodes.id is required.');
+  const rawKind = String(raw.kind || 'note').trim().toLowerCase();
+  const kind = GRAPH_NODE_KINDS.includes(rawKind) ? rawKind : 'unresolved';
+  return {
+    id,
+    kind,
+    project: String(raw.project || '').trim(),
+    title: String(raw.title || '').trim(),
+    path: String(raw.path || '').trim(),
+    content_sha: String(raw.content_sha ?? raw.contentSha ?? '').trim(),
+    body_excerpt: String(raw.body_excerpt ?? raw.bodyExcerpt ?? '').trim(),
+    metadata:
+      raw.metadata && typeof raw.metadata === 'object' && !Array.isArray(raw.metadata)
+        ? raw.metadata
+        : {},
+  };
+}
+
+export async function dbUpsertKnowledgeNote(poolOrClient, rawNote) {
+  const note = normalizeNoteInput(rawNote);
+  const res = await poolOrClient.query(
+    `INSERT INTO knowledge_notes (
+      path, zone, project, title, frontmatter, body, rev_sha, last_verified_commit, created_at, updated_at
+    ) VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8,NOW(),NOW())
+    ON CONFLICT (path) DO UPDATE SET
+      zone = EXCLUDED.zone,
+      project = EXCLUDED.project,
+      title = EXCLUDED.title,
+      frontmatter = EXCLUDED.frontmatter,
+      body = EXCLUDED.body,
+      rev_sha = EXCLUDED.rev_sha,
+      last_verified_commit = EXCLUDED.last_verified_commit,
+      updated_at = NOW()
+    RETURNING *`,
+    [
+      note.path,
+      note.zone,
+      note.project,
+      note.title,
+      JSON.stringify(note.frontmatter),
+      note.body,
+      note.rev_sha,
+      note.last_verified_commit,
+    ]
+  );
+  return mapKnowledgeNoteRow(res.rows[0]);
+}
+
+export async function dbGetKnowledgeNote(poolOrClient, rawPath) {
+  const notePath = normalizeVaultPath(rawPath);
+  if (!notePath) return null;
+  const res = await poolOrClient.query('SELECT * FROM knowledge_notes WHERE path = $1', [notePath]);
+  return mapKnowledgeNoteRow(res.rows[0]);
+}
+
+export async function dbListKnowledgeNotes(
+  poolOrClient,
+  { project = '', zone = '', limit = 100, offset = 0 } = {}
+) {
+  const safeLimit = clampInt(limit, 1, 500, 100);
+  const safeOffset = clampInt(offset, 0, 100000, 0);
+  const cleanProject = String(project || '').trim();
+  const cleanZone = String(zone || '').trim().toLowerCase();
+  const res = await poolOrClient.query(
+    `SELECT * FROM knowledge_notes
+     WHERE ($1::text = '' OR project = $1)
+       AND ($2::text = '' OR zone = $2)
+     ORDER BY updated_at DESC, path ASC
+     LIMIT $3 OFFSET $4`,
+    [cleanProject, cleanZone, safeLimit, safeOffset]
+  );
+  return res.rows.map(mapKnowledgeNoteRow);
+}
+
+export async function dbDeleteKnowledgeNote(pool, rawPath) {
+  const notePath = normalizeVaultPath(rawPath);
+  if (!notePath) return { deleted: false, path: '' };
+  return withTransaction(pool, async (client) => {
+    const del = await client.query('DELETE FROM knowledge_notes WHERE path = $1 RETURNING path', [
+      notePath,
+    ]);
+    await client.query('DELETE FROM graph_nodes WHERE id = $1', [`note:${notePath}`]);
+    return { deleted: Boolean(del.rows[0]), path: notePath };
+  });
+}
+
+export async function dbUpsertGraphNode(poolOrClient, rawNode, { stubOnly = false } = {}) {
+  const node = normalizeNodeInput(rawNode);
+  const sql = stubOnly
+    ? `INSERT INTO graph_nodes (
+         id, kind, project, title, path, content_sha, body_excerpt, metadata, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,NOW(),NOW())
+       ON CONFLICT (id) DO NOTHING
+       RETURNING *`
+    : `INSERT INTO graph_nodes (
+         id, kind, project, title, path, content_sha, body_excerpt, metadata, created_at, updated_at
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,NOW(),NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         kind = EXCLUDED.kind,
+         project = EXCLUDED.project,
+         title = EXCLUDED.title,
+         path = EXCLUDED.path,
+         content_sha = EXCLUDED.content_sha,
+         body_excerpt = EXCLUDED.body_excerpt,
+         metadata = EXCLUDED.metadata,
+         updated_at = NOW()
+       RETURNING *`;
+
+  const res = await poolOrClient.query(sql, [
+    node.id,
+    node.kind,
+    node.project,
+    node.title,
+    node.path,
+    node.content_sha,
+    node.body_excerpt,
+    JSON.stringify(node.metadata),
+  ]);
+  if (res.rows[0]) return mapGraphNodeRow(res.rows[0]);
+  const existing = await poolOrClient.query('SELECT * FROM graph_nodes WHERE id = $1', [node.id]);
+  return mapGraphNodeRow(existing.rows[0]);
+}
+
+export async function dbReplaceGraphEdgesForSource(
+  poolOrClient,
+  srcId,
+  edges = [],
+  { targetNodes = [], provenance = null } = {}
+) {
+  const cleanSrc = String(srcId || '').trim();
+  if (!cleanSrc) throw httpError(400, 'srcId is required.');
+
+  for (const target of targetNodes || []) {
+    if (target?.id) {
+      await dbUpsertGraphNode(poolOrClient, target, { stubOnly: true });
+    }
+  }
+
+  if (provenance) {
+    await poolOrClient.query(
+      'DELETE FROM graph_edges WHERE src_id = $1 AND provenance = $2',
+      [cleanSrc, String(provenance)]
+    );
+  } else {
+    await poolOrClient.query('DELETE FROM graph_edges WHERE src_id = $1', [cleanSrc]);
+  }
+
+  const inserted = [];
+  for (const edge of edges || []) {
+    if (!edge) continue;
+    const dstId = String(edge.dst_id ?? edge.dstId ?? '').trim();
+    const relType = String(edge.rel_type ?? edge.relType ?? '').trim();
+    if (!dstId || !relType || dstId === cleanSrc) continue;
+    const weight = Number.isFinite(Number(edge.weight)) && Number(edge.weight) >= 0
+      ? Number(edge.weight)
+      : 1.0;
+    const prov = String(edge.provenance || provenance || 'parser').trim() || 'parser';
+    const res = await poolOrClient.query(
+      `INSERT INTO graph_edges (src_id, dst_id, rel_type, weight, provenance, created_at)
+       VALUES ($1,$2,$3,$4,$5,NOW())
+       ON CONFLICT (src_id, dst_id, rel_type) DO UPDATE SET
+         weight = EXCLUDED.weight,
+         provenance = EXCLUDED.provenance
+       RETURNING *`,
+      [cleanSrc, dstId, relType, weight, prov]
+    );
+    if (res.rows[0]) inserted.push(mapGraphEdgeRow(res.rows[0]));
+  }
+  return inserted;
+}
+
+async function dbIndexKnowledgeNoteWithClient(
+  client,
+  { path: rawPath, content, body, project = '', zone = '', resolveWikilink = null } = {}
+) {
+  const notePath = normalizeVaultPath(rawPath, { strict: true });
+  const rawMarkdown = String(content !== undefined ? content : body ?? '');
+  const parsed = parseMarkdownNote(rawMarkdown, { path: notePath, project, zone });
+  const projection = buildNoteGraphProjection(parsed, { resolveWikilink });
+
+  const note = await dbUpsertKnowledgeNote(client, projection.note);
+  const node = await dbUpsertGraphNode(client, projection.node);
+  const edges = await dbReplaceGraphEdgesForSource(client, node.id, projection.edges, {
+    targetNodes: projection.targetNodes,
+  });
+
+  return { note, node, edges, parsed };
+}
+
+export async function dbIndexKnowledgeNote(pool, opts = {}) {
+  return withTransaction(pool, (client) => dbIndexKnowledgeNoteWithClient(client, opts));
+}
+
+export async function dbSearchGraphNodes(
+  poolOrClient,
+  { query = '', project = '', kind = '', limit = 25 } = {}
+) {
+  const cleanQuery = String(query || '').trim();
+  const cleanProject = String(project || '').trim();
+  const cleanKind = String(kind || '').trim().toLowerCase();
+  const safeLimit = clampInt(limit, 1, 200, 25);
+
+  if (!cleanQuery) {
+    const res = await poolOrClient.query(
+      `SELECT *, 0::double precision AS rank
+       FROM graph_nodes
+       WHERE ($1::text = '' OR project = $1)
+         AND ($2::text = '' OR kind = $2)
+       ORDER BY updated_at DESC, id ASC
+       LIMIT $3`,
+      [cleanProject, cleanKind, safeLimit]
+    );
+    return res.rows.map(mapGraphNodeRow);
+  }
+
+  const res = await poolOrClient.query(
+    `SELECT *,
+            ts_rank_cd(search_tsv, plainto_tsquery('english'::regconfig, $1)) AS rank
+     FROM graph_nodes
+     WHERE search_tsv @@ plainto_tsquery('english'::regconfig, $1)
+       AND ($2::text = '' OR project = $2)
+       AND ($3::text = '' OR kind = $3)
+     ORDER BY rank DESC, updated_at DESC, id ASC
+     LIMIT $4`,
+    [cleanQuery, cleanProject, cleanKind, safeLimit]
+  );
+  return res.rows.map(mapGraphNodeRow);
+}
+
+export async function dbGetGraphNeighborhood(
+  poolOrClient,
+  {
+    seedIds = [],
+    maxDepth = MAX_K_HOP_DEPTH,
+    maxNodes = MAX_SUBGRAPH_NODES,
+    maxEdges = MAX_SUBGRAPH_EDGES,
+    undirected = true,
+  } = {}
+) {
+  const cleanSeeds = Array.from(
+    new Set((Array.isArray(seedIds) ? seedIds : []).map((s) => String(s || '').trim()).filter(Boolean))
+  );
+  if (cleanSeeds.length === 0) {
+    return { nodes: [], edges: [], depths: {}, truncated: false };
+  }
+
+  const depthLimit = clampInt(maxDepth, 0, MAX_K_HOP_DEPTH, MAX_K_HOP_DEPTH);
+  const nodeLimit = clampInt(maxNodes, 1, MAX_SUBGRAPH_NODES, MAX_SUBGRAPH_NODES);
+  const edgeLimit = clampInt(maxEdges, 0, MAX_SUBGRAPH_EDGES, MAX_SUBGRAPH_EDGES);
+
+  const walkRes = await poolOrClient.query(
+    `WITH RECURSIVE walk(node_id, depth) AS (
+       SELECT id, 0
+       FROM graph_nodes
+       WHERE id = ANY($1::text[])
+       UNION ALL
+       SELECT
+         CASE WHEN e.src_id = w.node_id THEN e.dst_id ELSE e.src_id END AS node_id,
+         w.depth + 1
+       FROM walk w
+       JOIN graph_edges e
+         ON e.src_id = w.node_id OR ($4::boolean AND e.dst_id = w.node_id)
+       WHERE w.depth < $2
+     ) CYCLE node_id SET is_cycle USING path_ids
+     SELECT node_id, MIN(depth)::int AS depth
+     FROM walk
+     WHERE NOT is_cycle
+     GROUP BY node_id
+     ORDER BY MIN(depth) ASC, node_id ASC
+     LIMIT $3`,
+    [cleanSeeds, depthLimit, nodeLimit + 1, Boolean(undirected)]
+  );
+
+  const truncatedNodes = walkRes.rows.length > nodeLimit;
+  const keptWalk = walkRes.rows.slice(0, nodeLimit);
+  const nodeIds = keptWalk.map((r) => r.node_id);
+  const depths = {};
+  for (const r of keptWalk) {
+    depths[r.node_id] = Number(r.depth);
+  }
+  if (nodeIds.length === 0) {
+    return { nodes: [], edges: [], depths: {}, truncated: false };
+  }
+
+  const [nodesRes, edgesRes] = await Promise.all([
+    poolOrClient.query('SELECT * FROM graph_nodes WHERE id = ANY($1::text[])', [nodeIds]),
+    edgeLimit > 0
+      ? poolOrClient.query(
+          `SELECT * FROM graph_edges
+           WHERE src_id = ANY($1::text[]) AND dst_id = ANY($1::text[])
+           ORDER BY weight DESC, src_id ASC, dst_id ASC, rel_type ASC
+           LIMIT $2`,
+          [nodeIds, edgeLimit + 1]
+        )
+      : Promise.resolve({ rows: [] }),
+  ]);
+
+  const truncatedEdges = edgesRes.rows.length > edgeLimit;
+  const nodes = nodesRes.rows.map((r) =>
+    mapGraphNodeRow({ ...r, depth: depths[r.id] ?? 0 })
+  );
+  const edges = edgesRes.rows.slice(0, edgeLimit).map(mapGraphEdgeRow);
+
+  return {
+    nodes,
+    edges,
+    depths,
+    truncated: truncatedNodes || truncatedEdges,
+  };
+}
+
+export async function dbGetKnowledgeSyncState(poolOrClient, vaultId = 'default') {
+  const cleanVault = String(vaultId || 'default').trim() || 'default';
+  const res = await poolOrClient.query(
+    'SELECT * FROM knowledge_sync_state WHERE vault_id = $1',
+    [cleanVault]
+  );
+  return mapKnowledgeSyncStateRow(res.rows[0]);
+}
+
+export async function dbAcquireKnowledgeSyncLease(
+  pool,
+  { vaultId = 'default', runnerId, leaseTtlSeconds = 60, now = null } = {}
+) {
+  const cleanVault = String(vaultId || 'default').trim() || 'default';
+  const cleanRunner = String(runnerId || '').trim().slice(0, 120);
+  if (!cleanRunner) throw httpError(400, 'runnerId is required to acquire knowledge sync lease.');
+  const ttl = clampInt(leaseTtlSeconds, 5, 3600, 60);
+  const nowDate = now ? new Date(now) : new Date();
+  const expiresAt = new Date(nowDate.getTime() + ttl * 1000);
+
+  return withTransaction(pool, async (client) => {
+    await client.query(
+      'INSERT INTO knowledge_sync_state (vault_id) VALUES ($1) ON CONFLICT (vault_id) DO NOTHING',
+      [cleanVault]
+    );
+    const acq = await client.query(
+      `UPDATE knowledge_sync_state
+       SET lease_runner_id = $2,
+           lease_expires_at = $3,
+           updated_at = $4
+       WHERE vault_id = $1
+         AND (
+           lease_runner_id = ''
+           OR lease_runner_id = $2
+           OR lease_expires_at IS NULL
+           OR lease_expires_at <= $4
+         )
+       RETURNING *`,
+      [cleanVault, cleanRunner, expiresAt.toISOString(), nowDate.toISOString()]
+    );
+    if (acq.rows[0]) {
+      return { acquired: true, state: mapKnowledgeSyncStateRow(acq.rows[0]) };
+    }
+    const cur = await client.query('SELECT * FROM knowledge_sync_state WHERE vault_id = $1', [
+      cleanVault,
+    ]);
+    return { acquired: false, state: mapKnowledgeSyncStateRow(cur.rows[0]) };
+  });
+}
+
+export async function dbReleaseKnowledgeSyncLease(
+  poolOrClient,
+  { vaultId = 'default', runnerId } = {}
+) {
+  const cleanVault = String(vaultId || 'default').trim() || 'default';
+  const cleanRunner = String(runnerId || '').trim();
+  const res = await poolOrClient.query(
+    `UPDATE knowledge_sync_state
+     SET lease_runner_id = '',
+         lease_expires_at = NULL,
+         updated_at = NOW()
+     WHERE vault_id = $1 AND lease_runner_id = $2
+     RETURNING *`,
+    [cleanVault, cleanRunner]
+  );
+  return {
+    released: Boolean(res.rows[0]),
+    state: res.rows[0]
+      ? mapKnowledgeSyncStateRow(res.rows[0])
+      : await dbGetKnowledgeSyncState(poolOrClient, cleanVault),
+  };
+}
+
+export async function dbUpdateKnowledgeSyncState(
+  poolOrClient,
+  {
+    vaultId = 'default',
+    repoHeadShas = undefined,
+    lastSyncStatus = undefined,
+    lastError = undefined,
+    lastSyncAt = undefined,
+  } = {}
+) {
+  const cleanVault = String(vaultId || 'default').trim() || 'default';
+  await poolOrClient.query(
+    'INSERT INTO knowledge_sync_state (vault_id) VALUES ($1) ON CONFLICT (vault_id) DO NOTHING',
+    [cleanVault]
+  );
+  const existing = await dbGetKnowledgeSyncState(poolOrClient, cleanVault);
+  const nextRepoHeadShas =
+    repoHeadShas && typeof repoHeadShas === 'object' && !Array.isArray(repoHeadShas)
+      ? { ...(existing?.repo_head_shas || {}), ...repoHeadShas }
+      : existing?.repo_head_shas || {};
+  const nextStatus =
+    lastSyncStatus !== undefined ? String(lastSyncStatus || 'idle') : existing?.last_sync_status || 'idle';
+  const nextError =
+    lastError !== undefined ? String(lastError || '') : existing?.last_error || '';
+  const nextSyncAt =
+    lastSyncAt !== undefined
+      ? lastSyncAt
+        ? new Date(lastSyncAt).toISOString()
+        : null
+      : existing?.last_sync_at || null;
+
+  const res = await poolOrClient.query(
+    `UPDATE knowledge_sync_state
+     SET repo_head_shas = $2::jsonb,
+         last_sync_status = $3,
+         last_error = $4,
+         last_sync_at = $5,
+         updated_at = NOW()
+     WHERE vault_id = $1
+     RETURNING *`,
+    [cleanVault, JSON.stringify(nextRepoHeadShas), nextStatus, nextError, nextSyncAt]
+  );
+  return mapKnowledgeSyncStateRow(res.rows[0]);
+}
+
+export async function dbEnqueueKnowledgePendingWrite(
+  poolOrClient,
+  {
+    notePath,
+    note_path,
+    operation = 'upsert',
+    content = '',
+    expectedRevSha = '',
+    expected_rev_sha = '',
+    newRevSha = '',
+    new_rev_sha = '',
+    proposalId = null,
+    proposal_id = null,
+  } = {}
+) {
+  const cleanPath = normalizeVaultPath(notePath ?? note_path ?? '', { strict: true });
+  const op = String(operation || 'upsert').trim().toLowerCase();
+  if (!VALID_PENDING_WRITE_OPS.has(op)) {
+    throw httpError(400, `Invalid pending write operation "${operation}".`);
+  }
+  const bodyContent = String(content ?? '');
+  const expSha = String(expectedRevSha || expected_rev_sha || '').trim();
+  const nextSha =
+    String(newRevSha || new_rev_sha || '').trim() ||
+    (op === 'upsert' ? computeContentSha(bodyContent) : '');
+  const propId = proposalId || proposal_id || null;
+  const id = crypto.randomUUID();
+
+  const res = await poolOrClient.query(
+    `INSERT INTO knowledge_pending_writes (
+      id, note_path, operation, content, expected_rev_sha, new_rev_sha, proposal_id, status, created_at, updated_at
+    ) VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',NOW(),NOW())
+    RETURNING *`,
+    [id, cleanPath, op, bodyContent, expSha, nextSha, propId]
+  );
+  return mapKnowledgePendingWriteRow(res.rows[0]);
+}
+
+export async function dbListKnowledgePendingWrites(
+  poolOrClient,
+  { status = '', notePath = '', limit = 50 } = {}
+) {
+  const safeLimit = clampInt(limit, 1, 200, 50);
+  const cleanStatus = String(status || '').trim().toLowerCase();
+  const cleanPath = notePath ? normalizeVaultPath(notePath) : '';
+  const res = await poolOrClient.query(
+    `SELECT * FROM knowledge_pending_writes
+     WHERE ($1::text = '' OR status = $1)
+       AND ($2::text = '' OR note_path = $2)
+     ORDER BY created_at ASC
+     LIMIT $3`,
+    [cleanStatus, cleanPath, safeLimit]
+  );
+  return res.rows.map(mapKnowledgePendingWriteRow);
+}
+
+export async function dbClaimKnowledgePendingWrites(
+  pool,
+  { runnerId, limit = 20 } = {}
+) {
+  const cleanRunner = String(runnerId || '').trim().slice(0, 120);
+  if (!cleanRunner) throw httpError(400, 'runnerId is required to claim pending writes.');
+  const safeLimit = clampInt(limit, 1, 100, 20);
+
+  return withTransaction(pool, async (client) => {
+    const res = await client.query(
+      `WITH picked AS (
+         SELECT id
+         FROM knowledge_pending_writes
+         WHERE status = 'pending'
+         ORDER BY created_at ASC
+         LIMIT $2
+         FOR UPDATE SKIP LOCKED
+       )
+       UPDATE knowledge_pending_writes w
+       SET status = 'claimed',
+           claimed_by_runner_id = $1,
+           claimed_at = NOW(),
+           updated_at = NOW()
+       FROM picked
+       WHERE w.id = picked.id
+       RETURNING w.*`,
+      [cleanRunner, safeLimit]
+    );
+    return res.rows.map(mapKnowledgePendingWriteRow);
+  });
+}
+
+export async function dbCompleteKnowledgePendingWrite(
+  poolOrClient,
+  id,
+  { status = 'applied', error = '' } = {}
+) {
+  const cleanId = String(id || '').trim();
+  if (!UUID_RE.test(cleanId)) {
+    throw httpError(404, `Knowledge pending write "${id}" not found.`);
+  }
+  const cleanStatus = String(status || 'applied').trim().toLowerCase();
+  if (!VALID_PENDING_WRITE_STATUSES.has(cleanStatus) || cleanStatus === 'pending') {
+    throw httpError(400, `Invalid completion status "${status}".`);
+  }
+  const res = await poolOrClient.query(
+    `UPDATE knowledge_pending_writes
+     SET status = $2,
+         error = $3,
+         applied_at = CASE WHEN $2 = 'applied' THEN NOW() ELSE applied_at END,
+         updated_at = NOW()
+     WHERE id = $1
+     RETURNING *`,
+    [cleanId, cleanStatus, String(error || '').slice(0, 2000)]
+  );
+  if (!res.rows[0]) throw httpError(404, `Knowledge pending write "${id}" not found.`);
+  return mapKnowledgePendingWriteRow(res.rows[0]);
+}
+
+/**
+ * Dedicated `mode = 'note_update'` approval handler executed inside DbStore.approveProposal()'s
+ * transaction BEFORE the generic `prop.item_id` fallback.
+ * - Verifies `expected_rev_sha === current rev_sha` (throws HTTP 409 on drift)
+ * - Updates `knowledge_notes` & re-indexes its graph neighborhood
+ * - Enqueues a `knowledge_pending_writes` outbox entry for runner disk sync
+ * - NEVER mutates `prop.item_id`
+ */
+export async function dbApproveNoteUpdateProposal(client, prop, { author = 'user' } = {}) {
+  const payload = prop?.payload && typeof prop.payload === 'object' ? prop.payload : {};
+  const notePath = normalizeVaultPath(payload.note_path ?? payload.notePath ?? '', {
+    strict: true,
+  });
+
+  const existingRes = await client.query(
+    'SELECT * FROM knowledge_notes WHERE path = $1 FOR UPDATE',
+    [notePath]
+  );
+  const existing = existingRes.rows[0] ? mapKnowledgeNoteRow(existingRes.rows[0]) : null;
+  const currentRevSha = existing ? String(existing.rev_sha || '') : '';
+  const expectedRevSha = String(
+    payload.expected_rev_sha ?? payload.expectedRevSha ?? ''
+  ).trim();
+
+  if (expectedRevSha !== currentRevSha) {
+    const err = httpError(
+      409,
+      `Note revision conflict for "${notePath}": expected rev_sha "${expectedRevSha || '(new)'}" but current rev_sha is "${currentRevSha || '(missing)'}".`,
+      'NOTE_REV_SHA_CONFLICT'
+    );
+    err.note_path = notePath;
+    err.expected_rev_sha = expectedRevSha;
+    err.current_rev_sha = currentRevSha;
+    throw err;
+  }
+
+  let nextContent;
+  if (typeof payload.content === 'string') {
+    nextContent = payload.content;
+  } else if (typeof payload.patch === 'string' && payload.patch.trim()) {
+    nextContent = applyUnifiedPatch(existing?.body ?? '', payload.patch);
+  } else {
+    throw httpError(
+      400,
+      'note_update proposal payload requires string "content" or unified diff "patch".',
+      'INVALID_NOTE_UPDATE_PAYLOAD'
+    );
+  }
+
+  const indexed = await dbIndexKnowledgeNoteWithClient(client, {
+    path: notePath,
+    content: nextContent,
+    project: String(payload.project || existing?.project || '').trim(),
+    zone: String(payload.zone || existing?.zone || '').trim(),
+  });
+
+  const pendingWrite = await dbEnqueueKnowledgePendingWrite(client, {
+    notePath,
+    operation: 'upsert',
+    content: nextContent,
+    expectedRevSha,
+    newRevSha: indexed.note.rev_sha,
+    proposalId: prop.id,
+  });
+
+  const resolution = {
+    outcome: 'note_updated',
+    note_path: notePath,
+    previous_rev_sha: currentRevSha,
+    new_rev_sha: indexed.note.rev_sha,
+    pending_write_id: pendingWrite.id,
+    diff_summary: String(payload.diff_summary ?? payload.diffSummary ?? '').trim(),
+    decidedBy: String(author || 'user'),
+    decidedAt: new Date().toISOString(),
+  };
+
+  return {
+    knowledgeNote: indexed.note,
+    pendingWrite,
+    resolution,
+  };
+}

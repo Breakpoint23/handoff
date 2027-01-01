@@ -194,6 +194,17 @@ export function createProposalHandlers({
           delivery_policy: body.deliveryPolicy ?? body.delivery_policy,
           ...(profileCheck.value ? { pipeline_profile: profileCheck.value } : {}),
           change_map: body.changeMap ?? body.change_map,
+          ...(body.notePath !== undefined || body.note_path !== undefined
+            ? { note_path: body.notePath ?? body.note_path }
+            : {}),
+          ...(body.expectedRevSha !== undefined || body.expected_rev_sha !== undefined
+            ? { expected_rev_sha: body.expectedRevSha ?? body.expected_rev_sha }
+            : {}),
+          ...(body.content !== undefined ? { content: body.content } : {}),
+          ...(body.patch !== undefined ? { patch: body.patch } : {}),
+          ...(body.diffSummary !== undefined || body.diff_summary !== undefined
+            ? { diff_summary: body.diffSummary ?? body.diff_summary }
+            : {}),
           ...(typeof body.sandbox === 'boolean' ? { sandbox: body.sandbox } : {}),
           ...(body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
             ? { metadata: body.metadata }
@@ -402,7 +413,8 @@ export function createProposalHandlers({
         (startWork || runPipeline) &&
         result.item &&
         !result.dispatchedSession &&
-        !isAgentPlanProp
+        !isAgentPlanProp &&
+        result.proposal?.mode !== 'note_update'
       ) {
         followUp = await store.enqueueSession({
           itemId: result.item.id,

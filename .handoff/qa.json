@@ -2655,6 +2655,88 @@
             ]
           }
         ]
+      },
+      {
+        "id": "engine-knowledge-graph",
+        "name": "Unified Knowledge Graph, Markdown Parser & PPR Engine",
+        "description": "Zero-dependency Markdown frontmatter/wikilink/embed/tag/typed-relation parser, cycle-safe bounded k-hop Personalized PageRank engine with byte-budgeted context packer, and PostgreSQL/in-memory knowledge store with note_update proposal lifecycle.",
+        "domain": "agent-engine",
+        "surface": "engine",
+        "risk": "high",
+        "codePaths": [
+          "src/core/knowledge/knowledge-db-store.js",
+          "src/core/knowledge/knowledge-memory-store.js",
+          "src/core/knowledge/markdown-graph.js",
+          "src/core/knowledge/ppr.js"
+        ],
+        "routes": [],
+        "lenses": ["api-auth-sse-fuzzer"],
+        "features": [
+          {
+            "id": "knowledge-markdown-parser-ppr",
+            "name": "Markdown Graph Parser & Bounded PPR Engine",
+            "description": "Pure-ESM YAML frontmatter, wikilink, embed, non-numeric tag, item mention, and typed relation extraction paired with cycle-safe k-hop PPR and 4-8 KB context packing.",
+            "surface": "engine",
+            "codePaths": [
+              "src/core/knowledge/markdown-graph.js",
+              "src/core/knowledge/ppr.js"
+            ],
+            "testRefs": ["test/v2-knowledge-graph.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "markdown-graph-extracts-links-tags-relations",
+                "title": "parseMarkdownNote extracts YAML frontmatter, wikilinks, embeds, non-numeric tags, FEAT/BUG mentions, and typed relations while ignoring code blocks",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-knowledge-graph.test.js"]
+              },
+              {
+                "id": "ppr-bounded-cycle-safe-fast",
+                "title": "runPersonalizedPageRank enforces maxDepth<=3, <=500 nodes, <=2000 edges, mass conservation, <50ms p95 latency, and <=8KB context packing",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-knowledge-graph.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "knowledge-store-and-note-update-proposals",
+            "name": "Knowledge Graph Persistence & note_update Approval Lifecycle",
+            "description": "PostgreSQL and MemoryDbStore parity for notes, FTS graph search, WITH RECURSIVE CYCLE neighborhoods, single-leader sync lease, pending writes, and 409-guarded note_update proposals.",
+            "surface": "engine",
+            "codePaths": [
+              "src/core/knowledge/knowledge-db-store.js",
+              "src/core/knowledge/knowledge-memory-store.js"
+            ],
+            "testRefs": ["test/v2-knowledge-graph.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "note-update-approve-409-and-no-ticket-mutation",
+                "title": "approveProposal handles mode=note_update before item_id fallback, returning 409 on rev_sha drift, enqueueing pending writes, and never mutating items",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-knowledge-graph.test.js"]
+              },
+              {
+                "id": "knowledge-sync-lease-and-outbox",
+                "title": "acquireKnowledgeSyncLease and claimKnowledgePendingWrites enforce single-leader vault sync leases and SKIP LOCKED outbox draining",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "testRefs": ["test/v2-knowledge-graph.test.js"]
+              }
+            ]
+          }
+        ]
       }
     ]
   }
