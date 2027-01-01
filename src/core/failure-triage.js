@@ -43,7 +43,7 @@ const VALID_TRIAGE_CATEGORIES = Object.freeze([
 ]);
 
 // Linear-time secret redaction patterns (no nested/ambiguous quantifiers).
-const REDACT_RULES = Object.freeze([
+export const REDACT_RULES = Object.freeze([
   {
     pattern: /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----/g,
     replacement: '[REDACTED_PRIVATE_KEY]',

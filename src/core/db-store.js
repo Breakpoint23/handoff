@@ -94,6 +94,15 @@ import {
   dbClaimKnowledgePendingWrites,
   dbCompleteKnowledgePendingWrite,
   dbApproveNoteUpdateProposal,
+  KNOWLEDGE_VAULT_SETTINGS_KEY,
+  normalizeKnowledgeVaultSettings,
+  dbGetKnowledgeNotesByPaths,
+  dbGetGraphNode,
+  dbListGraphNodes,
+  dbListGraphEdgesForNode,
+  dbIngestProjectCodeGraph,
+  dbGetKnowledgeHandoffExport,
+  dbGetKnowledgeStats,
 } from './knowledge/knowledge-db-store.js';
 import {
   inferVaultZoneAndProject,
@@ -5628,5 +5637,48 @@ export class DbStore {
 
   async completeKnowledgePendingWrite(id, opts) {
     return dbCompleteKnowledgePendingWrite(this.pool, id, opts);
+  }
+
+  async getKnowledgeVaultSettings(client = this.pool) {
+    const raw = (await this.getSetting(KNOWLEDGE_VAULT_SETTINGS_KEY, null, client)) || {};
+    return normalizeKnowledgeVaultSettings(raw);
+  }
+
+  async saveKnowledgeVaultSettings(patch = {}, client = this.pool) {
+    const current = await this.getKnowledgeVaultSettings(client);
+    const next = normalizeKnowledgeVaultSettings({
+      ...current,
+      ...(patch && typeof patch === 'object' ? patch : {}),
+    });
+    await this.setSetting(KNOWLEDGE_VAULT_SETTINGS_KEY, next, client);
+    return next;
+  }
+
+  async getKnowledgeNotesByPaths(paths) {
+    return dbGetKnowledgeNotesByPaths(this.pool, paths);
+  }
+
+  async getGraphNode(id) {
+    return dbGetGraphNode(this.pool, id);
+  }
+
+  async listGraphNodes(opts) {
+    return dbListGraphNodes(this.pool, opts);
+  }
+
+  async listGraphEdgesForNode(nodeId) {
+    return dbListGraphEdgesForNode(this.pool, nodeId);
+  }
+
+  async ingestProjectCodeGraph(opts) {
+    return dbIngestProjectCodeGraph(this.pool, opts);
+  }
+
+  async getKnowledgeHandoffExport() {
+    return dbGetKnowledgeHandoffExport(this.pool);
+  }
+
+  async getKnowledgeStats() {
+    return dbGetKnowledgeStats(this.pool);
   }
 }

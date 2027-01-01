@@ -203,6 +203,8 @@ export function getDefaultConfig({ env = process.env, profileOverride = '' } = {
         DEFAULT_LOG_MAX_FILES,
         { integer: true }
       ),
+      vaultPath: env.HANDOFF_VAULT_PATH || '',
+      vaultSyncIntervalMs: Number(env.HANDOFF_VAULT_SYNC_INTERVAL_MS || 60000),
       harnesses: {},
       orchestration: {
         engine: env.HANDOFF_ORCHESTRATE_ENGINE || 'runner',
@@ -438,6 +440,12 @@ export function loadConfig() {
       DEFAULT_LOG_MAX_FILES,
       { integer: true }
     );
+  }
+  if (process.env.HANDOFF_VAULT_PATH !== undefined) {
+    merged.runner.vaultPath = process.env.HANDOFF_VAULT_PATH;
+  }
+  if (process.env.HANDOFF_VAULT_SYNC_INTERVAL_MS !== undefined) {
+    merged.runner.vaultSyncIntervalMs = Number(process.env.HANDOFF_VAULT_SYNC_INTERVAL_MS);
   }
   if (
     process.env.HANDOFF_ORCHESTRATE_ENGINE ||

@@ -15,6 +15,11 @@ import {
   MAX_SUBGRAPH_NODES,
   extractBoundedSubgraph,
 } from './ppr.js';
+import {
+  CODE_GRAPH_PROVENANCE,
+  QA_TREE_JOIN_PROVENANCE,
+  buildQaCodeCoverageGraph,
+} from './code-graph.js';
 
 /**
  * In-memory Knowledge Graph store helpers mirroring `knowledge-db-store.js` (FEAT-115).
@@ -608,5 +613,231 @@ export function memApproveNoteUpdateProposal(state, prop, { author = 'user' } = 
     knowledgeNote: indexed.note,
     pendingWrite,
     resolution,
+  };
+}
+
+export function memGetKnowledgeNotesByPaths(state, paths = []) {
+  const cleanPaths = Array.from(
+    new Set((Array.isArray(paths) ? paths : []).map((p) => normalizeVaultPath(p)).filter(Boolean))
+  );
+  const out = [];
+  for (const p of cleanPaths) {
+    const row = state.notes.get(p);
+    if (row) out.push(clone(row));
+  }
+  return out;
+}
+
+export function memGetGraphNode(state, id) {
+  const cleanId = String(id || '').trim();
+  if (!cleanId) return null;
+  const row = state.nodes.get(cleanId);
+  return row ? clone(row) : null;
+}
+
+export function memListGraphNodes(
+  state,
+  { project = '', kind = '', prefix = '', limit = 50 } = {}
+) {
+  const cleanProject = String(project || '').trim();
+  const cleanKind = String(kind || '').trim().toLowerCase();
+  const cleanPrefix = String(prefix || '').trim().toLowerCase();
+  const safeLimit = clampInt(limit, 1, 500, 50);
+
+  const rows = Array.from(state.nodes.values()).filter((n) => {
+    if (cleanProject && n.project !== cleanProject) return false;
+    if (cleanKind && n.kind !== cleanKind) return false;
+    if (cleanPrefix) {
+      const titleLow = String(n.title || '').toLowerCase();
+      const pathLow = String(n.path || '').toLowerCase();
+      const idLow = String(n.id || '').toLowerCase();
+      if (!titleLow.includes(cleanPrefix) && !pathLow.includes(cleanPrefix) && !idLow.includes(cleanPrefix)) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  rows.sort((a, b) => {
+    if (cleanPrefix) {
+      const aStarts = String(a.title || '').toLowerCase().startsWith(cleanPrefix) ? 0 : 1;
+      const bStarts = String(b.title || '').toLowerCase().startsWith(cleanPrefix) ? 0 : 1;
+      if (aStarts !== bStarts) return aStarts - bStarts;
+    }
+    if (b.updated_at !== a.updated_at) return b.updated_at.localeCompare(a.updated_at);
+    return a.id.localeCompare(b.id);
+  });
+
+  return rows.slice(0, safeLimit).map(clone);
+}
+
+export function memListGraphEdgesForNode(state, nodeId) {
+  const cleanId = String(nodeId || '').trim();
+  if (!cleanId) return { inbound: [], outbound: [] };
+  const outbound = [];
+  const inbound = [];
+  for (const edge of state.edges.values()) {
+    if (edge.src_id === cleanId) outbound.push(clone(edge));
+    if (edge.dst_id === cleanId) inbound.push(clone(edge));
+  }
+  outbound.sort((a, b) => b.weight - a.weight || a.dst_id.localeCompare(b.dst_id) || a.rel_type.localeCompare(b.rel_type));
+  inbound.sort((a, b) => b.weight - a.weight || a.src_id.localeCompare(b.src_id) || a.rel_type.localeCompare(b.rel_type));
+  return {
+    outbound: outbound.slice(0, 200),
+    inbound: inbound.slice(0, 200),
+  };
+}
+
+export function memIngestProjectCodeGraph(
+  state,
+  { project, nodes = [], edges = [], treeSnapshot = null, replaceProject = true } = {}
+) {
+  const cleanProject = String(project || '').trim();
+  if (!cleanProject) {
+    throw httpError(400, 'project is required to ingest a code graph.');
+  }
+
+  const validNodes = [];
+  const seenNodeIds = new Set();
+  const codeFilePaths = [];
+  let codeFileCount = 0;
+  let symbolCount = 0;
+
+  for (const rawNode of Array.isArray(nodes) ? nodes : []) {
+    if (!rawNode?.id) continue;
+    const id = String(rawNode.id).trim();
+    if (!id || seenNodeIds.has(id)) continue;
+    seenNodeIds.add(id);
+    const normalized = {
+      ...rawNode,
+      id,
+      kind: 'code',
+      project: String(rawNode.project || cleanProject).trim(),
+    };
+    validNodes.push(normalized);
+    if (normalized.metadata?.nodeType === 'symbol') {
+      symbolCount += 1;
+    } else {
+      codeFileCount += 1;
+      if (normalized.path) codeFilePaths.push(normalized.path);
+    }
+  }
+
+  let effectiveCodePaths = codeFilePaths;
+  if (!replaceProject) {
+    const existing = [];
+    for (const node of state.nodes.values()) {
+      if (
+        node.project === cleanProject &&
+        node.kind === 'code' &&
+        (node.metadata?.nodeType || 'code_file') === 'code_file' &&
+        node.path
+      ) {
+        existing.push(node.path);
+      }
+    }
+    effectiveCodePaths = Array.from(new Set([...codeFilePaths, ...existing]));
+  }
+
+  const qaJoin = buildQaCodeCoverageGraph({
+    project: cleanProject,
+    treeSnapshot,
+    codeFilePaths: effectiveCodePaths,
+  });
+
+  const keepNodeIds = new Set(seenNodeIds);
+  for (const qn of qaJoin.qaNodes) {
+    if (qn?.id) keepNodeIds.add(qn.id);
+  }
+
+  if (replaceProject) {
+    const codePrefix = `code:${cleanProject}:`;
+    const qaPrefix = `qa:${cleanProject}:`;
+    for (const [key, edge] of state.edges.entries()) {
+      const srcNode = state.nodes.get(edge.src_id);
+      if (
+        (edge.provenance === CODE_GRAPH_PROVENANCE || edge.provenance === QA_TREE_JOIN_PROVENANCE) &&
+        srcNode &&
+        srcNode.project === cleanProject &&
+        srcNode.kind === 'code'
+      ) {
+        state.edges.delete(key);
+      }
+    }
+    for (const [id, node] of state.nodes.entries()) {
+      if (
+        node.project === cleanProject &&
+        node.kind === 'code' &&
+        (id.startsWith(codePrefix) || id.startsWith(qaPrefix)) &&
+        !keepNodeIds.has(id)
+      ) {
+        state.nodes.delete(id);
+        for (const [ekey, edge] of state.edges.entries()) {
+          if (edge.src_id === id || edge.dst_id === id) state.edges.delete(ekey);
+        }
+      }
+    }
+  }
+
+  for (const n of [...validNodes, ...qaJoin.qaNodes]) {
+    memUpsertGraphNode(state, n);
+  }
+
+  const now = new Date().toISOString();
+  let codeEdgeCount = 0;
+  let insertedEdgesCount = 0;
+  for (const rawEdge of [...(Array.isArray(edges) ? edges : []), ...qaJoin.qaEdges]) {
+    if (!rawEdge) continue;
+    const srcId = String(rawEdge.src_id ?? rawEdge.srcId ?? '').trim();
+    const dstId = String(rawEdge.dst_id ?? rawEdge.dstId ?? '').trim();
+    const relType = String(rawEdge.rel_type ?? rawEdge.relType ?? '').trim();
+    if (!srcId || !dstId || !relType || srcId === dstId) continue;
+    if (!state.nodes.has(srcId) || !state.nodes.has(dstId)) continue;
+    const weight =
+      Number.isFinite(Number(rawEdge.weight)) && Number(rawEdge.weight) >= 0
+        ? Number(rawEdge.weight)
+        : 1.0;
+    const provenance = String(rawEdge.provenance || CODE_GRAPH_PROVENANCE).trim();
+    const key = `${srcId}::${dstId}::${relType}`;
+    state.edges.set(key, {
+      src_id: srcId,
+      dst_id: dstId,
+      rel_type: relType,
+      weight,
+      provenance,
+      created_at: now,
+    });
+    insertedEdgesCount += 1;
+    if (provenance === CODE_GRAPH_PROVENANCE) codeEdgeCount += 1;
+  }
+
+  return {
+    project: cleanProject,
+    codeFileCount,
+    symbolCount,
+    codeEdgeCount,
+    qaNodeCount: qaJoin.qaNodes.length,
+    qaCoverageEdgeCount: qaJoin.qaEdges.length,
+    matchedCodePaths: qaJoin.matchedCodePaths,
+    insertedEdgesCount,
+  };
+}
+
+export function memGetKnowledgeStats(state) {
+  let pendingWritesCount = 0;
+  let claimedWritesCount = 0;
+  let failedWritesCount = 0;
+  for (const w of state.pendingWrites.values()) {
+    if (w.status === 'pending') pendingWritesCount += 1;
+    else if (w.status === 'claimed') claimedWritesCount += 1;
+    else if (w.status === 'failed') failedWritesCount += 1;
+  }
+  return {
+    notesCount: state.notes.size,
+    nodesCount: state.nodes.size,
+    edgesCount: state.edges.size,
+    pendingWritesCount,
+    claimedWritesCount,
+    failedWritesCount,
   };
 }

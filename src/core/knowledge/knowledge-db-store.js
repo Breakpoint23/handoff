@@ -15,6 +15,11 @@ import {
   MAX_SUBGRAPH_EDGES,
   MAX_SUBGRAPH_NODES,
 } from './ppr.js';
+import {
+  CODE_GRAPH_PROVENANCE,
+  QA_TREE_JOIN_PROVENANCE,
+  buildQaCodeCoverageGraph,
+} from './code-graph.js';
 
 /**
  * PostgreSQL Knowledge Graph persistence helpers used by `DbStore` (FEAT-115).
@@ -828,5 +833,372 @@ export async function dbApproveNoteUpdateProposal(client, prop, { author = 'user
     knowledgeNote: indexed.note,
     pendingWrite,
     resolution,
+  };
+}
+
+export const KNOWLEDGE_VAULT_SETTINGS_KEY = 'knowledge_vault_settings';
+
+export function normalizeKnowledgeVaultSettings(raw = {}) {
+  const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const policy = String(src.secretPolicy ?? src.secret_policy ?? 'redact')
+    .trim()
+    .toLowerCase();
+  return {
+    vaultId: String(src.vaultId ?? src.vault_id ?? 'default').trim() || 'default',
+    vaultOwnerRunnerId: String(
+      src.vaultOwnerRunnerId ?? src.vault_owner_runner_id ?? ''
+    )
+      .trim()
+      .slice(0, 120),
+    vaultRepoUrl: String(src.vaultRepoUrl ?? src.vault_repo_url ?? '')
+      .trim()
+      .slice(0, 500),
+    vaultLocalPath: String(src.vaultLocalPath ?? src.vault_local_path ?? '')
+      .trim()
+      .slice(0, 500),
+    secretPolicy: policy === 'block' ? 'block' : 'redact',
+    includeKanban: Boolean(src.includeKanban ?? src.include_kanban ?? false),
+    initialized: Boolean(src.initialized),
+    initializedAt: src.initializedAt || src.initialized_at || null,
+    initializedBy: String(src.initializedBy ?? src.initialized_by ?? '').trim().slice(0, 120),
+  };
+}
+
+export async function dbGetKnowledgeNotesByPaths(poolOrClient, paths = []) {
+  const cleanPaths = Array.from(
+    new Set((Array.isArray(paths) ? paths : []).map((p) => normalizeVaultPath(p)).filter(Boolean))
+  );
+  if (cleanPaths.length === 0) return [];
+  const res = await poolOrClient.query(
+    'SELECT * FROM knowledge_notes WHERE path = ANY($1::text[])',
+    [cleanPaths]
+  );
+  return res.rows.map(mapKnowledgeNoteRow);
+}
+
+export async function dbGetGraphNode(poolOrClient, id) {
+  const cleanId = String(id || '').trim();
+  if (!cleanId) return null;
+  const res = await poolOrClient.query('SELECT * FROM graph_nodes WHERE id = $1', [cleanId]);
+  return mapGraphNodeRow(res.rows[0]);
+}
+
+export async function dbListGraphNodes(
+  poolOrClient,
+  { project = '', kind = '', prefix = '', limit = 50 } = {}
+) {
+  const cleanProject = String(project || '').trim();
+  const cleanKind = String(kind || '').trim().toLowerCase();
+  const cleanPrefix = String(prefix || '').trim().toLowerCase();
+  const safeLimit = clampInt(limit, 1, 500, 50);
+
+  const res = await poolOrClient.query(
+    `SELECT * FROM graph_nodes
+     WHERE ($1::text = '' OR project = $1)
+       AND ($2::text = '' OR kind = $2)
+       AND (
+         $3::text = ''
+         OR LOWER(title) LIKE '%' || $3 || '%'
+         OR LOWER(path) LIKE '%' || $3 || '%'
+         OR LOWER(id) LIKE '%' || $3 || '%'
+       )
+     ORDER BY
+       CASE WHEN $3::text <> '' AND LOWER(title) LIKE $3 || '%' THEN 0 ELSE 1 END,
+       updated_at DESC,
+       id ASC
+     LIMIT $4`,
+    [cleanProject, cleanKind, cleanPrefix, safeLimit]
+  );
+  return res.rows.map(mapGraphNodeRow);
+}
+
+export async function dbListGraphEdgesForNode(poolOrClient, nodeId) {
+  const cleanId = String(nodeId || '').trim();
+  if (!cleanId) return { inbound: [], outbound: [] };
+  const [outRes, inRes] = await Promise.all([
+    poolOrClient.query(
+      'SELECT * FROM graph_edges WHERE src_id = $1 ORDER BY weight DESC, dst_id ASC, rel_type ASC LIMIT 200',
+      [cleanId]
+    ),
+    poolOrClient.query(
+      'SELECT * FROM graph_edges WHERE dst_id = $1 ORDER BY weight DESC, src_id ASC, rel_type ASC LIMIT 200',
+      [cleanId]
+    ),
+  ]);
+  return {
+    outbound: outRes.rows.map(mapGraphEdgeRow),
+    inbound: inRes.rows.map(mapGraphEdgeRow),
+  };
+}
+
+/**
+ * Batch-ingest static code-symbol graph nodes (`code_file` + `symbol`) and edges
+ * (`imports`, `exports_symbol`), then join directly with persisted
+ * `qa_project_state.tree_snapshot` (`codePaths`, `routes`) inside Postgres to emit
+ * `qa_covers_code` edges without reading `.handoff/qa.json` from disk.
+ */
+export async function dbIngestProjectCodeGraph(
+  pool,
+  { project, nodes = [], edges = [], replaceProject = true } = {}
+) {
+  const cleanProject = String(project || '').trim();
+  if (!cleanProject) {
+    throw httpError(400, 'project is required to ingest a code graph.');
+  }
+
+  return withTransaction(pool, async (client) => {
+    const validNodes = [];
+    const seenNodeIds = new Set();
+    const codeFilePaths = [];
+    let codeFileCount = 0;
+    let symbolCount = 0;
+
+    for (const rawNode of Array.isArray(nodes) ? nodes : []) {
+      if (!rawNode?.id) continue;
+      const norm = normalizeNodeInput({ ...rawNode, project: rawNode.project || cleanProject, kind: 'code' });
+      if (seenNodeIds.has(norm.id)) continue;
+      seenNodeIds.add(norm.id);
+      validNodes.push(norm);
+      if (norm.metadata?.nodeType === 'symbol') {
+        symbolCount += 1;
+      } else {
+        codeFileCount += 1;
+        if (norm.path) codeFilePaths.push(norm.path);
+      }
+    }
+
+    // Read persisted QA tree_snapshot directly from Postgres (zero disk I/O)
+    const qaRes = await client.query(
+      'SELECT tree_snapshot, head_sha FROM qa_project_state WHERE project_slug = $1',
+      [cleanProject]
+    );
+    const treeSnapshot = qaRes.rows[0]?.tree_snapshot || null;
+
+    // Also include existing code_file paths in DB when replaceProject is false
+    let effectiveCodePaths = codeFilePaths;
+    if (!replaceProject) {
+      const existingRes = await client.query(
+        `SELECT path FROM graph_nodes
+         WHERE project = $1 AND kind = 'code' AND COALESCE(metadata->>'nodeType', 'code_file') = 'code_file'`,
+        [cleanProject]
+      );
+      effectiveCodePaths = Array.from(
+        new Set([...codeFilePaths, ...existingRes.rows.map((r) => r.path).filter(Boolean)])
+      );
+    }
+
+    const qaJoin = buildQaCodeCoverageGraph({
+      project: cleanProject,
+      treeSnapshot,
+      codeFilePaths: effectiveCodePaths,
+    });
+
+    const allNodes = [...validNodes];
+    for (const qn of qaJoin.qaNodes) {
+      const norm = normalizeNodeInput(qn);
+      if (!seenNodeIds.has(norm.id)) {
+        seenNodeIds.add(norm.id);
+        allNodes.push(norm);
+      }
+    }
+
+    if (replaceProject) {
+      // Remove previous code_graph & qa_tree_join edges for this project and prune stale code/qa nodes
+      await client.query(
+        `DELETE FROM graph_edges
+         WHERE provenance IN ($1, $2)
+           AND src_id IN (SELECT id FROM graph_nodes WHERE project = $3 AND kind = 'code')`,
+        [CODE_GRAPH_PROVENANCE, QA_TREE_JOIN_PROVENANCE, cleanProject]
+      );
+      const keepIds = Array.from(seenNodeIds);
+      if (keepIds.length > 0) {
+        await client.query(
+          `DELETE FROM graph_nodes
+           WHERE project = $1
+             AND kind = 'code'
+             AND (id LIKE 'code:' || $1 || ':%' OR id LIKE 'qa:' || $1 || ':%')
+             AND NOT (id = ANY($2::text[]))`,
+          [cleanProject, keepIds]
+        );
+      } else {
+        await client.query(
+          `DELETE FROM graph_nodes
+           WHERE project = $1
+             AND kind = 'code'
+             AND (id LIKE 'code:' || $1 || ':%' OR id LIKE 'qa:' || $1 || ':%')`,
+          [cleanProject]
+        );
+      }
+    }
+
+    if (allNodes.length > 0) {
+      await client.query(
+        `INSERT INTO graph_nodes (
+           id, kind, project, title, path, content_sha, body_excerpt, metadata, created_at, updated_at
+         )
+         SELECT t.id, t.kind, t.project, t.title, t.path, t.content_sha, t.body_excerpt, t.metadata::jsonb, NOW(), NOW()
+         FROM UNNEST(
+           $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[]
+         ) AS t(id, kind, project, title, path, content_sha, body_excerpt, metadata)
+         ON CONFLICT (id) DO UPDATE SET
+           kind = EXCLUDED.kind,
+           project = EXCLUDED.project,
+           title = EXCLUDED.title,
+           path = EXCLUDED.path,
+           content_sha = EXCLUDED.content_sha,
+           body_excerpt = EXCLUDED.body_excerpt,
+           metadata = EXCLUDED.metadata,
+           updated_at = NOW()`,
+        [
+          allNodes.map((n) => n.id),
+          allNodes.map((n) => n.kind),
+          allNodes.map((n) => n.project),
+          allNodes.map((n) => n.title),
+          allNodes.map((n) => n.path),
+          allNodes.map((n) => n.content_sha),
+          allNodes.map((n) => n.body_excerpt),
+          allNodes.map((n) => JSON.stringify(n.metadata)),
+        ]
+      );
+    }
+
+    const dedupEdges = new Map();
+    for (const rawEdge of [...(Array.isArray(edges) ? edges : []), ...qaJoin.qaEdges]) {
+      if (!rawEdge) continue;
+      const srcId = String(rawEdge.src_id ?? rawEdge.srcId ?? '').trim();
+      const dstId = String(rawEdge.dst_id ?? rawEdge.dstId ?? '').trim();
+      const relType = String(rawEdge.rel_type ?? rawEdge.relType ?? '').trim();
+      if (!srcId || !dstId || !relType || srcId === dstId) continue;
+      const weight =
+        Number.isFinite(Number(rawEdge.weight)) && Number(rawEdge.weight) >= 0
+          ? Number(rawEdge.weight)
+          : 1.0;
+      const provenance = String(rawEdge.provenance || CODE_GRAPH_PROVENANCE).trim();
+      dedupEdges.set(`${srcId}::${dstId}::${relType}`, {
+        src_id: srcId,
+        dst_id: dstId,
+        rel_type: relType,
+        weight,
+        provenance,
+      });
+    }
+
+    const edgeList = Array.from(dedupEdges.values());
+    let insertedEdgesCount = 0;
+    if (edgeList.length > 0) {
+      const edgeRes = await client.query(
+        `INSERT INTO graph_edges (src_id, dst_id, rel_type, weight, provenance, created_at)
+         SELECT e.src_id, e.dst_id, e.rel_type, e.weight, e.provenance, NOW()
+         FROM UNNEST($1::text[], $2::text[], $3::text[], $4::double precision[], $5::text[])
+           AS e(src_id, dst_id, rel_type, weight, provenance)
+         JOIN graph_nodes src_n ON src_n.id = e.src_id
+         JOIN graph_nodes dst_n ON dst_n.id = e.dst_id
+         ON CONFLICT (src_id, dst_id, rel_type) DO UPDATE SET
+           weight = EXCLUDED.weight,
+           provenance = EXCLUDED.provenance`,
+        [
+          edgeList.map((e) => e.src_id),
+          edgeList.map((e) => e.dst_id),
+          edgeList.map((e) => e.rel_type),
+          edgeList.map((e) => e.weight),
+          edgeList.map((e) => e.provenance),
+        ]
+      );
+      insertedEdgesCount = edgeRes.rowCount || edgeList.length;
+    }
+
+    return {
+      project: cleanProject,
+      codeFileCount,
+      symbolCount,
+      codeEdgeCount: edgeList.filter((e) => e.provenance === CODE_GRAPH_PROVENANCE).length,
+      qaNodeCount: qaJoin.qaNodes.length,
+      qaCoverageEdgeCount: qaJoin.qaEdges.length,
+      matchedCodePaths: qaJoin.matchedCodePaths,
+      insertedEdgesCount,
+    };
+  });
+}
+
+export async function dbGetKnowledgeHandoffExport(poolOrClient) {
+  const [projectsRes, itemsRes, plansRes] = await Promise.all([
+    poolOrClient.query(
+      `SELECT slug, name, description, repo, default_branch, color
+       FROM projects
+       ORDER BY CASE WHEN slug = 'general' THEN 0 ELSE 1 END, slug ASC`
+    ),
+    poolOrClient.query(
+      `SELECT id, project_slug, type, title, status, priority, labels, code_branch, code_pr, body, created_at, updated_at
+       FROM items
+       WHERE type NOT IN ('agent', 'qa_agent')
+       ORDER BY project_slug ASC, updated_at DESC, id ASC
+       LIMIT 2000`
+    ),
+    poolOrClient.query(
+      `SELECT p.id, p.item_id, p.mode, p.title, p.summary, p.status, p.payload, p.created_at, i.project_slug
+       FROM proposals p
+       LEFT JOIN items i ON i.id = p.item_id
+       WHERE p.mode = 'plan' AND p.status IN ('pending', 'approved')
+       ORDER BY p.created_at DESC
+       LIMIT 300`
+    ),
+  ]);
+
+  return {
+    projects: projectsRes.rows.map((r) => ({
+      slug: r.slug,
+      name: r.name,
+      description: r.description || '',
+      repo: r.repo || '',
+      default_branch: r.default_branch || 'main',
+      color: r.color || '#6366f1',
+    })),
+    items: itemsRes.rows.map((r) => ({
+      id: r.id,
+      project: r.project_slug,
+      type: r.type,
+      title: r.title,
+      status: r.status,
+      priority: r.priority,
+      labels: Array.isArray(r.labels) ? r.labels : [],
+      code_branch: r.code_branch || '',
+      code_pr: r.code_pr || '',
+      body: r.body || '',
+      created_at: toIso(r.created_at),
+      updated_at: toIso(r.updated_at),
+    })),
+    plans: plansRes.rows.map((r) => ({
+      id: r.id,
+      item_id: r.item_id || '',
+      project: r.project_slug || r.payload?.project || 'general',
+      title: r.title || '',
+      summary: r.summary || '',
+      status: r.status,
+      plan_markdown: String(r.payload?.plan || r.payload?.body || r.summary || ''),
+      created_at: toIso(r.created_at),
+    })),
+  };
+}
+
+export async function dbGetKnowledgeStats(poolOrClient) {
+  const [notesRes, nodesRes, edgesRes, writesRes] = await Promise.all([
+    poolOrClient.query('SELECT COUNT(*)::int AS count FROM knowledge_notes'),
+    poolOrClient.query('SELECT COUNT(*)::int AS count FROM graph_nodes'),
+    poolOrClient.query('SELECT COUNT(*)::int AS count FROM graph_edges'),
+    poolOrClient.query(
+      `SELECT
+         COUNT(*) FILTER (WHERE status = 'pending')::int AS pending_count,
+         COUNT(*) FILTER (WHERE status = 'claimed')::int AS claimed_count,
+         COUNT(*) FILTER (WHERE status = 'failed')::int AS failed_count
+       FROM knowledge_pending_writes`
+    ),
+  ]);
+  return {
+    notesCount: Number(notesRes.rows[0]?.count || 0),
+    nodesCount: Number(nodesRes.rows[0]?.count || 0),
+    edgesCount: Number(edgesRes.rows[0]?.count || 0),
+    pendingWritesCount: Number(writesRes.rows[0]?.pending_count || 0),
+    claimedWritesCount: Number(writesRes.rows[0]?.claimed_count || 0),
+    failedWritesCount: Number(writesRes.rows[0]?.failed_count || 0),
   };
 }

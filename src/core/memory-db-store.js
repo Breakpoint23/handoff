@@ -27,7 +27,17 @@ import {
   memClaimKnowledgePendingWrites,
   memCompleteKnowledgePendingWrite,
   memApproveNoteUpdateProposal,
+  memGetKnowledgeNotesByPaths,
+  memGetGraphNode,
+  memListGraphNodes,
+  memListGraphEdgesForNode,
+  memIngestProjectCodeGraph,
+  memGetKnowledgeStats,
 } from './knowledge/knowledge-memory-store.js';
+import {
+  KNOWLEDGE_VAULT_SETTINGS_KEY,
+  normalizeKnowledgeVaultSettings,
+} from './knowledge/knowledge-db-store.js';
 import {
   inferVaultZoneAndProject,
   normalizeVaultPath,
@@ -4507,5 +4517,111 @@ export class MemoryDbStore {
 
   async completeKnowledgePendingWrite(id, opts) {
     return memCompleteKnowledgePendingWrite(this.knowledge, id, opts);
+  }
+
+  async getKnowledgeVaultSettings() {
+    const raw = (await this.getSetting(KNOWLEDGE_VAULT_SETTINGS_KEY, null)) || {};
+    return normalizeKnowledgeVaultSettings(raw);
+  }
+
+  async saveKnowledgeVaultSettings(patch = {}) {
+    const current = await this.getKnowledgeVaultSettings();
+    const next = normalizeKnowledgeVaultSettings({
+      ...current,
+      ...(patch && typeof patch === 'object' ? patch : {}),
+    });
+    await this.setSetting(KNOWLEDGE_VAULT_SETTINGS_KEY, next);
+    return next;
+  }
+
+  async getKnowledgeNotesByPaths(paths) {
+    return memGetKnowledgeNotesByPaths(this.knowledge, paths);
+  }
+
+  async getGraphNode(id) {
+    return memGetGraphNode(this.knowledge, id);
+  }
+
+  async listGraphNodes(opts) {
+    return memListGraphNodes(this.knowledge, opts);
+  }
+
+  async listGraphEdgesForNode(nodeId) {
+    return memListGraphEdgesForNode(this.knowledge, nodeId);
+  }
+
+  async ingestProjectCodeGraph(opts = {}) {
+    const cleanProject = String(opts?.project || '').trim();
+    const qaState = cleanProject ? this.qaProjectStates.get(cleanProject) || null : null;
+    return memIngestProjectCodeGraph(this.knowledge, {
+      ...opts,
+      treeSnapshot: qaState?.tree_snapshot || null,
+    });
+  }
+
+  async getKnowledgeHandoffExport() {
+    const projects = Array.from(this.projects.values())
+      .map((p) => ({
+        slug: p.slug,
+        name: p.name,
+        description: p.description || '',
+        repo: p.repo || '',
+        default_branch: p.default_branch || 'main',
+        color: p.color || '#6366f1',
+      }))
+      .sort((a, b) => {
+        if (a.slug === 'general' && b.slug !== 'general') return -1;
+        if (b.slug === 'general' && a.slug !== 'general') return 1;
+        return a.slug.localeCompare(b.slug);
+      });
+
+    const items = Array.from(this.items.values())
+      .filter((i) => !isSystemChannelItem(i))
+      .map((i) => ({
+        id: i.id,
+        project: i.project,
+        type: i.type,
+        title: i.title,
+        status: i.status,
+        priority: i.priority,
+        labels: Array.isArray(i.labels) ? [...i.labels] : [],
+        code_branch: i.code_branch || '',
+        code_pr: i.code_pr || '',
+        body: i.body || '',
+        created_at: i.created_at || null,
+        updated_at: i.updated_at || null,
+      }))
+      .sort((a, b) => {
+        if (a.project !== b.project) return a.project.localeCompare(b.project);
+        if ((b.updated_at || '') !== (a.updated_at || '')) {
+          return String(b.updated_at || '').localeCompare(String(a.updated_at || ''));
+        }
+        return a.id.localeCompare(b.id);
+      })
+      .slice(0, 2000);
+
+    const plans = Array.from(this.proposals.values())
+      .filter((p) => p.mode === 'plan' && ['pending', 'approved'].includes(p.status))
+      .map((p) => {
+        const item = p.item_id ? this.items.get(p.item_id) : null;
+        return {
+          id: p.id,
+          item_id: p.item_id || '',
+          project: item?.project || p.payload?.project || 'general',
+          title: p.title || '',
+          summary: p.summary || '',
+          status: p.status,
+          plan_markdown: String(p.payload?.plan || p.payload?.body || p.summary || ''),
+          created_at: p.created_at || null,
+        };
+      })
+      .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
+      .slice(0, 300);
+
+    return { projects, items, plans };
+  }
+
+  async getKnowledgeStats() {
+    return memGetKnowledgeStats(this.knowledge);
   }
 }

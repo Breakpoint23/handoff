@@ -2658,8 +2658,8 @@
       },
       {
         "id": "engine-knowledge-graph",
-        "name": "Unified Knowledge Graph, Markdown Parser & PPR Engine",
-        "description": "Zero-dependency Markdown frontmatter/wikilink/embed/tag/typed-relation parser, cycle-safe bounded k-hop Personalized PageRank engine with byte-budgeted context packer, and PostgreSQL/in-memory knowledge store with note_update proposal lifecycle.",
+        "name": "Unified Knowledge Graph, Markdown Parser, Vault Sync & Code Indexer",
+        "description": "Zero-dependency Markdown frontmatter/wikilink/embed/tag/typed-relation parser, cycle-safe bounded k-hop Personalized PageRank engine, leader-gated Git vault syncer with _handoff/ projections and secret scanning, static JS/ESM code-symbol indexer joined with qa_project_state, and PostgreSQL/in-memory knowledge store.",
         "domain": "agent-engine",
         "surface": "engine",
         "risk": "high",
@@ -2667,7 +2667,9 @@
           "src/core/knowledge/knowledge-db-store.js",
           "src/core/knowledge/knowledge-memory-store.js",
           "src/core/knowledge/markdown-graph.js",
-          "src/core/knowledge/ppr.js"
+          "src/core/knowledge/ppr.js",
+          "src/core/knowledge/vault-sync.js",
+          "src/core/knowledge/code-graph.js"
         ],
         "routes": [],
         "lenses": ["api-auth-sse-fuzzer"],
@@ -2733,6 +2735,148 @@
                 "severity": "blocker",
                 "risk": "medium",
                 "testRefs": ["test/v2-knowledge-graph.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "knowledge-vault-sync-and-code-graph",
+            "name": "Leader-Gated Git Vault Syncer, _handoff/ Projections & Code-Symbol Indexer",
+            "description": "UtilityScheduler single-flight Git vault syncer with pull --rebase --autostash, deterministic .conflict-<ts>.md preservation, pre-git-add secret scanning, _handoff/ .base/.canvas emission, and static JS/ESM code-symbol indexing joined with qa_project_state.tree_snapshot.",
+            "surface": "engine",
+            "codePaths": [
+              "src/core/knowledge/vault-sync.js",
+              "src/core/knowledge/code-graph.js"
+            ],
+            "testRefs": ["test/v2-knowledge-routes-sync-codegraph.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "vault-sync-leader-conflict-and-secret-guard",
+                "title": "runVaultSyncOnce enforces leader lease, preserves human edits with deterministic .conflict-<ts>.md copies on divergence, emits _handoff/ .base/.canvas, and blocks/redacts secrets before git add",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-knowledge-routes-sync-codegraph.test.js"]
+              },
+              {
+                "id": "code-graph-joins-qa-tree-snapshot",
+                "title": "buildRepoCodeGraph and ingestProjectCodeGraph extract JS/ESM imports/exports and join with persisted qa_project_state.tree_snapshot to emit qa_covers_code edges",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-knowledge-routes-sync-codegraph.test.js"]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "api-knowledge-vault",
+        "name": "Auth-Partitioned Knowledge Graph & Vault API",
+        "description": "Three-tier HTTP API gated by knowledgeVault feature flag: runner-authenticated /api/runner/knowledge/* sync routes, operator-only human note mutations & vault init with RFC 9110 If-Match/412, and read-only /api/knowledge/* FTS/PPR/impact/autocomplete queries.",
+        "domain": "backend-api",
+        "surface": "api",
+        "risk": "high",
+        "codePaths": [
+          "src/routes/knowledge.js"
+        ],
+        "routes": [
+          "/api/runner/knowledge",
+          "/api/runner/knowledge/lease",
+          "/api/runner/knowledge/lease/release",
+          "/api/runner/knowledge/sync-state",
+          "/api/runner/knowledge/handoff-export",
+          "/api/runner/knowledge/ingest",
+          "/api/runner/knowledge/code-graph",
+          "/api/runner/knowledge/pending-writes/claim",
+          "/api/knowledge",
+          "/api/knowledge/vault/init",
+          "/api/knowledge/vault/settings",
+          "/api/knowledge/vault/status",
+          "/api/knowledge/status",
+          "/api/knowledge/notes",
+          "/api/knowledge/note",
+          "/api/knowledge/query",
+          "/api/knowledge/impact",
+          "/api/knowledge/autocomplete"
+        ],
+        "lenses": ["api-auth-sse-fuzzer"],
+        "features": [
+          {
+            "id": "knowledge-auth-partition-and-if-match",
+            "name": "Operator-Only Note Mutations, Vault Init & RFC 9110 If-Match",
+            "description": "Enforces knowledgeVault feature flag, returns HTTP 403 FORBIDDEN_RUNNER_SCOPE for runner bearer tokens on note mutations and vault init, blocks _handoff/ edits, and enforces RFC 9110 If-Match/412 against rev_sha.",
+            "surface": "api",
+            "route": "/api/knowledge/notes",
+            "routes": [
+              "/api/knowledge",
+              "/api/knowledge/vault/init",
+              "/api/knowledge/vault/settings",
+              "/api/knowledge/notes"
+            ],
+            "codePaths": ["src/routes/knowledge.js"],
+            "testRefs": ["test/v2-knowledge-routes-sync-codegraph.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "runner-token-blocked-on-human-note-mutations",
+                "title": "Runner bearer tokens receive HTTP 403 FORBIDDEN_RUNNER_SCOPE on POST/PUT/DELETE /api/knowledge/notes*, vault init, and vault settings",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/knowledge/notes",
+                "testRefs": ["test/v2-knowledge-routes-sync-codegraph.test.js"]
+              },
+              {
+                "id": "if-match-returns-412-on-stale-write",
+                "title": "PUT and DELETE /api/knowledge/notes/* enforce RFC 9110 If-Match against rev_sha and return HTTP 412 Precondition Failed with current ETag on stale writes",
+                "kind": "assertion",
+                "partition": "error",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/knowledge/notes",
+                "testRefs": ["test/v2-knowledge-routes-sync-codegraph.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "knowledge-runner-sync-and-readonly-queries",
+            "name": "Runner Sync Endpoints & Read-Only Knowledge Queries",
+            "description": "Runner-authenticated /api/runner/knowledge/* lease, ingest, code-graph, handoff-export, and pending-writes endpoints plus read-only FTS/PPR query, impact, autocomplete, and vault status routes.",
+            "surface": "api",
+            "route": "/api/knowledge/query",
+            "routes": [
+              "/api/runner/knowledge",
+              "/api/runner/knowledge/lease",
+              "/api/runner/knowledge/lease/release",
+              "/api/runner/knowledge/sync-state",
+              "/api/runner/knowledge/handoff-export",
+              "/api/runner/knowledge/ingest",
+              "/api/runner/knowledge/code-graph",
+              "/api/runner/knowledge/pending-writes/claim",
+              "/api/knowledge/vault/status",
+              "/api/knowledge/status",
+              "/api/knowledge/note",
+              "/api/knowledge/query",
+              "/api/knowledge/impact",
+              "/api/knowledge/autocomplete"
+            ],
+            "codePaths": ["src/routes/knowledge.js"],
+            "testRefs": ["test/v2-knowledge-routes-sync-codegraph.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "knowledge-readonly-query-impact-autocomplete",
+                "title": "GET /api/knowledge/query, /impact, /autocomplete, and /vault/status serve operator sessions and runner/MCP clients while enforcing knowledgeVault feature gate",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/knowledge/query",
+                "testRefs": ["test/v2-knowledge-routes-sync-codegraph.test.js"]
               }
             ]
           }

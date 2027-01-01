@@ -40,6 +40,11 @@ import {
   createRunnerDoctorJob,
 } from './utility-scheduler.js';
 import {
+  DEFAULT_VAULT_SYNC_INTERVAL_MS,
+  VAULT_SYNC_JOB_ID,
+  createKnowledgeVaultSyncJob,
+} from './knowledge/vault-sync.js';
+import {
   collectLocalGitSnapshot,
   collectWorkspaceGitSnapshots,
   findCommonWorkspaceRoot,
@@ -182,6 +187,8 @@ export async function startRunnerLoop({
   listPrunableBranchesFn = listPrunableBranches,
   runDoctorFn = runDoctor,
   doctorIntervalMs,
+  vaultDir = null,
+  vaultSyncIntervalMs,
   utilityJobs = [],
   autoTriageCooldownMs,
   nowFn = () => Date.now(),
@@ -283,6 +290,15 @@ export async function startRunnerLoop({
         config.runner?.doctorIntervalMs ||
         process.env.HANDOFF_DOCTOR_INTERVAL_MS ||
         DEFAULT_DOCTOR_INTERVAL_MS
+    )
+  );
+  const effectiveVaultSyncIntervalMs = Math.max(
+    1000,
+    Number(
+      vaultSyncIntervalMs ||
+        config.runner?.vaultSyncIntervalMs ||
+        process.env.HANDOFF_VAULT_SYNC_INTERVAL_MS ||
+        DEFAULT_VAULT_SYNC_INTERVAL_MS
     )
   );
   const effectiveAutoTriageCooldownMs = parseNonNegativeNumber(
@@ -435,6 +451,28 @@ export async function startRunnerLoop({
         logsDir,
         registry,
         timeoutMs: 5000,
+      })
+    ),
+  });
+  utilityScheduler.registerJob({
+    id: VAULT_SYNC_JOB_ID,
+    intervalMs: effectiveVaultSyncIntervalMs,
+    minDelayMs: Math.min(5000, Math.floor(effectiveVaultSyncIntervalMs * 0.1)),
+    run: guardUtilityRun(
+      createKnowledgeVaultSyncJob({
+        client,
+        runnerId,
+        getVaultDir: () =>
+          String(
+            vaultDir ||
+              getLiveConfig()?.runner?.vaultPath ||
+              process.env.HANDOFF_VAULT_PATH ||
+              ''
+          ).trim(),
+        getCwdByProject: () => ({ ...latestCwdByProject }),
+        isEnabled: () => !dryRun && serverFeatures?.knowledgeVault !== false,
+        nowFn,
+        logger,
       })
     ),
   });

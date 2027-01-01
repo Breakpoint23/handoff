@@ -48,6 +48,7 @@ import { createProposalHandlers } from './routes/proposals.js';
 import { createRunnerApiHandlers } from './routes/runner-api.js';
 import { createQaHandlers } from './routes/qa.js';
 import { createWorktreeHandlers } from './routes/worktrees.js';
+import { createKnowledgeHandlers } from './routes/knowledge.js';
 import { computeDiscoveredReposCatalog } from './core/repo-discovery.js';
 import {
   reconcileStaleRunnerSessions,
@@ -654,6 +655,16 @@ export function createAppServer({
     resolveConfig,
     getAuthState,
   });
+  const knowledgeHandlers = createKnowledgeHandlers({
+    store,
+    hub,
+    sendJson,
+    readJsonBody,
+    resolveConfig,
+    getAuthState,
+    auditLogger,
+    nowFn,
+  });
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -842,6 +853,17 @@ export function createAppServer({
         }
         if (
           await worktreeHandlers.handleWorktreeRoutes(req, res, {
+            method,
+            pathname,
+            urlObj,
+            cfg,
+            authState,
+          })
+        ) {
+          return;
+        }
+        if (
+          await knowledgeHandlers.handleKnowledgeRoutes(req, res, {
             method,
             pathname,
             urlObj,

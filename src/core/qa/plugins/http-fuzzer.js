@@ -23,7 +23,7 @@ const SENSITIVE_HEADER_KEY_RE =
   /^(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|x-csrf-token)$/i;
 const SENSITIVE_HEADER_SUBSTR_RE = /token|secret|password|passwd|apikey|api-key|cookie|auth/i;
 
-const SECRET_VALUE_PATTERNS = [
+export const SECRET_VALUE_PATTERNS = [
   // Bearer tokens in headers or text
   [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[REDACTED]'],
   // JWTs
