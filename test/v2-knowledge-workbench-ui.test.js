@@ -28,6 +28,8 @@ import {
   buildCloneHumanNotePath,
   parseNoteFrontmatterAndBody,
   serializeNoteFrontmatterAndBody,
+  resolvePageDisplayTitle,
+  stripDuplicateLeadingH1,
   toggleMarkdownTaskCheckbox,
   extractMarkdownOutline,
   isNoteStale,
@@ -936,4 +938,209 @@ test('FEAT-118 review regressions: embedded checkboxes read-only, safe mention l
   const bpBody = appSrc.slice(bpStart, bpEnd);
   assert.equal(bpBody.includes('titleEl'), false, 'onCompactBreakpointChange must not reference out-of-scope titleEl');
   assert.equal(bpBody.includes('countEl'), false, 'onCompactBreakpointChange must not reference out-of-scope countEl');
+});
+
+// ============================================================================
+// 4. FEAT-121: Confluence 2-Pane Page Workbench, H1 Deduplication, Edit/Done,
+//    Inspector Gating & CSS Contract
+// ============================================================================
+
+test('FEAT-121 default 2-pane Confluence layout, deduplicated H1, 1-line metadata strip, Edit/Save/Done + 412 preservation, and Inspector local-graph gating', async () => {
+  // 1. Default state invariants
+  const kn = createKnowledgeState();
+  assert.equal(kn.inspectorOpen, false);
+  assert.equal(kn.propertiesCollapsed, true);
+  assert.equal(kn.viewMode, 'reading');
+  assert.equal(kn.agentViewsOpen, false);
+
+  // 2. Single deduplicated H1 helper
+  assert.equal(
+    resolvePageDisplayTitle({ path: 'projects/handoff/auth.md', title: 'auth' }, { title: 'Auth Architecture' }, '# Auth Architecture\nBody'),
+    'Auth Architecture'
+  );
+  assert.equal(
+    stripDuplicateLeadingH1('# Auth Architecture\n\nBody paragraph.', 'Auth Architecture'),
+    'Body paragraph.'
+  );
+  assert.equal(
+    stripDuplicateLeadingH1('# Different Heading\n\nBody paragraph.', 'Auth Architecture'),
+    '# Different Heading\n\nBody paragraph.'
+  );
+
+  // 3. Rendered Reading View: 2-pane default omits right inspector, 1-line metadata strip, single deduplicated H1, centered 760px canvas
+  kn.status = { settings: { initialized: true, vaultName: 'WorkVault' }, syncState: {}, stats: {} };
+  kn.activeNote = {
+    path: 'projects/handoff/arch/auth.md',
+    zone: 'project',
+    project: 'handoff',
+    title: 'Auth Architecture',
+    rev_sha: 'sha-auth-1',
+    body: '---\ntitle: "Auth Architecture"\ntype: architecture\nstatus: active\ntags: [auth, security]\n---\n# Auth Architecture\n\nSession flow details.',
+  };
+  kn.notes = [kn.activeNote];
+  kn.selectedPath = kn.activeNote.path;
+  kn.draftContent = kn.activeNote.body;
+  kn.inboundEdges = [{ src_id: 'note:_shared/INDEX.md', dst_id: 'note:projects/handoff/arch/auth.md', rel_type: 'wikilink' }];
+
+  const readingHtml = renderKnowledgeWorkbenchHtml(kn, {
+    projects: [{ slug: 'handoff', name: 'Handoff' }],
+    activeProject: 'handoff',
+  });
+  assert.equal(readingHtml.includes('is-inspector-open'), false);
+  assert.equal(readingHtml.includes('data-knowledge-inspector-host="1"'), false, 'Right inspector DOM must be omitted while closed');
+  assert.ok(readingHtml.includes('Inspector (1)'));
+  assert.ok(readingHtml.includes('data-kn-page-canvas="1"'));
+  assert.ok(readingHtml.includes('data-kn-meta-strip="1"'));
+  assert.equal(readingHtml.includes('data-kn-properties-drawer="1"'), false, 'Properties drawer must be collapsed by default');
+  assert.ok(readingHtml.includes('class="kn-meta-chip is-type">architecture</span>'));
+  assert.ok(readingHtml.includes('class="kn-meta-chip is-status is-status-active">active</span>'));
+  assert.ok(readingHtml.includes('data-kn-filter-tag="auth"'));
+  assert.ok(readingHtml.includes('data-kn-action="enter-edit"'));
+  assert.ok(readingHtml.includes('data-kn-action="copy-path"'));
+  assert.ok(readingHtml.includes('data-kn-action="delete-note"'));
+  // Single deduplicated H1 (no second <h1> inside reading view)
+  const h1Matches = readingHtml.match(/<h1[\s>]/g) || [];
+  assert.equal(h1Matches.length, 1, 'Reading view must deduplicate matching leading # H1');
+  assert.ok(readingHtml.includes('Session flow details.'));
+
+  // 4. Controller lifecycle: Edit -> Live Preview (human .md) vs Source (.base), Done saves or stays in Edit on 412, and local graph strictly gated on inspectorOpen
+  const graphMountCalls = [];
+  const queryCalls = [];
+  let failWith412 = true;
+  const localGraphHostStub = { tagName: 'DIV' };
+
+  const state = {
+    view: 'knowledge',
+    project: 'handoff',
+    projects: [{ slug: 'handoff', name: 'Handoff' }],
+    items: [],
+    knowledge: createKnowledgeState(),
+  };
+  state.knowledge.status = { settings: { initialized: true }, syncState: {}, stats: {} };
+  state.knowledge.inspectorTab = 'graph'; // Even when inspectorTab is 'graph', inspectorOpen=false must block mount & query!
+
+  const fakeContainer = {
+    _html: '',
+    get innerHTML() {
+      return this._html;
+    },
+    set innerHTML(v) {
+      this._html = v;
+    },
+    querySelector(sel) {
+      if (sel === '[data-knowledge-local-graph]' && this._html.includes('data-knowledge-local-graph="1"')) {
+        return localGraphHostStub;
+      }
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    contains() {
+      return false;
+    },
+  };
+
+  const ctrl = createKnowledgeWorkbenchController({
+    api: {
+      async getKnowledgeNote(p) {
+        return {
+          note: {
+            path: p,
+            zone: p.startsWith('_agent/') ? 'agent' : 'project',
+            project: 'handoff',
+            title: p.endsWith('.base') ? 'roadmap.base' : 'Auth Architecture',
+            rev_sha: 'sha-1',
+            body: p.endsWith('.base') ? 'views: []' : '# Auth Architecture\nBody',
+          },
+          inboundEdges: [],
+          outboundEdges: [],
+        };
+      },
+      async saveKnowledgeNote(notePath, data) {
+        if (failWith412) {
+          const err = new Error('If-Match mismatch');
+          err.status = 412;
+          err.code = 'PRECONDITION_FAILED';
+          err.current_rev_sha = 'sha-2';
+          throw err;
+        }
+        return {
+          note: {
+            path: notePath,
+            zone: 'project',
+            project: 'handoff',
+            title: 'Auth Architecture',
+            rev_sha: 'sha-3',
+            body: data.content,
+          },
+        };
+      },
+      async queryKnowledge(params) {
+        queryCalls.push(params);
+        return { nodes: [{ id: params.seedIds, kind: 'note', title: 'Auth' }], edges: [] };
+      },
+    },
+    getState: () => state,
+    getContainer: () => fakeContainer,
+    preloadEditor: async () => ({}),
+    mountEditor: async () => ({ backend: 'codemirror', destroy: () => {} }),
+    mountGraph: (host, opts) => {
+      graphMountCalls.push({ host, opts });
+      return { update: () => {}, destroy: () => {} };
+    },
+  });
+
+  // Open human Markdown note with inspectorOpen: false -> zero local graph mounts or queries
+  await ctrl.openNote('projects/handoff/arch/auth.md');
+  assert.equal(graphMountCalls.length, 0, 'mountGraphExplorer must NOT be called while inspectorOpen is false');
+  assert.equal(queryCalls.length, 0, 'Local graph query must NOT fire while inspectorOpen is false');
+
+  // Open Inspector -> mounts Local Graph cleanly
+  state.knowledge.inspectorOpen = true;
+  ctrl.render();
+  assert.equal(graphMountCalls.length, 1, 'mountGraphExplorer must mount once inspectorOpen is true');
+
+  // Enter Edit on human Markdown -> Live Preview
+  ctrl.enterEditMode();
+  assert.equal(state.knowledge.viewMode, 'live');
+
+  // Dirty edit + Done hitting 412 Conflict -> stays in Edit mode with local draft preserved!
+  state.knowledge.draftContent = '# Auth Architecture\nUnsaved conflict edit';
+  state.knowledge.dirty = true;
+  const doneConflict = await ctrl.finishEditing();
+  assert.equal(doneConflict, false);
+  assert.equal(state.knowledge.viewMode, 'live', 'Done must stay in Edit mode on 412 Conflict');
+  assert.ok(state.knowledge.conflict412);
+  assert.equal(state.knowledge.draftContent, '# Auth Architecture\nUnsaved conflict edit');
+
+  // Once 412 resolves, Done saves cleanly and returns to Reading View
+  failWith412 = false;
+  const doneOk = await ctrl.finishEditing();
+  assert.equal(doneOk, true);
+  assert.equal(state.knowledge.viewMode, 'reading');
+  assert.equal(state.knowledge.dirty, false);
+
+  // Enter Edit on .base file -> switches directly to Source mode (not Live Preview)
+  await ctrl.openNote('projects/handoff/roadmap.base');
+  ctrl.enterEditMode();
+  assert.equal(state.knowledge.viewMode, 'source', '.base files must enter Source mode on Edit');
+
+  // Enter Edit on read-only _agent/ note -> stays in Reading View
+  await ctrl.openNote('_agent/handoff/overview.md');
+  state.knowledge.viewMode = 'reading';
+  ctrl.enterEditMode();
+  assert.equal(state.knowledge.viewMode, 'reading', 'Read-only _agent/ notes must not enter Edit mode');
+
+  // 5. CSS layout contract & CSP audit for knowledge-tree.js
+  const cssSrc = fs.readFileSync(path.resolve('public/styles.css'), 'utf8');
+  assert.ok(cssSrc.includes('grid-template-columns: 248px minmax(0, 1fr);'));
+  assert.ok(cssSrc.includes('max-width: 760px;'));
+  assert.ok(cssSrc.includes('font-size: 28px;'));
+  assert.ok(cssSrc.includes('font-size: 15px;'));
+  assert.ok(cssSrc.includes('line-height: 1.7;'));
+  assert.ok(cssSrc.includes('max-width: none;'));
+
+  const treeSrc = fs.readFileSync(path.resolve('public/js/modules/knowledge-tree.js'), 'utf8');
+  assert.equal(/<[^>]*\son[a-z]+\s*=\s*['"]/i.test(treeSrc), false, 'knowledge-tree.js must have zero inline on* handlers');
 });

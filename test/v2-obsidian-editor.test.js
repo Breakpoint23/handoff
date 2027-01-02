@@ -633,8 +633,8 @@ test('FEAT-119 mountObsidianEditor cleanly falls back to <textarea> when vendore
 // 5. Knowledge Workbench Integration: 3-Mode Toggle, Lazy Load, Read-Only & If-Match
 // ============================================================================
 
-test('FEAT-119 knowledge-ui integrates Live Preview / Source / Reading toggle, lazy CM6 preload, read-only lock, and If-Match save', async () => {
-  // 1. HTML includes Live Preview / Source / Reading segmented control
+test('FEAT-119 knowledge-ui integrates Confluence Reading <-> Edit lifecycle, lazy CM6 preload, read-only lock, and If-Match save', async () => {
+  // 1. HTML integrates Reading default ('Edit' CTA), Edit mode ('Save'/'Done' + Source Mode in '⋯' menu), and read-only lock
   const state = {
     view: 'knowledge',
     project: 'handoff',
@@ -659,18 +659,40 @@ test('FEAT-119 knowledge-ui integrates Live Preview / Source / Reading toggle, l
   state.knowledge.notes = [state.knowledge.activeNote];
   state.knowledge.selectedPath = state.knowledge.activeNote.path;
   state.knowledge.draftContent = state.knowledge.activeNote.body;
-  state.knowledge.viewMode = 'live';
 
+  // Reading View default renders Edit CTA and Source Mode in '⋯' menu (no crowded 3-segment toggle)
+  state.knowledge.viewMode = 'reading';
+  const readingHtml = renderKnowledgeWorkbenchHtml(state.knowledge, {
+    projects: state.projects,
+    activeProject: 'handoff',
+  });
+  assert.ok(readingHtml.includes('data-kn-action="enter-edit"'));
+  assert.ok(readingHtml.includes('data-kn-view-mode="source"'));
+  assert.equal(readingHtml.includes('data-kn-action="done-editing"'), false);
+
+  // Live Preview Edit mode renders Save/Done, Source Mode in '⋯' menu, CM6 host, and no conflicting inline title <input>
+  state.knowledge.viewMode = 'live';
   const liveHtml = renderKnowledgeWorkbenchHtml(state.knowledge, {
     projects: state.projects,
     activeProject: 'handoff',
   });
-  assert.ok(liveHtml.includes('data-kn-view-mode="live"'));
+  assert.ok(liveHtml.includes('data-kn-action="save-note"'));
+  assert.ok(liveHtml.includes('data-kn-action="done-editing"'));
   assert.ok(liveHtml.includes('data-kn-view-mode="source"'));
-  assert.ok(liveHtml.includes('data-kn-view-mode="reading"'));
   assert.ok(liveHtml.includes('data-knowledge-editor-host="1"'));
   assert.ok(liveHtml.includes('data-editor-mode="live"'));
   assert.ok(liveHtml.includes('data-readonly="0"'));
+
+  // Source mode exposes Live Preview & Reading View inside the '⋯' page menu
+  state.knowledge.viewMode = 'source';
+  const sourceHtml = renderKnowledgeWorkbenchHtml(state.knowledge, {
+    projects: state.projects,
+    activeProject: 'handoff',
+  });
+  assert.ok(sourceHtml.includes('data-kn-view-mode="live"'));
+  assert.ok(sourceHtml.includes('data-kn-view-mode="reading"'));
+  assert.ok(sourceHtml.includes('data-editor-mode="source"'));
+  state.knowledge.viewMode = 'live';
 
   // 2. Controller lazy-loads CM6 strictly on first Knowledge tab render (NOT at construction)
   let preloadCalls = 0;
@@ -756,7 +778,7 @@ test('FEAT-119 knowledge-ui integrates Live Preview / Source / Reading toggle, l
   assert.equal(preloadCalls, 1);
   assert.ok(destroyedCount >= 1, 'Re-render must destroy prior CM6 instance');
 
-  // Switching to read-only _agent/ note mounts CM6 with readOnly: true
+  // Switching to read-only _agent/ note hides Edit in Reading View and locks CM6 in readOnly mode when inspecting Source
   state.knowledge.activeNote = {
     path: '_agent/handoff/overview.md',
     zone: 'agent',
@@ -767,6 +789,15 @@ test('FEAT-119 knowledge-ui integrates Live Preview / Source / Reading toggle, l
   };
   state.knowledge.selectedPath = state.knowledge.activeNote.path;
   state.knowledge.draftContent = state.knowledge.activeNote.body;
+  state.knowledge.viewMode = 'reading';
+  const roReadingHtml = renderKnowledgeWorkbenchHtml(state.knowledge, {
+    projects: state.projects,
+    activeProject: 'handoff',
+  });
+  assert.equal(roReadingHtml.includes('data-kn-action="enter-edit"'), false, 'Edit CTA must be hidden on read-only _agent/ notes');
+  assert.ok(roReadingHtml.includes('Clone to Human Note'), 'Read-only notes must retain Clone to Human Note');
+
+  state.knowledge.viewMode = 'source';
   controller.render();
   await new Promise((r) => setImmediate(r));
   const lastMount = mountCalls[mountCalls.length - 1];
