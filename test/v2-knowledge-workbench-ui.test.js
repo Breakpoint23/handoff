@@ -1357,12 +1357,48 @@ test('FEAT-122 formatting toolbar visibility matrix, toolbar routing, responsive
   await ctrl.openNote('projects/handoff/guide.md');
   assert.equal(state.knowledge.mobilePagesOpen, false);
 
-  // 5. CSS & CSP static checks
+  // 5. CSS & CSP static checks (including z-index layering strictly below app drawers/modals/toasts/unlock)
   const cssSrc = fs.readFileSync(path.resolve('public/styles.css'), 'utf8');
   assert.ok(cssSrc.includes('.kn-format-toolbar'), 'CSS must style .kn-format-toolbar');
   assert.ok(cssSrc.includes('position: sticky;'), 'Formatting toolbar must be sticky');
   assert.ok(cssSrc.includes('@media (max-width: 900px)'), 'CSS must define <=900px mobile drawer breakpoint');
   assert.ok(cssSrc.includes('.kn-workbench.is-mobile-pages-open > .kn-left-rail'), 'CSS must reveal slide-over Pages drawer');
+
+  const extractZIndex = (pattern, label) => {
+    const m = cssSrc.match(pattern);
+    assert.ok(m, `Expected z-index rule for ${label}`);
+    return Number(m[1]);
+  };
+  const bottomNavZ = extractZIndex(/\.mobile-bottom-nav\s*\{[^}]*z-index:\s*(\d+)/, '.mobile-bottom-nav');
+  const drawerBackdropZ = extractZIndex(/\.drawer-backdrop\s*\{[^}]*z-index:\s*(\d+)/, '.drawer-backdrop');
+  const knInspectorOverlayZ = extractZIndex(
+    /@media\s*\(max-width:\s*1120px\)\s*\{[\s\S]*?\.kn-right-inspector\s*\{[^}]*z-index:\s*(\d+)/,
+    '<=1120px .kn-right-inspector'
+  );
+  const knInspectorBackdropZ = extractZIndex(
+    /@media\s*\(max-width:\s*1120px\)\s*\{[\s\S]*?\.kn-workbench\.is-inspector-open\s*>\s*\.kn-mobile-backdrop\.is-visible\s*\{[^}]*z-index:\s*(\d+)/,
+    '<=1120px .kn-mobile-backdrop'
+  );
+  const knPagesDrawerZ = extractZIndex(
+    /@media\s*\(max-width:\s*900px\)\s*\{[\s\S]*?\.kn-left-rail\s*\{[^}]*z-index:\s*(\d+)/,
+    '<=900px .kn-left-rail'
+  );
+  const knMobileBackdropZ = extractZIndex(
+    /@media\s*\(max-width:\s*900px\)\s*\{[\s\S]*?\.kn-workbench\.is-mobile-pages-open\s*>\s*\.kn-mobile-backdrop\.is-visible[\s\S]*?z-index:\s*(\d+)/,
+    '<=900px .kn-mobile-backdrop'
+  );
+  assert.ok(
+    knInspectorBackdropZ > bottomNavZ &&
+      knInspectorOverlayZ > knInspectorBackdropZ &&
+      knInspectorOverlayZ < drawerBackdropZ,
+    `Inspector overlay z-index (${knInspectorBackdropZ}/${knInspectorOverlayZ}) must sit between .mobile-bottom-nav (${bottomNavZ}) and .drawer-backdrop (${drawerBackdropZ})`
+  );
+  assert.ok(
+    knMobileBackdropZ > bottomNavZ &&
+      knPagesDrawerZ > knMobileBackdropZ &&
+      knPagesDrawerZ < drawerBackdropZ,
+    `Mobile Pages drawer z-index (${knMobileBackdropZ}/${knPagesDrawerZ}) must sit between .mobile-bottom-nav (${bottomNavZ}) and .drawer-backdrop (${drawerBackdropZ})`
+  );
 
   const fmtSrc = fs.readFileSync(path.resolve('public/js/modules/markdown-format.js'), 'utf8');
   assert.equal(/\b(document|window)\b/.test(fmtSrc), false, 'markdown-format.js must have zero DOM globals');

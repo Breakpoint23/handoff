@@ -1491,6 +1491,7 @@ export function createKnowledgeWorkbenchController({
   let activeEditor = null;
   let activeEditorPath = '';
   let editorMountSeq = 0;
+  let pendingEditorScrollLine = 0;
   let cm6Preloaded = false;
   let activeLocalGraph = null;
   let activeGlobalGraph = null;
@@ -1756,6 +1757,7 @@ export function createKnowledgeWorkbenchController({
     kn.centerMode = 'note';
     kn.pageMenuOpen = false;
     kn.mobilePagesOpen = false;
+    pendingEditorScrollLine = 0;
     if (
       isReadOnlyKnowledgeZone(cleanPath) ||
       (isSpecialKnowledgeFile(cleanPath) && kn.viewMode === 'live')
@@ -1939,6 +1941,12 @@ export function createKnowledgeWorkbenchController({
     return true;
   }
 
+  function isOverlayInspectorViewport() {
+    return typeof window === 'undefined' || typeof window.matchMedia !== 'function'
+      ? true
+      : window.matchMedia('(max-width: 1120px)').matches;
+  }
+
   function handleEscape({ overlayOnly = false } = {}) {
     const kn = getKn();
     const container = getContainer?.();
@@ -1953,11 +1961,7 @@ export function createKnowledgeWorkbenchController({
       getContainer?.()?.querySelector?.('[data-kn-action="toggle-mobile-pages"]')?.focus?.();
       return true;
     }
-    const isOverlayViewport =
-      typeof window === 'undefined' || typeof window.matchMedia !== 'function'
-        ? true
-        : window.matchMedia('(max-width: 1120px)').matches;
-    if (kn.inspectorOpen && (!overlayOnly || isOverlayViewport)) {
+    if (kn.inspectorOpen && (!overlayOnly || isOverlayInspectorViewport())) {
       kn.inspectorOpen = false;
       render();
       getContainer?.()?.querySelector?.('[data-kn-action="toggle-inspector"]')?.focus?.();
@@ -2581,6 +2585,11 @@ export function createKnowledgeWorkbenchController({
           if (instance.backend === 'codemirror') {
             kn.editorFallback = false;
           }
+          if (pendingEditorScrollLine > 0) {
+            const lineNo = pendingEditorScrollLine;
+            pendingEditorScrollLine = 0;
+            instance.scrollToLine?.(lineNo);
+          }
         })
         .catch(() => {
           kn.editorFallback = true;
@@ -2817,15 +2826,23 @@ export function createKnowledgeWorkbenchController({
 
       const outlineEl = target.closest('[data-kn-outline-slug]');
       if (outlineEl) {
-        if ((kn.viewMode === 'live' || kn.viewMode === 'source') && activeEditor) {
+        const shouldCloseOverlay = Boolean(kn.inspectorOpen && isOverlayInspectorViewport());
+        if (kn.viewMode === 'live' || kn.viewMode === 'source') {
           const lineNo = Number(outlineEl.dataset.knOutlineLine);
           if (Number.isFinite(lineNo) && lineNo > 0) {
-            activeEditor.scrollToLine?.(lineNo);
+            if (shouldCloseOverlay) {
+              kn.inspectorOpen = false;
+              pendingEditorScrollLine = lineNo;
+              render();
+            } else {
+              activeEditor?.scrollToLine?.(lineNo);
+            }
             return;
           }
         }
-        if (kn.viewMode !== 'reading') {
-          kn.viewMode = 'reading';
+        if (kn.viewMode !== 'reading' || shouldCloseOverlay) {
+          if (kn.viewMode !== 'reading') kn.viewMode = 'reading';
+          if (shouldCloseOverlay) kn.inspectorOpen = false;
           render();
         }
         scrollToHeading(outlineEl.dataset.knOutlineSlug);
@@ -3096,8 +3113,10 @@ export function createKnowledgeWorkbenchController({
     const { modalEl, inputEl } = getSwitcherRefs();
     if (!modalEl || !inputEl) return;
     const kn = getKn();
-    if (kn.mobilePagesOpen) {
+    const closeOverlayInspector = Boolean(kn.inspectorOpen && isOverlayInspectorViewport());
+    if (kn.mobilePagesOpen || closeOverlayInspector) {
       kn.mobilePagesOpen = false;
+      if (closeOverlayInspector) kn.inspectorOpen = false;
       render();
     }
     kn.switcherOpen = true;
