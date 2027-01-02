@@ -18,6 +18,7 @@ import {
   slugifyHeading,
 } from '../markdown-preview.js';
 import { renderIcon } from './icons.js';
+import { mountObsidianEditor, loadCodeMirror } from './obsidian-editor.js';
 
 const KNOWLEDGE_TYPE_OPTIONS = Object.freeze([
   '',
@@ -67,7 +68,8 @@ export function createKnowledgeState() {
     outboundEdges: [],
     draftContent: '',
     dirty: false,
-    viewMode: 'reading', // 'reading' | 'source'
+    viewMode: 'reading', // 'live' | 'source' | 'reading'
+    editorFallback: false,
     inspectorTab: 'backlinks', // 'backlinks' | 'outline'
     propertiesCollapsed: false,
     collapsedZones: new Set(),
@@ -1333,10 +1335,18 @@ export function renderKnowledgeWorkbenchHtml(
       : '';
 
     const isSpecialFile = /\.(?:base|canvas)$/i.test(notePath);
+    const activeViewMode =
+      knState.viewMode === 'live' || knState.viewMode === 'source' ? knState.viewMode : 'reading';
     let bodyStageHtml = '';
-    if (knState.viewMode === 'source') {
+    if (activeViewMode === 'live' || activeViewMode === 'source') {
       bodyStageHtml = `
-        <div class="kn-editor-host" data-knowledge-editor-host="1" data-note-path="${escapeHtml(notePath)}">
+        <div
+          class="kn-editor-host"
+          data-knowledge-editor-host="1"
+          data-editor-mode="${escapeHtml(activeViewMode)}"
+          data-note-path="${escapeHtml(notePath)}"
+          data-readonly="${isReadOnly ? '1' : '0'}"
+        >
           <textarea
             class="kn-source-textarea"
             id="knowledgeSourceTextarea"
@@ -1382,8 +1392,9 @@ export function renderKnowledgeWorkbenchHtml(
         </div>
         <div class="kn-note-actions">
           <div class="segmented kn-mode-toggle" role="group" aria-label="Note view mode">
-            <button type="button" class="seg-btn${knState.viewMode === 'reading' ? ' active' : ''}" data-kn-view-mode="reading" aria-pressed="${knState.viewMode === 'reading' ? 'true' : 'false'}">Reading</button>
-            <button type="button" class="seg-btn${knState.viewMode === 'source' ? ' active' : ''}" data-kn-view-mode="source" aria-pressed="${knState.viewMode === 'source' ? 'true' : 'false'}">Source</button>
+            <button type="button" class="seg-btn${activeViewMode === 'live' ? ' active' : ''}" data-kn-view-mode="live" aria-pressed="${activeViewMode === 'live' ? 'true' : 'false'}">Live Preview</button>
+            <button type="button" class="seg-btn${activeViewMode === 'source' ? ' active' : ''}" data-kn-view-mode="source" aria-pressed="${activeViewMode === 'source' ? 'true' : 'false'}">Source</button>
+            <button type="button" class="seg-btn${activeViewMode === 'reading' ? ' active' : ''}" data-kn-view-mode="reading" aria-pressed="${activeViewMode === 'reading' ? 'true' : 'false'}">Reading</button>
           </div>
           ${
             obsidianUri
@@ -1582,18 +1593,98 @@ export function createKnowledgeWorkbenchController({
   onSwitchToKnowledge = () => {},
   onTopbarUpdate = () => {},
   clipboard = null,
+  mountEditor = mountObsidianEditor,
+  preloadEditor = loadCodeMirror,
 } = {}) {
   let searchDebounce = null;
   let switcherDebounce = null;
   let switcherBound = false;
+  let activeEditor = null;
+  let activeEditorPath = '';
+  let editorMountSeq = 0;
+  let cm6Preloaded = false;
 
   const getKn = () => getState().knowledge;
+
+  function destroyActiveEditor() {
+    editorMountSeq += 1;
+    if (activeEditor) {
+      try {
+        activeEditor.destroy?.();
+      } catch {
+        // Ignore teardown errors
+      }
+      activeEditor = null;
+      activeEditorPath = '';
+    }
+  }
+
+  function syncToolbarDirtyState(container) {
+    if (!container) return;
+    const kn = getKn();
+    const saveBtn = container.querySelector('[data-kn-action="save-note"]');
+    if (saveBtn) saveBtn.disabled = !kn.dirty || kn.saving;
+    const breadcrumb = container.querySelector('.kn-note-breadcrumb');
+    if (breadcrumb && typeof document !== 'undefined') {
+      const existingDot = breadcrumb.querySelector('.kn-dirty-dot');
+      if (kn.dirty && !existingDot) {
+        const dot = document.createElement('span');
+        dot.className = 'kn-dirty-dot';
+        dot.title = 'Unsaved changes';
+        dot.textContent = '● Unsaved';
+        breadcrumb.appendChild(dot);
+      } else if (!kn.dirty && existingDot) {
+        existingDot.remove();
+      }
+    }
+  }
+
+  function handleOpenWikilink(target, heading) {
+    const kn = getKn();
+    const cleanTarget = String(target || '').trim();
+    if (!cleanTarget && heading) {
+      scrollToHeading(slugifyHeading(heading));
+      return;
+    }
+    if (/^(?:FEAT|BUG)-\d+$/i.test(cleanTarget)) {
+      onOpenItem(cleanTarget.toUpperCase());
+      return;
+    }
+    const resolver = createSyncNoteResolver(kn.notes, kn.noteCache);
+    const found = resolver.findNote(cleanTarget);
+    if (found) {
+      openNote(found.path, { heading });
+      return;
+    }
+    // If target looks like a repository code file path, jump to FTS/graph search instead of creating a .md note
+    if (/\.(?:js|mjs|cjs|ts|tsx|jsx|py|go|rs|sql|json|css|html|sh|yml|yaml)$/i.test(cleanTarget)) {
+      kn.searchQuery = cleanTarget;
+      runFtsSearch(cleanTarget);
+      render();
+      return;
+    }
+    const activeProj = getState().project;
+    const prefix =
+      activeProj && activeProj !== 'all' && activeProj !== 'general'
+        ? `projects/${activeProj}/`
+        : '_shared/';
+    const targetPath = cleanTarget.includes('/') ? cleanTarget : `${prefix}${cleanTarget}`;
+    createHumanNote(targetPath);
+  }
 
   function render() {
     const container = getContainer?.();
     if (!container) return;
+    destroyActiveEditor();
     const appState = getState();
     const kn = getKn();
+    // Lazy-load self-hosted CodeMirror 6 strictly on first Knowledge tab open
+    if (!cm6Preloaded && typeof preloadEditor === 'function') {
+      cm6Preloaded = true;
+      Promise.resolve()
+        .then(() => preloadEditor())
+        .catch(() => {});
+    }
     container.innerHTML = renderKnowledgeWorkbenchHtml(kn, {
       projects: appState.projects || [],
       activeProject: appState.project || 'all',
@@ -1608,7 +1699,9 @@ export function createKnowledgeWorkbenchController({
     const active = document.activeElement;
     if (!active || !container.contains(active)) return false;
     const tag = String(active.tagName || '').toUpperCase();
-    return tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT';
+    if (tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT') return true;
+    if (active.isContentEditable) return true;
+    return Boolean(typeof active.closest === 'function' && active.closest('.cm-editor'));
   }
 
   function hydrateVaultListing(statusRes, notesRes) {
@@ -1865,7 +1958,7 @@ export function createKnowledgeWorkbenchController({
         kn.noteCache.set(res.note.path, res.note);
       }
       showToast(`Created ${dailyPath}`, 'success');
-      kn.viewMode = 'source';
+      kn.viewMode = 'live';
       await openNote(dailyPath);
     } catch (err) {
       if (err?.status === 409 || err?.status === 412) {
@@ -1905,7 +1998,7 @@ export function createKnowledgeWorkbenchController({
       }
       kn.creatingNewNote = false;
       kn.newNotePathInput = '';
-      kn.viewMode = 'source';
+      kn.viewMode = 'live';
       showToast(`Created ${notePath}`, 'success');
       await openNote(notePath);
     } catch (err) {
@@ -2039,25 +2132,7 @@ export function createKnowledgeWorkbenchController({
     if (readingEl) {
       bindMarkdownEvents(readingEl, {
         onOpenItem: (itemId) => onOpenItem(itemId),
-        onOpenWikilink: (target, heading) => {
-          if (!target && heading) {
-            scrollToHeading(slugifyHeading(heading));
-            return;
-          }
-          const resolver = createSyncNoteResolver(kn.notes, kn.noteCache);
-          const found = resolver.findNote(target);
-          if (found) {
-            openNote(found.path, { heading });
-          } else {
-            const activeProj = getState().project;
-            const prefix =
-              activeProj && activeProj !== 'all' && activeProj !== 'general'
-                ? `projects/${activeProj}/`
-                : '_shared/';
-            const targetPath = target.includes('/') ? target : `${prefix}${target}`;
-            createHumanNote(targetPath);
-          }
-        },
+        onOpenWikilink: (target, heading) => handleOpenWikilink(target, heading),
         onClickTag: (tag) => {
           const clean = String(tag || '').toLowerCase();
           kn.tagFilter = kn.tagFilter === clean ? '' : clean;
@@ -2082,8 +2157,7 @@ export function createKnowledgeWorkbenchController({
       const nextDirty = kn.draftContent !== String(kn.activeNote?.body ?? '');
       if (nextDirty !== kn.dirty) {
         kn.dirty = nextDirty;
-        const saveBtn = container.querySelector('[data-kn-action="save-note"]');
-        if (saveBtn) saveBtn.disabled = !kn.dirty || kn.saving;
+        syncToolbarDirtyState(container);
       }
     });
     sourceEditor?.addEventListener('keydown', (e) => {
@@ -2092,6 +2166,83 @@ export function createKnowledgeWorkbenchController({
         saveActiveNote();
       }
     });
+
+    // Mount self-hosted CodeMirror 6 Live Preview / Source editor (with automatic textarea fallback)
+    const editorHost = container.querySelector('[data-knowledge-editor-host]');
+    if (
+      editorHost &&
+      kn.activeNote &&
+      (kn.viewMode === 'live' || kn.viewMode === 'source') &&
+      typeof mountEditor === 'function'
+    ) {
+      const notePath = normalizeKnowledgePath(kn.activeNote.path);
+      const isReadOnly = isReadOnlyKnowledgeZone(kn.activeNote.zone || notePath);
+      const isSpecialFile = /\.(?:base|canvas)$/i.test(notePath);
+      const resolver = createSyncNoteResolver(kn.notes, kn.noteCache);
+      const mountSeq = ++editorMountSeq;
+
+      Promise.resolve()
+        .then(() =>
+          mountEditor(editorHost, {
+            value: kn.draftContent,
+            mode: kn.viewMode,
+            readOnly: isReadOnly,
+            isMarkdown: !isSpecialFile,
+            api,
+            getContext: () => ({
+              notes: kn.notes,
+              items: getState().items || [],
+              project: getState().project || 'all',
+            }),
+            hasNote: resolver.hasNote,
+            onChange: (nextVal) => {
+              kn.draftContent = nextVal;
+              const nextDirty = kn.draftContent !== String(kn.activeNote?.body ?? '');
+              if (nextDirty !== kn.dirty) {
+                kn.dirty = nextDirty;
+                syncToolbarDirtyState(container);
+              }
+            },
+            onSave: () => {
+              saveActiveNote();
+            },
+            onOpenWikilink: (target, heading) => {
+              handleOpenWikilink(target, heading);
+            },
+            onFallback: () => {
+              kn.editorFallback = true;
+            },
+            isCancelled: () =>
+              mountSeq !== editorMountSeq ||
+              (typeof editorHost.isConnected === 'boolean' && !editorHost.isConnected),
+          })
+        )
+        .then((instance) => {
+          if (!instance) return;
+          if (
+            mountSeq !== editorMountSeq ||
+            (typeof editorHost.isConnected === 'boolean' && !editorHost.isConnected)
+          ) {
+            try {
+              instance.destroy?.();
+            } catch {
+              // Ignore stale mount cleanup error
+            }
+            return;
+          }
+          activeEditor = instance;
+          activeEditorPath = notePath;
+          if (typeof instance.getValue === 'function' && instance.getValue() !== kn.draftContent) {
+            instance.setValue?.(kn.draftContent);
+          }
+          if (instance.backend === 'codemirror') {
+            kn.editorFallback = false;
+          }
+        })
+        .catch(() => {
+          kn.editorFallback = true;
+        });
+    }
 
     // Properties scalar selects
     container.querySelectorAll('[data-kn-prop-scalar]').forEach((sel) => {
@@ -2179,7 +2330,29 @@ export function createKnowledgeWorkbenchController({
 
       const viewModeEl = target.closest('[data-kn-view-mode]');
       if (viewModeEl) {
-        kn.viewMode = viewModeEl.dataset.knViewMode === 'source' ? 'source' : 'reading';
+        const requested = String(viewModeEl.dataset.knViewMode || 'reading');
+        const nextMode =
+          requested === 'live' || requested === 'source' ? requested : 'reading';
+        const prevMode = kn.viewMode;
+        kn.viewMode = nextMode;
+        // Live Preview <-> Source toggle reconfigures active CM6 in-place (preserves cursor & undo history)
+        if (
+          activeEditor &&
+          activeEditorPath === kn.selectedPath &&
+          (prevMode === 'live' || prevMode === 'source') &&
+          (nextMode === 'live' || nextMode === 'source') &&
+          typeof activeEditor.setMode === 'function'
+        ) {
+          activeEditor.setMode(nextMode);
+          container.querySelectorAll('[data-kn-view-mode]').forEach((btn) => {
+            const active = btn.dataset.knViewMode === nextMode;
+            btn.classList?.toggle('active', active);
+            btn.setAttribute?.('aria-pressed', active ? 'true' : 'false');
+          });
+          const host = container.querySelector('[data-knowledge-editor-host]');
+          if (host?.dataset) host.dataset.editorMode = nextMode;
+          return;
+        }
         render();
         return;
       }
@@ -2193,6 +2366,13 @@ export function createKnowledgeWorkbenchController({
 
       const outlineEl = target.closest('[data-kn-outline-slug]');
       if (outlineEl) {
+        if ((kn.viewMode === 'live' || kn.viewMode === 'source') && activeEditor) {
+          const lineNo = Number(outlineEl.dataset.knOutlineLine);
+          if (Number.isFinite(lineNo) && lineNo > 0) {
+            activeEditor.scrollToLine?.(lineNo);
+            return;
+          }
+        }
         if (kn.viewMode !== 'reading') {
           kn.viewMode = 'reading';
           render();
@@ -2443,5 +2623,7 @@ export function createKnowledgeWorkbenchController({
     openQuickSwitcher,
     closeQuickSwitcher,
     handleKnowledgeUpdated,
+    destroyEditor: destroyActiveEditor,
+    getActiveEditor: () => activeEditor,
   };
 }

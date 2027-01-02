@@ -503,7 +503,10 @@
         "domain": "frontend-ui",
         "surface": "ui",
         "risk": "high",
-        "codePaths": ["public/js/modules/knowledge-ui.js"],
+        "codePaths": [
+          "public/js/modules/knowledge-ui.js",
+          "public/js/modules/obsidian-editor.js"
+        ],
         "routes": ["/"],
         "lenses": ["ui-theme-console-csp", "fresh-first-run-explorer"],
         "features": [
@@ -546,6 +549,38 @@
                 "risk": "high",
                 "route": "/",
                 "testRefs": ["test/v2-knowledge-workbench-ui.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "obsidian-cm6-live-preview-editor",
+            "name": "Self-Hosted CodeMirror 6 Live Preview Editor & Autocomplete",
+            "description": "Lazy-loaded vendored CodeMirror 6 ESM editor with Live Preview / Source / Reading toggle, CSP nonce hook, inline headings/formatting/checkbox/callout/wikilink decorations revealing raw syntax on active cursor line, [[ / # / / autocomplete popovers, read-only _agent/_handoff lock, and graceful textarea + renderMarkdown fallback.",
+            "surface": "ui",
+            "route": "/",
+            "codePaths": ["public/js/modules/obsidian-editor.js"],
+            "testRefs": ["test/v2-obsidian-editor.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "obsidian-cm6-lazy-load-csp-and-live-preview",
+                "title": "CodeMirror 6 lazy-loads strictly from self-hosted public/vendor/codemirror/ with zero CSP violations, inline Live Preview decorations, and active-line raw syntax reveal",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "testRefs": ["test/v2-obsidian-editor.test.js"]
+              },
+              {
+                "id": "obsidian-cm6-autocomplete-and-fallback",
+                "title": "Custom [[, #, and / autocomplete sources suggest notes/items/code, vault tags, and snippets, and mountObsidianEditor cleanly falls back to textarea + renderMarkdown if CM6 fails to load",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "testRefs": ["test/v2-obsidian-editor.test.js"]
               }
             ]
           }

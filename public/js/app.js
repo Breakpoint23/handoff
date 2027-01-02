@@ -3339,6 +3339,9 @@ function renderMain({ skipAutoOpenThread = false } = {}) {
   if (state.view !== 'qa') {
     qaWorkbenchController.disconnectStream();
   }
+  if (state.view !== 'knowledge') {
+    knowledgeWorkbenchController.destroyEditor();
+  }
   if (state.view === 'inbox') renderInboxView({ skipAutoOpenThread });
   else if (state.view === 'board') renderBoardView();
   else if (state.view === 'list') renderListView();
