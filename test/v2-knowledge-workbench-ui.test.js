@@ -996,8 +996,18 @@ test('FEAT-121 default 2-pane Confluence layout, deduplicated H1, 1-line metadat
   assert.ok(readingHtml.includes('class="kn-meta-chip is-status is-status-active">active</span>'));
   assert.ok(readingHtml.includes('data-kn-filter-tag="auth"'));
   assert.ok(readingHtml.includes('data-kn-action="enter-edit"'));
+  assert.equal(readingHtml.includes('data-kn-action="save-note"'), false, 'Clean Reading View omits Save button');
   assert.ok(readingHtml.includes('data-kn-action="copy-path"'));
   assert.ok(readingHtml.includes('data-kn-action="delete-note"'));
+  // Dirty Reading View (e.g., task toggle or Properties edit) exposes Save alongside Edit
+  kn.dirty = true;
+  const dirtyReadingHtml = renderKnowledgeWorkbenchHtml(kn, {
+    projects: [{ slug: 'handoff', name: 'Handoff' }],
+    activeProject: 'handoff',
+  });
+  assert.ok(dirtyReadingHtml.includes('data-kn-action="save-note"'), 'Dirty Reading View must render Save button');
+  assert.ok(dirtyReadingHtml.includes('data-kn-action="enter-edit"'));
+  kn.dirty = false;
   // Single deduplicated H1 (no second <h1> inside reading view)
   const h1Matches = readingHtml.match(/<h1[\s>]/g) || [];
   assert.equal(h1Matches.length, 1, 'Reading view must deduplicate matching leading # H1');
@@ -1047,7 +1057,7 @@ test('FEAT-121 default 2-pane Confluence layout, deduplicated H1, 1-line metadat
         return {
           note: {
             path: p,
-            zone: p.startsWith('_agent/') ? 'agent' : 'project',
+            zone: p.startsWith('_agent/') ? 'agent' : p.startsWith('_handoff/') ? 'handoff' : 'project',
             project: 'handoff',
             title: p.endsWith('.base') ? 'roadmap.base' : 'Auth Architecture',
             rev_sha: 'sha-1',
@@ -1121,16 +1131,47 @@ test('FEAT-121 default 2-pane Confluence layout, deduplicated H1, 1-line metadat
   assert.equal(state.knowledge.viewMode, 'reading');
   assert.equal(state.knowledge.dirty, false);
 
+  // Dirty Reading View mutation (e.g. checkbox toggle / Properties edit) surfaces Save, preserves draft on 412, and saves cleanly
+  state.knowledge.viewMode = 'reading';
+  state.knowledge.draftContent = '# Auth Architecture\n- [x] Toggled in Reading View';
+  state.knowledge.dirty = true;
+  ctrl.render();
+  assert.ok(fakeContainer._html.includes('data-kn-action="save-note"'), 'Dirty Reading View must show Save button');
+  failWith412 = true;
+  const readingSaveConflict = await ctrl.saveActiveNote();
+  assert.equal(readingSaveConflict, false);
+  assert.ok(state.knowledge.conflict412, 'Reading View 412 conflict must populate conflict banner');
+  assert.equal(state.knowledge.draftContent, '# Auth Architecture\n- [x] Toggled in Reading View');
+  assert.equal(state.knowledge.viewMode, 'reading');
+
+  failWith412 = false;
+  const readingSaveOk = await ctrl.saveActiveNote();
+  assert.equal(readingSaveOk, true);
+  assert.equal(state.knowledge.dirty, false);
+  assert.equal(fakeContainer._html.includes('data-kn-action="save-note"'), false, 'Clean Reading View hides Save after saving');
+
   // Enter Edit on .base file -> switches directly to Source mode (not Live Preview)
   await ctrl.openNote('projects/handoff/roadmap.base');
   ctrl.enterEditMode();
   assert.equal(state.knowledge.viewMode, 'source', '.base files must enter Source mode on Edit');
 
-  // Enter Edit on read-only _agent/ note -> stays in Reading View
+  // Opening a read-only _agent/ note while in Edit mode ('source' or 'live') automatically resets to Reading View
   await ctrl.openNote('_agent/handoff/overview.md');
-  state.knowledge.viewMode = 'reading';
+  assert.equal(state.knowledge.viewMode, 'reading', 'Opening read-only _agent/ note from Source mode must reset to Reading View');
+  assert.equal(fakeContainer._html.includes('data-kn-action="done-editing"'), false);
+  assert.equal(fakeContainer._html.includes('data-kn-action="enter-edit"'), false);
+  assert.ok(fakeContainer._html.includes('Clone to Human Note'));
+
+  // Also verify opening read-only _handoff/ note while in 'live' Edit mode resets to Reading View
+  await ctrl.openNote('projects/handoff/arch/auth.md');
   ctrl.enterEditMode();
-  assert.equal(state.knowledge.viewMode, 'reading', 'Read-only _agent/ notes must not enter Edit mode');
+  assert.equal(state.knowledge.viewMode, 'live');
+  await ctrl.openNote('_handoff/handoff/FEAT-121.md');
+  assert.equal(state.knowledge.viewMode, 'reading', 'Opening read-only _handoff/ note from Live Preview must reset to Reading View');
+
+  // Enter Edit on read-only note stays in Reading View
+  ctrl.enterEditMode();
+  assert.equal(state.knowledge.viewMode, 'reading', 'Read-only notes must not enter Edit mode');
 
   // 5. CSS layout contract & CSP audit for knowledge-tree.js
   const cssSrc = fs.readFileSync(path.resolve('public/styles.css'), 'utf8');

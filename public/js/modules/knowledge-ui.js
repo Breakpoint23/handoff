@@ -36,7 +36,6 @@ import {
   isReadOnlyKnowledgeZone,
   isSpecialKnowledgeFile,
   isNoteStale,
-  slugifyPageTitle,
   resolveNewPagePath,
   buildObsidianUri,
   getDailyNotePath,
@@ -1009,7 +1008,14 @@ export function renderKnowledgeWorkbenchHtml(
         <button type="button" class="btn btn-primary btn-xs" data-kn-action="done-editing"${knState.saving ? ' disabled' : ''}>Done</button>
       `
       : !isReadOnly
-        ? `<button type="button" class="btn btn-primary btn-xs" data-kn-action="enter-edit">${renderIcon('pencil', { size: 12 })} Edit</button>`
+        ? `
+          ${
+            knState.dirty || knState.saving
+              ? `<button type="button" class="btn btn-primary btn-xs" data-kn-action="save-note"${knState.saving ? ' disabled' : ''}>${knState.saving ? 'Saving…' : 'Save'}</button>`
+              : ''
+          }
+          <button type="button" class="btn ${knState.dirty || knState.saving ? 'btn-ghost' : 'btn-primary'} btn-xs" data-kn-action="enter-edit">${renderIcon('pencil', { size: 12 })} Edit</button>
+        `
         : '';
 
     const menuModeItemsHtml =
@@ -1668,7 +1674,10 @@ export function createKnowledgeWorkbenchController({
     kn.selectedPath = cleanPath;
     kn.centerMode = 'note';
     kn.pageMenuOpen = false;
-    if (isSpecialKnowledgeFile(cleanPath) && kn.viewMode === 'live') {
+    if (
+      isReadOnlyKnowledgeZone(cleanPath) ||
+      (isSpecialKnowledgeFile(cleanPath) && kn.viewMode === 'live')
+    ) {
       kn.viewMode = 'reading';
     }
     kn.conflict412 = null;
@@ -1691,6 +1700,9 @@ export function createKnowledgeWorkbenchController({
       }
       if (kn.selectedPath !== cleanPath) return;
       kn.activeNote = noteRes.note || null;
+      if (isReadOnlyKnowledgeZone(kn.activeNote?.zone || cleanPath)) {
+        kn.viewMode = 'reading';
+      }
       kn.inboundEdges = Array.isArray(noteRes.inboundEdges) ? noteRes.inboundEdges : [];
       kn.outboundEdges = Array.isArray(noteRes.outboundEdges) ? noteRes.outboundEdges : [];
       const shouldLoadLocalGraph = Boolean(kn.inspectorOpen && kn.inspectorTab === 'graph');

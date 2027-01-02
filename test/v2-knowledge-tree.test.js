@@ -79,9 +79,10 @@ test('FEAT-121 resolveNewPagePath supports title-first slugging, collision -2/-3
   assert.equal(sharedDefault.ok, true);
   assert.equal(sharedDefault.path, '_shared/team-conventions.md');
 
-  // Custom path disclosure rejects ../ traversal and read-only zones
+  // Custom path disclosure rejects ../ traversal (including space-padded segments) and read-only zones
   assert.equal(sanitizeCustomPagePath('../outside.md').ok, false);
   assert.equal(sanitizeCustomPagePath('projects/../../etc/passwd').ok, false);
+  assert.equal(sanitizeCustomPagePath('a/ .. /b').ok, false);
   assert.equal(sanitizeCustomPagePath('_agent/handoff/hack.md').ok, false);
   assert.equal(sanitizeCustomPagePath('_handoff/handoff/FEAT-1.md').ok, false);
 

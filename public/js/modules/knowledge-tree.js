@@ -168,7 +168,8 @@ export function sanitizeCustomPagePath(rawPath) {
   if (!raw) {
     return { ok: false, path: '', error: 'Custom path cannot be empty.' };
   }
-  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(raw)) {
+  const rawSegs = raw.replace(/\\/g, '/').replace(/\0/g, '').split('/');
+  if (rawSegs.some((seg) => seg.trim() === '..')) {
     return { ok: false, path: '', error: 'Path traversal ("..") is not allowed.' };
   }
   const segs = sanitizeSafeSegments(raw);
