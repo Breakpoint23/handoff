@@ -38,6 +38,8 @@ import {
   linkFirstUnlinkedMentionInMarkdown,
   buildQuickSwitcherCandidates,
   renderQuickSwitcherListHtml,
+  shouldShowFormatToolbar,
+  renderConfluenceFormatToolbarHtml,
   renderKnowledgeWorkbenchHtml,
   createKnowledgeWorkbenchController,
 } from '../public/js/modules/knowledge-ui.js';
@@ -1184,4 +1186,185 @@ test('FEAT-121 default 2-pane Confluence layout, deduplicated H1, 1-line metadat
 
   const treeSrc = fs.readFileSync(path.resolve('public/js/modules/knowledge-tree.js'), 'utf8');
   assert.equal(/<[^>]*\son[a-z]+\s*=\s*['"]/i.test(treeSrc), false, 'knowledge-tree.js must have zero inline on* handlers');
+});
+
+// ============================================================================
+// 5. FEAT-122: Sticky 1-Row Confluence Formatting Toolbar & Mobile Drawers
+// ============================================================================
+
+test('FEAT-122 formatting toolbar visibility matrix, toolbar routing, responsive mobile drawers & CSS/CSP contract', async () => {
+  // 1. Visibility matrix for shouldShowFormatToolbar
+  assert.equal(shouldShowFormatToolbar({ viewMode: 'live', isReadOnly: false, isSpecialFile: false }), true);
+  assert.equal(shouldShowFormatToolbar({ viewMode: 'source', isReadOnly: false, isSpecialFile: false }), true);
+  assert.equal(shouldShowFormatToolbar({ viewMode: 'reading', isReadOnly: false, isSpecialFile: false }), false);
+  assert.equal(shouldShowFormatToolbar({ viewMode: 'source', isReadOnly: false, isSpecialFile: true }), false);
+  assert.equal(shouldShowFormatToolbar({ viewMode: 'live', isReadOnly: true, isSpecialFile: false }), false);
+  assert.equal(shouldShowFormatToolbar({ viewMode: 'source', isReadOnly: true, isSpecialFile: false }), false);
+
+  // 2. Rendered toolbar contains all 11 Confluence commands and zero inline on* handlers
+  const toolbarHtml = renderConfluenceFormatToolbarHtml();
+  for (const cmd of ['h1', 'h2', 'h3', 'bold', 'italic', 'code', 'ul', 'task', 'callout', 'codeblock', 'wikilink']) {
+    assert.ok(toolbarHtml.includes(`data-kn-format-cmd="${cmd}"`), `Toolbar must render ${cmd}`);
+  }
+  assert.equal(/\son[a-z]+\s*=/i.test(toolbarHtml), false);
+
+  // 3. Workbench HTML gating: shown on human .md Edit, hidden in Reading, hidden on .base/.canvas, hidden on _agent/
+  const kn = createKnowledgeState();
+  assert.equal(kn.mobilePagesOpen, false, 'Mobile Pages drawer must default to closed');
+  kn.status = { settings: { initialized: true, vaultName: 'Vault' }, syncState: {}, stats: {} };
+  kn.activeNote = {
+    path: 'projects/handoff/guide.md',
+    zone: 'project',
+    project: 'handoff',
+    title: 'Guide',
+    rev_sha: 'sha-1',
+    body: '# Guide\nBody text',
+  };
+  kn.notes = [kn.activeNote];
+  kn.selectedPath = kn.activeNote.path;
+  kn.draftContent = kn.activeNote.body;
+
+  kn.viewMode = 'reading';
+  const readHtml = renderKnowledgeWorkbenchHtml(kn, { activeProject: 'handoff' });
+  assert.equal(readHtml.includes('data-kn-format-toolbar="1"'), false, 'Toolbar must be hidden in Reading mode');
+  assert.ok(readHtml.includes('data-kn-action="toggle-mobile-pages"'), 'Pages mobile trigger must be rendered');
+  assert.ok(readHtml.includes('data-kn-mobile-backdrop="1"'), 'Mobile backdrop must be rendered');
+
+  kn.viewMode = 'live';
+  const liveHtml = renderKnowledgeWorkbenchHtml(kn, { activeProject: 'handoff' });
+  assert.ok(liveHtml.includes('data-kn-format-toolbar="1"'), 'Toolbar must appear in Edit Live Preview mode');
+
+  // .base Source edit hides formatting toolbar
+  kn.activeNote = {
+    path: 'projects/handoff/roadmap.base',
+    zone: 'project',
+    project: 'handoff',
+    title: 'roadmap.base',
+    rev_sha: 'sha-b',
+    body: 'views: []',
+  };
+  kn.selectedPath = kn.activeNote.path;
+  kn.draftContent = kn.activeNote.body;
+  kn.viewMode = 'source';
+  const baseSourceHtml = renderKnowledgeWorkbenchHtml(kn, { activeProject: 'handoff' });
+  assert.equal(baseSourceHtml.includes('data-kn-format-toolbar="1"'), false, 'Toolbar must be hidden on .base Source edit');
+
+  // Read-only _agent/ note hides formatting toolbar even if viewMode is source
+  kn.activeNote = {
+    path: '_agent/handoff/overview.md',
+    zone: 'agent',
+    project: 'handoff',
+    title: 'Overview',
+    rev_sha: 'sha-ro',
+    body: '# Overview',
+  };
+  kn.selectedPath = kn.activeNote.path;
+  kn.draftContent = kn.activeNote.body;
+  const roSourceHtml = renderKnowledgeWorkbenchHtml(kn, { activeProject: 'handoff' });
+  assert.equal(roSourceHtml.includes('data-kn-format-toolbar="1"'), false, 'Toolbar must be hidden on read-only notes');
+
+  // 4. Controller applyFormat delegation + mobile drawer state (open, mutual exclusivity, Esc, openNote auto-close)
+  const appliedCmds = [];
+  const state = {
+    view: 'knowledge',
+    project: 'handoff',
+    projects: [{ slug: 'handoff', name: 'Handoff' }],
+    items: [],
+    knowledge: createKnowledgeState(),
+  };
+  state.knowledge.status = { settings: { initialized: true }, syncState: {}, stats: {} };
+
+  const fakeContainer = {
+    _html: '',
+    get innerHTML() {
+      return this._html;
+    },
+    set innerHTML(v) {
+      this._html = v;
+    },
+    querySelector(sel) {
+      if (sel === '[data-knowledge-editor-host]' && this._html.includes('data-knowledge-editor-host="1"')) {
+        return { isConnected: true };
+      }
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    contains() {
+      return false;
+    },
+  };
+
+  const ctrl = createKnowledgeWorkbenchController({
+    api: {
+      async getKnowledgeNote(p) {
+        return {
+          note: {
+            path: p,
+            zone: 'project',
+            project: 'handoff',
+            title: 'Guide',
+            rev_sha: 'sha-1',
+            body: '# Guide\nBody',
+          },
+          inboundEdges: [],
+          outboundEdges: [],
+        };
+      },
+    },
+    getState: () => state,
+    getContainer: () => fakeContainer,
+    preloadEditor: async () => ({}),
+    mountEditor: async () => ({
+      backend: 'codemirror',
+      getValue: () => state.knowledge.draftContent,
+      setValue: () => {},
+      applyFormat: (cmd) => {
+        appliedCmds.push(cmd);
+        return true;
+      },
+      destroy: () => {},
+    }),
+  });
+
+  await ctrl.openNote('projects/handoff/guide.md');
+  assert.equal(ctrl.applyFormat('bold'), false, 'applyFormat must be blocked in Reading mode');
+
+  ctrl.enterEditMode();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ctrl.applyFormat('bold'), true);
+  assert.deepEqual(appliedCmds, ['bold']);
+
+  // Mobile Pages drawer open -> Esc dismisses it
+  state.knowledge.mobilePagesOpen = true;
+  ctrl.render();
+  assert.ok(fakeContainer._html.includes('is-mobile-pages-open'));
+  assert.ok(fakeContainer._html.includes('kn-left-rail is-mobile-open'));
+  assert.ok(fakeContainer._html.includes('kn-mobile-backdrop is-visible'));
+  assert.equal(ctrl.handleEscape({ overlayOnly: true }), true);
+  assert.equal(state.knowledge.mobilePagesOpen, false);
+
+  // Mobile Inspector overlay open -> Esc dismisses it
+  state.knowledge.inspectorOpen = true;
+  ctrl.render();
+  assert.ok(fakeContainer._html.includes('kn-inspector-mobile-head'));
+  assert.equal(ctrl.handleEscape({ overlayOnly: true }), true);
+  assert.equal(state.knowledge.inspectorOpen, false);
+
+  // Selecting a note auto-closes mobilePagesOpen
+  state.knowledge.mobilePagesOpen = true;
+  await ctrl.openNote('projects/handoff/guide.md');
+  assert.equal(state.knowledge.mobilePagesOpen, false);
+
+  // 5. CSS & CSP static checks
+  const cssSrc = fs.readFileSync(path.resolve('public/styles.css'), 'utf8');
+  assert.ok(cssSrc.includes('.kn-format-toolbar'), 'CSS must style .kn-format-toolbar');
+  assert.ok(cssSrc.includes('position: sticky;'), 'Formatting toolbar must be sticky');
+  assert.ok(cssSrc.includes('@media (max-width: 900px)'), 'CSS must define <=900px mobile drawer breakpoint');
+  assert.ok(cssSrc.includes('.kn-workbench.is-mobile-pages-open > .kn-left-rail'), 'CSS must reveal slide-over Pages drawer');
+
+  const fmtSrc = fs.readFileSync(path.resolve('public/js/modules/markdown-format.js'), 'utf8');
+  assert.equal(/\b(document|window)\b/.test(fmtSrc), false, 'markdown-format.js must have zero DOM globals');
+  assert.equal(/<[^>]*\son[a-z]+\s*=\s*['"]/i.test(fmtSrc), false);
 });

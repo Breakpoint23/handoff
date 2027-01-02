@@ -8594,6 +8594,14 @@ function bindEvents() {
       }
       if (state.activeItemId && !isChatDrawerDocked()) {
         closeItemDrawer();
+        return;
+      }
+      if (
+        !e.defaultPrevented &&
+        state.view === 'knowledge' &&
+        knowledgeWorkbenchController?.handleEscape?.({ overlayOnly: true })
+      ) {
+        e.preventDefault();
       }
       return;
     }

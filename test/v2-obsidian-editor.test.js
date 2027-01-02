@@ -5,6 +5,12 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 
 import {
+  MARKDOWN_FORMAT_COMMANDS,
+  CONFLUENCE_FORMAT_TOOLBAR_GROUPS,
+  applyMarkdownFormat,
+  computeMinimalChange,
+} from '../public/js/modules/markdown-format.js';
+import {
   CM6_VENDOR_SPECIFIER,
   loadCodeMirror,
   resetCodeMirrorLoaderForTest,
@@ -866,5 +872,286 @@ test('FEAT-119 live /api/knowledge/autocomplete integration with [[ and # comple
   } finally {
     server.closeAllConnections?.();
     await new Promise((r) => server.close(r));
+  }
+});
+
+// ============================================================================
+// 6. FEAT-122: Pure markdown-format.js & applyFormat() on CM6 + Fallback
+// ============================================================================
+
+test('FEAT-122 markdown-format.js supports all 11 commands cleanly on selections, toggles, multi-line & smart placeholders', () => {
+  assert.deepEqual(
+    [...MARKDOWN_FORMAT_COMMANDS],
+    ['h1', 'h2', 'h3', 'bold', 'italic', 'code', 'ul', 'task', 'callout', 'codeblock', 'wikilink']
+  );
+  const toolbarCmds = CONFLUENCE_FORMAT_TOOLBAR_GROUPS.flat().map((b) => b.cmd);
+  assert.deepEqual(toolbarCmds, [...MARKDOWN_FORMAT_COMMANDS]);
+
+  // 1. Headings (h1, h2, h3): placeholder on blank line, prefix add, level switch, toggle off, multi-line
+  const h1Blank = applyMarkdownFormat('', { from: 0, to: 0 }, 'h1');
+  assert.equal(h1Blank.text, '# Heading');
+  assert.deepEqual(h1Blank.selection, { anchor: 2, head: 9 });
+
+  const h2Added = applyMarkdownFormat('Overview', { from: 3, to: 3 }, 'h2');
+  assert.equal(h2Added.text, '## Overview');
+  assert.deepEqual(h2Added.selection, { anchor: 6, head: 6 });
+
+  const h2ToH3 = applyMarkdownFormat(h2Added.text, { from: 6, to: 6 }, 'h3');
+  assert.equal(h2ToH3.text, '### Overview');
+  assert.deepEqual(h2ToH3.selection, { anchor: 7, head: 7 });
+
+  const h3Off = applyMarkdownFormat(h2ToH3.text, { from: 7, to: 7 }, 'h3');
+  assert.equal(h3Off.text, 'Overview');
+  assert.deepEqual(h3Off.selection, { anchor: 3, head: 3 });
+
+  // 2. Bold, Italic, Code: cursor placeholder, wrap, surrounding unwrap, and bold+italic nesting
+  const boldCursor = applyMarkdownFormat('Hello ', { from: 6, to: 6 }, 'bold');
+  assert.equal(boldCursor.text, 'Hello **bold text**');
+  assert.equal(boldCursor.text.slice(boldCursor.selection.anchor, boldCursor.selection.head), 'bold text');
+
+  const boldWrap = applyMarkdownFormat('Hello world', { from: 6, to: 11 }, 'bold');
+  assert.equal(boldWrap.text, 'Hello **world**');
+  assert.deepEqual(boldWrap.selection, { anchor: 8, head: 13 });
+
+  // Second bold call immediately unwraps surrounding **
+  const boldUnwrap = applyMarkdownFormat(
+    boldWrap.text,
+    { from: boldWrap.selection.anchor, to: boldWrap.selection.head },
+    'bold'
+  );
+  assert.equal(boldUnwrap.text, 'Hello world');
+  assert.deepEqual(boldUnwrap.selection, { anchor: 6, head: 11 });
+
+  // Italic on already-bold text adds single * (does not strip **)
+  const boldThenItalic = applyMarkdownFormat(
+    boldWrap.text,
+    { from: boldWrap.selection.anchor, to: boldWrap.selection.head },
+    'italic'
+  );
+  assert.equal(boldThenItalic.text, 'Hello ***world***');
+  const italicOff = applyMarkdownFormat(
+    boldThenItalic.text,
+    { from: boldThenItalic.selection.anchor, to: boldThenItalic.selection.head },
+    'italic'
+  );
+  assert.equal(italicOff.text, 'Hello **world**');
+
+  // Inline code wrap & unwrap
+  const codeWrap = applyMarkdownFormat('run npm test', { from: 4, to: 12 }, 'code');
+  assert.equal(codeWrap.text, 'run `npm test`');
+  const codeUnwrap = applyMarkdownFormat(
+    codeWrap.text,
+    { from: codeWrap.selection.anchor, to: codeWrap.selection.head },
+    'code'
+  );
+  assert.equal(codeUnwrap.text, 'run npm test');
+
+  // 3. Bulleted list (ul) & Task checklist (task): multi-line add, convert, and toggle off
+  const ulMulti = applyMarkdownFormat('One\nTwo', { from: 0, to: 7 }, 'ul');
+  assert.equal(ulMulti.text, '- One\n- Two');
+
+  const ulToTask = applyMarkdownFormat(ulMulti.text, { from: 0, to: ulMulti.text.length }, 'task');
+  assert.equal(ulToTask.text, '- [ ] One\n- [ ] Two');
+
+  const taskOff = applyMarkdownFormat(ulToTask.text, { from: 0, to: ulToTask.text.length }, 'task');
+  assert.equal(taskOff.text, 'One\nTwo');
+
+  const taskBlank = applyMarkdownFormat('', { from: 0, to: 0 }, 'task');
+  assert.equal(taskBlank.text, '- [ ] Task item');
+  assert.equal(taskBlank.text.slice(taskBlank.selection.anchor, taskBlank.selection.head), 'Task item');
+
+  // 4. Callout: cursor placeholder & selected multi-line wrapping
+  const calloutCursor = applyMarkdownFormat('', { from: 0, to: 0 }, 'callout');
+  assert.equal(calloutCursor.text, '> [!note] Note\n> Callout text');
+  assert.equal(
+    calloutCursor.text.slice(calloutCursor.selection.anchor, calloutCursor.selection.head),
+    'Callout text'
+  );
+
+  const calloutWrap = applyMarkdownFormat('Line A\nLine B', { from: 0, to: 13 }, 'callout');
+  assert.equal(calloutWrap.text, '> [!note] Note\n> Line A\n> Line B');
+  assert.equal(calloutWrap.text.slice(calloutWrap.selection.anchor, calloutWrap.selection.head), 'Note');
+
+  // 5. Code block: cursor placeholder, wrap & unwrap toggle
+  const cbCursor = applyMarkdownFormat('', { from: 0, to: 0 }, 'codeblock');
+  assert.equal(cbCursor.text, '```\ncode\n```');
+  assert.equal(cbCursor.text.slice(cbCursor.selection.anchor, cbCursor.selection.head), 'code');
+
+  const cbWrap = applyMarkdownFormat('const x = 1;', { from: 0, to: 12 }, 'codeblock');
+  assert.equal(cbWrap.text, '```\nconst x = 1;\n```');
+
+  const cbUnwrap = applyMarkdownFormat(cbWrap.text, { from: 0, to: cbWrap.text.length }, 'codeblock');
+  assert.equal(cbUnwrap.text, 'const x = 1;');
+
+  // 6. Wikilink: cursor placeholder, wrap & unwrap
+  const wlCursor = applyMarkdownFormat('See ', { from: 4, to: 4 }, 'wikilink');
+  assert.equal(wlCursor.text, 'See [[Page Name]]');
+  assert.equal(wlCursor.text.slice(wlCursor.selection.anchor, wlCursor.selection.head), 'Page Name');
+
+  const wlWrap = applyMarkdownFormat('See Architecture', { from: 4, to: 16 }, 'wikilink');
+  assert.equal(wlWrap.text, 'See [[Architecture]]');
+  const wlUnwrap = applyMarkdownFormat(
+    wlWrap.text,
+    { from: wlWrap.selection.anchor, to: wlWrap.selection.head },
+    'wikilink'
+  );
+  assert.equal(wlUnwrap.text, 'See Architecture');
+
+  // 7. Unknown command is a safe no-op and computeMinimalChange computes minimal span
+  const noop = applyMarkdownFormat('hello', { from: 1, to: 3 }, 'unknown');
+  assert.equal(noop.text, 'hello');
+  assert.deepEqual(noop.selection, { anchor: 1, head: 3 });
+  assert.deepEqual(computeMinimalChange('hello world', 'hello **world**'), {
+    from: 6,
+    to: 11,
+    insert: '**world**',
+  });
+});
+
+test('FEAT-122 handle.applyFormat works atomically on CM6 (preserving undo/redo) and on <textarea> fallback', async () => {
+  // Part A: CodeMirror 6 handle with real vendored EditorState + history() + atomic dispatch spy
+  const cm = await loadCodeMirror();
+  const dispatchLog = [];
+
+  class HeadlessEditorView {
+    constructor({ state }) {
+      this.state = state;
+      this.focused = false;
+      this.dispatch = this.dispatch.bind(this);
+    }
+    dispatch(...specs) {
+      dispatchLog.push(specs);
+      const tr =
+        specs.length === 1 && specs[0]?.startState && specs[0]?.state
+          ? specs[0]
+          : this.state.update(...specs);
+      this.state = tr.state;
+      for (const listener of HeadlessEditorView._listeners) {
+        listener({ state: this.state, docChanged: tr.docChanged });
+      }
+    }
+    focus() {
+      this.focused = true;
+    }
+    destroy() {
+      HeadlessEditorView._listeners = [];
+    }
+  }
+  HeadlessEditorView._listeners = [];
+  HeadlessEditorView.cspNonce = cm.EditorView.cspNonce;
+  HeadlessEditorView.editable = cm.EditorView.editable;
+  HeadlessEditorView.editorAttributes = cm.EditorView.editorAttributes;
+  HeadlessEditorView.lineWrapping = cm.EditorView.lineWrapping;
+  HeadlessEditorView.theme = cm.EditorView.theme;
+  HeadlessEditorView.scrollIntoView = cm.EditorView.scrollIntoView;
+  HeadlessEditorView.updateListener = {
+    of: (fn) => {
+      HeadlessEditorView._listeners.push(fn);
+      return [];
+    },
+  };
+
+  const cmMock = {
+    ...cm,
+    EditorView: HeadlessEditorView,
+    ViewPlugin: { fromClass: () => [] },
+    highlightSpecialChars: () => [],
+    drawSelection: () => [],
+    dropCursor: () => [],
+    indentOnInput: () => [],
+    bracketMatching: () => [],
+    closeBrackets: () => [],
+    highlightActiveLine: () => [],
+    highlightSelectionMatches: () => [],
+    lineNumbers: () => [],
+    highlightActiveLineGutter: () => [],
+    search: () => [],
+    placeholder: () => [],
+    autocompletion: () => [],
+    syntaxHighlighting: () => [],
+    markdown: () => [],
+  };
+
+  const cmHost = createMockElement('div');
+  const cmChanges = [];
+  const cmHandle = await mountObsidianEditor(cmHost, {
+    value: 'Hello world',
+    mode: 'live',
+    readOnly: false,
+    onChange: (v) => cmChanges.push(v),
+    loadCm6: async () => cmMock,
+  });
+
+  assert.equal(cmHandle.backend, 'codemirror');
+  // Select "world" (6..11) and apply bold -> strictly ONE atomic dispatch
+  cmHandle.view.dispatch({ selection: { anchor: 6, head: 11 } });
+  dispatchLog.length = 0;
+
+  const applied = cmHandle.applyFormat('bold');
+  assert.equal(applied, true);
+  assert.equal(dispatchLog.length, 1, 'CM6 applyFormat must dispatch exactly ONE atomic transaction');
+  assert.equal(cmHandle.getValue(), 'Hello **world**');
+  assert.deepEqual(
+    {
+      anchor: cmHandle.view.state.selection.main.anchor,
+      head: cmHandle.view.state.selection.main.head,
+    },
+    { anchor: 8, head: 13 }
+  );
+  assert.equal(cmHandle.view.focused, true);
+  assert.equal(cmChanges[cmChanges.length - 1], 'Hello **world**');
+
+  // Verify CM6 history undo & redo work cleanly on the atomic formatting transaction
+  const undoKey = cm.historyKeymap.find((k) => k.key === 'Mod-z');
+  const redoKey = cm.historyKeymap.find((k) => k.key === 'Mod-y' || k.mac === 'Mod-Shift-z');
+  assert.ok(undoKey?.run, 'Expected CM6 undo command in historyKeymap');
+  assert.equal(undoKey.run(cmHandle.view), true);
+  assert.equal(cmHandle.getValue(), 'Hello world', 'Ctrl+Z undo must restore pre-format doc in 1 step');
+  if (redoKey?.run) {
+    assert.equal(redoKey.run(cmHandle.view), true);
+    assert.equal(cmHandle.getValue(), 'Hello **world**', 'Redo must re-apply atomic format transaction');
+  }
+
+  // Read-only lock blocks CM6 applyFormat
+  cmHandle.setReadOnly(true);
+  dispatchLog.length = 0;
+  assert.equal(cmHandle.applyFormat('h1'), false);
+  assert.equal(dispatchLog.length, 0);
+  cmHandle.destroy();
+
+  // Part B: <textarea> fallback handle
+  const prevDocument = globalThis.document;
+  globalThis.document = {
+    createElement: (tag) => createMockElement(tag),
+  };
+  try {
+    const fbHost = createMockElement('div');
+    const fbChanges = [];
+    const fbHandle = await mountObsidianEditor(fbHost, {
+      value: 'Hello world',
+      mode: 'live',
+      readOnly: false,
+      onChange: (v) => fbChanges.push(v),
+      loadCm6: async () => {
+        throw new Error('CM6 offline');
+      },
+    });
+    assert.equal(fbHandle.backend, 'fallback');
+    const ta = fbHost.querySelector('[data-kn-fallback-editor]');
+    ta.selectionStart = 6;
+    ta.selectionEnd = 11;
+
+    assert.equal(fbHandle.applyFormat('wikilink'), true);
+    assert.equal(fbHandle.getValue(), 'Hello [[world]]');
+    assert.deepEqual(ta._selection, [8, 13]);
+    assert.equal(fbChanges[fbChanges.length - 1], 'Hello [[world]]');
+
+    // Read-only lock blocks fallback applyFormat
+    fbHandle.setReadOnly(true);
+    assert.equal(fbHandle.applyFormat('h1'), false);
+    assert.equal(fbHandle.getValue(), 'Hello [[world]]');
+    fbHandle.destroy();
+  } finally {
+    globalThis.document = prevDocument;
   }
 });

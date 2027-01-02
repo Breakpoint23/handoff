@@ -13,6 +13,8 @@
  * - Read-only lock for `_agent/` & `_handoff/` notes and graceful `<textarea>` fallback if CM6 fails
  */
 
+import { applyMarkdownFormat, computeMinimalChange } from './markdown-format.js';
+
 export const CM6_VENDOR_SPECIFIER = '../../vendor/codemirror/cm6.esm.min.mjs';
 
 let cachedCm6Promise = null;
@@ -1321,6 +1323,33 @@ function mountFallbackTextarea(
     setReadOnly: (nextRo) => {
       textarea.readOnly = Boolean(nextRo);
     },
+    applyFormat: (cmd) => {
+      if (textarea.readOnly) return false;
+      const curDoc = String(textarea.value ?? '');
+      const from = Number.isFinite(textarea.selectionStart)
+        ? textarea.selectionStart
+        : curDoc.length;
+      const to = Number.isFinite(textarea.selectionEnd) ? textarea.selectionEnd : from;
+      const result = applyMarkdownFormat(curDoc, { from, to }, cmd);
+      if (result.text === curDoc) {
+        textarea.focus?.();
+        return false;
+      }
+      suppressChange = true;
+      try {
+        textarea.value = result.text;
+        textarea.focus?.();
+        if (typeof textarea.setSelectionRange === 'function') {
+          textarea.setSelectionRange(result.selection.anchor, result.selection.head);
+        }
+        textarea.selectionStart = result.selection.anchor;
+        textarea.selectionEnd = result.selection.head;
+      } finally {
+        suppressChange = false;
+      }
+      onChange(result.text);
+      return true;
+    },
     focus: () => textarea.focus?.(),
     scrollToLine: (lineNumber) => {
       const targetLine = Math.max(1, Number(lineNumber) || 1);
@@ -1568,6 +1597,28 @@ export async function mountObsidianEditor(
           modeCompartment.reconfigure(buildModeExtension(currentMode, currentReadOnly)),
         ],
       });
+    },
+    applyFormat: (cmd) => {
+      if (currentReadOnly) return false;
+      const curDoc = view.state.doc.toString();
+      const main = view.state.selection.main;
+      const result = applyMarkdownFormat(curDoc, { from: main.from, to: main.to }, cmd);
+      const change = computeMinimalChange(curDoc, result.text);
+      if (!change) {
+        view.focus();
+        return false;
+      }
+      view.dispatch({
+        changes: change,
+        selection: {
+          anchor: result.selection.anchor,
+          head: result.selection.head,
+        },
+        scrollIntoView: true,
+        userEvent: 'input.format',
+      });
+      view.focus();
+      return true;
     },
     focus: () => view.focus(),
     scrollToLine: (lineNumber) => {

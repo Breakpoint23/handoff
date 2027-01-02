@@ -508,6 +508,7 @@
         "codePaths": [
           "public/js/modules/knowledge-ui.js",
           "public/js/modules/knowledge-tree.js",
+          "public/js/modules/markdown-format.js",
           "public/js/modules/obsidian-editor.js",
           "public/js/modules/graph-explorer.js",
           "public/js/modules/obsidian-views.js",
@@ -570,7 +571,10 @@
             "description": "Lazy-loaded vendored CodeMirror 6 ESM editor with Live Preview / Source / Reading toggle, CSP nonce hook, inline headings/formatting/checkbox/callout/wikilink decorations revealing raw syntax on active cursor line, [[ / # / / autocomplete popovers, read-only _agent/_handoff lock, and graceful textarea + renderMarkdown fallback.",
             "surface": "ui",
             "route": "/",
-            "codePaths": ["public/js/modules/obsidian-editor.js"],
+            "codePaths": [
+              "public/js/modules/obsidian-editor.js",
+              "public/js/modules/markdown-format.js"
+            ],
             "testRefs": ["test/v2-obsidian-editor.test.js"],
             "risk": "high",
             "behaviors": [

@@ -21,6 +21,10 @@ import {
 } from '../markdown-preview.js';
 import { renderIcon } from './icons.js';
 import { mountObsidianEditor, loadCodeMirror } from './obsidian-editor.js';
+import {
+  applyMarkdownFormat,
+  CONFLUENCE_FORMAT_TOOLBAR_GROUPS,
+} from './markdown-format.js';
 import { mountGraphExplorer, renderGraphExplorerHtml } from './graph-explorer.js';
 import {
   mountObsidianBaseViewer,
@@ -104,6 +108,7 @@ export function createKnowledgeState() {
     centerMode: 'note', // 'note' | 'global-graph'
     editorFallback: false,
     inspectorOpen: false,
+    mobilePagesOpen: false,
     inspectorTab: 'backlinks', // 'backlinks' | 'outline' | 'graph'
     localGraphDepth: 2,
     localGraph: { seedId: '', depth: 2, nodes: [], edges: [], loading: false, error: '' },
@@ -867,6 +872,47 @@ function createSyncNoteResolver(notes = [], noteCache = new Map()) {
   };
 }
 
+export function shouldShowFormatToolbar({
+  viewMode = 'reading',
+  isReadOnly = false,
+  isSpecialFile = false,
+} = {}) {
+  const isEdit = viewMode === 'live' || viewMode === 'source';
+  return Boolean(isEdit && !isReadOnly && !isSpecialFile);
+}
+
+export function renderConfluenceFormatToolbarHtml() {
+  const groupsHtml = CONFLUENCE_FORMAT_TOOLBAR_GROUPS.map((group) => {
+    const buttonsHtml = group
+      .map((btn) => {
+        const extraCls = btn.styleClass ? ` ${btn.styleClass}` : '';
+        return `<button type="button" class="kn-format-btn${extraCls}" data-kn-format-cmd="${escapeHtml(btn.cmd)}" title="${escapeHtml(btn.title)}" aria-label="${escapeHtml(btn.title)}">${escapeHtml(btn.label)}</button>`;
+      })
+      .join('');
+    return `<div class="kn-format-group" role="group">${buttonsHtml}</div>`;
+  }).join('<span class="kn-format-sep" role="separator" aria-orientation="vertical"></span>');
+
+  return `
+    <div class="kn-format-toolbar" data-kn-format-toolbar="1" role="toolbar" aria-label="Markdown formatting">
+      ${groupsHtml}
+    </div>
+  `;
+}
+
+function renderMobilePagesButtonHtml(knState) {
+  const open = Boolean(knState.mobilePagesOpen);
+  return `
+    <button
+      type="button"
+      class="btn btn-ghost btn-xs kn-mobile-pages-btn${open ? ' active' : ''}"
+      data-kn-action="toggle-mobile-pages"
+      aria-expanded="${open ? 'true' : 'false'}"
+      aria-controls="knowledgeLeftRail"
+      title="Browse pages"
+    >${renderIcon('panel-left', { size: 13 })}<span>Pages</span></button>
+  `;
+}
+
 export function renderKnowledgeWorkbenchHtml(
   knState,
   { projects = [], activeProject = 'all' } = {}
@@ -914,6 +960,8 @@ export function renderKnowledgeWorkbenchHtml(
   const activeNote = knState.activeNote;
   const inbound = Array.isArray(knState.inboundEdges) ? knState.inboundEdges : [];
   const inspectorOpen = Boolean(knState.inspectorOpen);
+  const mobilePagesOpen = Boolean(knState.mobilePagesOpen);
+  const mobilePagesBtnHtml = renderMobilePagesButtonHtml(knState);
 
   // ---- Center Pane ----
   let centerHtml = '';
@@ -923,6 +971,7 @@ export function renderKnowledgeWorkbenchHtml(
     centerHtml = `
       <div class="kn-note-toolbar">
         <div class="kn-note-breadcrumb">
+          ${mobilePagesBtnHtml}
           <span class="kn-crumb-section">Agent Maps &amp; Views</span>
           <span class="kn-crumb-sep" aria-hidden="true">/</span>
           <strong class="kn-crumb-current">Global Knowledge Graph</strong>
@@ -947,6 +996,12 @@ export function renderKnowledgeWorkbenchHtml(
     `;
   } else if (!activeNote) {
     centerHtml = `
+      <div class="kn-note-toolbar kn-empty-mobile-bar">
+        <div class="kn-note-breadcrumb">
+          ${mobilePagesBtnHtml}
+          <strong class="kn-crumb-current">Knowledge Pages</strong>
+        </div>
+      </div>
       <div class="kn-center-empty">
         <div class="kn-empty-icon" aria-hidden="true">${renderIcon('map', { size: 28 })}</div>
         <h3>Select a Page or Start Writing</h3>
@@ -1129,6 +1184,13 @@ export function renderKnowledgeWorkbenchHtml(
       if (isSpecialFile) {
         stageContentHtml = editorHtml;
       } else {
+        const formatToolbarHtml = shouldShowFormatToolbar({
+          viewMode: activeViewMode,
+          isReadOnly,
+          isSpecialFile,
+        })
+          ? renderConfluenceFormatToolbarHtml()
+          : '';
         stageContentHtml = `
           <div class="kn-page-canvas" data-kn-page-canvas="1">
             ${renderConfluencePropertiesHtml(parsedDraft.frontmatter, {
@@ -1137,6 +1199,7 @@ export function renderKnowledgeWorkbenchHtml(
               projects,
               staleInfo,
             })}
+            ${formatToolbarHtml}
             ${editorHtml}
           </div>
         `;
@@ -1203,6 +1266,7 @@ export function renderKnowledgeWorkbenchHtml(
     centerHtml = `
       <div class="kn-note-toolbar">
         <div class="kn-note-breadcrumb" title="${escapeHtml(notePath)}">
+          ${mobilePagesBtnHtml}
           ${breadcrumbHtml}
           ${staleInfo.stale ? `<span class="kn-stale-badge" title="${escapeHtml(staleInfo.reason)}">Stale</span>` : ''}
           ${statusBadgeHtml}
@@ -1214,8 +1278,9 @@ export function renderKnowledgeWorkbenchHtml(
             class="btn btn-ghost btn-xs kn-inspector-toggle${inspectorOpen ? ' active' : ''}"
             data-kn-action="toggle-inspector"
             aria-pressed="${inspectorOpen ? 'true' : 'false'}"
+            aria-label="Inspector (${inbound.length})"
             title="Toggle Inspector (Backlinks, Outline, Local Graph)"
-          >${renderIcon('panel-right', { size: 13 })} Inspector (${inbound.length})</button>
+          >${renderIcon('panel-right', { size: 13 })}<span class="kn-inspector-btn-label"> Inspector</span> (${inbound.length})</button>
           ${pageMenuHtml}
         </div>
       </div>
@@ -1343,6 +1408,16 @@ export function renderKnowledgeWorkbenchHtml(
 
     rightInspectorHtml = `
       <aside class="kn-right-inspector" aria-label="Knowledge Inspector" data-knowledge-inspector-host="1">
+        <div class="kn-inspector-mobile-head">
+          <span class="kn-mobile-drawer-title">Inspector</span>
+          <button
+            type="button"
+            class="icon-btn kn-mobile-drawer-close"
+            data-kn-action="close-inspector"
+            aria-label="Close inspector"
+            title="Close (Esc)"
+          >${renderIcon('x', { size: 15 })}</button>
+        </div>
         <div class="kn-inspector-tabs" role="tablist" aria-label="Inspector tabs">
           <button
             type="button"
@@ -1380,7 +1455,13 @@ export function renderKnowledgeWorkbenchHtml(
   }
 
   return `
-    <div class="kn-workbench${inspectorOpen ? ' is-inspector-open' : ''}" id="knowledgeWorkbench" data-knowledge-workbench="1">
+    <div class="kn-workbench${inspectorOpen ? ' is-inspector-open' : ''}${mobilePagesOpen ? ' is-mobile-pages-open' : ''}" id="knowledgeWorkbench" data-knowledge-workbench="1">
+      <div
+        class="kn-mobile-backdrop${mobilePagesOpen || inspectorOpen ? ' is-visible' : ''}"
+        data-kn-mobile-backdrop="1"
+        data-kn-action="dismiss-mobile-drawers"
+        aria-hidden="true"
+      ></div>
       ${sidebarHtml}
       <section class="kn-center-pane" aria-label="Page Workbench">
         ${centerHtml}
@@ -1674,6 +1755,7 @@ export function createKnowledgeWorkbenchController({
     kn.selectedPath = cleanPath;
     kn.centerMode = 'note';
     kn.pageMenuOpen = false;
+    kn.mobilePagesOpen = false;
     if (
       isReadOnlyKnowledgeZone(cleanPath) ||
       (isSpecialKnowledgeFile(cleanPath) && kn.viewMode === 'live')
@@ -1816,6 +1898,72 @@ export function createKnowledgeWorkbenchController({
       if (getState().view === 'knowledge') render();
       return false;
     }
+  }
+
+  function applyFormat(cmd) {
+    const kn = getKn();
+    if (!kn.activeNote) return false;
+    const notePath = normalizeKnowledgePath(kn.activeNote.path);
+    const isReadOnly = isReadOnlyKnowledgeZone(kn.activeNote.zone || notePath);
+    const isSpecialFile = isSpecialKnowledgeFile(notePath);
+    if (!shouldShowFormatToolbar({ viewMode: kn.viewMode, isReadOnly, isSpecialFile })) {
+      return false;
+    }
+    if (activeEditor && typeof activeEditor.applyFormat === 'function') {
+      return Boolean(activeEditor.applyFormat(cmd));
+    }
+    const container = getContainer?.();
+    const textarea = container?.querySelector?.('[data-kn-source-editor]');
+    if (!textarea || textarea.readOnly) return false;
+    const curDoc = String(textarea.value ?? kn.draftContent ?? '');
+    const from = Number.isFinite(textarea.selectionStart) ? textarea.selectionStart : curDoc.length;
+    const to = Number.isFinite(textarea.selectionEnd) ? textarea.selectionEnd : from;
+    const res = applyMarkdownFormat(curDoc, { from, to }, cmd);
+    if (res.text === curDoc) {
+      textarea.focus?.();
+      return false;
+    }
+    textarea.value = res.text;
+    textarea.focus?.();
+    if (typeof textarea.setSelectionRange === 'function') {
+      textarea.setSelectionRange(res.selection.anchor, res.selection.head);
+    }
+    textarea.selectionStart = res.selection.anchor;
+    textarea.selectionEnd = res.selection.head;
+    kn.draftContent = res.text;
+    const nextDirty = kn.draftContent !== String(kn.activeNote?.body ?? '');
+    if (nextDirty !== kn.dirty) {
+      kn.dirty = nextDirty;
+      syncToolbarDirtyState(container);
+    }
+    return true;
+  }
+
+  function handleEscape({ overlayOnly = false } = {}) {
+    const kn = getKn();
+    const container = getContainer?.();
+    if (kn.pageMenuOpen) {
+      syncPageMenuDom(container, false);
+      container?.querySelector?.('[data-kn-action="toggle-page-menu"]')?.focus?.();
+      return true;
+    }
+    if (kn.mobilePagesOpen) {
+      kn.mobilePagesOpen = false;
+      render();
+      getContainer?.()?.querySelector?.('[data-kn-action="toggle-mobile-pages"]')?.focus?.();
+      return true;
+    }
+    const isOverlayViewport =
+      typeof window === 'undefined' || typeof window.matchMedia !== 'function'
+        ? true
+        : window.matchMedia('(max-width: 1120px)').matches;
+    if (kn.inspectorOpen && (!overlayOnly || isOverlayViewport)) {
+      kn.inspectorOpen = false;
+      render();
+      getContainer?.()?.querySelector?.('[data-kn-action="toggle-inspector"]')?.focus?.();
+      return true;
+    }
+    return false;
   }
 
   function enterEditMode() {
@@ -2526,11 +2674,19 @@ export function createKnowledgeWorkbenchController({
 
     // Delegated click & keyboard handler on workbench
     const root = container.querySelector('[data-knowledge-workbench]');
-    root?.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && kn.pageMenuOpen) {
+    root?.addEventListener('mousedown', (e) => {
+      if (e.target?.closest?.('[data-kn-format-cmd]')) {
         e.preventDefault();
-        syncPageMenuDom(container, false);
-        container.querySelector('[data-kn-action="toggle-page-menu"]')?.focus?.();
+      }
+    });
+
+    root?.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        const insideInspector = Boolean(e.target?.closest?.('.kn-right-inspector'));
+        if (handleEscape({ overlayOnly: !insideInspector })) {
+          e.preventDefault();
+          e.stopPropagation?.();
+        }
       }
     });
 
@@ -2540,6 +2696,12 @@ export function createKnowledgeWorkbenchController({
       // Close page menu on outside click or Obsidian URI click
       if (kn.pageMenuOpen && (!target.closest?.('.kn-page-menu-wrap') || target.closest?.('.kn-obsidian-link'))) {
         syncPageMenuDom(container, false);
+      }
+
+      const formatBtnEl = target.closest('[data-kn-format-cmd]');
+      if (formatBtnEl) {
+        applyFormat(formatBtnEl.dataset.knFormatCmd);
+        return;
       }
 
       const openItemEl = target.closest('[data-open-item]');
@@ -2723,6 +2885,7 @@ export function createKnowledgeWorkbenchController({
       } else if (action === 'toggle-global-graph') {
         kn.centerMode = kn.centerMode === 'global-graph' ? 'note' : 'global-graph';
         kn.pageMenuOpen = false;
+        kn.mobilePagesOpen = false;
         render();
         if (kn.centerMode === 'global-graph') {
           loadGlobalGraph({ force: true });
@@ -2732,9 +2895,28 @@ export function createKnowledgeWorkbenchController({
         render();
       } else if (action === 'refresh-global-graph') {
         loadGlobalGraph({ force: true });
+      } else if (action === 'toggle-mobile-pages') {
+        kn.mobilePagesOpen = !kn.mobilePagesOpen;
+        if (kn.mobilePagesOpen) {
+          kn.inspectorOpen = false;
+          kn.pageMenuOpen = false;
+        }
+        render();
+      } else if (action === 'close-mobile-pages') {
+        kn.mobilePagesOpen = false;
+        render();
+      } else if (action === 'close-inspector') {
+        kn.inspectorOpen = false;
+        render();
+      } else if (action === 'dismiss-mobile-drawers') {
+        kn.mobilePagesOpen = false;
+        kn.inspectorOpen = false;
+        kn.pageMenuOpen = false;
+        render();
       } else if (action === 'toggle-inspector') {
         kn.inspectorOpen = !kn.inspectorOpen;
         kn.pageMenuOpen = false;
+        if (kn.inspectorOpen) kn.mobilePagesOpen = false;
         render();
         if (kn.inspectorOpen && kn.inspectorTab === 'graph') {
           loadLocalGraph();
@@ -2914,6 +3096,10 @@ export function createKnowledgeWorkbenchController({
     const { modalEl, inputEl } = getSwitcherRefs();
     if (!modalEl || !inputEl) return;
     const kn = getKn();
+    if (kn.mobilePagesOpen) {
+      kn.mobilePagesOpen = false;
+      render();
+    }
     kn.switcherOpen = true;
     kn.switcherQuery = '';
     kn.switcherIndex = 0;
@@ -2952,6 +3138,8 @@ export function createKnowledgeWorkbenchController({
     saveActiveNote,
     enterEditMode,
     finishEditing,
+    applyFormat,
+    handleEscape,
     openOrCreateDailyNote,
     openQuickSwitcher,
     closeQuickSwitcher,

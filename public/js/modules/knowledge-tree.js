@@ -1295,8 +1295,24 @@ export function renderConfluenceSidebarHtml(
     </details>
   `;
 
+  const mobileOpen = Boolean(knState.mobilePagesOpen);
   return `
-    <aside class="kn-left-rail" aria-label="Page Tree">
+    <aside
+      class="kn-left-rail${mobileOpen ? ' is-mobile-open' : ''}"
+      id="knowledgeLeftRail"
+      data-kn-left-rail="1"
+      aria-label="Page Tree"
+    >
+      <div class="kn-mobile-drawer-head">
+        <span class="kn-mobile-drawer-title">Pages</span>
+        <button
+          type="button"
+          class="icon-btn kn-mobile-drawer-close"
+          data-kn-action="close-mobile-pages"
+          aria-label="Close pages drawer"
+          title="Close (Esc)"
+        >${renderIcon('x', { size: 15 })}</button>
+      </div>
       <div class="kn-rail-top">
         <div class="kn-search-box">
           <input
