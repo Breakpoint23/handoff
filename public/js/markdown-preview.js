@@ -762,6 +762,7 @@ function renderObsidianEmbedHtml(rawInner, obsidianCtx, { inline = false } = {})
         obsidian: {
           ...obsidianCtx,
           currentPath: resolvedPath,
+          readOnly: true,
           _depth: depth + 1,
           _visited: nextVisited,
         },
@@ -1041,7 +1042,7 @@ function normalizeObsidianOptions(options) {
     maxEmbedDepth,
     currentPath: String(cfg.currentPath || ''),
     stripFrontmatter: cfg.stripFrontmatter !== false,
-    readOnly: Boolean(cfg.readOnly),
+    readOnly: Boolean(cfg.readOnly) || depth > 0,
     _depth: depth,
     _visited: visited,
   };
@@ -1289,12 +1290,17 @@ export function renderMarkdown(md, options = null) {
         top.hasOpenLi = false;
       }
       if (obsidianCtx && listItem.task) {
-        const idx = taskCounter;
-        taskCounter += 1;
+        const isEmbedded = Number(obsidianCtx._depth || 0) > 0;
         const checkedAttr = listItem.task.checked ? ' checked' : '';
-        const disabledAttr = obsidianCtx.readOnly ? ' disabled' : '';
+        const disabledAttr = obsidianCtx.readOnly || isEmbedded ? ' disabled' : '';
+        let indexAttr = '';
+        if (!isEmbedded) {
+          const idx = taskCounter;
+          taskCounter += 1;
+          indexAttr = ` data-md-task-index="${idx}"`;
+        }
         out.push(
-          `<li class="md-task-li${listItem.task.checked ? ' is-checked' : ''}"><label class="md-task-item"><input type="checkbox" class="md-task-checkbox" data-md-task-index="${idx}"${checkedAttr}${disabledAttr} /><span>${renderInline(listItem.text, obsidianCtx)}</span></label>`
+          `<li class="md-task-li${listItem.task.checked ? ' is-checked' : ''}"><label class="md-task-item"><input type="checkbox" class="md-task-checkbox"${indexAttr}${checkedAttr}${disabledAttr} /><span>${renderInline(listItem.text, obsidianCtx)}</span></label>`
         );
       } else {
         out.push(`<li>${renderInline(listItem.text, obsidianCtx)}`);

@@ -33,6 +33,7 @@ import {
   isNoteStale,
   buildVaultTreeModel,
   findUnlinkedMentions,
+  linkFirstUnlinkedMentionInMarkdown,
   buildQuickSwitcherCandidates,
   renderQuickSwitcherListHtml,
   renderKnowledgeWorkbenchHtml,
@@ -793,4 +794,146 @@ test('FEAT-118 controller enforces If-Match on save, surfaces 412 conflict prese
   }
   assert.ok(toasts.some((t) => t.kind === 'error' && t.msg.includes('412')));
   assert.ok(toasts.some((t) => t.kind === 'success'));
+});
+
+test('FEAT-118 review regressions: embedded checkboxes read-only, safe mention linking, cold deep-link hydration, dirty SSE preservation & clean 960px breakpoint handler', async () => {
+  // 1. Embedded ![[note]] checkboxes are forced disabled and omit data-md-task-index while parent checkboxes stay interactive
+  const embedMap = new Map([
+    ['child', { path: 'projects/handoff/child.md', title: 'Child', content: '- [ ] Embedded task\n- [x] Embedded done' }],
+  ]);
+  const parentHtml = renderMarkdown('- [ ] Parent task 0\n\n![[child]]\n\n- [ ] Parent task 1', {
+    obsidian: {
+      resolveEmbed: (t) => embedMap.get(t.toLowerCase()) || null,
+      hasNote: (t) => embedMap.has(t.toLowerCase()),
+      maxEmbedDepth: 2,
+      readOnly: false,
+    },
+  });
+  assert.ok(parentHtml.includes('data-md-task-index="0"'));
+  assert.ok(parentHtml.includes('data-md-task-index="1"'));
+  assert.equal(parentHtml.includes('data-md-task-index="2"'), false, 'Embedded tasks must not receive parent task indices');
+  const embedBodyMatch = parentHtml.match(/<div class="md-embed-body">([\s\S]*?)<\/div>/);
+  assert.ok(embedBodyMatch, 'Expected embedded body');
+  assert.ok(embedBodyMatch[1].includes('disabled'), 'Embedded checkboxes must be disabled');
+  assert.equal(embedBodyMatch[1].includes('data-md-task-index='), false, 'Embedded checkboxes must omit data-md-task-index');
+
+  // 2. linkFirstUnlinkedMentionInMarkdown preserves raw YAML frontmatter, fenced code, inline code & existing wikilinks
+  const rawDoc = [
+    '---',
+    'title: "Architecture Guide"',
+    'tags: [Architecture]',
+    '---',
+    'Already linked [[other/doc|Architecture]] and inline `Architecture`.',
+    '```js',
+    '// Architecture inside fenced code',
+    '```',
+    'Plain prose mentions Architecture here and Architecture again.',
+  ].join('\n');
+  const linkedDoc = linkFirstUnlinkedMentionInMarkdown(
+    rawDoc,
+    'Architecture',
+    'projects/handoff/architecture'
+  );
+  assert.ok(linkedDoc.startsWith('---\ntitle: "Architecture Guide"\ntags: [Architecture]\n---\n'));
+  assert.ok(linkedDoc.includes('Already linked [[other/doc|Architecture]] and inline `Architecture`.'));
+  assert.ok(linkedDoc.includes('// Architecture inside fenced code'));
+  assert.ok(
+    linkedDoc.includes(
+      'Plain prose mentions [[projects/handoff/architecture|Architecture]] here and Architecture again.'
+    )
+  );
+
+  // Also ensure frontmatter/code-only doc is returned untouched
+  const protectedOnly = '---\ntitle: Architecture\n---\n`Architecture` and [[x|Architecture]]';
+  assert.equal(
+    linkFirstUnlinkedMentionInMarkdown(protectedOnly, 'Architecture', 'projects/handoff/architecture'),
+    protectedOnly
+  );
+
+  // 3. Cold deep-link openNote(..., { switchView: true }) hydrates vault status + notes list when !kn.status
+  let statusCalls = 0;
+  let listCalls = 0;
+  let containerWrites = 0;
+  const fakeContainer = {
+    _html: '',
+    get innerHTML() {
+      return this._html;
+    },
+    set innerHTML(val) {
+      containerWrites += 1;
+      this._html = val;
+    },
+    querySelector() {
+      return null;
+    },
+    querySelectorAll() {
+      return [];
+    },
+    contains() {
+      return false;
+    },
+  };
+  const coldState = {
+    view: 'proposals',
+    project: 'handoff',
+    projects: [{ slug: 'handoff', name: 'Handoff' }],
+    items: [],
+    knowledge: createKnowledgeState(),
+  };
+  const coldController = createKnowledgeWorkbenchController({
+    api: {
+      async getKnowledgeStatus() {
+        statusCalls += 1;
+        return { settings: { initialized: true, vaultName: 'ProdVault' }, syncState: {}, stats: {} };
+      },
+      async listKnowledgeNotes() {
+        listCalls += 1;
+        return {
+          notes: [
+            { path: 'projects/handoff/arch.md', zone: 'project', project: 'handoff', title: 'Arch', rev_sha: 'sha1', body: '# Arch' },
+            { path: '_shared/INDEX.md', zone: 'shared', project: '', title: 'Index', rev_sha: 'sha2', body: '# Index' },
+          ],
+        };
+      },
+      async getKnowledgeNote(p) {
+        return {
+          note: { path: p, zone: 'project', project: 'handoff', title: 'Arch', rev_sha: 'sha1', body: '# Arch\nSee [[_shared/INDEX]].' },
+          inboundEdges: [],
+          outboundEdges: [],
+        };
+      },
+    },
+    getState: () => coldState,
+    getContainer: () => fakeContainer,
+    onSwitchToKnowledge: () => {
+      coldState.view = 'knowledge';
+    },
+  });
+
+  await coldController.openNote('projects/handoff/arch.md', { switchView: true });
+  assert.equal(coldState.view, 'knowledge');
+  assert.equal(statusCalls, 1, 'Cold deep-link must hydrate vault status');
+  assert.equal(listCalls, 1, 'Cold deep-link must hydrate notes list');
+  assert.equal(coldState.knowledge.notes.length, 2);
+  assert.ok(fakeContainer._html.includes('obsidian://open?vault=ProdVault&amp;file=projects%2Fhandoff%2Farch.md'));
+  assert.ok(fakeContainer._html.includes('class="md-wikilink is-resolved" data-md-wikilink="_shared/INDEX"'));
+
+  // 4. Silent SSE refresh while kn.dirty === true must NOT replace container.innerHTML
+  const writesBeforeDirtyRefresh = containerWrites;
+  coldState.knowledge.dirty = true;
+  await coldController.refreshView({ silent: true });
+  assert.equal(
+    containerWrites,
+    writesBeforeDirtyRefresh,
+    'Silent refresh must not clobber active editor DOM while dirty'
+  );
+
+  // 5. app.js onCompactBreakpointChange must not contain stray renderTopbar titleEl/countEl block
+  const appSrc = fs.readFileSync(path.resolve('public/js/app.js'), 'utf8');
+  const bpStart = appSrc.indexOf('const onCompactBreakpointChange = () => {');
+  const bpEnd = appSrc.indexOf('if (typeof compactMql.addEventListener', bpStart);
+  assert.ok(bpStart > 0 && bpEnd > bpStart, 'Expected onCompactBreakpointChange in app.js');
+  const bpBody = appSrc.slice(bpStart, bpEnd);
+  assert.equal(bpBody.includes('titleEl'), false, 'onCompactBreakpointChange must not reference out-of-scope titleEl');
+  assert.equal(bpBody.includes('countEl'), false, 'onCompactBreakpointChange must not reference out-of-scope countEl');
 });

@@ -649,6 +649,95 @@ export function buildVaultTreeModel(
   };
 }
 
+const PROTECTED_INLINE_SPAN_RE = /`+[^`]*`+|!?\[\[[^\]]+\]\]|\[[^\]]*\]\([^)]*\)/g;
+
+function splitRawFrontmatterLines(markdown) {
+  const normalized = String(markdown ?? '').replace(/\r\n?/g, '\n');
+  const lines = normalized.split('\n');
+  let bodyStart = 0;
+  if (lines.length >= 3 && lines[0].trim() === '---') {
+    for (let i = 1; i < lines.length; i += 1) {
+      const t = lines[i].trim();
+      if (t === '---' || t === '...') {
+        bodyStart = i + 1;
+        break;
+      }
+    }
+  }
+  return { lines, bodyStart };
+}
+
+function findUnprotectedMentionInLine(line, mentionRe) {
+  let lastIdx = 0;
+  PROTECTED_INLINE_SPAN_RE.lastIndex = 0;
+  let span;
+  while ((span = PROTECTED_INLINE_SPAN_RE.exec(line)) !== null) {
+    if (span.index > lastIdx) {
+      const segment = line.slice(lastIdx, span.index);
+      const m = mentionRe.exec(segment);
+      if (m) return { matched: m[1], offset: lastIdx + m.index, length: m[0].length };
+    }
+    lastIdx = span.index + span[0].length;
+  }
+  if (lastIdx < line.length) {
+    const segment = line.slice(lastIdx);
+    const m = mentionRe.exec(segment);
+    if (m) return { matched: m[1], offset: lastIdx + m.index, length: m[0].length };
+  }
+  return null;
+}
+
+/**
+ * Safely replace the first unprotected body prose mention of `term` with `[[targetLink|matched]]`.
+ * Strictly preserves raw YAML frontmatter, fenced code blocks, inline code spans, and existing wikilinks/links.
+ */
+export function linkFirstUnlinkedMentionInMarkdown(markdown, term, targetLink) {
+  const raw = String(markdown ?? '');
+  const cleanTerm = String(term || '').trim();
+  const cleanTarget = String(targetLink || '').trim();
+  if (!raw || !cleanTerm || !cleanTarget) return raw;
+
+  const { lines, bodyStart } = splitRawFrontmatterLines(raw);
+  const escapedTerm = cleanTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const mentionRe = new RegExp(`\\b(${escapedTerm})\\b`, 'i');
+
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+
+  for (let i = bodyStart; i < lines.length; i += 1) {
+    const line = lines[i];
+    const fenceMatch = line.match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!inFence) {
+        if (!(marker[0] === '`' && fenceMatch[2].includes('`'))) {
+          inFence = true;
+          fenceChar = marker[0];
+          fenceLen = marker.length;
+        }
+        continue;
+      }
+      if (marker[0] === fenceChar && marker.length >= fenceLen && /^\s*$/.test(fenceMatch[2])) {
+        inFence = false;
+        continue;
+      }
+    }
+    if (inFence) continue;
+
+    const hit = findUnprotectedMentionInLine(line, mentionRe);
+    if (hit) {
+      lines[i] =
+        line.slice(0, hit.offset) +
+        `[[${cleanTarget}|${hit.matched}]]` +
+        line.slice(hit.offset + hit.length);
+      return lines.join('\n');
+    }
+  }
+
+  return raw;
+}
+
 export function findUnlinkedMentions(targetNote, allNotes = [], inboundEdges = []) {
   if (!targetNote || !targetNote.path) return [];
   const targetPath = normalizeKnowledgePath(targetNote.path);
@@ -670,7 +759,7 @@ export function findUnlinkedMentions(targetNote, allNotes = [], inboundEdges = [
   }
 
   const escapedTerms = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-  const mentionRe = new RegExp(`(?<!\\[\\[)\\b(${escapedTerms.join('|')})\\b(?!\\]\\])`, 'i');
+  const mentionRe = new RegExp(`\\b(${escapedTerms.join('|')})\\b`, 'i');
 
   const results = [];
   for (const note of Array.isArray(allNotes) ? allNotes : []) {
@@ -679,17 +768,40 @@ export function findUnlinkedMentions(targetNote, allNotes = [], inboundEdges = [
     if (p.toLowerCase() === targetPath.toLowerCase()) continue;
     if (linkedSrcPaths.has(p.toLowerCase())) continue;
 
-    const { body } = parseNoteFrontmatterAndBody(note.body || '');
-    if (!body) continue;
-    const lines = body.split('\n');
-    for (const line of lines) {
-      const m = mentionRe.exec(line);
-      if (m) {
+    const rawBody = String(note.body || '');
+    if (!rawBody) continue;
+    const { lines, bodyStart } = splitRawFrontmatterLines(rawBody);
+    let inFence = false;
+    let fenceChar = '';
+    let fenceLen = 0;
+
+    for (let i = bodyStart; i < lines.length; i += 1) {
+      const line = lines[i];
+      const fenceMatch = line.match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
+      if (fenceMatch) {
+        const marker = fenceMatch[1];
+        if (!inFence) {
+          if (!(marker[0] === '`' && fenceMatch[2].includes('`'))) {
+            inFence = true;
+            fenceChar = marker[0];
+            fenceLen = marker.length;
+          }
+          continue;
+        }
+        if (marker[0] === fenceChar && marker.length >= fenceLen && /^\s*$/.test(fenceMatch[2])) {
+          inFence = false;
+          continue;
+        }
+      }
+      if (inFence) continue;
+
+      const hit = findUnprotectedMentionInLine(line, mentionRe);
+      if (hit) {
         results.push({
           path: p,
           title: note.title || p.split('/').pop() || p,
           zone: note.zone || inferZoneFromPath(p),
-          matchedTerm: m[1],
+          matchedTerm: hit.matched,
           snippet: line.trim().slice(0, 140),
         });
         break;
@@ -1490,6 +1602,31 @@ export function createKnowledgeWorkbenchController({
     onTopbarUpdate();
   }
 
+  function hasActiveCenterFocus() {
+    const container = getContainer?.();
+    if (!container || typeof document === 'undefined') return false;
+    const active = document.activeElement;
+    if (!active || !container.contains(active)) return false;
+    const tag = String(active.tagName || '').toUpperCase();
+    return tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT';
+  }
+
+  function hydrateVaultListing(statusRes, notesRes) {
+    const kn = getKn();
+    kn.featureDisabled = false;
+    if (statusRes) kn.status = statusRes;
+    if (notesRes && Array.isArray(notesRes.notes)) {
+      kn.notes = notesRes.notes;
+      for (const n of kn.notes) {
+        if (!n?.path) continue;
+        const cached = kn.noteCache.get(n.path);
+        if (!cached || cached.rev_sha !== n.rev_sha || (!cached.body && n.body)) {
+          kn.noteCache.set(n.path, n);
+        }
+      }
+    }
+  }
+
   async function refreshView({ silent = false } = {}) {
     const kn = getKn();
     const seq = ++kn.seq;
@@ -1503,20 +1640,9 @@ export function createKnowledgeWorkbenchController({
         api.listKnowledgeNotes({ limit: 500 }),
       ]);
       if (seq !== kn.seq) return;
-      kn.featureDisabled = false;
-      kn.status = statusRes;
-      kn.notes = Array.isArray(notesRes?.notes) ? notesRes.notes : [];
+      hydrateVaultListing(statusRes, notesRes);
       kn.loading = false;
       kn.error = '';
-
-      // Warm noteCache with list results (preserving fuller cached entries if rev_sha matches)
-      for (const n of kn.notes) {
-        if (!n?.path) continue;
-        const cached = kn.noteCache.get(n.path);
-        if (!cached || cached.rev_sha !== n.rev_sha || (!cached.body && n.body)) {
-          kn.noteCache.set(n.path, n);
-        }
-      }
 
       // If a note is selected and still exists, reload it cleanly when not dirty
       if (kn.selectedPath) {
@@ -1536,8 +1662,15 @@ export function createKnowledgeWorkbenchController({
         }
       }
 
-      if (getState().view === 'knowledge') render();
-      else onTopbarUpdate();
+      if (getState().view === 'knowledge') {
+        if (silent && (kn.dirty || hasActiveCenterFocus())) {
+          onTopbarUpdate();
+        } else {
+          render();
+        }
+      } else {
+        onTopbarUpdate();
+      }
     } catch (err) {
       if (seq !== kn.seq) return;
       kn.loading = false;
@@ -1564,16 +1697,32 @@ export function createKnowledgeWorkbenchController({
     kn.conflict412 = null;
     kn.error = '';
 
+    const needsVaultHydration = !kn.status;
+
     try {
-      const res = await api.getKnowledgeNote(cleanPath);
+      const [noteRes, statusSettled, notesSettled] = await Promise.all([
+        api.getKnowledgeNote(cleanPath),
+        needsVaultHydration
+          ? api.getKnowledgeStatus().catch(() => null)
+          : Promise.resolve(null),
+        needsVaultHydration
+          ? api.listKnowledgeNotes({ limit: 500 }).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      if (needsVaultHydration && (statusSettled || notesSettled)) {
+        hydrateVaultListing(statusSettled, notesSettled);
+      }
       if (kn.selectedPath !== cleanPath) return;
-      kn.activeNote = res.note || null;
-      kn.inboundEdges = Array.isArray(res.inboundEdges) ? res.inboundEdges : [];
-      kn.outboundEdges = Array.isArray(res.outboundEdges) ? res.outboundEdges : [];
-      kn.draftContent = String(res.note?.body ?? '');
+      kn.activeNote = noteRes.note || null;
+      kn.inboundEdges = Array.isArray(noteRes.inboundEdges) ? noteRes.inboundEdges : [];
+      kn.outboundEdges = Array.isArray(noteRes.outboundEdges) ? noteRes.outboundEdges : [];
+      kn.draftContent = String(noteRes.note?.body ?? '');
       kn.dirty = false;
-      if (res.note?.path) {
-        kn.noteCache.set(res.note.path, res.note);
+      if (noteRes.note?.path) {
+        kn.noteCache.set(noteRes.note.path, noteRes.note);
+        if (!kn.notes.some((n) => n.path === noteRes.note.path)) {
+          kn.notes.push(noteRes.note);
+        }
       }
       if (getState().view === 'knowledge') {
         render();
@@ -1830,9 +1979,7 @@ export function createKnowledgeWorkbenchController({
       const srcNote = res?.note;
       if (!srcNote || isReadOnlyKnowledgeZone(srcNote.zone || srcNote.path)) return;
       const targetLink = kn.activeNote.path.replace(/\.md$/i, '');
-      const escapedTerm = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const re = new RegExp(`(?<!\\[\\[)\\b(${escapedTerm})\\b(?!\\]\\])`, 'i');
-      const updatedBody = String(srcNote.body || '').replace(re, (m) => `[[${targetLink}|${m}]]`);
+      const updatedBody = linkFirstUnlinkedMentionInMarkdown(srcNote.body || '', term, targetLink);
       if (updatedBody === srcNote.body) return;
       await api.saveKnowledgeNote(
         srcNote.path,

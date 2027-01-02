@@ -7145,11 +7145,7 @@ function bindEvents() {
         if (hadOpenApproval) {
           closeApprovalDetailModal();
         }
-      } else if (state.view === 'knowledge') {
-    titleEl.textContent = activeProj ? `${activeProj.name} · Knowledge` : 'All Projects · Knowledge';
-    const noteCount = state.knowledge?.notes?.length || 0;
-    countEl.textContent = `${noteCount} ${noteCount === 1 ? 'note' : 'notes'}`;
-  } else if (state.view === 'inbox') {
+      } else if (state.view === 'inbox') {
         renderMain();
         if (state.approvalModal.open) {
           renderApprovalDetailModal({ queueNavOnly: false });
