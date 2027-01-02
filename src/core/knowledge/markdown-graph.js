@@ -556,8 +556,17 @@ export function parseMarkdownNote(markdown, { path: notePath = '', project = '',
   }
   const tags = Array.from(tagSet);
 
-  // 4. Handoff Item mentions: FEAT-*, BUG-*
+  // 4. Handoff Item mentions: FEAT-*, BUG-* (body + frontmatter.items / frontmatter.id)
   const mentionSet = new Set();
+  for (const rawItem of [
+    ...toStringArray(frontmatter.items),
+    ...(typeof frontmatter.id === 'string' ? [frontmatter.id] : []),
+  ]) {
+    const cleanItem = unwrapWikilinkSyntax(rawItem).trim();
+    if (ITEM_ID_EXACT_RE.test(cleanItem)) {
+      mentionSet.add(cleanItem.toUpperCase());
+    }
+  }
   ITEM_MENTION_RE.lastIndex = 0;
   while ((m = ITEM_MENTION_RE.exec(scannableBody)) !== null) {
     mentionSet.add(`${m[1].toUpperCase()}-${m[2]}`);

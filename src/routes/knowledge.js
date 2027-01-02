@@ -967,7 +967,7 @@ export function createKnowledgeHandlers({
               query: q,
               project,
               kind,
-              limit: Math.min(limit, 25),
+              limit: q ? Math.min(limit, 25) : Math.min(limit, 100),
             })
           : [];
 

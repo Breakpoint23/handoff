@@ -11,6 +11,7 @@ import { isDesktopChatSplit } from './chat-workspace.js';
 import { escapeHtml } from './minimal-views.js';
 import { renderIcon } from './icons.js';
 import { renderBreadboardHtml } from './clarify-card-ui.js';
+import { renderGraphExplorerHtml } from './graph-explorer.js';
 
 export const CANVAS_SHEET_TABS = Object.freeze(['review', 'artifact', 'details']);
 
@@ -20,6 +21,7 @@ export const VALID_ARTIFACT_KINDS = new Set([
   'mermaid',
   'flow-diff',
   'breadboard',
+  'knowledge-graph',
   'diff',
   'code',
   'markdown',
@@ -60,6 +62,7 @@ export function normalizeCanvasArtifact(raw) {
   let source = typeof raw.source === 'string' ? raw.source : '';
   const markdown = typeof raw.markdown === 'string' ? raw.markdown : '';
   let breadboard = null;
+  let graph = null;
 
   if (kind === 'breadboard') {
     if (raw.breadboard && typeof raw.breadboard === 'object' && Array.isArray(raw.breadboard.places)) {
@@ -81,9 +84,43 @@ export function normalizeCanvasArtifact(raw) {
         // Leave breadboard null; renderer falls back to JSON code block
       }
     }
+  } else if (kind === 'knowledge-graph') {
+    const rawGraph = raw.graph && typeof raw.graph === 'object' ? raw.graph : null;
+    if (rawGraph) {
+      graph = {
+        mode: rawGraph.mode === 'global' ? 'global' : 'local',
+        seedId: String(rawGraph.seedId || '').trim(),
+        seedLabel: String(rawGraph.seedLabel || '').trim(),
+        project: String(rawGraph.project || '').trim(),
+        depth: Math.max(1, Math.min(3, Number(rawGraph.depth) || 2)),
+        nodes: Array.isArray(rawGraph.nodes) ? rawGraph.nodes : [],
+        edges: Array.isArray(rawGraph.edges) ? rawGraph.edges : [],
+        loading: Boolean(rawGraph.loading),
+        error: String(rawGraph.error || ''),
+      };
+    } else if (source.trim()) {
+      try {
+        const parsed = JSON.parse(source.trim());
+        if (parsed && typeof parsed === 'object') {
+          graph = {
+            mode: parsed.mode === 'global' ? 'global' : 'local',
+            seedId: String(parsed.seedId || '').trim(),
+            seedLabel: String(parsed.seedLabel || '').trim(),
+            project: String(parsed.project || '').trim(),
+            depth: Math.max(1, Math.min(3, Number(parsed.depth) || 2)),
+            nodes: Array.isArray(parsed.nodes) ? parsed.nodes : [],
+            edges: Array.isArray(parsed.edges) ? parsed.edges : [],
+            loading: false,
+            error: '',
+          };
+        }
+      } catch {
+        // Leave graph null
+      }
+    }
   }
 
-  if (!source.trim() && !markdown.trim() && !breadboard) return null;
+  if (!source.trim() && !markdown.trim() && !breadboard && !graph) return null;
 
   const lang = String(raw.lang || (kind === 'diff' ? 'diff' : kind))
     .trim()
@@ -98,13 +135,17 @@ export function normalizeCanvasArtifact(raw) {
           ? 'Flow Diff'
           : kind === 'breadboard'
             ? 'Breadboard'
-            : kind === 'diff'
-              ? 'Diff Preview'
-              : kind === 'markdown'
-                ? 'Document Preview'
-                : lang && lang !== 'text'
-                  ? `Code (${lang})`
-                  : 'Code Snippet';
+            : kind === 'knowledge-graph'
+              ? graph?.seedLabel
+                ? `Knowledge Graph · ${graph.seedLabel}`
+                : 'Knowledge Graph'
+              : kind === 'diff'
+                ? 'Diff Preview'
+                : kind === 'markdown'
+                  ? 'Document Preview'
+                  : lang && lang !== 'text'
+                    ? `Code (${lang})`
+                    : 'Code Snippet';
   const title = String(raw.title || defaultTitle).trim().slice(0, 140) || defaultTitle;
   const viewport = VALID_VIEWPORTS.has(String(raw.viewport || '')) ? String(raw.viewport) : 'desktop';
   const flowMode = VALID_FLOW_MODES.has(String(raw.flowMode || '')) ? String(raw.flowMode) : 'diff';
@@ -137,6 +178,7 @@ export function normalizeCanvasArtifact(raw) {
     flowMode,
     uiTheme,
     ...(breadboard ? { breadboard } : {}),
+    ...(graph ? { graph } : {}),
     ...(selectionMeta ? { selectionMeta } : {}),
   };
 }
@@ -300,6 +342,8 @@ function formatArtifactKindLabel(kind) {
       return 'Flow Diff';
     case 'breadboard':
       return 'Breadboard';
+    case 'knowledge-graph':
+      return 'Knowledge Graph';
     case 'diff':
       return 'Diff';
     case 'markdown':
@@ -327,6 +371,19 @@ export function renderCanvasArtifactHtml(
   let bodyHtml = '';
   if (normalized.kind === 'breadboard' && normalized.breadboard) {
     bodyHtml = bbRender(normalized.breadboard);
+  } else if (normalized.kind === 'knowledge-graph' && normalized.graph) {
+    const g = normalized.graph;
+    bodyHtml = `<div class="canvas-knowledge-graph-host" data-canvas-knowledge-graph="1" data-graph-seed-id="${escapeHtml(g.seedId)}">${renderGraphExplorerHtml({
+      nodes: g.nodes,
+      edges: g.edges,
+      mode: g.mode,
+      seedId: g.seedId,
+      depth: g.depth,
+      loading: g.loading,
+      error: g.error,
+      title: normalized.title,
+      compact: true,
+    })}</div>`;
   } else if (normalized.kind === 'markdown') {
     bodyHtml = mdRender(normalized.markdown || normalized.source);
   } else {

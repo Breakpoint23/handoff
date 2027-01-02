@@ -262,13 +262,28 @@ export const api = {
       method: 'DELETE',
       headers: ifMatch ? { 'If-Match': ifMatch } : undefined,
     }),
-  queryKnowledge: ({ q = '', project = '', kind = '', limit = 20, maxDepth = 2 } = {}) => {
+  queryKnowledge: ({
+    q = '',
+    project = '',
+    kind = '',
+    seedIds = '',
+    limit = 20,
+    maxDepth = 2,
+    maxNodes = undefined,
+    maxEdges = undefined,
+  } = {}) => {
     const params = new URLSearchParams();
     if (q) params.set('q', String(q));
     if (project && project !== 'all') params.set('project', String(project));
     if (kind) params.set('kind', String(kind));
+    if (seedIds) {
+      const val = Array.isArray(seedIds) ? seedIds.join(',') : String(seedIds);
+      if (val) params.set('seedIds', val);
+    }
     if (limit) params.set('limit', String(limit));
     if (maxDepth !== undefined) params.set('maxDepth', String(maxDepth));
+    if (maxNodes !== undefined) params.set('maxNodes', String(maxNodes));
+    if (maxEdges !== undefined) params.set('maxEdges', String(maxEdges));
     const qs = params.toString();
     return request(`./api/knowledge/query${qs ? `?${qs}` : ''}`);
   },

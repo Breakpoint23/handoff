@@ -505,7 +505,10 @@
         "risk": "high",
         "codePaths": [
           "public/js/modules/knowledge-ui.js",
-          "public/js/modules/obsidian-editor.js"
+          "public/js/modules/obsidian-editor.js",
+          "public/js/modules/graph-explorer.js",
+          "public/js/modules/obsidian-views.js",
+          "public/js/modules/linked-context-strip.js"
         ],
         "routes": ["/"],
         "lenses": ["ui-theme-console-csp", "fresh-first-run-explorer"],
@@ -581,6 +584,52 @@
                 "risk": "high",
                 "route": "/",
                 "testRefs": ["test/v2-obsidian-editor.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "knowledge-graph-explorer-and-native-views",
+            "name": "Interactive Local/Global Graph Explorer, Native .base/.canvas Viewers & Linked Context Strip",
+            "description": "Force-directed pan/zoom Local (1-3 hop) & Global Graph Explorer with node-kind legend and edge filters, native Obsidian .base Table/Cards/List/Kanban & JSON Canvas 1.0 .canvas viewers with strict URL sanitization, knowledge-graph Canvas Side-Sheet kind, and Ticket/Chat Linked Context Strip.",
+            "surface": "ui",
+            "route": "/",
+            "codePaths": [
+              "public/js/modules/graph-explorer.js",
+              "public/js/modules/obsidian-views.js",
+              "public/js/modules/linked-context-strip.js"
+            ],
+            "testRefs": ["test/v2-knowledge-visuals-graph.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "knowledge-local-and-global-graph-explorer",
+                "title": "Local (1-3 hop) and Global Graph Explorers render deterministic force-directed SVG pan/zoom graphs with 6-kind legend filters, edge filters, hover neighbor highlight, and click navigation",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "testRefs": ["test/v2-knowledge-visuals-graph.test.js"]
+              },
+              {
+                "id": "obsidian-base-and-canvas-native-viewers",
+                "title": ".base files render as sortable Table/Cards/List/Kanban views over Postgres frontmatter and .canvas files render pan/zoom JSON Canvas 1.0 boards sanitizing link URLs via sanitizeExternalUrl under strict CSP",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "testRefs": ["test/v2-knowledge-visuals-graph.test.js"]
+              },
+              {
+                "id": "ticket-chat-linked-context-strip-and-canvas-docking",
+                "title": "Ticket and Agent Chat Linked Context Strip shows [[note]]/ADR pills, links notes via + Link Note with If-Match, and docks 2-hop neighborhood graph into canvas-sheet.js as knowledge-graph",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "testRefs": ["test/v2-knowledge-visuals-graph.test.js"]
               }
             ]
           }

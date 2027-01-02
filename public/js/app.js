@@ -113,6 +113,8 @@ import {
   createKnowledgeState,
   createKnowledgeWorkbenchController,
 } from './modules/knowledge-ui.js';
+import { mountGraphExplorer } from './modules/graph-explorer.js';
+import { createLinkedContextStripController } from './modules/linked-context-strip.js';
 import {
   CLARIFY_OTHER_OPTION_ID,
   getClarifySpec,
@@ -486,6 +488,174 @@ const knowledgeWorkbenchController = createKnowledgeWorkbenchController({
     if (state.view === 'knowledge') renderTopbar();
   },
 });
+
+let activeCanvasGraphInstance = null;
+let canvasGraphFetchSeq = 0;
+
+function destroyCanvasGraphInstance() {
+  canvasGraphFetchSeq += 1;
+  if (activeCanvasGraphInstance) {
+    try {
+      activeCanvasGraphInstance.destroy?.();
+    } catch {
+      // Ignore cleanup error
+    }
+    activeCanvasGraphInstance = null;
+  }
+}
+
+async function fetchCanvasKnowledgeGraphData(artifact, { depth = undefined } = {}) {
+  const g = artifact?.graph;
+  if (!g) return;
+  const seq = ++canvasGraphFetchSeq;
+  const nextDepth = Math.max(1, Math.min(3, Number(depth ?? g.depth) || 2));
+  g.depth = nextDepth;
+  g.loading = true;
+  g.error = '';
+  activeCanvasGraphInstance?.update?.({ loading: true, depth: nextDepth, error: '' });
+
+  try {
+    const queryOpts = g.seedId
+      ? { seedIds: g.seedId, maxDepth: nextDepth, maxNodes: 120, maxEdges: 400 }
+      : {
+          project: g.project && g.project !== 'general' ? g.project : '',
+          maxDepth: nextDepth,
+          maxNodes: 140,
+          maxEdges: 450,
+          limit: 60,
+        };
+    const res = await api.queryKnowledge(queryOpts);
+    if (seq !== canvasGraphFetchSeq) return;
+    g.nodes = Array.isArray(res?.nodes) ? res.nodes : [];
+    g.edges = Array.isArray(res?.edges) ? res.edges : [];
+    g.loading = false;
+    g.error = '';
+    activeCanvasGraphInstance?.update?.({
+      nodes: g.nodes,
+      edges: g.edges,
+      depth: nextDepth,
+      loading: false,
+      error: '',
+    });
+  } catch (err) {
+    if (seq !== canvasGraphFetchSeq) return;
+    g.loading = false;
+    g.error = err?.message || 'Failed to load knowledge graph.';
+    activeCanvasGraphInstance?.update?.({ loading: false, error: g.error });
+  }
+}
+
+function mountCanvasKnowledgeGraphIn(container, artifact) {
+  destroyCanvasGraphInstance();
+  if (!container || artifact?.kind !== 'knowledge-graph' || !artifact.graph) return;
+  const host = container.querySelector('[data-canvas-knowledge-graph]');
+  if (!host) return;
+  const g = artifact.graph;
+  activeCanvasGraphInstance = mountGraphExplorer(host, {
+    nodes: g.nodes || [],
+    edges: g.edges || [],
+    mode: g.mode || 'local',
+    seedId: g.seedId || '',
+    depth: g.depth || 2,
+    loading: Boolean(g.loading),
+    error: g.error || '',
+    title: artifact.title || 'Knowledge Graph',
+    compact: true,
+    width: 480,
+    height: 360,
+    onDepthChange: (nextDepth) => {
+      fetchCanvasKnowledgeGraphData(artifact, { depth: nextDepth });
+    },
+    onOpenNote: (notePath) => {
+      closeClarifyExpandedOverlay();
+      knowledgeWorkbenchController.openNote(notePath, { switchView: true }).catch(() => {});
+    },
+    onOpenItem: (targetItemId) => {
+      closeClarifyExpandedOverlay();
+      openItemDrawer(targetItemId, 'chat');
+    },
+    onSelectTag: (tag) => {
+      closeClarifyExpandedOverlay();
+      state.knowledge.tagFilter = String(tag || '').toLowerCase();
+      if (state.view !== 'knowledge') {
+        state.view = 'knowledge';
+        renderMain();
+      } else {
+        knowledgeWorkbenchController.render();
+      }
+    },
+  });
+}
+
+function openItemKnowledgeGraph(item) {
+  if (!item || !item.id) return;
+  const isAgent = isAgentChannel(item);
+  const seedId = isAgent ? '' : `item:${String(item.id).toUpperCase()}`;
+  const label = isAgent
+    ? item.project === 'general'
+      ? 'Workspace'
+      : item.project || item.id
+    : item.id;
+  const artifact = {
+    kind: 'knowledge-graph',
+    title: `Knowledge Graph · ${label}`,
+    graph: {
+      mode: isAgent ? 'global' : 'local',
+      seedId,
+      seedLabel: label,
+      project: item.project || '',
+      depth: 2,
+      nodes: [],
+      edges: [],
+      loading: true,
+      error: '',
+    },
+  };
+
+  const docked = isCanvasSheetEligibleNow() ? openCanvasArtifact(artifact) : false;
+  if (!docked) {
+    openClarifyExpandedOverlay(artifact);
+  }
+  const activeArt = docked && state.canvasSheet.artifact?.kind === 'knowledge-graph'
+    ? state.canvasSheet.artifact
+    : artifact;
+  fetchCanvasKnowledgeGraphData(activeArt);
+}
+
+const linkedContextStripController = createLinkedContextStripController({
+  api,
+  getHostEl: () => $('chatLinkedContextStrip'),
+  getKnowledgeNotes: () => state.knowledge?.notes || [],
+  isKnowledgeDisabled: () => Boolean(state.knowledge?.featureDisabled),
+  showToast,
+  onOpenNote: (notePath) => {
+    knowledgeWorkbenchController.openNote(notePath, { switchView: true }).catch(() => {});
+  },
+  onOpenGraph: (item) => openItemKnowledgeGraph(item),
+  onNoteLinked: async () => {
+    await knowledgeWorkbenchController.refreshView({ silent: true }).catch(() => {});
+  },
+});
+
+async function ensureKnowledgeNotesHydratedForContextStrip() {
+  if (state.knowledge.featureDisabled) return;
+  if ((state.knowledge.notes || []).length > 0 || state.knowledge.loading) return;
+  try {
+    const res = await api.listKnowledgeNotes({ limit: 500 });
+    if (Array.isArray(res?.notes)) {
+      state.knowledge.notes = res.notes;
+      for (const n of res.notes) {
+        if (n?.path) state.knowledge.noteCache.set(n.path, n);
+      }
+      linkedContextStripController.render();
+    }
+  } catch (err) {
+    if (err?.status === 403 && err?.code === 'FEATURE_DISABLED') {
+      state.knowledge.featureDisabled = true;
+      linkedContextStripController.render();
+    }
+  }
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -1052,10 +1222,16 @@ function getCanvasSheetRefs() {
 function renderCanvasArtifactSlot() {
   const slot = $('chatCanvasArtifactSlot');
   if (!slot) return;
+  destroyCanvasGraphInstance();
   const artifact = state.canvasSheet.artifact;
   slot.innerHTML = renderCanvasArtifactHtml(artifact, { renderMarkdown });
   slot.scrollTop = 0;
   if (!artifact) return;
+
+  if (artifact.kind === 'knowledge-graph') {
+    mountCanvasKnowledgeGraphIn(slot, artifact);
+    return;
+  }
 
   const visualBlock = slot.querySelector('.md-visual-block');
   if (visualBlock) {
@@ -1117,6 +1293,7 @@ function openCanvasArtifact(artifact) {
 }
 
 function closeCanvasSheet({ closeApproval = false, keepArtifact = false } = {}) {
+  if (!keepArtifact) destroyCanvasGraphInstance();
   state.canvasSheet = closeCanvasSheetState(state.canvasSheet, { keepArtifact });
   if (closeApproval && state.approvalModal.open) {
     state.approvalModal = createApprovalModalState();
@@ -4160,9 +4337,12 @@ function isClarifyExpandedOverlayOpen() {
 function closeClarifyExpandedOverlay() {
   const overlay = document.getElementById('clarifyExpandOverlay');
   if (!overlay) return;
+  const body = overlay.querySelector('.vp-expand-body');
+  if (body?.querySelector?.('[data-canvas-knowledge-graph]')) {
+    destroyCanvasGraphInstance();
+  }
   overlay.classList.add('hidden');
   overlay.setAttribute('aria-hidden', 'true');
-  const body = overlay.querySelector('.vp-expand-body');
   if (body) body.innerHTML = '';
 }
 
@@ -4252,7 +4432,11 @@ function openClarifyExpandedOverlay(artifact) {
   if (titleEl) titleEl.textContent = artifact.title || 'Visual Option';
   if (bodyEl) {
     bodyEl.innerHTML = renderCanvasArtifactHtml(artifact, { renderMarkdown });
-    hydrateVisualPreviews(bodyEl).catch(() => {});
+    if (artifact.kind === 'knowledge-graph') {
+      mountCanvasKnowledgeGraphIn(bodyEl, artifact);
+    } else {
+      hydrateVisualPreviews(bodyEl).catch(() => {});
+    }
   }
   overlay.classList.remove('hidden');
   overlay.setAttribute('aria-hidden', 'false');
@@ -6247,7 +6431,13 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
     pane2Controller?.refreshPicker();
   }
 
-  if (cached) populateDrawerFields(cached);
+  if (cached) {
+    populateDrawerFields(cached);
+    linkedContextStripController.loadForItem(cached).catch(() => {});
+    ensureKnowledgeNotesHydratedForContextStrip();
+  } else {
+    linkedContextStripController.clear();
+  }
 
   // Connect SSE stream before fetching initial chat so events emitted mid-fetch are never missed
   syncActiveChatStream();
@@ -6255,6 +6445,10 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
   try {
     await loadItemChat(itemId, { forceScroll: true });
     if (openSeq !== itemOpenSeq || state.activeItemId !== itemId) return;
+    if (state.activeItem) {
+      linkedContextStripController.loadForItem(state.activeItem).catch(() => {});
+      ensureKnowledgeNotesHydratedForContextStrip();
+    }
   } catch (err) {
     if (openSeq === itemOpenSeq && state.activeItemId === itemId) {
       syncActiveChatStream({ excludePane1: true });
@@ -6264,6 +6458,8 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
 }
 
 function closeItemDrawer() {
+  destroyCanvasGraphInstance();
+  linkedContextStripController.clear();
   closeSplitChat({ restoreSidebar: true });
   closeApprovalDetailModal();
   state.canvasSheet = closeCanvasSheetState(state.canvasSheet);
@@ -6525,7 +6721,12 @@ function startGlobalEvents() {
     terminal_updated: () => refreshRunners().catch(() => {}),
     quota_updated: () => refreshQuotaAndUsage().catch(() => {}),
     qa_updated: (ev) => qaWorkbenchController.handleQaUpdated(ev),
-    knowledge_updated: () => knowledgeWorkbenchController.handleKnowledgeUpdated(),
+    knowledge_updated: () => {
+      knowledgeWorkbenchController.handleKnowledgeUpdated();
+      if (state.activeItem) {
+        linkedContextStripController.refresh().catch(() => {});
+      }
+    },
   });
 }
 

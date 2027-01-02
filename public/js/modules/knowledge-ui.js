@@ -19,6 +19,15 @@ import {
 } from '../markdown-preview.js';
 import { renderIcon } from './icons.js';
 import { mountObsidianEditor, loadCodeMirror } from './obsidian-editor.js';
+import { mountGraphExplorer, renderGraphExplorerHtml } from './graph-explorer.js';
+import {
+  mountObsidianBaseViewer,
+  mountJsonCanvasViewer,
+  parseObsidianBaseYaml,
+  parseJsonCanvas,
+  renderObsidianBaseViewerHtml,
+  renderJsonCanvasViewerHtml,
+} from './obsidian-views.js';
 
 const KNOWLEDGE_TYPE_OPTIONS = Object.freeze([
   '',
@@ -69,8 +78,12 @@ export function createKnowledgeState() {
     draftContent: '',
     dirty: false,
     viewMode: 'reading', // 'live' | 'source' | 'reading'
+    centerMode: 'note', // 'note' | 'global-graph'
     editorFallback: false,
-    inspectorTab: 'backlinks', // 'backlinks' | 'outline'
+    inspectorTab: 'backlinks', // 'backlinks' | 'outline' | 'graph'
+    localGraphDepth: 2,
+    localGraph: { seedId: '', depth: 2, nodes: [], edges: [], loading: false, error: '' },
+    globalGraph: { nodes: [], edges: [], loading: false, error: '' },
     propertiesCollapsed: false,
     collapsedZones: new Set(),
     searchQuery: '',
@@ -1274,7 +1287,33 @@ export function renderKnowledgeWorkbenchHtml(
   let centerHtml = '';
   const activeNote = knState.activeNote;
 
-  if (!activeNote) {
+  if (knState.centerMode === 'global-graph') {
+    const gg = knState.globalGraph || { nodes: [], edges: [], loading: false, error: '' };
+    centerHtml = `
+      <div class="kn-note-toolbar">
+        <div class="kn-note-breadcrumb">
+          <span class="kn-zone-pill is-shared">graph</span>
+          <strong class="kn-note-path">Global Knowledge Graph</strong>
+        </div>
+        <div class="kn-note-actions">
+          <button type="button" class="btn btn-ghost btn-xs" data-kn-action="refresh-global-graph">${renderIcon('refresh-cw', { size: 12 })} Refresh</button>
+          <button type="button" class="btn btn-primary btn-xs" data-kn-action="close-global-graph">Back to Note</button>
+        </div>
+      </div>
+      <div class="kn-global-graph-host" data-knowledge-global-graph="1">
+        ${renderGraphExplorerHtml({
+          nodes: gg.nodes,
+          edges: gg.edges,
+          mode: 'global',
+          loading: gg.loading,
+          error: gg.error,
+          title: 'Global Knowledge Graph',
+          width: 840,
+          height: 520,
+        })}
+      </div>
+    `;
+  } else if (!activeNote) {
     centerHtml = `
       <div class="kn-center-empty">
         <div class="kn-empty-icon" aria-hidden="true">${renderIcon('map', { size: 28 })}</div>
@@ -1358,12 +1397,34 @@ export function renderKnowledgeWorkbenchHtml(
         </div>
       `;
     } else if (isSpecialFile) {
-      const lang = notePath.toLowerCase().endsWith('.canvas') ? 'json' : 'yaml';
-      bodyStageHtml = `
-        <div class="kn-reading-view md-preview" id="knowledgeReadingView">
-          ${renderMarkdown(`\`\`\`${lang}\n${knState.draftContent}\n\`\`\``)}
-        </div>
-      `;
+      const lowerNote = notePath.toLowerCase();
+      if (lowerNote.endsWith('.base')) {
+        const baseSpec = parseObsidianBaseYaml(knState.draftContent);
+        bodyStageHtml = `
+          <div class="kn-special-viewer-host" id="knowledgeBaseHost" data-knowledge-base-host="1">
+            ${renderObsidianBaseViewerHtml({ baseSpec, notes: knState.notes })}
+          </div>
+        `;
+      } else {
+        const canvas = parseJsonCanvas(knState.draftContent);
+        bodyStageHtml = `
+          <div class="kn-special-viewer-host" id="knowledgeCanvasHost" data-knowledge-canvas-host="1">
+            ${renderJsonCanvasViewerHtml({
+              canvas,
+              notes: knState.notes,
+              renderMarkdown,
+              obsidianCtx: {
+                resolveEmbed: resolver.resolveEmbed,
+                hasNote: resolver.hasNote,
+                maxEmbedDepth: 2,
+                currentPath: notePath,
+                stripFrontmatter: true,
+                readOnly: true,
+              },
+            })}
+          </div>
+        `;
+      }
     } else {
       const renderedMd = renderMarkdown(knState.draftContent, {
         obsidian: {
@@ -1511,6 +1572,34 @@ export function renderKnowledgeWorkbenchHtml(
         </nav>
       `;
 
+  const localGraphTabHtml = !activeNote
+    ? '<div class="muted small kn-pad-sm">Open a note to explore its 1–3 hop local graph.</div>'
+    : `
+      <div class="kn-local-graph-host" data-knowledge-local-graph="1">
+        ${renderGraphExplorerHtml({
+          nodes: knState.localGraph?.nodes || [],
+          edges: knState.localGraph?.edges || [],
+          mode: 'local',
+          seedId: `note:${normalizeKnowledgePath(activeNote.path)}`,
+          depth: knState.localGraphDepth || 2,
+          loading: Boolean(knState.localGraph?.loading),
+          error: knState.localGraph?.error || '',
+          title: 'Local Graph',
+          compact: true,
+          showGlobalToggle: true,
+          width: 340,
+          height: 300,
+        })}
+      </div>
+    `;
+
+  const activeInspectorTab =
+    knState.inspectorTab === 'outline'
+      ? 'outline'
+      : knState.inspectorTab === 'graph'
+        ? 'graph'
+        : 'backlinks';
+
   return `
     <div class="kn-workbench" id="knowledgeWorkbench" data-knowledge-workbench="1">
       <aside class="kn-left-rail" aria-label="Vault Explorer">
@@ -1530,6 +1619,13 @@ export function renderKnowledgeWorkbenchHtml(
           <div class="kn-rail-quick-actions">
             <button type="button" class="btn btn-primary btn-xs" data-kn-action="daily-note" title="Open or create today's Daily Note">+ Daily Note</button>
             <button type="button" class="btn btn-ghost btn-xs" data-kn-action="new-note" title="Create a new human note">+ Note</button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs kn-global-graph-btn${knState.centerMode === 'global-graph' ? ' active' : ''}"
+              data-kn-action="toggle-global-graph"
+              aria-pressed="${knState.centerMode === 'global-graph' ? 'true' : 'false'}"
+              title="Toggle Global Knowledge Graph Explorer"
+            >Graph</button>
             <button
               type="button"
               class="btn btn-ghost btn-xs kn-stale-filter-btn${knState.staleOnly ? ' active' : ''}"
@@ -1562,21 +1658,34 @@ export function renderKnowledgeWorkbenchHtml(
         <div class="kn-inspector-tabs" role="tablist" aria-label="Inspector tabs">
           <button
             type="button"
-            class="kn-inspector-tab${knState.inspectorTab === 'backlinks' ? ' active' : ''}"
+            class="kn-inspector-tab${activeInspectorTab === 'backlinks' ? ' active' : ''}"
             role="tab"
-            aria-selected="${knState.inspectorTab === 'backlinks' ? 'true' : 'false'}"
+            aria-selected="${activeInspectorTab === 'backlinks' ? 'true' : 'false'}"
             data-kn-inspector-tab="backlinks"
           >Backlinks (${inbound.length})</button>
           <button
             type="button"
-            class="kn-inspector-tab${knState.inspectorTab === 'outline' ? ' active' : ''}"
+            class="kn-inspector-tab${activeInspectorTab === 'outline' ? ' active' : ''}"
             role="tab"
-            aria-selected="${knState.inspectorTab === 'outline' ? 'true' : 'false'}"
+            aria-selected="${activeInspectorTab === 'outline' ? 'true' : 'false'}"
             data-kn-inspector-tab="outline"
           >Outline (${outline.length})</button>
+          <button
+            type="button"
+            class="kn-inspector-tab${activeInspectorTab === 'graph' ? ' active' : ''}"
+            role="tab"
+            aria-selected="${activeInspectorTab === 'graph' ? 'true' : 'false'}"
+            data-kn-inspector-tab="graph"
+          >Graph</button>
         </div>
         <div class="kn-inspector-body">
-          ${knState.inspectorTab === 'outline' ? outlineTabHtml : backlinksTabHtml}
+          ${
+            activeInspectorTab === 'outline'
+              ? outlineTabHtml
+              : activeInspectorTab === 'graph'
+                ? localGraphTabHtml
+                : backlinksTabHtml
+          }
         </div>
       </aside>
     </div>
@@ -1603,11 +1712,44 @@ export function createKnowledgeWorkbenchController({
   let activeEditorPath = '';
   let editorMountSeq = 0;
   let cm6Preloaded = false;
+  let activeLocalGraph = null;
+  let activeGlobalGraph = null;
+  let activeSpecialViewer = null;
+  let localGraphSeq = 0;
+  let globalGraphSeq = 0;
 
   const getKn = () => getState().knowledge;
 
+  function destroyMountedWidgets() {
+    if (activeLocalGraph) {
+      try {
+        activeLocalGraph.destroy?.();
+      } catch {
+        // Ignore
+      }
+      activeLocalGraph = null;
+    }
+    if (activeGlobalGraph) {
+      try {
+        activeGlobalGraph.destroy?.();
+      } catch {
+        // Ignore
+      }
+      activeGlobalGraph = null;
+    }
+    if (activeSpecialViewer) {
+      try {
+        activeSpecialViewer.destroy?.();
+      } catch {
+        // Ignore
+      }
+      activeSpecialViewer = null;
+    }
+  }
+
   function destroyActiveEditor() {
     editorMountSeq += 1;
+    destroyMountedWidgets();
     if (activeEditor) {
       try {
         activeEditor.destroy?.();
@@ -1787,6 +1929,10 @@ export function createKnowledgeWorkbenchController({
     }
 
     kn.selectedPath = cleanPath;
+    kn.centerMode = 'note';
+    if (/\.(?:base|canvas)$/i.test(cleanPath) && kn.viewMode === 'live') {
+      kn.viewMode = 'reading';
+    }
     kn.conflict412 = null;
     kn.error = '';
 
@@ -1809,6 +1955,14 @@ export function createKnowledgeWorkbenchController({
       kn.activeNote = noteRes.note || null;
       kn.inboundEdges = Array.isArray(noteRes.inboundEdges) ? noteRes.inboundEdges : [];
       kn.outboundEdges = Array.isArray(noteRes.outboundEdges) ? noteRes.outboundEdges : [];
+      kn.localGraph = {
+        seedId: '',
+        depth: kn.localGraphDepth || 2,
+        nodes: [],
+        edges: [],
+        loading: kn.inspectorTab === 'graph',
+        error: '',
+      };
       kn.draftContent = String(noteRes.note?.body ?? '');
       kn.dirty = false;
       if (noteRes.note?.path) {
@@ -1821,6 +1975,9 @@ export function createKnowledgeWorkbenchController({
         render();
         if (heading) {
           scrollToHeading(slugifyHeading(heading));
+        }
+        if (kn.inspectorTab === 'graph') {
+          loadLocalGraph({ force: true });
         }
       }
       // Pre-warm cache for outbound embedded notes so synchronous ![[embeds]] render full bodies
@@ -2124,8 +2281,233 @@ export function createKnowledgeWorkbenchController({
     }, 220);
   }
 
+  async function loadLocalGraph({ force = false, depth = undefined } = {}) {
+    const kn = getKn();
+    if (!kn.activeNote?.path) return;
+    const seedId = `note:${normalizeKnowledgePath(kn.activeNote.path)}`;
+    const nextDepth = Math.max(1, Math.min(3, Number(depth ?? kn.localGraphDepth) || 2));
+    kn.localGraphDepth = nextDepth;
+    if (
+      !force &&
+      kn.localGraph?.seedId === seedId &&
+      kn.localGraph?.depth === nextDepth &&
+      !kn.localGraph?.loading &&
+      Array.isArray(kn.localGraph?.nodes) &&
+      kn.localGraph.nodes.length > 0
+    ) {
+      return;
+    }
+    const seq = ++localGraphSeq;
+    kn.localGraph = {
+      seedId,
+      depth: nextDepth,
+      nodes: kn.localGraph?.seedId === seedId ? kn.localGraph.nodes || [] : [],
+      edges: kn.localGraph?.seedId === seedId ? kn.localGraph.edges || [] : [],
+      loading: true,
+      error: '',
+    };
+    activeLocalGraph?.update?.({ loading: true, depth: nextDepth, seedId, error: '' });
+    try {
+      const res = await api.queryKnowledge({
+        seedIds: seedId,
+        maxDepth: nextDepth,
+        maxNodes: 100,
+        maxEdges: 300,
+      });
+      if (seq !== localGraphSeq) return;
+      kn.localGraph = {
+        seedId,
+        depth: nextDepth,
+        nodes: Array.isArray(res?.nodes) ? res.nodes : [],
+        edges: Array.isArray(res?.edges) ? res.edges : [],
+        loading: false,
+        error: '',
+      };
+      if (activeLocalGraph) {
+        activeLocalGraph.update({
+          nodes: kn.localGraph.nodes,
+          edges: kn.localGraph.edges,
+          seedId,
+          depth: nextDepth,
+          loading: false,
+          error: '',
+        });
+      } else if (getState().view === 'knowledge' && kn.inspectorTab === 'graph') {
+        render();
+      }
+    } catch (err) {
+      if (seq !== localGraphSeq) return;
+      kn.localGraph = {
+        seedId,
+        depth: nextDepth,
+        nodes: [],
+        edges: [],
+        loading: false,
+        error: err?.message || 'Failed to load local graph.',
+      };
+      activeLocalGraph?.update?.({ loading: false, error: kn.localGraph.error });
+    }
+  }
+
+  async function loadGlobalGraph({ force = false } = {}) {
+    const kn = getKn();
+    if (!force && !kn.globalGraph?.loading && (kn.globalGraph?.nodes || []).length > 0) {
+      return;
+    }
+    const seq = ++globalGraphSeq;
+    kn.globalGraph = {
+      nodes: kn.globalGraph?.nodes || [],
+      edges: kn.globalGraph?.edges || [],
+      loading: true,
+      error: '',
+    };
+    activeGlobalGraph?.update?.({ loading: true, error: '' });
+    try {
+      const proj = getState().project;
+      const res = await api.queryKnowledge({
+        project: proj && proj !== 'all' && proj !== 'general' ? proj : '',
+        maxDepth: 2,
+        maxNodes: 200,
+        maxEdges: 1000,
+        limit: 100,
+      });
+      if (seq !== globalGraphSeq) return;
+      kn.globalGraph = {
+        nodes: Array.isArray(res?.nodes) ? res.nodes : [],
+        edges: Array.isArray(res?.edges) ? res.edges : [],
+        loading: false,
+        error: '',
+      };
+      if (activeGlobalGraph) {
+        activeGlobalGraph.update({
+          nodes: kn.globalGraph.nodes,
+          edges: kn.globalGraph.edges,
+          loading: false,
+          error: '',
+        });
+      } else if (getState().view === 'knowledge' && kn.centerMode === 'global-graph') {
+        render();
+      }
+    } catch (err) {
+      if (seq !== globalGraphSeq) return;
+      kn.globalGraph = {
+        nodes: [],
+        edges: [],
+        loading: false,
+        error: err?.message || 'Failed to load global graph.',
+      };
+      activeGlobalGraph?.update?.({ loading: false, error: kn.globalGraph.error });
+    }
+  }
+
   function bindWorkbenchEvents(container) {
     const kn = getKn();
+
+    // Mount interactive Global Graph Explorer when in global-graph center mode
+    const globalGraphHost = container.querySelector('[data-knowledge-global-graph]');
+    if (globalGraphHost) {
+      const gg = kn.globalGraph || { nodes: [], edges: [], loading: false, error: '' };
+      activeGlobalGraph = mountGraphExplorer(globalGraphHost, {
+        nodes: gg.nodes,
+        edges: gg.edges,
+        mode: 'global',
+        loading: gg.loading,
+        error: gg.error,
+        title: 'Global Knowledge Graph',
+        width: 840,
+        height: 520,
+        onOpenNote: (p) => openNote(p),
+        onOpenItem: (id) => onOpenItem(id),
+        onSelectTag: (tag) => {
+          kn.centerMode = 'note';
+          kn.tagFilter = String(tag || '').toLowerCase();
+          render();
+        },
+        onSelectNode: (node) => {
+          if (node?.path) {
+            kn.centerMode = 'note';
+            kn.searchQuery = node.path;
+            runFtsSearch(node.path);
+            render();
+          }
+        },
+      });
+    }
+
+    // Mount interactive Local Graph Explorer in Right Inspector
+    const localGraphHost = container.querySelector('[data-knowledge-local-graph]');
+    if (localGraphHost && kn.activeNote?.path) {
+      const seedId = `note:${normalizeKnowledgePath(kn.activeNote.path)}`;
+      const lg = kn.localGraph || { nodes: [], edges: [], loading: false, error: '' };
+      activeLocalGraph = mountGraphExplorer(localGraphHost, {
+        nodes: lg.nodes,
+        edges: lg.edges,
+        mode: 'local',
+        seedId,
+        depth: kn.localGraphDepth || 2,
+        loading: lg.loading,
+        error: lg.error,
+        title: 'Local Graph',
+        compact: true,
+        showGlobalToggle: true,
+        width: 340,
+        height: 300,
+        onDepthChange: (nextDepth) => {
+          loadLocalGraph({ force: true, depth: nextDepth });
+        },
+        onOpenNote: (p) => openNote(p),
+        onOpenItem: (id) => onOpenItem(id),
+        onSelectTag: (tag) => {
+          kn.tagFilter = String(tag || '').toLowerCase();
+          render();
+        },
+        onSelectNode: (node) => {
+          if (node?.path) {
+            kn.searchQuery = node.path;
+            runFtsSearch(node.path);
+            render();
+          }
+        },
+        onOpenGlobal: () => {
+          kn.centerMode = 'global-graph';
+          render();
+          loadGlobalGraph({ force: true });
+        },
+      });
+    }
+
+    // Mount native .base viewer in reading mode
+    const baseHost = container.querySelector('[data-knowledge-base-host]');
+    if (baseHost && kn.activeNote) {
+      activeSpecialViewer = mountObsidianBaseViewer(baseHost, {
+        rawYaml: kn.draftContent,
+        notes: kn.notes,
+        onOpenNote: (p) => openNote(p),
+        onOpenItem: (id) => onOpenItem(id),
+      });
+    }
+
+    // Mount native .canvas JSON Canvas 1.0 viewer in reading mode
+    const canvasHost = container.querySelector('[data-knowledge-canvas-host]');
+    if (canvasHost && kn.activeNote) {
+      const resolver = createSyncNoteResolver(kn.notes, kn.noteCache);
+      activeSpecialViewer = mountJsonCanvasViewer(canvasHost, {
+        rawJson: kn.draftContent,
+        notes: kn.notes,
+        renderMarkdown,
+        obsidianCtx: {
+          resolveEmbed: resolver.resolveEmbed,
+          hasNote: resolver.hasNote,
+          maxEmbedDepth: 2,
+          currentPath: normalizeKnowledgePath(kn.activeNote.path),
+          stripFrontmatter: true,
+          readOnly: true,
+        },
+        onOpenNote: (p, heading) => openNote(p, { heading }),
+        onOpenItem: (id) => onOpenItem(id),
+        onOpenWikilink: (target, heading) => handleOpenWikilink(target, heading),
+      });
+    }
 
     // Bind Obsidian markdown interactions on reading view
     const readingEl = container.querySelector('[data-knowledge-reading-view]');
@@ -2359,8 +2741,13 @@ export function createKnowledgeWorkbenchController({
 
       const inspTabEl = target.closest('[data-kn-inspector-tab]');
       if (inspTabEl) {
-        kn.inspectorTab = inspTabEl.dataset.knInspectorTab === 'outline' ? 'outline' : 'backlinks';
+        const nextTab = String(inspTabEl.dataset.knInspectorTab || 'backlinks');
+        kn.inspectorTab =
+          nextTab === 'outline' ? 'outline' : nextTab === 'graph' ? 'graph' : 'backlinks';
         render();
+        if (kn.inspectorTab === 'graph') {
+          loadLocalGraph();
+        }
         return;
       }
 
@@ -2424,6 +2811,17 @@ export function createKnowledgeWorkbenchController({
       } else if (action === 'toggle-stale') {
         kn.staleOnly = !kn.staleOnly;
         render();
+      } else if (action === 'toggle-global-graph') {
+        kn.centerMode = kn.centerMode === 'global-graph' ? 'note' : 'global-graph';
+        render();
+        if (kn.centerMode === 'global-graph') {
+          loadGlobalGraph({ force: true });
+        }
+      } else if (action === 'close-global-graph') {
+        kn.centerMode = 'note';
+        render();
+      } else if (action === 'refresh-global-graph') {
+        loadGlobalGraph({ force: true });
       } else if (action === 'clear-tag') {
         kn.tagFilter = '';
         render();
