@@ -412,7 +412,8 @@ export function createLinkedContextStripController({
   }
 
   async function linkNoteToActiveItem(notePath) {
-    if (!activeItem || !notePath || linking) return;
+    const targetItem = activeItem;
+    if (!targetItem || !notePath || linking) return;
     linking = true;
     render();
     try {
@@ -422,17 +423,21 @@ export function createLinkedContextStripController({
       if (isReadOnlyKnowledgeZone(note.zone || note.path)) {
         throw new Error('Cannot link directly to a read-only _agent/ or _handoff/ note.');
       }
-      const updated = addItemIdToNoteFrontmatter(note.body || '', activeItem.id);
+      const updated = addItemIdToNoteFrontmatter(note.body || '', targetItem.id);
       await api.saveKnowledgeNote(
         note.path,
         { content: updated },
         { ifMatch: note.rev_sha ? `"${note.rev_sha}"` : '' }
       );
-      pickerOpen = false;
-      pickerQuery = '';
-      showToast(`Linked ${note.path} to ${activeItem.id}`, 'success');
-      await onNoteLinked(note.path, activeItem);
-      await loadForItem(activeItem);
+      if (activeItem?.id === targetItem.id) {
+        pickerOpen = false;
+        pickerQuery = '';
+      }
+      showToast(`Linked ${note.path} to ${targetItem.id}`, 'success');
+      await onNoteLinked(note.path, targetItem);
+      if (activeItem?.id === targetItem.id) {
+        await loadForItem(targetItem);
+      }
     } catch (err) {
       showToast(err?.message || 'Failed to link note', 'error');
     } finally {
@@ -441,10 +446,13 @@ export function createLinkedContextStripController({
     }
   }
 
-  async function loadForItem(item) {
+  async function loadForItem(item, { preservePicker = false } = {}) {
+    const sameItem = Boolean(activeItem && item && activeItem.id === item.id);
     activeItem = item || null;
-    pickerOpen = false;
-    pickerQuery = '';
+    if (!preservePicker || !sameItem) {
+      pickerOpen = false;
+      pickerQuery = '';
+    }
     const seq = ++loadSeq;
 
     if (!activeItem || isKnowledgeDisabled()) {
@@ -491,7 +499,7 @@ export function createLinkedContextStripController({
     loadForItem,
     render,
     refresh() {
-      if (activeItem) return loadForItem(activeItem);
+      if (activeItem) return loadForItem(activeItem, { preservePicker: true });
       return Promise.resolve();
     },
     clear() {

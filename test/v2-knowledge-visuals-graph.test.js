@@ -18,8 +18,10 @@ import {
   evaluateBaseFilter,
   queryBaseNotes,
   renderObsidianBaseViewerHtml,
+  mountObsidianBaseViewer,
   parseJsonCanvas,
   renderJsonCanvasViewerHtml,
+  mountJsonCanvasViewer,
 } from '../public/js/modules/obsidian-views.js';
 import {
   VALID_ARTIFACT_KINDS,
@@ -802,4 +804,204 @@ test('FEAT-120 static CSP audit: zero inline on* HTML attributes in new visual m
   }
   const html = fs.readFileSync(path.join(ROOT, 'public/index.html'), 'utf8');
   assert.ok(html.includes('id="chatLinkedContextStrip"'));
+});
+
+// ============================================================================
+// 7. Review Fix Regressions (Event Bubbling, Cold Hydration, Mid-Flight Switch & Teardown)
+// ============================================================================
+
+test('FEAT-120 review regressions: .base and .canvas viewers call stopPropagation on note/item clicks and preserve canvas #heading', () => {
+  const makeMountContainer = (rootSelector) => {
+    const listeners = new Map();
+    const rootEl = {
+      addEventListener(ev, fn) { listeners.set(ev, fn); },
+      removeEventListener(ev) { listeners.delete(ev); },
+      querySelector() { return null; },
+    };
+    const container = {
+      innerHTML: '',
+      querySelector(sel) {
+        if (sel === rootSelector) return rootEl;
+        return null;
+      },
+    };
+    return { container, listeners };
+  };
+
+  // 1. .base viewer stops propagation for both note & item clicks
+  const baseDom = makeMountContainer('[data-obsidian-base-viewer]');
+  const baseOpenedNotes = [];
+  const baseOpenedItems = [];
+  const baseViewer = mountObsidianBaseViewer(baseDom.container, {
+    rawYaml: renderObsidianBaseYaml({ folder: '_handoff' }),
+    notes: [],
+    onOpenNote: (p) => baseOpenedNotes.push(p),
+    onOpenItem: (id) => baseOpenedItems.push(id),
+  });
+
+  let baseNoteStopped = false;
+  baseDom.listeners.get('click')({
+    stopPropagation() { baseNoteStopped = true; },
+    target: { closest: (s) => (s === '[data-kn-open-note]' ? { dataset: { knOpenNote: '_handoff/handoff/items/FEAT-120.md' } } : null) },
+  });
+  assert.equal(baseNoteStopped, true);
+  assert.deepEqual(baseOpenedNotes, ['_handoff/handoff/items/FEAT-120.md']);
+
+  let baseItemStopped = false;
+  baseDom.listeners.get('click')({
+    stopPropagation() { baseItemStopped = true; },
+    target: { closest: (s) => (s === '[data-open-item]' ? { dataset: { openItem: 'FEAT-120' } } : null) },
+  });
+  assert.equal(baseItemStopped, true);
+  assert.deepEqual(baseOpenedItems, ['FEAT-120']);
+  baseViewer.destroy();
+
+  // 2. .canvas viewer stops propagation and forwards subpath heading
+  const canvasDom = makeMountContainer('[data-obsidian-canvas-viewer]');
+  const canvasOpenedNotes = [];
+  const canvasOpenedItems = [];
+  const canvasViewer = mountJsonCanvasViewer(canvasDom.container, {
+    rawJson: JSON.stringify({
+      nodes: [{ id: 'f1', type: 'file', file: 'projects/handoff/arch.md', subpath: '#Graph', x: 0, y: 0, width: 240, height: 120 }],
+      edges: [],
+    }),
+    notes: [],
+    onOpenNote: (p, h) => canvasOpenedNotes.push({ path: p, heading: h }),
+    onOpenItem: (id) => canvasOpenedItems.push(id),
+  });
+
+  let canvasNoteStopped = false;
+  canvasDom.listeners.get('click')({
+    stopPropagation() { canvasNoteStopped = true; },
+    target: {
+      closest: (s) =>
+        s === '[data-kn-open-note]'
+          ? { dataset: { knOpenNote: 'projects/handoff/arch.md', knOpenHeading: 'Graph' } }
+          : null,
+    },
+  });
+  assert.equal(canvasNoteStopped, true);
+  assert.deepEqual(canvasOpenedNotes, [{ path: 'projects/handoff/arch.md', heading: 'Graph' }]);
+
+  let canvasItemStopped = false;
+  canvasDom.listeners.get('click')({
+    stopPropagation() { canvasItemStopped = true; },
+    target: { closest: (s) => (s === '[data-open-item]' ? { dataset: { openItem: 'FEAT-120' } } : null) },
+  });
+  assert.equal(canvasItemStopped, true);
+  assert.deepEqual(canvasOpenedItems, ['FEAT-120']);
+  canvasViewer.destroy();
+});
+
+test('FEAT-120 review regressions: Agent cold hydration refresh, mid-flight linkNoteToActiveItem switch/close safety, and app.js invariants', async () => {
+  let vaultNotes = [];
+  const savedCalls = [];
+  const toastErrors = [];
+  let resolveGetNote = null;
+
+  const listeners = new Map();
+  const hostEl = {
+    innerHTML: '',
+    classes: new Set(['hidden']),
+    classList: {
+      add(c) { hostEl.classes.add(c); },
+      remove(c) { hostEl.classes.delete(c); },
+    },
+    addEventListener(ev, fn) { listeners.set(ev, fn); },
+    querySelector() { return null; },
+  };
+
+  const api = {
+    async queryKnowledge() {
+      return { nodes: [], edges: [] };
+    },
+    getKnowledgeNote(p) {
+      return new Promise((resolve) => {
+        resolveGetNote = () =>
+          resolve({
+            note: {
+              path: p,
+              zone: 'shared',
+              rev_sha: 'rev-1',
+              body: '---\ntitle: Shared\n---\nHello',
+            },
+          });
+      });
+    },
+    async saveKnowledgeNote(p, data, opts) {
+      savedCalls.push({ path: p, content: data.content, opts });
+      return { note: { path: p, body: data.content, rev_sha: 'rev-2' } };
+    },
+  };
+
+  const ctrl = createLinkedContextStripController({
+    api,
+    getHostEl: () => hostEl,
+    getKnowledgeNotes: () => vaultNotes,
+    showToast: (msg, kind) => {
+      if (kind === 'error') toastErrors.push(msg);
+    },
+  });
+
+  // 1. Cold-load Agent channel starts empty, then populates upon hydration + refresh()
+  await ctrl.loadForItem({ id: 'AGENT-HANDOFF', type: 'agent', project: 'handoff' });
+  assert.ok(hostEl.innerHTML.includes('No linked notes yet'));
+
+  vaultNotes = [
+    {
+      path: 'projects/handoff/adr-001.md',
+      title: 'ADR-001 Graph',
+      zone: 'project',
+      project: 'handoff',
+      frontmatter: { type: 'adr', project: 'handoff' },
+    },
+  ];
+  await ctrl.refresh();
+  assert.ok(hostEl.innerHTML.includes('ADR-001 Graph'), 'Agent strip must populate after cold hydration refresh()');
+
+  // 2. Mid-flight ticket switch during linkNoteToActiveItem writes original ticket ID (FEAT-120), NOT switched ticket (FEAT-999)
+  await ctrl.loadForItem({ id: 'FEAT-120', type: 'feature', project: 'handoff' });
+  const linkPromise = listeners.get('click')({
+    target: {
+      closest: (s) => (s === '[data-ctx-link-note]' ? { dataset: { ctxLinkNote: '_shared/doc.md' } } : null),
+    },
+  });
+  // Switch active item while getKnowledgeNote is still pending
+  await ctrl.loadForItem({ id: 'FEAT-999', type: 'feature', project: 'handoff' });
+  resolveGetNote();
+  await linkPromise;
+
+  assert.equal(toastErrors.length, 0, `Unexpected error toasts: ${toastErrors.join('; ')}`);
+  assert.equal(savedCalls.length, 1);
+  assert.ok(savedCalls[0].content.includes('items: [FEAT-120]'), 'Must link originating ticket FEAT-120');
+  assert.equal(savedCalls[0].content.includes('FEAT-999'), false, 'Must never write newly switched ticket ID');
+  assert.ok(hostEl.innerHTML.includes('data-ctx-item-id="FEAT-999"'), 'Active strip must remain on FEAT-999');
+
+  // 3. Mid-flight drawer close (clear()) during linkNoteToActiveItem must NOT throw TypeError
+  await ctrl.loadForItem({ id: 'FEAT-121', type: 'feature', project: 'handoff' });
+  const closeLinkPromise = listeners.get('click')({
+    target: {
+      closest: (s) => (s === '[data-ctx-link-note]' ? { dataset: { ctxLinkNote: '_shared/doc2.md' } } : null),
+    },
+  });
+  ctrl.clear();
+  resolveGetNote();
+  await closeLinkPromise;
+
+  assert.equal(toastErrors.length, 0, `Closing drawer mid-flight must not throw: ${toastErrors.join('; ')}`);
+  assert.equal(savedCalls.length, 2);
+  assert.ok(savedCalls[1].content.includes('items: [FEAT-121]'));
+  assert.equal(hostEl.classes.has('hidden'), true, 'Cleared strip must remain hidden');
+
+  // 4. Verify app.js deduplicates cold hydration via shared promise, calls refresh(), and destroys Canvas graph in openItemDrawer
+  const appSrc = fs.readFileSync(path.join(ROOT, 'public/js/app.js'), 'utf8');
+  assert.ok(appSrc.includes('let knowledgeNotesHydrationPromise = null;'));
+  assert.ok(appSrc.includes('if (knowledgeNotesHydrationPromise) return knowledgeNotesHydrationPromise;'));
+  assert.ok(appSrc.includes('linkedContextStripController.refresh().catch(() => {});'));
+  const openDrawerIdx = appSrc.indexOf('async function openItemDrawer(');
+  const openDrawerSlice = appSrc.slice(openDrawerIdx, openDrawerIdx + 900);
+  assert.ok(
+    openDrawerSlice.includes('destroyCanvasGraphInstance()'),
+    'openItemDrawer must call destroyCanvasGraphInstance() before resetting state.canvasSheet'
+  );
 });

@@ -637,24 +637,35 @@ const linkedContextStripController = createLinkedContextStripController({
   },
 });
 
-async function ensureKnowledgeNotesHydratedForContextStrip() {
-  if (state.knowledge.featureDisabled) return;
-  if ((state.knowledge.notes || []).length > 0 || state.knowledge.loading) return;
-  try {
-    const res = await api.listKnowledgeNotes({ limit: 500 });
-    if (Array.isArray(res?.notes)) {
-      state.knowledge.notes = res.notes;
-      for (const n of res.notes) {
-        if (n?.path) state.knowledge.noteCache.set(n.path, n);
-      }
-      linkedContextStripController.render();
-    }
-  } catch (err) {
-    if (err?.status === 403 && err?.code === 'FEATURE_DISABLED') {
-      state.knowledge.featureDisabled = true;
-      linkedContextStripController.render();
-    }
+let knowledgeNotesHydrationPromise = null;
+
+function ensureKnowledgeNotesHydratedForContextStrip() {
+  if (state.knowledge.featureDisabled) return Promise.resolve();
+  if ((state.knowledge.notes || []).length > 0 || state.knowledge.loading) {
+    return Promise.resolve();
   }
+  if (knowledgeNotesHydrationPromise) return knowledgeNotesHydrationPromise;
+  knowledgeNotesHydrationPromise = api
+    .listKnowledgeNotes({ limit: 500 })
+    .then((res) => {
+      if (Array.isArray(res?.notes)) {
+        state.knowledge.notes = res.notes;
+        for (const n of res.notes) {
+          if (n?.path) state.knowledge.noteCache.set(n.path, n);
+        }
+        linkedContextStripController.refresh().catch(() => {});
+      }
+    })
+    .catch((err) => {
+      if (err?.status === 403 && err?.code === 'FEATURE_DISABLED') {
+        state.knowledge.featureDisabled = true;
+        linkedContextStripController.render();
+      }
+    })
+    .finally(() => {
+      knowledgeNotesHydrationPromise = null;
+    });
+  return knowledgeNotesHydrationPromise;
 }
 
 const $ = (id) => document.getElementById(id);
@@ -6340,6 +6351,7 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
     state.splitChat.itemId = null;
   }
   closeApprovalDetailModal();
+  destroyCanvasGraphInstance();
   state.canvasSheet = closeCanvasSheetState(state.canvasSheet);
   const cached =
     state.items.find((i) => i.id === itemId) || state.agents.find((a) => a.id === itemId);
@@ -6462,6 +6474,7 @@ function closeItemDrawer() {
   linkedContextStripController.clear();
   closeSplitChat({ restoreSidebar: true });
   closeApprovalDetailModal();
+  destroyCanvasGraphInstance();
   state.canvasSheet = closeCanvasSheetState(state.canvasSheet);
   undockCanvasSheet({
     ...getCanvasSheetRefs(),

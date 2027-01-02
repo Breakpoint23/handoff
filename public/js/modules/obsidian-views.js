@@ -899,11 +899,13 @@ export function mountObsidianBaseViewer(
     const onClick = (e) => {
       const openItemEl = e.target?.closest?.('[data-open-item]');
       if (openItemEl) {
+        e.stopPropagation?.();
         onOpenItem?.(openItemEl.dataset.openItem);
         return;
       }
       const openNoteEl = e.target?.closest?.('[data-kn-open-note]');
       if (openNoteEl) {
+        e.stopPropagation?.();
         onOpenNote?.(openNoteEl.dataset.knOpenNote);
         return;
       }
@@ -1402,11 +1404,13 @@ export function mountJsonCanvasViewer(
     const onClick = (e) => {
       const openItemEl = e.target?.closest?.('[data-open-item]');
       if (openItemEl) {
+        e.stopPropagation?.();
         onOpenItem?.(openItemEl.dataset.openItem);
         return;
       }
       const openNoteEl = e.target?.closest?.('[data-kn-open-note]');
       if (openNoteEl) {
+        e.stopPropagation?.();
         onOpenNote?.(openNoteEl.dataset.knOpenNote, openNoteEl.dataset.knOpenHeading || '');
         return;
       }
