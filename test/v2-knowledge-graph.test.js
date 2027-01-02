@@ -968,8 +968,10 @@ test('FEAT-115: synthetic 5,000-node / 25,000-edge PPR probe runs well under 50m
   }
   const adjacency = buildAdjacencyIndex(edges, { undirected: true });
 
-  // Warmup
-  runPersonalizedPageRank({ adjacency, seeds: ['n:0', 'n:1'], iterations: 18, bounded: true });
+  // Warmup (run enough iterations for V8 JIT tier-up so concurrent test workers don't stall samples 0-3)
+  for (let w = 0; w < 6; w += 1) {
+    runPersonalizedPageRank({ adjacency, seeds: [`n:${w}`, `n:${w + 1}`], iterations: 18, bounded: true });
+  }
 
   const boundedSamples = [];
   for (let r = 0; r < 20; r += 1) {

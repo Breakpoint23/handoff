@@ -77,11 +77,31 @@ export function extractBoundedSubgraph({
 
   const adj = adjacency instanceof Map ? adjacency : buildAdjacencyIndex(edges, { undirected });
   const depths = new Map();
+  const nodeToIdx = new Map();
   const nodeIds = [];
   const collectedEdges = [];
-  const seenEdgeKeys = new Set();
+  const seenByPair = new Map(); // ((uIdx << 10) | vIdx) -> rel_type string | Set<string>
   const queue = [];
   let truncated = false;
+
+  const tryAddEdge = (uIdx, vIdx, srcId, dstId, relType, weight) => {
+    const pairKey = (uIdx << 10) | vIdx;
+    const existing = seenByPair.get(pairKey);
+    if (existing === relType) return;
+    if (existing !== undefined && typeof existing !== 'string' && existing.has(relType)) return;
+    if (collectedEdges.length >= edgeLimit) {
+      truncated = true;
+      return;
+    }
+    if (existing === undefined) {
+      seenByPair.set(pairKey, relType);
+    } else if (typeof existing === 'string') {
+      seenByPair.set(pairKey, new Set([existing, relType]));
+    } else {
+      existing.add(relType);
+    }
+    collectedEdges.push({ src_id: srcId, dst_id: dstId, rel_type: relType, weight });
+  };
 
   for (const rawSeed of seedIds || []) {
     const id = String(rawSeed || '').trim();
@@ -91,12 +111,14 @@ export function extractBoundedSubgraph({
       break;
     }
     depths.set(id, 0);
+    nodeToIdx.set(id, nodeIds.length);
     nodeIds.push(id);
     queue.push(id);
   }
 
   let head = 0;
   while (head < queue.length) {
+    if (truncated && nodeIds.length >= nodeLimit && collectedEdges.length >= edgeLimit) break;
     const current = queue[head];
     head += 1;
     const currentDepth = depths.get(current) ?? 0;
@@ -104,41 +126,32 @@ export function extractBoundedSubgraph({
 
     const neighbors = adj.get(current);
     if (!neighbors || neighbors.length === 0) continue;
+    const curIdx = nodeToIdx.get(current);
 
     for (let i = 0; i < neighbors.length; i += 1) {
       const nb = neighbors[i];
       const nextId = nb.to;
-      let targetVisited = depths.has(nextId);
+      let nextIdx = nodeToIdx.get(nextId);
 
-      if (!targetVisited) {
+      if (nextIdx === undefined) {
         if (nodeIds.length >= nodeLimit) {
           truncated = true;
           continue;
         }
+        nextIdx = nodeIds.length;
         depths.set(nextId, currentDepth + 1);
+        nodeToIdx.set(nextId, nextIdx);
         nodeIds.push(nextId);
         queue.push(nextId);
-        targetVisited = true;
       }
 
-      if (targetVisited) {
-        const canonicalKey =
-          nb.direction === 'in'
-            ? `${nextId}::${current}::${nb.rel_type}`
-            : `${current}::${nextId}::${nb.rel_type}`;
-        if (!seenEdgeKeys.has(canonicalKey)) {
-          if (collectedEdges.length >= edgeLimit) {
-            truncated = true;
-            continue;
-          }
-          seenEdgeKeys.add(canonicalKey);
-          collectedEdges.push(
-            nb.direction === 'in'
-              ? { src_id: nextId, dst_id: current, rel_type: nb.rel_type, weight: nb.weight }
-              : { src_id: current, dst_id: nextId, rel_type: nb.rel_type, weight: nb.weight }
-          );
-        }
+      if (nb.direction === 'in') {
+        tryAddEdge(nextIdx, curIdx, nextId, current, nb.rel_type, nb.weight);
+      } else {
+        tryAddEdge(curIdx, nextIdx, current, nextId, nb.rel_type, nb.weight);
       }
+
+      if (truncated && nodeIds.length >= nodeLimit && collectedEdges.length >= edgeLimit) break;
     }
   }
 
@@ -151,24 +164,16 @@ export function extractBoundedSubgraph({
       if (!neighbors) continue;
       for (let j = 0; j < neighbors.length; j += 1) {
         const nb = neighbors[j];
-        if (!depths.has(nb.to)) continue;
-        const canonicalKey =
-          nb.direction === 'in'
-            ? `${nb.to}::${u}::${nb.rel_type}`
-            : `${u}::${nb.to}::${nb.rel_type}`;
-        if (seenEdgeKeys.has(canonicalKey)) continue;
-        if (collectedEdges.length >= edgeLimit) {
-          truncated = true;
-          break;
+        const vIdx = nodeToIdx.get(nb.to);
+        if (vIdx === undefined) continue;
+        if (nb.direction === 'in') {
+          tryAddEdge(vIdx, i, nb.to, u, nb.rel_type, nb.weight);
+        } else {
+          tryAddEdge(i, vIdx, u, nb.to, nb.rel_type, nb.weight);
         }
-        seenEdgeKeys.add(canonicalKey);
-        collectedEdges.push(
-          nb.direction === 'in'
-            ? { src_id: nb.to, dst_id: u, rel_type: nb.rel_type, weight: nb.weight }
-            : { src_id: u, dst_id: nb.to, rel_type: nb.rel_type, weight: nb.weight }
-        );
+        if (truncated && collectedEdges.length >= edgeLimit) break;
       }
-      if (collectedEdges.length >= edgeLimit) break;
+      if (truncated && collectedEdges.length >= edgeLimit) break;
     }
   }
 
