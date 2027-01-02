@@ -15,7 +15,7 @@
     "migrate": "node bin/handoff.js migrate",
     "audit:unused": "node scripts/audit-unused.mjs",
     "check": "node scripts/check-syntax.mjs",
-    "test": "node --test --test-concurrency=4 test/*.test.js"
+    "test": "node --test --test-concurrency=2 test/*.test.js"
   },
   "engines": {
     "node": ">=22.0.0"

@@ -58,11 +58,17 @@ export function buildAdjacencyIndex(edges = [], { undirected = true } = {}) {
   return adj;
 }
 
-/**
- * Cycle-safe bounded k-hop BFS traversal.
- * Hard-clamps depth <= 3, collected nodes <= 500, and collected edges <= 2000.
- */
-export function extractBoundedSubgraph({
+// Module-level scratch table for synchronous bounded subgraph edge deduplication
+// (eliminates per-call 8192-slot array allocations and GC pauses under concurrent load).
+const PAIR_TABLE_SIZE = 8192;
+const PAIR_TABLE_MASK = PAIR_TABLE_SIZE - 1;
+const SCRATCH_PAIR_KEYS = new Int32Array(PAIR_TABLE_SIZE);
+const SCRATCH_PAIR_GEN = new Int32Array(PAIR_TABLE_SIZE);
+const SCRATCH_PAIR_RELS = new Array(PAIR_TABLE_SIZE);
+const SCRATCH_TOUCHED_SLOTS = new Int32Array(MAX_SUBGRAPH_EDGES);
+let scratchPairGeneration = 0;
+
+function extractBoundedSubgraphCore({
   edges = [],
   adjacency = null,
   seedIds = [],
@@ -70,118 +76,190 @@ export function extractBoundedSubgraph({
   maxNodes = MAX_SUBGRAPH_NODES,
   maxEdges = MAX_SUBGRAPH_EDGES,
   undirected = true,
+  collectEdgeObjects = true,
 } = {}) {
   const depthLimit = clampInt(maxDepth, 0, MAX_K_HOP_DEPTH, MAX_K_HOP_DEPTH);
   const nodeLimit = clampInt(maxNodes, 1, MAX_SUBGRAPH_NODES, MAX_SUBGRAPH_NODES);
   const edgeLimit = clampInt(maxEdges, 0, MAX_SUBGRAPH_EDGES, MAX_SUBGRAPH_EDGES);
 
   const adj = adjacency instanceof Map ? adjacency : buildAdjacencyIndex(edges, { undirected });
-  const depths = new Map();
   const nodeToIdx = new Map();
   const nodeIds = [];
-  const collectedEdges = [];
-  const seenByPair = new Map(); // ((uIdx << 10) | vIdx) -> rel_type string | Set<string>
-  const queue = [];
+  const depthArr = new Int32Array(nodeLimit);
+  const queueIdx = new Int32Array(nodeLimit);
+  let queueTail = 0;
+
+  const collectedEdges = collectEdgeObjects ? [] : null;
+  const edgeSrc = collectEdgeObjects ? null : new Int32Array(edgeLimit);
+  const edgeDst = collectEdgeObjects ? null : new Int32Array(edgeLimit);
+  const edgeW = collectEdgeObjects ? null : new Float64Array(edgeLimit);
+  let edgeCount = 0;
+
+  scratchPairGeneration += 1;
+  if (scratchPairGeneration >= 0x3fffffff) {
+    SCRATCH_PAIR_GEN.fill(0);
+    scratchPairGeneration = 1;
+  }
+  const gen = scratchPairGeneration;
+  let touchedCount = 0;
   let truncated = false;
 
   const tryAddEdge = (uIdx, vIdx, srcId, dstId, relType, weight) => {
-    const pairKey = (uIdx << 10) | vIdx;
-    const existing = seenByPair.get(pairKey);
-    if (existing === relType) return;
-    if (existing !== undefined && typeof existing !== 'string' && existing.has(relType)) return;
-    if (collectedEdges.length >= edgeLimit) {
+    if (edgeLimit === 0) {
       truncated = true;
       return;
     }
-    if (existing === undefined) {
-      seenByPair.set(pairKey, relType);
-    } else if (typeof existing === 'string') {
-      seenByPair.set(pairKey, new Set([existing, relType]));
-    } else {
-      existing.add(relType);
+    const pairCode = ((uIdx << 10) | vIdx) + 1;
+    let slot = (Math.imul(pairCode, 2654435761) >>> 19) & PAIR_TABLE_MASK;
+    while (true) {
+      if (SCRATCH_PAIR_GEN[slot] !== gen) {
+        if (edgeCount >= edgeLimit) {
+          truncated = true;
+          return;
+        }
+        SCRATCH_PAIR_GEN[slot] = gen;
+        SCRATCH_PAIR_KEYS[slot] = pairCode;
+        SCRATCH_PAIR_RELS[slot] = relType;
+        SCRATCH_TOUCHED_SLOTS[touchedCount++] = slot;
+        break;
+      }
+      if (SCRATCH_PAIR_KEYS[slot] === pairCode) {
+        const existing = SCRATCH_PAIR_RELS[slot];
+        if (existing === relType) return;
+        if (typeof existing !== 'string' && existing.has(relType)) return;
+        if (edgeCount >= edgeLimit) {
+          truncated = true;
+          return;
+        }
+        if (typeof existing === 'string') {
+          SCRATCH_PAIR_RELS[slot] = new Set([existing, relType]);
+        } else {
+          existing.add(relType);
+        }
+        break;
+      }
+      slot = (slot + 1) & PAIR_TABLE_MASK;
     }
-    collectedEdges.push({ src_id: srcId, dst_id: dstId, rel_type: relType, weight });
+
+    if (collectEdgeObjects) {
+      collectedEdges.push({ src_id: srcId, dst_id: dstId, rel_type: relType, weight });
+    } else {
+      edgeSrc[edgeCount] = uIdx;
+      edgeDst[edgeCount] = vIdx;
+      edgeW[edgeCount] = weight;
+    }
+    edgeCount += 1;
   };
 
-  for (const rawSeed of seedIds || []) {
-    const id = String(rawSeed || '').trim();
-    if (!id || depths.has(id)) continue;
-    if (nodeIds.length >= nodeLimit) {
-      truncated = true;
-      break;
+  try {
+    for (const rawSeed of seedIds || []) {
+      const id = String(rawSeed || '').trim();
+      if (!id || nodeToIdx.has(id)) continue;
+      if (nodeIds.length >= nodeLimit) {
+        truncated = true;
+        break;
+      }
+      const idx = nodeIds.length;
+      depthArr[idx] = 0;
+      nodeToIdx.set(id, idx);
+      nodeIds.push(id);
+      queueIdx[queueTail++] = idx;
     }
-    depths.set(id, 0);
-    nodeToIdx.set(id, nodeIds.length);
-    nodeIds.push(id);
-    queue.push(id);
-  }
 
-  let head = 0;
-  while (head < queue.length) {
-    if (truncated && nodeIds.length >= nodeLimit && collectedEdges.length >= edgeLimit) break;
-    const current = queue[head];
-    head += 1;
-    const currentDepth = depths.get(current) ?? 0;
-    if (currentDepth >= depthLimit) continue;
+    let head = 0;
+    while (head < queueTail) {
+      if (truncated && nodeIds.length >= nodeLimit && edgeCount >= edgeLimit) break;
+      const curIdx = queueIdx[head++];
+      const currentDepth = depthArr[curIdx];
+      if (currentDepth >= depthLimit) continue;
 
-    const neighbors = adj.get(current);
-    if (!neighbors || neighbors.length === 0) continue;
-    const curIdx = nodeToIdx.get(current);
+      const current = nodeIds[curIdx];
+      const neighbors = adj.get(current);
+      if (!neighbors || neighbors.length === 0) continue;
 
-    for (let i = 0; i < neighbors.length; i += 1) {
-      const nb = neighbors[i];
-      const nextId = nb.to;
-      let nextIdx = nodeToIdx.get(nextId);
+      for (let i = 0; i < neighbors.length; i += 1) {
+        const nb = neighbors[i];
+        const nextId = nb.to;
+        let nextIdx = nodeToIdx.get(nextId);
 
-      if (nextIdx === undefined) {
-        if (nodeIds.length >= nodeLimit) {
-          truncated = true;
-          continue;
+        if (nextIdx === undefined) {
+          if (nodeIds.length >= nodeLimit) {
+            truncated = true;
+            continue;
+          }
+          nextIdx = nodeIds.length;
+          depthArr[nextIdx] = currentDepth + 1;
+          nodeToIdx.set(nextId, nextIdx);
+          nodeIds.push(nextId);
+          queueIdx[queueTail++] = nextIdx;
         }
-        nextIdx = nodeIds.length;
-        depths.set(nextId, currentDepth + 1);
-        nodeToIdx.set(nextId, nextIdx);
-        nodeIds.push(nextId);
-        queue.push(nextId);
-      }
 
-      if (nb.direction === 'in') {
-        tryAddEdge(nextIdx, curIdx, nextId, current, nb.rel_type, nb.weight);
-      } else {
-        tryAddEdge(curIdx, nextIdx, current, nextId, nb.rel_type, nb.weight);
-      }
-
-      if (truncated && nodeIds.length >= nodeLimit && collectedEdges.length >= edgeLimit) break;
-    }
-  }
-
-  // Capture induced edges among frontier nodes (at depth == depthLimit) without adding new nodes
-  if (collectedEdges.length < edgeLimit) {
-    for (let i = 0; i < nodeIds.length; i += 1) {
-      const u = nodeIds[i];
-      if ((depths.get(u) ?? 0) < depthLimit) continue;
-      const neighbors = adj.get(u);
-      if (!neighbors) continue;
-      for (let j = 0; j < neighbors.length; j += 1) {
-        const nb = neighbors[j];
-        const vIdx = nodeToIdx.get(nb.to);
-        if (vIdx === undefined) continue;
         if (nb.direction === 'in') {
-          tryAddEdge(vIdx, i, nb.to, u, nb.rel_type, nb.weight);
+          tryAddEdge(nextIdx, curIdx, nextId, current, nb.rel_type, nb.weight);
         } else {
-          tryAddEdge(i, vIdx, u, nb.to, nb.rel_type, nb.weight);
+          tryAddEdge(curIdx, nextIdx, current, nextId, nb.rel_type, nb.weight);
         }
-        if (truncated && collectedEdges.length >= edgeLimit) break;
+
+        if (truncated && nodeIds.length >= nodeLimit && edgeCount >= edgeLimit) break;
       }
-      if (truncated && collectedEdges.length >= edgeLimit) break;
+    }
+
+    // Capture induced edges among frontier nodes (at depth == depthLimit) without adding new nodes
+    if (edgeCount < edgeLimit) {
+      const totalNodes = nodeIds.length;
+      for (let i = 0; i < totalNodes; i += 1) {
+        if (depthArr[i] < depthLimit) continue;
+        const u = nodeIds[i];
+        const neighbors = adj.get(u);
+        if (!neighbors) continue;
+        for (let j = 0; j < neighbors.length; j += 1) {
+          const nb = neighbors[j];
+          const vIdx = nodeToIdx.get(nb.to);
+          if (vIdx === undefined) continue;
+          if (nb.direction === 'in') {
+            tryAddEdge(vIdx, i, nb.to, u, nb.rel_type, nb.weight);
+          } else {
+            tryAddEdge(i, vIdx, u, nb.to, nb.rel_type, nb.weight);
+          }
+          if (truncated && edgeCount >= edgeLimit) break;
+        }
+        if (truncated && edgeCount >= edgeLimit) break;
+      }
+    }
+  } finally {
+    for (let i = 0; i < touchedCount; i += 1) {
+      SCRATCH_PAIR_RELS[SCRATCH_TOUCHED_SLOTS[i]] = undefined;
     }
   }
 
   return {
     nodeIds,
+    nodeToIdx,
+    depthArr,
     edges: collectedEdges,
-    depths,
+    edgeSrc,
+    edgeDst,
+    edgeW,
+    edgeCount,
     truncated,
+  };
+}
+
+/**
+ * Cycle-safe bounded k-hop BFS traversal.
+ * Hard-clamps depth <= 3, collected nodes <= 500, and collected edges <= 2000.
+ */
+export function extractBoundedSubgraph(opts = {}) {
+  const res = extractBoundedSubgraphCore({ ...opts, collectEdgeObjects: true });
+  const depths = new Map();
+  for (let i = 0; i < res.nodeIds.length; i += 1) {
+    depths.set(res.nodeIds[i], res.depthArr[i]);
+  }
+  return {
+    nodeIds: res.nodeIds,
+    edges: res.edges,
+    depths,
+    truncated: res.truncated,
   };
 }
 
@@ -270,12 +348,19 @@ export function runPersonalizedPageRank({
   );
 
   let activeNodeIds;
-  let activeEdges;
-  let depths = new Map();
+  let idToIdx;
+  let depthArr = null;
+  let depths = null;
+  let rawEdgeCount = 0;
+  let edgeSrc;
+  let edgeDst;
+  let edgeW;
+  let outWeight;
+  let dirEdgeCount = 0;
   let truncated = false;
 
   if (bounded) {
-    const sub = extractBoundedSubgraph({
+    const sub = extractBoundedSubgraphCore({
       edges,
       adjacency,
       seedIds: Array.from(seedWeights.keys()),
@@ -283,13 +368,57 @@ export function runPersonalizedPageRank({
       maxNodes,
       maxEdges,
       undirected,
+      collectEdgeObjects: false,
     });
     activeNodeIds = sub.nodeIds;
-    activeEdges = sub.edges;
-    depths = sub.depths;
+    idToIdx = sub.nodeToIdx;
+    depthArr = sub.depthArr;
+    rawEdgeCount = sub.edgeCount;
     truncated = sub.truncated;
+
+    const nBounded = activeNodeIds.length;
+    if (nBounded === 0) {
+      return {
+        scores: [],
+        scoreMap: new Map(),
+        iterationsRun: 0,
+        nodeCount: 0,
+        edgeCount: 0,
+        truncated,
+        elapsedMs: performance.now() - startMs,
+      };
+    }
+
+    const maxDirEdges = undirected ? rawEdgeCount * 2 : rawEdgeCount;
+    edgeSrc = new Int32Array(maxDirEdges);
+    edgeDst = new Int32Array(maxDirEdges);
+    edgeW = new Float64Array(maxDirEdges);
+    outWeight = new Float64Array(nBounded);
+    const sArr = sub.edgeSrc;
+    const dArr = sub.edgeDst;
+    const wArr = sub.edgeW;
+
+    for (let i = 0; i < rawEdgeCount; i += 1) {
+      const u = sArr[i];
+      const v = dArr[i];
+      const w = wArr[i];
+      if (u === v || w <= 0) continue;
+      edgeSrc[dirEdgeCount] = u;
+      edgeDst[dirEdgeCount] = v;
+      edgeW[dirEdgeCount] = w;
+      outWeight[u] += w;
+      dirEdgeCount += 1;
+      if (undirected) {
+        edgeSrc[dirEdgeCount] = v;
+        edgeDst[dirEdgeCount] = u;
+        edgeW[dirEdgeCount] = w;
+        outWeight[v] += w;
+        dirEdgeCount += 1;
+      }
+    }
   } else {
     const idSet = new Set();
+    depths = new Map();
     for (const id of seedWeights.keys()) {
       idSet.add(id);
       depths.set(id, 0);
@@ -305,65 +434,65 @@ export function runPersonalizedPageRank({
       if (d) idSet.add(d);
     }
     activeNodeIds = Array.from(idSet);
-    activeEdges = edges || [];
-  }
+    const nUnbounded = activeNodeIds.length;
+    if (nUnbounded === 0) {
+      return {
+        scores: [],
+        scoreMap: new Map(),
+        iterationsRun: 0,
+        nodeCount: 0,
+        edgeCount: 0,
+        truncated,
+        elapsedMs: performance.now() - startMs,
+      };
+    }
 
-  const n = activeNodeIds.length;
-  if (n === 0) {
-    return {
-      scores: [],
-      scoreMap: new Map(),
-      iterationsRun: 0,
-      nodeCount: 0,
-      edgeCount: 0,
-      truncated,
-      elapsedMs: performance.now() - startMs,
-    };
-  }
+    idToIdx = new Map();
+    for (let i = 0; i < nUnbounded; i += 1) {
+      idToIdx.set(activeNodeIds[i], i);
+    }
 
-  const idToIdx = new Map();
-  for (let i = 0; i < n; i += 1) {
-    idToIdx.set(activeNodeIds[i], i);
-  }
+    const activeEdges = edges || [];
+    rawEdgeCount = activeEdges.length;
+    const maxDirEdges = undirected ? rawEdgeCount * 2 : rawEdgeCount;
+    edgeSrc = new Int32Array(maxDirEdges);
+    edgeDst = new Int32Array(maxDirEdges);
+    edgeW = new Float64Array(maxDirEdges);
+    outWeight = new Float64Array(nUnbounded);
 
-  // Build compact directed edge arrays (and reverse edges if undirected)
-  const rawEdgeCount = activeEdges.length;
-  const maxDirEdges = undirected ? rawEdgeCount * 2 : rawEdgeCount;
-  const edgeSrc = new Int32Array(maxDirEdges);
-  const edgeDst = new Int32Array(maxDirEdges);
-  const edgeW = new Float64Array(maxDirEdges);
-  const outWeight = new Float64Array(n);
-  let dirEdgeCount = 0;
+    for (let i = 0; i < rawEdgeCount; i += 1) {
+      const e = activeEdges[i];
+      if (!e) continue;
+      const u = idToIdx.get(e.src_id ?? e.srcId);
+      const v = idToIdx.get(e.dst_id ?? e.dstId);
+      if (u === undefined || v === undefined || u === v) continue;
+      const w = normalizeEdgeWeight(e.weight);
+      if (w <= 0) continue;
 
-  for (let i = 0; i < rawEdgeCount; i += 1) {
-    const e = activeEdges[i];
-    if (!e) continue;
-    const u = idToIdx.get(e.src_id ?? e.srcId);
-    const v = idToIdx.get(e.dst_id ?? e.dstId);
-    if (u === undefined || v === undefined || u === v) continue;
-    const w = normalizeEdgeWeight(e.weight);
-    if (w <= 0) continue;
-
-    edgeSrc[dirEdgeCount] = u;
-    edgeDst[dirEdgeCount] = v;
-    edgeW[dirEdgeCount] = w;
-    outWeight[u] += w;
-    dirEdgeCount += 1;
-
-    if (undirected) {
-      edgeSrc[dirEdgeCount] = v;
-      edgeDst[dirEdgeCount] = u;
+      edgeSrc[dirEdgeCount] = u;
+      edgeDst[dirEdgeCount] = v;
       edgeW[dirEdgeCount] = w;
-      outWeight[v] += w;
+      outWeight[u] += w;
       dirEdgeCount += 1;
+
+      if (undirected) {
+        edgeSrc[dirEdgeCount] = v;
+        edgeDst[dirEdgeCount] = u;
+        edgeW[dirEdgeCount] = w;
+        outWeight[v] += w;
+        dirEdgeCount += 1;
+      }
     }
   }
 
-  // Precompute normalized transition weights per directed edge
+  const n = activeNodeIds.length;
+  const damping = 1 - safeAlpha;
+
+  // Precompute damped normalized transition weights per directed edge
   for (let i = 0; i < dirEdgeCount; i += 1) {
     const u = edgeSrc[i];
     const totalOut = outWeight[u];
-    edgeW[i] = totalOut > 0 ? edgeW[i] / totalOut : 0;
+    edgeW[i] = totalOut > 0 ? (damping * edgeW[i]) / totalOut : 0;
   }
 
   // Track dangling nodes (outWeight === 0)
@@ -374,41 +503,45 @@ export function runPersonalizedPageRank({
 
   // Personalization vector p and initial rank vector r
   const p = new Float64Array(n);
+  const seedIdxList = [];
   let seedMass = 0;
   for (const [id, w] of seedWeights.entries()) {
     const idx = idToIdx.get(id);
     if (idx !== undefined) {
       p[idx] = w;
+      seedIdxList.push(idx);
       seedMass += w;
     }
   }
   if (seedMass > 0 && Math.abs(seedMass - 1) > 1e-12) {
-    for (let i = 0; i < n; i += 1) p[i] /= seedMass;
+    for (let i = 0; i < seedIdxList.length; i += 1) {
+      p[seedIdxList[i]] /= seedMass;
+    }
   }
 
   let rank = new Float64Array(p);
   let nextRank = new Float64Array(n);
-  const damping = 1 - safeAlpha;
   let iterationsRun = 0;
+  const danglingCount = danglingIndices.length;
+  const seedCount = seedIdxList.length;
 
   for (let iter = 0; iter < maxIter; iter += 1) {
     iterationsRun = iter + 1;
     nextRank.fill(0);
 
     let danglingMass = 0;
-    for (let d = 0; d < danglingIndices.length; d += 1) {
+    for (let d = 0; d < danglingCount; d += 1) {
       danglingMass += rank[danglingIndices[d]];
     }
 
     const teleportScale = safeAlpha + damping * danglingMass;
-    for (let i = 0; i < n; i += 1) {
-      if (p[i] > 0) nextRank[i] = teleportScale * p[i];
+    for (let s = 0; s < seedCount; s += 1) {
+      const idx = seedIdxList[s];
+      nextRank[idx] = teleportScale * p[idx];
     }
 
     for (let e = 0; e < dirEdgeCount; e += 1) {
-      const u = edgeSrc[e];
-      const v = edgeDst[e];
-      nextRank[v] += damping * rank[u] * edgeW[e];
+      nextRank[edgeDst[e]] += rank[edgeSrc[e]] * edgeW[e];
     }
 
     let l1Diff = 0;
@@ -432,14 +565,14 @@ export function runPersonalizedPageRank({
     scores[i] = {
       id,
       score,
-      depth: depths.has(id) ? depths.get(id) : -1,
-      isSeed: seedWeights.has(id),
+      depth: depthArr !== null ? depthArr[i] : depths.has(id) ? depths.get(id) : -1,
+      isSeed: p[i] > 0,
     };
   }
 
   scores.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
-    return a.id.localeCompare(b.id);
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   });
 
   return {
