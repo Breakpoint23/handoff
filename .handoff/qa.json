@@ -29,6 +29,7 @@
           "public/js/api.js",
           "public/js/modules/workspace-nav.js",
           "public/js/modules/sidebar-menu.js",
+          "public/js/modules/topbar-more-menu.js",
           "public/js/modules/onboarding.js",
           "public/js/modules/minimal-views.js"
         ],
@@ -45,7 +46,8 @@
               "public/index.html",
               "public/js/app.js",
               "public/js/api.js",
-              "public/js/modules/workspace-nav.js"
+              "public/js/modules/workspace-nav.js",
+              "public/js/modules/topbar-more-menu.js"
             ],
             "testRefs": [
               "test/v2-workspace-nav.test.js",

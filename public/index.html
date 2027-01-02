@@ -220,20 +220,6 @@
                 role="tab"
                 aria-selected="false"
                 tabindex="-1"
-                data-view="runners"
-                id="navRunners"
-                title="Host Runners &amp; Live Sessions"
-              >
-                <span class="dot offline" id="runnerStatusDot" aria-hidden="true"></span>
-                <span class="view-tab-label">Activity</span>
-                <span class="badge badge-accent hidden" id="runnerActiveBadge">0</span>
-              </button>
-              <button
-                type="button"
-                class="nav-item view-tab"
-                role="tab"
-                aria-selected="false"
-                tabindex="-1"
                 data-view="qa"
                 id="navQa"
                 title="QA Workbench &amp; Living Functionality Tree"
@@ -253,19 +239,57 @@
               >
                 <span class="view-tab-label">Knowledge</span>
               </button>
+            </div>
+            <div class="topbar-more-anchor" id="topbarMoreAnchor">
               <button
                 type="button"
-                class="nav-item view-tab"
-                role="tab"
-                aria-selected="false"
-                tabindex="-1"
-                data-view="usage"
-                id="navUsage"
-                title="Quota &amp; Usage Dashboard"
+                class="topbar-more-btn"
+                id="btnTopbarMore"
+                aria-haspopup="menu"
+                aria-expanded="false"
+                aria-controls="topbarMoreMenu"
+                title="More views (Activity &amp; Usage)"
+                aria-label="More views"
               >
-                <span class="view-tab-label">Usage</span>
-                <span class="badge badge-warn hidden" id="quotaAlertBadge">!</span>
+                <span class="dot offline topbar-more-dot" id="topbarMoreStatusDot" aria-hidden="true"></span>
+                <span class="topbar-more-label" id="topbarMoreLabel">More</span>
+                <span class="badge badge-accent hidden topbar-more-badge" id="topbarMoreBadge">0</span>
+                <span class="topbar-more-caret" aria-hidden="true">▾</span>
               </button>
+              <div
+                class="topbar-more-menu hidden"
+                id="topbarMoreMenu"
+                role="menu"
+                aria-labelledby="btnTopbarMore"
+              >
+                <button
+                  type="button"
+                  class="nav-item topbar-more-item"
+                  role="menuitemradio"
+                  aria-checked="false"
+                  tabindex="-1"
+                  data-view="runners"
+                  id="navRunners"
+                  title="Host Runners &amp; Live Sessions"
+                >
+                  <span class="dot offline" id="runnerStatusDot" aria-hidden="true"></span>
+                  <span class="topbar-more-item-label">Activity</span>
+                  <span class="badge badge-accent hidden" id="runnerActiveBadge">0</span>
+                </button>
+                <button
+                  type="button"
+                  class="nav-item topbar-more-item"
+                  role="menuitemradio"
+                  aria-checked="false"
+                  tabindex="-1"
+                  data-view="usage"
+                  id="navUsage"
+                  title="Quota &amp; Usage Dashboard"
+                >
+                  <span class="topbar-more-item-label">Usage</span>
+                  <span class="badge badge-warn hidden" id="quotaAlertBadge">!</span>
+                </button>
+              </div>
             </div>
           </div>
           <div class="topbar-right">
