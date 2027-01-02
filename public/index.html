@@ -247,6 +247,18 @@
                 role="tab"
                 aria-selected="false"
                 tabindex="-1"
+                data-view="knowledge"
+                id="navKnowledge"
+                title="Obsidian Knowledge Vault &amp; Graph (⌘O / Ctrl+O)"
+              >
+                <span class="view-tab-label">Knowledge</span>
+              </button>
+              <button
+                type="button"
+                class="nav-item view-tab"
+                role="tab"
+                aria-selected="false"
+                tabindex="-1"
                 data-view="usage"
                 id="navUsage"
                 title="Quota &amp; Usage Dashboard"
@@ -1232,6 +1244,7 @@
           <div class="sheet-quick-actions">
             <button type="button" class="btn btn-agent btn-sm" id="btnSheetWorkspaceAgent"><svg class="ui-icon ui-icon-sparkles" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/></svg> Workspace Agent</button>
             <button type="button" class="btn btn-ghost btn-sm" id="btnSheetQaView"><svg class="ui-icon ui-icon-flask-conical" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 2v7.527a2 2 0 0 1-.211.896L4.72 20.55a1 1 0 0 0 .9 1.45h12.76a1 1 0 0 0 .9-1.45l-5.069-10.127A2 2 0 0 1 14 9.527V2"/><path d="M8.5 2h7"/><path d="M7 16.5h10"/></svg> QA Workbench</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btnSheetKnowledgeView"><svg class="ui-icon ui-icon-map" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.106 5.553a2 2 0 0 0 1.788 0l3.659-1.83A1 1 0 0 1 21 4.619v12.764a1 1 0 0 1-.553.894l-4.553 2.277a2 2 0 0 1-1.788 0l-4.212-2.106a2 2 0 0 0-1.788 0l-3.659 1.83A1 1 0 0 1 3 19.381V6.618a1 1 0 0 1 .553-.894l4.553-2.277a2 2 0 0 1 1.788 0z"/><path d="M15 5.764v15"/><path d="M9 3.236v15"/></svg> Knowledge</button>
             <button type="button" class="btn btn-ghost btn-sm" id="btnSheetUsageView"><svg class="ui-icon ui-icon-gauge" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg> Quota &amp; Usage</button>
             <button type="button" class="btn btn-ghost btn-sm" id="btnSheetTerminal"><svg class="ui-icon ui-icon-terminal" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg> Terminal</button>
             <button type="button" class="btn btn-ghost btn-sm" id="btnSheetListView"><svg class="ui-icon ui-icon-menu" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="18" y2="18"/></svg> List View</button>
@@ -1514,6 +1527,31 @@
         <button type="button" class="icon-btn" id="btnCloseChatSwitcher" data-close-modal="chatSwitcherModal" title="Close (Esc)" aria-label="Close switcher"><svg class="ui-icon ui-icon-x" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
       </div>
       <div class="chat-switcher-list" id="chatSwitcherList" role="listbox" aria-label="Matching chats"></div>
+      <div class="chat-switcher-footer muted small">
+        <span><kbd>↑</kbd><kbd>↓</kbd> navigate</span>
+        <span><kbd>↵</kbd> open</span>
+        <span><kbd>Esc</kbd> close</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Cmd/Ctrl+O Knowledge Quick Switcher Modal (FEAT-118) -->
+  <div class="modal-backdrop hidden" id="knowledgeSwitcherModal" aria-hidden="true">
+    <div class="modal chat-switcher-modal knowledge-switcher-modal" role="dialog" aria-modal="true" aria-label="Knowledge quick switcher">
+      <div class="chat-switcher-input-row">
+        <span class="chat-switcher-search-icon" aria-hidden="true"><svg class="ui-icon ui-icon-search" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg></span>
+        <input
+          type="search"
+          class="chat-switcher-input"
+          id="knowledgeSwitcherInput"
+          placeholder="Quick switch notes, tickets, or code files… (⌘O)"
+          aria-label="Search notes, tickets, and code files"
+          autocomplete="off"
+          spellcheck="false"
+        />
+        <button type="button" class="icon-btn" id="btnCloseKnowledgeSwitcher" data-close-modal="knowledgeSwitcherModal" title="Close (Esc)" aria-label="Close knowledge switcher"><svg class="ui-icon ui-icon-x" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+      </div>
+      <div class="chat-switcher-list" id="knowledgeSwitcherList" role="listbox" aria-label="Matching knowledge items"></div>
       <div class="chat-switcher-footer muted small">
         <span><kbd>↑</kbd><kbd>↓</kbd> navigate</span>
         <span><kbd>↵</kbd> open</span>

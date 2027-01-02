@@ -993,6 +993,9 @@ export function createAppServer({
           return sendJson(res, status, {
             error: err.message || 'Unexpected error',
             ...(err.code ? { code: err.code } : {}),
+            ...(err.note_path !== undefined ? { note_path: err.note_path } : {}),
+            ...(err.expected_rev_sha !== undefined ? { expected_rev_sha: err.expected_rev_sha } : {}),
+            ...(err.current_rev_sha !== undefined ? { current_rev_sha: err.current_rev_sha } : {}),
           });
         }
         return;

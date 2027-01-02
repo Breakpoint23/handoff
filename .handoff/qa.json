@@ -497,6 +497,61 @@
         ]
       },
       {
+        "id": "ui-knowledge-workbench",
+        "name": "Obsidian Knowledge Workbench, Reading View & note_update Cards",
+        "description": "Top-nav knowledge view with 3-pane Obsidian workbench (vault tree, Tag Explorer, .base/.canvas, stale filter, Properties chip editor, Reading/Source, Open in Obsidian URI, If-Match/412 banner, _agent/_handoff clone, Backlinks & Outline, Daily Note), knowledgeSwitcherModal, and note_update Approval Cards.",
+        "domain": "frontend-ui",
+        "surface": "ui",
+        "risk": "high",
+        "codePaths": ["public/js/modules/knowledge-ui.js"],
+        "routes": ["/"],
+        "lenses": ["ui-theme-console-csp", "fresh-first-run-explorer"],
+        "features": [
+          {
+            "id": "knowledge-3pane-workbench",
+            "name": "3-Pane Obsidian Knowledge Workbench & Properties Editor",
+            "description": "knowledge view backed by knowledge-ui with 4-zone + _handoff/ folder tree, FTS search, stale-doc filter, Tag Explorer, .base/.canvas list, YAML Properties chip editor, If-Match/412 conflict banner, read-only _agent/_handoff clone banner, Backlinks/Unlinked Mentions & Outline inspector, and 1-click Initialize Unified Vault Layout / + Daily Note.",
+            "surface": "ui",
+            "route": "/",
+            "codePaths": ["public/js/modules/knowledge-ui.js"],
+            "testRefs": ["test/v2-knowledge-workbench-ui.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "knowledge-view-browsing-properties-and-if-match-412",
+                "title": "knowledge view supports vault browsing, FTS search, Daily Note, Properties chip editing, and If-Match/412 conflict recovery without losing local drafts",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "testRefs": ["test/v2-knowledge-workbench-ui.test.js"]
+              },
+              {
+                "id": "knowledge-quick-switcher-modal",
+                "title": "knowledgeSwitcherModal opens on Cmd/Ctrl+O, fuzzy-ranks notes, tickets, and code files, and jumps directly to the selected entry",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/",
+                "testRefs": ["test/v2-knowledge-workbench-ui.test.js"]
+              },
+              {
+                "id": "obsidian-reading-view-and-note-update-cards",
+                "title": "Opt-in renderMarkdown({ obsidian }) leaves #123/#6366f1 untouched in normal views, caps ![[embeds]] at depth 2 with cycle detection, and mode=note_update Approval Cards display note_path, unified diff, Apply Note Update, and 409 Conflict drift banners",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "testRefs": ["test/v2-knowledge-workbench-ui.test.js"]
+              }
+            ]
+          }
+        ]
+      },
+      {
         "id": "ui-settings-themes-quota",
         "name": "Themes, Icons, Settings & Quota Dashboard",
         "description": "Theme switcher, Studio Lucide SVG icons, model/harness/security settings modals, runner pairing UI, and quota dashboard.",

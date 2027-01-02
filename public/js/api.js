@@ -10,6 +10,11 @@ export function setUnauthorizedHandler(fn) {
 async function request(path, options = {}) {
   const method = String(options.method || 'GET').toUpperCase();
   const headers = {};
+  if (options.headers && typeof options.headers === 'object') {
+    for (const [k, v] of Object.entries(options.headers)) {
+      if (v !== undefined && v !== null && v !== '') headers[k] = String(v);
+    }
+  }
   if (options.body) headers['Content-Type'] = 'application/json';
   if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS') {
     headers['X-Handoff-CSRF'] = '1';
@@ -29,6 +34,10 @@ async function request(path, options = {}) {
     const err = new Error(data.error || `Request failed (${res.status})`);
     err.status = res.status;
     err.code = data.code || '';
+    err.data = data;
+    if (data.note_path !== undefined) err.note_path = data.note_path;
+    if (data.expected_rev_sha !== undefined) err.expected_rev_sha = data.expected_rev_sha;
+    if (data.current_rev_sha !== undefined) err.current_rev_sha = data.current_rev_sha;
     throw err;
   }
   return data;
@@ -217,6 +226,69 @@ export const api = {
       method: 'POST',
       body: data,
     }),
+
+  // Unified Obsidian Knowledge Vault & Graph (FEAT-118)
+  getKnowledgeStatus: (vaultId = 'default') =>
+    request(`./api/knowledge/vault/status?vaultId=${encodeURIComponent(vaultId)}`),
+  initKnowledgeVault: (data = {}) =>
+    request('./api/knowledge/vault/init', { method: 'POST', body: data }),
+  updateKnowledgeVaultSettings: (data = {}) =>
+    request('./api/knowledge/vault/settings', { method: 'PUT', body: data }),
+  listKnowledgeNotes: ({ project = '', zone = '', limit = 500, offset = 0 } = {}) => {
+    const params = new URLSearchParams();
+    if (project && project !== 'all') params.set('project', String(project));
+    if (zone) params.set('zone', String(zone));
+    if (limit) params.set('limit', String(limit));
+    if (offset) params.set('offset', String(offset));
+    const qs = params.toString();
+    return request(`./api/knowledge/notes${qs ? `?${qs}` : ''}`);
+  },
+  getKnowledgeNote: (notePath) =>
+    request(`./api/knowledge/note?path=${encodeURIComponent(notePath)}`),
+  createKnowledgeNote: (data, { ifNoneMatch = '' } = {}) =>
+    request('./api/knowledge/notes', {
+      method: 'POST',
+      body: data,
+      headers: ifNoneMatch ? { 'If-None-Match': ifNoneMatch } : undefined,
+    }),
+  saveKnowledgeNote: (notePath, data = {}, { ifMatch = '' } = {}) =>
+    request(`./api/knowledge/notes?path=${encodeURIComponent(notePath)}`, {
+      method: 'PUT',
+      body: { ...data, path: notePath },
+      headers: ifMatch ? { 'If-Match': ifMatch } : undefined,
+    }),
+  deleteKnowledgeNote: (notePath, { ifMatch = '' } = {}) =>
+    request(`./api/knowledge/notes?path=${encodeURIComponent(notePath)}`, {
+      method: 'DELETE',
+      headers: ifMatch ? { 'If-Match': ifMatch } : undefined,
+    }),
+  queryKnowledge: ({ q = '', project = '', kind = '', limit = 20, maxDepth = 2 } = {}) => {
+    const params = new URLSearchParams();
+    if (q) params.set('q', String(q));
+    if (project && project !== 'all') params.set('project', String(project));
+    if (kind) params.set('kind', String(kind));
+    if (limit) params.set('limit', String(limit));
+    if (maxDepth !== undefined) params.set('maxDepth', String(maxDepth));
+    const qs = params.toString();
+    return request(`./api/knowledge/query${qs ? `?${qs}` : ''}`);
+  },
+  autocompleteKnowledge: ({ type = 'all', q = '', project = '', limit = 20 } = {}) => {
+    const params = new URLSearchParams();
+    if (type) params.set('type', String(type));
+    if (q) params.set('q', String(q));
+    if (project && project !== 'all') params.set('project', String(project));
+    if (limit) params.set('limit', String(limit));
+    const qs = params.toString();
+    return request(`./api/knowledge/autocomplete${qs ? `?${qs}` : ''}`);
+  },
+  getKnowledgeImpact: ({ target = '', project = '', maxDepth = 2 } = {}) => {
+    const params = new URLSearchParams();
+    if (target) params.set('target', String(target));
+    if (project && project !== 'all') params.set('project', String(project));
+    if (maxDepth !== undefined) params.set('maxDepth', String(maxDepth));
+    const qs = params.toString();
+    return request(`./api/knowledge/impact${qs ? `?${qs}` : ''}`);
+  },
 };
 
 function createResilientEventSource(url, handlers = {}) {

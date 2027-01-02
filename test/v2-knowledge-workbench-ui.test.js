@@ -1,0 +1,796 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { renderMarkdown, slugifyHeading } from '../public/js/markdown-preview.js';
+import {
+  isNoteUpdateProposal,
+  getApprovalCardBadge,
+  renderProposalActionButtonsHtml,
+  formatProposalStatusLabel,
+  renderNoteUpdateProposalMetaHtml,
+  renderNoteUpdateConflictBannerHtml,
+} from '../public/js/modules/approvals.js';
+import {
+  getApprovalCardBadge as getChatApprovalCardBadge,
+  getApprovalModeMeta,
+  buildCompactApprovalMetaPillsHtml,
+  renderCompactApprovalCardHtml,
+  renderApprovalDetailModalHtml,
+} from '../public/js/modules/chat-approvals-ui.js';
+import {
+  createKnowledgeState,
+  buildObsidianUri,
+  getDailyNotePath,
+  buildDailyNoteTemplate,
+  isReadOnlyKnowledgeZone,
+  buildCloneHumanNotePath,
+  parseNoteFrontmatterAndBody,
+  serializeNoteFrontmatterAndBody,
+  toggleMarkdownTaskCheckbox,
+  extractMarkdownOutline,
+  isNoteStale,
+  buildVaultTreeModel,
+  findUnlinkedMentions,
+  buildQuickSwitcherCandidates,
+  renderQuickSwitcherListHtml,
+  renderKnowledgeWorkbenchHtml,
+  createKnowledgeWorkbenchController,
+} from '../public/js/modules/knowledge-ui.js';
+import { MemoryDbStore, startTestServer } from './helpers/memory-db-store.js';
+
+// ============================================================================
+// 1. Opt-In Obsidian Markdown Renderer (Zero Regression + Obsidian Features)
+// ============================================================================
+
+test('FEAT-118 renderMarkdown without obsidian option leaves #123, #6366f1, [[wikilinks]], and ![[embeds]] untouched', () => {
+  const input = [
+    'Fixes #123 with accent color #6366f1 and #ff00aa.',
+    'Keep [[projects/handoff/arch]] and ![[_shared/INDEX]] literal in normal chat.',
+    'Also keep #architecture literal in normal tickets.',
+    '- [x] Checked task',
+    '- [ ] Open task',
+  ].join('\n');
+
+  const html = renderMarkdown(input);
+  assert.ok(html.includes('#123'), 'Normal mode must preserve #123');
+  assert.ok(html.includes('#6366f1'), 'Normal mode must preserve #6366f1');
+  assert.ok(html.includes('#architecture'), 'Normal mode must preserve #architecture as plain text');
+  assert.equal(html.includes('md-tag-pill'), false, 'Normal mode must NOT emit #tag pills');
+  assert.equal(html.includes('md-wikilink'), false, 'Normal mode must NOT emit wikilinks');
+  assert.equal(html.includes('md-embed'), false, 'Normal mode must NOT emit embeds');
+  assert.equal(html.includes('md-task-checkbox'), false, 'Normal mode must NOT emit interactive checkboxes');
+  assert.ok(html.includes('[[projects/handoff/arch]]'));
+  assert.ok(html.includes('![[_shared/INDEX]]'));
+  assert.ok(html.includes('☑ Checked task'));
+  assert.ok(html.includes('☐ Open task'));
+});
+
+test('FEAT-118 opt-in renderMarkdown({ obsidian }) renders wikilinks, non-numeric/non-hex #tags, callouts, checkboxes, and protects code spans', () => {
+  const known = new Set(['projects/handoff/arch', 'glossary']);
+  const md = [
+    '---',
+    'title: "Test Note"',
+    'tags: [ignored-in-body]',
+    '---',
+    '# Architecture Overview',
+    '',
+    'See [[projects/handoff/arch|Arch Doc]] and [[missing-note]] plus [[glossary#Terms]].',
+    'Tags: #architecture #api/v2 #dev_ops — NOT #123, NOT #6366f1, NOT #ff00aa, NOT #fff, NOT #f0f.',
+    'Code protected: `[[not-a-link]] #not-a-tag ![[not-an-embed]]`',
+    '',
+    '> [!tip]+ Custom Tip Title',
+    '> Callout body with FEAT-118.',
+    '',
+    '- [x] Completed item',
+    '- [ ] Pending item',
+  ].join('\n');
+
+  const html = renderMarkdown(md, {
+    obsidian: {
+      hasNote: (target) => known.has(target.toLowerCase()),
+      maxEmbedDepth: 2,
+    },
+  });
+
+  // Frontmatter stripped in reading view
+  assert.equal(html.includes('ignored-in-body'), false);
+
+  // Heading slug attribute
+  assert.ok(html.includes('id="md-h-architecture-overview"'));
+  assert.ok(html.includes('data-heading-slug="architecture-overview"'));
+
+  // Wikilinks: resolved vs unresolved + heading + alias
+  assert.ok(
+    html.includes('class="md-wikilink is-resolved" data-md-wikilink="projects/handoff/arch"') &&
+      html.includes('>Arch Doc</button>')
+  );
+  assert.ok(
+    html.includes('class="md-wikilink is-unresolved" data-md-wikilink="missing-note"')
+  );
+  assert.ok(
+    html.includes('data-md-wikilink="glossary" data-md-wikilink-heading="Terms"')
+  );
+
+  // Non-numeric / non-hex #tag pills
+  assert.ok(html.includes('class="md-tag-pill" data-md-tag="architecture"') && html.includes('>#architecture</button>'));
+  assert.ok(html.includes('class="md-tag-pill" data-md-tag="api/v2"') && html.includes('>#api/v2</button>'));
+  assert.ok(html.includes('class="md-tag-pill" data-md-tag="dev_ops"') && html.includes('>#dev_ops</button>'));
+  assert.equal(html.includes('data-md-tag="123"'), false, 'Numeric #123 must never become a tag pill');
+  assert.equal(html.includes('data-md-tag="6366f1"'), false, 'Hex #6366f1 must never become a tag pill');
+  assert.equal(html.includes('data-md-tag="ff00aa"'), false, '6-digit hex #ff00aa must never become a tag pill');
+  assert.equal(html.includes('data-md-tag="fff"'), false, 'Hex #fff must never become a tag pill');
+  assert.equal(html.includes('data-md-tag="f0f"'), false, 'Hex #f0f must never become a tag pill');
+  assert.ok(html.includes('#123'));
+  assert.ok(html.includes('#6366f1'));
+
+  // Code span protected
+  assert.ok(html.includes('<code>[[not-a-link]] #not-a-tag ![[not-an-embed]]</code>'));
+
+  // Foldable Obsidian callout reusing CALLOUT_META
+  assert.ok(html.includes('<details class="md-callout md-callout-tip is-foldable" open>'));
+  assert.ok(html.includes('Custom Tip Title'));
+  assert.ok(html.includes('data-md-open-item="FEAT-118"'));
+
+  // Interactive task checkboxes
+  assert.ok(html.includes('class="md-task-checkbox" data-md-task-index="0" checked'));
+  assert.ok(html.includes('class="md-task-checkbox" data-md-task-index="1"'));
+  assert.equal(/\son[a-z]+\s*=/i.test(html), false, 'Must never emit inline on* handlers');
+});
+
+test('FEAT-118 opt-in renderMarkdown({ obsidian }) resolves ![[embeds]], slices #heading, caps recursion at maxEmbedDepth: 2, and breaks cycles', () => {
+  const notesByKey = new Map([
+    [
+      'level1',
+      {
+        path: 'projects/handoff/level1.md',
+        title: 'Level 1',
+        content: '# Intro\nHello from L1.\n\n## Details\nDetail body.\n\n![[level2]]',
+      },
+    ],
+    [
+      'level2',
+      {
+        path: 'projects/handoff/level2.md',
+        title: 'Level 2',
+        content: 'Hello from L2.\n\n![[level3]]',
+      },
+    ],
+    [
+      'level3',
+      {
+        path: 'projects/handoff/level3.md',
+        title: 'Level 3',
+        content: 'SHOULD_NOT_APPEAR_AT_DEPTH_3',
+      },
+    ],
+    [
+      'cycle-a',
+      {
+        path: 'projects/handoff/cycle-a.md',
+        title: 'Cycle A',
+        content: 'Inside Cycle A.\n\n![[cycle-b]]',
+      },
+    ],
+    [
+      'cycle-b',
+      {
+        path: 'projects/handoff/cycle-b.md',
+        title: 'Cycle B',
+        content: 'Inside Cycle B.\n\n![[cycle-a]]',
+      },
+    ],
+  ]);
+
+  const resolveEmbed = (target) => notesByKey.get(target.toLowerCase()) || null;
+  const hasNote = (target) => notesByKey.has(target.toLowerCase());
+
+  // Depth cap at 2: root (0) -> level1 (1) -> level2 (2) -> level3 blocked
+  const depthHtml = renderMarkdown('![[level1]]', {
+    obsidian: { resolveEmbed, hasNote, maxEmbedDepth: 2, currentPath: 'root.md' },
+  });
+  assert.ok(depthHtml.includes('Hello from L1.'));
+  assert.ok(depthHtml.includes('Hello from L2.'));
+  assert.equal(depthHtml.includes('SHOULD_NOT_APPEAR_AT_DEPTH_3'), false);
+  assert.ok(depthHtml.includes('md-embed-limit'), 'Depth 3 embed must render limit placeholder');
+
+  // Heading slice: ![[level1#Details]] only embeds Details section, not # Intro
+  const headingHtml = renderMarkdown('![[level1#Details]]', {
+    obsidian: { resolveEmbed, hasNote, maxEmbedDepth: 1 },
+  });
+  assert.ok(headingHtml.includes('Detail body.'));
+  assert.equal(headingHtml.includes('Hello from L1.'), false);
+
+  // Cycle detection: cycle-a -> cycle-b -> cycle-a
+  const cycleHtml = renderMarkdown('![[cycle-a]]', {
+    obsidian: { resolveEmbed, hasNote, maxEmbedDepth: 4, currentPath: 'root.md' },
+  });
+  assert.ok(cycleHtml.includes('Inside Cycle A.'));
+  assert.ok(cycleHtml.includes('Inside Cycle B.'));
+  assert.ok(cycleHtml.includes('md-embed-cycle'), 'Cyclic embed must trigger cycle guard');
+
+  // Sibling embeds of the same note must NOT falsely trigger cycle detection
+  const siblingHtml = renderMarkdown('![[level2]]\n\n![[level2]]', {
+    obsidian: { resolveEmbed, hasNote, maxEmbedDepth: 2, currentPath: 'root.md' },
+  });
+  assert.equal(siblingHtml.includes('md-embed-cycle'), false);
+  const matches = siblingHtml.match(/Hello from L2\./g) || [];
+  assert.equal(matches.length, 2, 'Both sibling embeds must render cleanly');
+});
+
+// ============================================================================
+// 2. mode = 'note_update' Approval Cards & 409 Conflict Feedback
+// ============================================================================
+
+test('FEAT-118 mode=note_update approval badges, meta pills, action buttons, status labels, diff preview, and 409 Conflict banner', () => {
+  const prop = {
+    id: 'prop-nu-1',
+    mode: 'note_update',
+    item_id: 'FEAT-118',
+    status: 'pending',
+    title: 'Update architecture doc with knowledge workbench',
+    summary: 'Documents the 3-pane Obsidian Knowledge workbench.',
+    author: 'agent:agy',
+    payload: {
+      note_path: 'projects/handoff/architecture.md',
+      expected_rev_sha: 'abcdef1234567890abcdef1234567890',
+      diff_summary: 'Added 3-pane workbench section',
+      patch: [
+        '--- a/projects/handoff/architecture.md',
+        '+++ b/projects/handoff/architecture.md',
+        '@@ -1,2 +1,4 @@',
+        ' # Architecture',
+        '-Old section',
+        '+New 3-pane Knowledge Workbench',
+        '+Properties Editor',
+      ].join('\n'),
+    },
+  };
+
+  assert.equal(isNoteUpdateProposal(prop), true);
+
+  // Badge parity across approvals.js & chat-approvals-ui.js
+  const badge = getApprovalCardBadge(prop);
+  assert.deepEqual(getChatApprovalCardBadge(prop), badge);
+  assert.deepEqual(getApprovalModeMeta(prop), badge);
+  assert.equal(badge.key, 'note_update');
+  assert.equal(badge.label, 'Note Update');
+  assert.equal(badge.pillClass, 'is-note-update');
+  assert.equal(badge.isBlocker, false);
+
+  // Action buttons
+  const btnsHtml = renderProposalActionButtonsHtml(prop, { sizeClass: 'btn-sm' });
+  assert.ok(btnsHtml.includes('Apply Note Update'));
+  assert.ok(btnsHtml.includes('data-approve="prop-nu-1"'));
+  assert.ok(btnsHtml.includes('data-approve-kind="note_update"'));
+  assert.ok(btnsHtml.includes('data-open-knowledge-note="projects/handoff/architecture.md"'));
+  assert.ok(btnsHtml.includes('Dismiss'));
+
+  // Compact meta pills
+  const pillsHtml = buildCompactApprovalMetaPillsHtml(prop);
+  assert.ok(pillsHtml.includes('projects/handoff/architecture.md'));
+  assert.ok(pillsHtml.includes('base:abcdef12'));
+  assert.ok(pillsHtml.includes('+2 -1'));
+
+  // Compact chat card
+  const compactHtml = renderCompactApprovalCardHtml(prop);
+  assert.ok(compactHtml.includes('is-note-update-proposal'));
+  assert.ok(compactHtml.includes('Apply Note Update'));
+  assert.ok(compactHtml.includes('data-note-update-conflict="prop-nu-1"'));
+
+  // Detail modal includes unified diff preview & note_path
+  const detail = renderApprovalDetailModalHtml({ prop });
+  assert.ok(detail.bodyHtml.includes('projects/handoff/architecture.md'));
+  assert.ok(detail.bodyHtml.includes('note-update-diff-preview'));
+  assert.ok(detail.bodyHtml.includes('New 3-pane Knowledge Workbench'));
+  assert.ok(detail.footerHtml.includes('Apply Note Update'));
+
+  // 409 Conflict drift banner
+  const conflictBanner = renderNoteUpdateConflictBannerHtml({
+    message: 'Revision drifted on disk',
+    note_path: 'projects/handoff/architecture.md',
+    expected_rev_sha: 'abcdef123456',
+    current_rev_sha: '999999888888',
+  });
+  assert.ok(conflictBanner.includes('409 Conflict'));
+  assert.ok(conflictBanner.includes('abcdef123456'));
+  assert.ok(conflictBanner.includes('999999888888'));
+  assert.ok(conflictBanner.includes('Inspect Latest Note'));
+
+  // Meta renderer with conflictError injects banner immediately
+  const metaWithConflict = renderNoteUpdateProposalMetaHtml(prop, {
+    conflictError: {
+      note_path: 'projects/handoff/architecture.md',
+      expected_rev_sha: 'abcdef12',
+      current_rev_sha: 'fedcba98',
+      message: 'Drifted',
+    },
+  });
+  assert.ok(metaWithConflict.includes('409 Conflict'));
+
+  // Resolved status label
+  const resolvedLabel = formatProposalStatusLabel({
+    mode: 'note_update',
+    status: 'approved',
+    payload: {
+      resolution: {
+        outcome: 'note_updated',
+        note_path: 'projects/handoff/architecture.md',
+      },
+    },
+  });
+  assert.equal(resolvedLabel, 'approved · updated projects/handoff/architecture.md');
+});
+
+test('FEAT-118 server HTTP 409 Conflict returns structured note_path, expected_rev_sha, and current_rev_sha on drifted note_update approval', async () => {
+  const store = new MemoryDbStore();
+  await store.createProject({ slug: 'handoff', name: 'Handoff', color: '#6366f1' });
+  const initial = await store.indexKnowledgeNote({
+    path: 'projects/handoff/guide.md',
+    content: '# Guide\nVersion 1\n',
+  });
+  const propRes = await store.createProposal({
+    mode: 'note_update',
+    title: 'Update guide',
+    summary: 'Update to v2',
+    payload: {
+      note_path: 'projects/handoff/guide.md',
+      expected_rev_sha: initial.note.rev_sha,
+      content: '# Guide\nVersion 2 from agent\n',
+    },
+  });
+
+  // Human concurrently edits the note before approving -> rev_sha drifts
+  const drifted = await store.indexKnowledgeNote({
+    path: 'projects/handoff/guide.md',
+    content: '# Guide\nVersion 2 from human\n',
+  });
+
+  const { server, baseUrl } = await startTestServer(store, {
+    auth: { passwordHash: '', password: '' },
+    runnerToken: '',
+  });
+  try {
+    const res = await fetch(`${baseUrl}/api/proposals/${propRes.proposal.id}/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(res.status, 409);
+    const body = await res.json();
+    assert.equal(body.code, 'NOTE_REV_SHA_CONFLICT');
+    assert.equal(body.note_path, 'projects/handoff/guide.md');
+    assert.equal(body.expected_rev_sha, initial.note.rev_sha);
+    assert.equal(body.current_rev_sha, drifted.note.rev_sha);
+  } finally {
+    await new Promise((r) => server.close(r));
+  }
+});
+
+// ============================================================================
+// 3. 3-Pane Obsidian Knowledge Workbench Pure Helpers & Controller
+// ============================================================================
+
+test('FEAT-118 Knowledge pure helpers: Obsidian URI encoding, Daily Note, Frontmatter Properties, Outline, Task toggle, Clone path', () => {
+  // Strictly encodeURIComponent-safe Obsidian URI
+  const uri = buildObsidianUri({
+    vaultName: 'My Vault & Notes #1',
+    notePath: 'projects/handoff/API & Auth #2?.md',
+  });
+  assert.equal(
+    uri,
+    'obsidian://open?vault=My%20Vault%20%26%20Notes%20%231&file=projects%2Fhandoff%2FAPI%20%26%20Auth%20%232%3F.md'
+  );
+  assert.equal(buildObsidianUri({ vaultName: 'v', notePath: '' }), '');
+
+  // Daily Note path & template
+  const d = new Date(2027, 0, 5); // Jan 5, 2027 local
+  assert.equal(getDailyNotePath(d), '_daily/2027-01-05.md');
+  const dailyTpl = buildDailyNoteTemplate('2027-01-05');
+  assert.ok(dailyTpl.includes('type: daily'));
+  assert.ok(dailyTpl.includes('# 2027-01-05'));
+
+  // Read-only zone detection & Clone to Human Note path
+  assert.equal(isReadOnlyKnowledgeZone('agent'), true);
+  assert.equal(isReadOnlyKnowledgeZone('handoff'), true);
+  assert.equal(isReadOnlyKnowledgeZone('_agent/handoff/overview.md'), true);
+  assert.equal(isReadOnlyKnowledgeZone('_handoff/handoff/FEAT-118.md'), true);
+  assert.equal(isReadOnlyKnowledgeZone('projects/handoff/overview.md'), false);
+  assert.equal(isReadOnlyKnowledgeZone('_daily/2027-01-05.md'), false);
+
+  assert.equal(
+    buildCloneHumanNotePath('_agent/handoff/overview.md', []),
+    'projects/handoff/overview.md'
+  );
+  assert.equal(
+    buildCloneHumanNotePath('_agent/handoff/overview.md', ['projects/handoff/overview.md']),
+    'projects/handoff/overview-copy.md'
+  );
+  assert.equal(
+    buildCloneHumanNotePath('_handoff/handoff/FEAT-118.md', []),
+    'projects/handoff/FEAT-118.md'
+  );
+
+  // Frontmatter Properties parse & serialize (preserving unknown keys & blocking __proto__)
+  const rawNote = [
+    '---',
+    'title: "Knowledge Graph"',
+    'type: spec',
+    'status: active',
+    'project: handoff',
+    'tags: [obsidian, graph]',
+    'items:',
+    '  - FEAT-115',
+    '  - FEAT-118',
+    'code_paths: [src/routes/knowledge.js]',
+    'supersedes: [_shared/old-spec.md]',
+    'custom_owner: alice',
+    '__proto__: polluted',
+    '---',
+    '# Heading One',
+    '',
+    '- [ ] First task',
+    '- [x] Second task',
+    '',
+    '```markdown',
+    '# Not a heading',
+    '- [ ] Not a real task',
+    '```',
+    '',
+    '## Sub Section',
+  ].join('\n');
+
+  const parsed = parseNoteFrontmatterAndBody(rawNote);
+  assert.equal(parsed.hasFrontmatter, true);
+  assert.equal(parsed.frontmatter.type, 'spec');
+  assert.equal(parsed.frontmatter.status, 'active');
+  assert.equal(parsed.frontmatter.project, 'handoff');
+  assert.deepEqual(parsed.frontmatter.tags, ['obsidian', 'graph']);
+  assert.deepEqual(parsed.frontmatter.items, ['FEAT-115', 'FEAT-118']);
+  assert.deepEqual(parsed.frontmatter.code_paths, ['src/routes/knowledge.js']);
+  assert.deepEqual(parsed.frontmatter.supersedes, ['_shared/old-spec.md']);
+  assert.equal(parsed.frontmatter.custom_owner, 'alice');
+  assert.equal(Object.hasOwn(parsed.frontmatter, '__proto__'), false);
+
+  const reserialized = serializeNoteFrontmatterAndBody(
+    { ...parsed.frontmatter, tags: [...parsed.frontmatter.tags, 'ui'] },
+    parsed.body
+  );
+  const reparsed = parseNoteFrontmatterAndBody(reserialized);
+  assert.deepEqual(reparsed.frontmatter.tags, ['obsidian', 'graph', 'ui']);
+  assert.equal(reparsed.frontmatter.custom_owner, 'alice');
+
+  // Task checkbox toggle skips fenced code blocks
+  const toggled = toggleMarkdownTaskCheckbox(rawNote, 0, true);
+  assert.ok(toggled.includes('- [x] First task'));
+  assert.ok(toggled.includes('- [ ] Not a real task'), 'Fenced code block task must stay untouched');
+
+  // Document Outline skips frontmatter & fenced code blocks and matches slugifyHeading
+  const outline = extractMarkdownOutline(rawNote);
+  assert.deepEqual(
+    outline.map((h) => ({ level: h.level, text: h.text, slug: h.slug })),
+    [
+      { level: 1, text: 'Heading One', slug: slugifyHeading('Heading One') },
+      { level: 2, text: 'Sub Section', slug: slugifyHeading('Sub Section') },
+    ]
+  );
+});
+
+test('FEAT-118 Vault Tree, Stale Filter, Tag Explorer, .base/.canvas list, Unlinked Mentions & Quick Switcher', () => {
+  const syncState = { repo_head_shas: { handoff: 'aaaa1111bbbb2222' } };
+  const notes = [
+    {
+      path: '_daily/2027-01-02.md',
+      zone: 'daily',
+      project: '',
+      title: '2027-01-02',
+      frontmatter: { tags: ['daily'] },
+      body: '# 2027-01-02\nDiscussed Knowledge Workbench architecture today.',
+    },
+    {
+      path: '_shared/INDEX.md',
+      zone: 'shared',
+      project: '',
+      title: 'Workspace Index',
+      frontmatter: { tags: ['index'] },
+      body: '# Workspace Index\nLinks to [[projects/handoff/workbench]].',
+    },
+    {
+      path: 'projects/handoff/workbench.md',
+      zone: 'project',
+      project: 'handoff',
+      title: 'Knowledge Workbench',
+      frontmatter: { tags: ['obsidian', 'ui'], status: 'active' },
+      last_verified_commit: 'deadbeef00001111',
+      body: '# Knowledge Workbench\nBody with #frontend tag.',
+    },
+    {
+      path: 'projects/handoff/roadmap.base',
+      zone: 'project',
+      project: 'handoff',
+      title: 'roadmap.base',
+      frontmatter: {},
+      body: 'views: []',
+    },
+    {
+      path: 'projects/handoff/arch.canvas',
+      zone: 'project',
+      project: 'handoff',
+      title: 'arch.canvas',
+      frontmatter: {},
+      body: '{"nodes":[],"edges":[]}',
+    },
+    {
+      path: '_agent/handoff/ARCHITECTURE.md',
+      zone: 'agent',
+      project: 'handoff',
+      title: 'Agent Architecture',
+      frontmatter: { status: 'stale' },
+      body: '# Agent Architecture',
+    },
+    {
+      path: '_handoff/handoff/FEAT-118.md',
+      zone: 'handoff',
+      project: 'handoff',
+      title: 'FEAT-118',
+      frontmatter: {},
+      body: '# FEAT-118',
+    },
+    {
+      path: 'projects/other-repo/notes.md',
+      zone: 'project',
+      project: 'other-repo',
+      title: 'Other Repo',
+      frontmatter: {},
+      body: '# Other',
+    },
+  ];
+
+  // Stale detection (commit drift + explicit status: stale)
+  assert.equal(isNoteStale(notes[2], syncState).stale, true);
+  assert.equal(isNoteStale(notes[5], syncState).stale, true);
+  assert.equal(isNoteStale(notes[1], syncState).stale, false);
+
+  // Scoped to 'handoff' excludes 'other-repo' while keeping _daily and _shared
+  const tree = buildVaultTreeModel(notes, { activeProject: 'handoff', syncState });
+  assert.equal(tree.totalCount, 7);
+  assert.equal(tree.staleCount, 2);
+  assert.deepEqual(
+    tree.zones.map((z) => z.id),
+    ['daily', 'shared', 'project', 'agent', 'handoff']
+  );
+  assert.deepEqual(
+    tree.specialFiles.map((f) => f.name),
+    ['arch.canvas', 'roadmap.base']
+  );
+  assert.ok(tree.tags.some((t) => t.tag === 'obsidian' && t.count === 1));
+  assert.ok(tree.tags.some((t) => t.tag === 'frontend' && t.count === 1));
+
+  // Stale-only filter
+  const staleTree = buildVaultTreeModel(notes, {
+    activeProject: 'handoff',
+    staleOnly: true,
+    syncState,
+  });
+  assert.equal(staleTree.visibleCount, 2);
+
+  // Unlinked mentions: _daily/2027-01-02.md mentions "Knowledge Workbench" unlinked, while _shared/INDEX.md is linked
+  const unlinked = findUnlinkedMentions(notes[2], notes, [
+    { src_id: 'note:_shared/INDEX.md', dst_id: 'note:projects/handoff/workbench.md', rel_type: 'wikilink' },
+  ]);
+  assert.equal(unlinked.length, 1);
+  assert.equal(unlinked[0].path, '_daily/2027-01-02.md');
+
+  // Quick Switcher fuzzy ranking across notes + items + code
+  const candidates = buildQuickSwitcherCandidates({
+    query: 'work',
+    notes,
+    items: [
+      { id: 'FEAT-118', title: 'Knowledge Workbench UI', project: 'handoff', type: 'feature', status: 'todo' },
+      { id: 'AGENT-HANDOFF', title: 'Handoff Agent', project: 'handoff', type: 'agent', status: 'in_progress' },
+    ],
+    codeNodes: [{ id: 'code:handoff:public/js/modules/knowledge-ui.js', path: 'public/js/modules/knowledge-ui.js', title: 'knowledge-ui.js', project: 'handoff' }],
+    activeProject: 'handoff',
+  });
+  assert.ok(candidates.some((c) => c.kind === 'note' && c.id === 'projects/handoff/workbench.md'));
+  assert.ok(candidates.some((c) => c.kind === 'item' && c.id === 'FEAT-118'));
+  assert.equal(candidates.some((c) => c.id === 'AGENT-HANDOFF'), false, 'System agent channels excluded');
+
+  const swHtml = renderQuickSwitcherListHtml(candidates, 0);
+  assert.ok(swHtml.includes('data-kn-switch-kind='));
+  assert.equal(/\son[a-z]+\s*=/i.test(swHtml), false);
+});
+
+test('FEAT-118 renderKnowledgeWorkbenchHtml covers empty-state init, read-only _agent/_handoff banners, 412 conflict banner, and strict CSP/XSS safety', () => {
+  // 1. Uninitialized vault empty state -> 1-click Initialize Unified Vault Layout
+  const emptyState = createKnowledgeState();
+  emptyState.status = { settings: { initialized: false }, syncState: null, stats: {} };
+  const emptyHtml = renderKnowledgeWorkbenchHtml(emptyState);
+  assert.ok(emptyHtml.includes('Initialize Unified Vault Layout'));
+  assert.ok(emptyHtml.includes('data-kn-action="init-vault"'));
+
+  // 2. Active read-only _agent/ note with XSS title + 412 conflict banner
+  const xss = '"><script>alert(1)</script>';
+  const activeState = createKnowledgeState();
+  activeState.status = {
+    settings: { initialized: true, vaultName: 'Work Vault' },
+    syncState: { repo_head_shas: { handoff: 'head1234' } },
+    stats: {},
+  };
+  activeState.activeNote = {
+    path: '_agent/handoff/overview.md',
+    zone: 'agent',
+    project: 'handoff',
+    title: `Overview ${xss}`,
+    rev_sha: 'oldsha123456',
+    body: '---\ntype: architecture\nstatus: active\nproject: handoff\ntags: [wiki]\n---\n# Title\nBody text',
+  };
+  activeState.notes = [activeState.activeNote];
+  activeState.selectedPath = activeState.activeNote.path;
+  activeState.draftContent = activeState.activeNote.body;
+  activeState.conflict412 = {
+    notePath: '_agent/handoff/overview.md',
+    expectedRevSha: 'oldsha123456',
+    currentRevSha: 'newsha987654',
+    message: 'Stale write rejected',
+  };
+
+  const fullHtml = renderKnowledgeWorkbenchHtml(activeState, {
+    projects: [{ slug: 'handoff', name: 'Handoff' }],
+    activeProject: 'handoff',
+  });
+  assert.ok(fullHtml.includes('Clone to Human Note'));
+  assert.ok(fullHtml.includes('412 Precondition Failed'));
+  assert.ok(fullHtml.includes('oldsha123456'));
+  assert.ok(fullHtml.includes('newsha987654'));
+  assert.ok(
+    fullHtml.includes('obsidian://open?vault=Work%20Vault&amp;file=_agent%2Fhandoff%2Foverview.md')
+  );
+  assert.equal(fullHtml.includes('<script>alert(1)</script>'), false, 'XSS must be strictly escaped');
+  assert.equal(/\son[a-z]+\s*=/i.test(fullHtml), false, 'Must have zero inline on* event handlers');
+});
+
+test('FEAT-118 controller enforces If-Match on save, surfaces 412 conflict preserving local draft, and supports Daily Note creation', async () => {
+  const savedCalls = [];
+  const createdCalls = [];
+  const toasts = [];
+  let should412 = true;
+
+  const mockApi = {
+    async getKnowledgeStatus() {
+      return { settings: { initialized: true, vaultName: 'test-vault' }, syncState: {}, stats: {} };
+    },
+    async listKnowledgeNotes() {
+      return {
+        notes: [
+          {
+            path: 'projects/handoff/spec.md',
+            zone: 'project',
+            project: 'handoff',
+            title: 'Spec',
+            rev_sha: 'rev-111',
+            frontmatter: {},
+            body: '# Spec\nOriginal',
+          },
+        ],
+      };
+    },
+    async getKnowledgeNote(notePath) {
+      return {
+        note: {
+          path: notePath,
+          zone: notePath.startsWith('_daily/') ? 'daily' : 'project',
+          project: notePath.startsWith('_daily/') ? '' : 'handoff',
+          title: 'Spec',
+          rev_sha: 'rev-111',
+          frontmatter: {},
+          body: '# Spec\nOriginal',
+        },
+        inboundEdges: [],
+        outboundEdges: [],
+      };
+    },
+    async saveKnowledgeNote(notePath, data, opts) {
+      savedCalls.push({ notePath, data, opts });
+      if (should412) {
+        const err = new Error('If-Match mismatch');
+        err.status = 412;
+        err.code = 'PRECONDITION_FAILED';
+        err.current_rev_sha = 'rev-222';
+        throw err;
+      }
+      return {
+        note: {
+          path: notePath,
+          zone: 'project',
+          project: 'handoff',
+          title: 'Spec',
+          rev_sha: 'rev-333',
+          frontmatter: {},
+          body: data.content,
+        },
+      };
+    },
+    async createKnowledgeNote(data, opts) {
+      createdCalls.push({ data, opts });
+      return {
+        note: {
+          path: data.path,
+          zone: 'daily',
+          project: '',
+          title: data.path,
+          rev_sha: 'rev-daily',
+          frontmatter: { type: 'daily' },
+          body: data.content,
+        },
+      };
+    },
+  };
+
+  const state = {
+    view: 'knowledge',
+    project: 'handoff',
+    projects: [{ slug: 'handoff', name: 'Handoff' }],
+    items: [],
+    knowledge: createKnowledgeState(),
+  };
+
+  const controller = createKnowledgeWorkbenchController({
+    api: mockApi,
+    getState: () => state,
+    getContainer: () => null,
+    showToast: (msg, kind) => toasts.push({ msg, kind }),
+  });
+
+  await controller.refreshView();
+  assert.equal(state.knowledge.selectedPath, 'projects/handoff/spec.md');
+
+  // Simulate user editing draft and saving -> sends If-Match and hits 412 Conflict
+  state.knowledge.draftContent = '# Spec\nMy unsaved local edits';
+  state.knowledge.dirty = true;
+  await controller.saveActiveNote();
+
+  assert.equal(savedCalls.length, 1);
+  assert.equal(savedCalls[0].opts.ifMatch, '"rev-111"');
+  assert.ok(state.knowledge.conflict412, '412 must populate conflict412 banner state');
+  assert.equal(state.knowledge.conflict412.currentRevSha, 'rev-222');
+  assert.equal(
+    state.knowledge.draftContent,
+    '# Spec\nMy unsaved local edits',
+    '412 conflict must preserve user draft'
+  );
+
+  // Overwrite retry using server current_rev_sha succeeds and clears conflict412
+  should412 = false;
+  await controller.saveActiveNote({ overwriteRevSha: state.knowledge.conflict412.currentRevSha });
+  assert.equal(savedCalls.length, 2);
+  assert.equal(savedCalls[1].opts.ifMatch, '"rev-222"');
+  assert.equal(state.knowledge.conflict412, null);
+  assert.equal(state.knowledge.dirty, false);
+  assert.equal(state.knowledge.activeNote.rev_sha, 'rev-333');
+
+  // 1-click + Daily Note creation
+  await controller.openOrCreateDailyNote();
+  assert.equal(createdCalls.length, 1);
+  assert.match(createdCalls[0].data.path, /^_daily\/\d{4}-\d{2}-\d{2}\.md$/);
+  assert.equal(createdCalls[0].opts.ifNoneMatch, '*');
+
+  // Static CSP check across all FEAT-118 touched frontend files
+  for (const rel of [
+    'public/index.html',
+    'public/js/markdown-preview.js',
+    'public/js/modules/approvals.js',
+    'public/js/modules/chat-approvals-ui.js',
+    'public/js/modules/knowledge-ui.js',
+  ]) {
+    const src = fs.readFileSync(path.resolve(rel), 'utf8');
+    assert.equal(
+      /<[^>]*\son[a-z]+\s*=\s*['"]/i.test(src),
+      false,
+      `${rel} must have zero inline HTML on* handlers`
+    );
+  }
+  assert.ok(toasts.some((t) => t.kind === 'error' && t.msg.includes('412')));
+  assert.ok(toasts.some((t) => t.kind === 'success'));
+});

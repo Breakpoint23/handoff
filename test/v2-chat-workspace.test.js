@@ -432,7 +432,7 @@ test('FEAT-065 static regression checks: Style 3 nav, unified Tasks, docked draw
   assert.ok(viewTabsMatch, 'Expected #viewTabs container');
   const tabsHtml = viewTabsMatch[1];
   const tabOrder = [...tabsHtml.matchAll(/id="(nav[A-Za-z]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(tabOrder, ['navInbox', 'navBoard', 'navProposals', 'navRunners', 'navQa', 'navUsage']);
+  assert.deepEqual(tabOrder, ['navInbox', 'navBoard', 'navProposals', 'navRunners', 'navQa', 'navKnowledge', 'navUsage']);
   assert.ok(tabsHtml.includes('id="runnerStatusDot"'), '#navRunners must carry #runnerStatusDot');
   assert.ok(tabsHtml.includes('id="runnerActiveBadge"'), '#navRunners must carry #runnerActiveBadge');
   assert.ok(tabsHtml.includes('id="qaAlertBadge"'), '#navQa must carry #qaAlertBadge');

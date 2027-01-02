@@ -20,6 +20,8 @@ import {
   isAcpPermissionProposal,
   isAgentPlanProposal,
   isClarifyProposal,
+  isNoteUpdateProposal,
+  getApprovalCardBadge,
   isProposalLiveBlocker,
   isNonMainBaseBranch,
   formatAcpOptionLabel,
@@ -27,6 +29,7 @@ import {
   formatPrLinkLabel,
   sanitizeExternalUrl,
   renderMergeProposalMetaHtml,
+  renderNoteUpdateProposalMetaHtml,
   renderProposalActionButtonsHtml,
   formatProposalStatusLabel,
   getProposalCardStatusClass,
@@ -230,88 +233,10 @@ export function normalizeEffectiveProposal(prop, msg = null) {
   };
 }
 
+export { getApprovalCardBadge };
+
 export function getApprovalModeMeta(prop) {
-  if (isAcpPermissionProposal(prop)) {
-    return {
-      key: 'acp_permission',
-      iconName: 'lock',
-      icon: renderIcon('lock', { size: 14 }),
-      label: 'Permission',
-      pillClass: 'is-blocker is-acp',
-      isBlocker: true,
-    };
-  }
-  if (isClarifyProposal(prop)) {
-    return {
-      key: 'clarify',
-      iconName: 'clipboard-list',
-      icon: renderIcon('clipboard-list', { size: 14 }),
-      label: 'Clarify',
-      pillClass: 'is-blocker is-clarify',
-      isBlocker: true,
-    };
-  }
-  const mode = String(prop?.mode || 'update').toLowerCase();
-  if (mode === 'merge') {
-    return {
-      key: 'merge',
-      iconName: 'git-merge',
-      icon: renderIcon('git-merge', { size: 14 }),
-      label: 'Merge',
-      pillClass: 'is-merge is-blocker',
-      isBlocker: true,
-    };
-  }
-  if (mode === 'dispatch') {
-    return {
-      key: 'dispatch',
-      iconName: 'rocket',
-      icon: renderIcon('rocket', { size: 14 }),
-      label: 'Dispatch',
-      pillClass: 'is-dispatch',
-      isBlocker: false,
-    };
-  }
-  if (mode === 'plan') {
-    const isAgentPlan = isAgentPlanProposal(prop);
-    const iconName = isAgentPlan ? 'map' : 'clipboard-list';
-    return {
-      key: 'plan',
-      iconName,
-      icon: renderIcon(iconName, { size: 14 }),
-      label: isAgentPlan ? 'Agent Plan' : 'Ticket Plan',
-      pillClass: isAgentPlan ? 'is-plan is-agent-plan' : 'is-plan',
-      isBlocker: false,
-    };
-  }
-  if (mode === 'create') {
-    return {
-      key: 'create',
-      iconName: 'plus',
-      icon: renderIcon('plus', { size: 14 }),
-      label: 'New Ticket',
-      pillClass: 'is-create',
-      isBlocker: false,
-    };
-  }
-  if (mode === 'approval') {
-    return {
-      key: 'approval',
-      iconName: 'hand',
-      icon: renderIcon('hand', { size: 14 }),
-      label: 'Approval',
-      pillClass: 'is-blocker is-approval',
-      isBlocker: true,
-    };
-  }
-  return {
-    key: 'update',
-    iconName: 'pencil',
-    icon: renderIcon('pencil', { size: 14 }),
-    label: 'Update',
-    pillClass: 'is-update',
-    isBlocker: false,
-  };
+  return getApprovalCardBadge(prop);
 }
 
 export function buildCompactApprovalMetaPillsHtml(prop, msg = null) {
@@ -424,6 +349,38 @@ export function buildCompactApprovalMetaPillsHtml(prop, msg = null) {
     return pills.join('');
   }
 
+  if (mode === 'note_update') {
+    const notePath = String(payload.note_path ?? payload.notePath ?? '').trim();
+    const expectedSha = String(payload.expected_rev_sha ?? payload.expectedRevSha ?? '').trim();
+    const patch = typeof payload.patch === 'string' ? payload.patch : '';
+    if (notePath) {
+      pills.push(
+        `<span class="approval-meta-pill is-code is-note-path" title="${escapeHtml(notePath)}">${escapeHtml(truncateText(notePath, 46))}</span>`
+      );
+    }
+    if (expectedSha) {
+      pills.push(
+        `<span class="approval-meta-pill is-code" title="Expected rev_sha: ${escapeHtml(expectedSha)}">base:${escapeHtml(expectedSha.slice(0, 8))}</span>`
+      );
+    } else {
+      pills.push('<span class="approval-meta-pill">new note</span>');
+    }
+    if (patch) {
+      let adds = 0;
+      let dels = 0;
+      for (const line of patch.split('\n')) {
+        if (line.startsWith('+') && !line.startsWith('+++')) adds += 1;
+        else if (line.startsWith('-') && !line.startsWith('---')) dels += 1;
+      }
+      if (adds > 0 || dels > 0) {
+        pills.push(
+          `<span class="approval-meta-pill is-code">+${adds} -${dels}</span>`
+        );
+      }
+    }
+    return pills.join('');
+  }
+
   if (mode === 'update') {
     const diffFields = (prop.itemDiffs || [])
       .flatMap((d) => (Array.isArray(d?.changes) ? d.changes.map((c) => c.field) : []))
@@ -484,6 +441,17 @@ function getCompactPreviewText(prop, msg = null) {
   if (isAcpPermissionProposal(prop)) {
     const raw = payload.description || payload.command || payload.filePath || prop.summary || msg?.content || '';
     return stripMarkdownPreview(raw, 130);
+  }
+  if (isNoteUpdateProposal(prop)) {
+    const raw =
+      payload.diff_summary ||
+      payload.diffSummary ||
+      prop.summary ||
+      payload.note_path ||
+      payload.notePath ||
+      prop.title ||
+      '';
+    return stripMarkdownPreview(raw, 135);
   }
   if (prop?.mode === 'dispatch') {
     const raw = payload.instructions || payload.prompt || prop.summary || msg?.content || '';
@@ -554,6 +522,7 @@ export function renderCompactApprovalCardHtml(
   const isAcpPerm = isAcpPermissionProposal(effectiveProp);
   const isClarify = isClarifyProposal(effectiveProp);
   const isMerge = mode === 'merge';
+  const isNoteUpdate = mode === 'note_update';
   const isDispatch = mode === 'dispatch';
   const isBlocker = isProposalLiveBlocker(effectiveProp);
   const planHealth = mode === 'plan' ? getPlanReviewHealth(effectiveProp, msg) : { status: 'none' };
@@ -583,6 +552,7 @@ export function renderCompactApprovalCardHtml(
     isClarify ? 'is-clarify-proposal' : '',
     isBlocker ? 'is-live-blocker' : '',
     isMerge ? 'is-merge-proposal' : '',
+    isNoteUpdate ? 'is-note-update-proposal' : '',
     isDispatch ? 'is-dispatch-proposal' : '',
     isPlanWarning ? 'is-plan-warning' : '',
     planHealth.status === 'unreviewed' ? 'is-plan-unreviewed' : '',
@@ -638,6 +608,7 @@ export function renderCompactApprovalCardHtml(
         </div>
       </div>
       ${planWarningBannerHtml}
+      ${isNoteUpdate && propId ? `<div class="note-update-conflict-slot hidden" data-note-update-conflict="${escapeHtml(propId)}"></div>` : ''}
       <div class="chat-approval-compact-line2">
         <span class="chat-approval-compact-preview" title="${escapeHtml(previewText)}">${escapeHtml(previewText || effectiveProp.title)}</span>
         <div class="chat-approval-actions is-compact-actions">
@@ -965,6 +936,7 @@ export function renderApprovalDetailModalHtml({
   const isAcpPerm = isAcpPermissionProposal(effectiveProp);
   const isClarify = isClarifyProposal(effectiveProp);
   const isMerge = mode === 'merge';
+  const isNoteUpdate = mode === 'note_update';
   const isDispatch = mode === 'dispatch';
   const meta = getApprovalModeMeta(effectiveProp);
   const statusLabel = formatProposalStatusLabel(prop || effectiveProp, msg);
@@ -1040,6 +1012,10 @@ export function renderApprovalDetailModalHtml({
 
   if (isMerge) {
     bodySections.push(renderMergeProposalMetaHtml(effectiveProp, { planFlowFiles }));
+  }
+
+  if (isNoteUpdate) {
+    bodySections.push(renderNoteUpdateProposalMetaHtml(effectiveProp));
   }
 
   if (isAcpPerm) {
