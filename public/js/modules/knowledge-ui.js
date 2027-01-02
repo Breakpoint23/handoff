@@ -1,14 +1,16 @@
 /**
- * Obsidian-Style 3-Pane Knowledge Workbench UI & Controller (FEAT-118)
+ * Confluence-Style 2-Pane Knowledge Workbench UI & Controller (FEAT-121)
  *
  * - Pure ESM, zero DOM dependencies in all view-model & HTML helpers for direct unit testing
  * - Strictly CSP-compliant (zero inline on* handlers, strict escaping)
- * - Left Rail: 4-zone + _handoff/ folder tree, FTS search, Stale-doc filter, Tag Explorer, .base/.canvas list
- * - Center Pane: Structured YAML Properties chip editor, Reading/Source toggle (CM6 slot ready for Ticket 5/6),
- *   strictly encoded obsidian://open URI, If-Match/412 conflict banner, read-only _agent/_handoff banners with
- *   "Clone to Human Note", and 1-click "Initialize Unified Vault Layout" empty state
- * - Right Inspector: Tabbed Backlinks & Unlinked Mentions + Document Outline (TOC)
- * - Quick Capture: Cmd/Ctrl+O Quick Switcher (notes + tickets + code) and 1-click + Daily Note
+ * - Default 2-Pane Layout (248px nested Page Tree + centered max-width 760px / ~70ch readable prose canvas;
+ *   full-bleed width for .base, .canvas, and Global Graph)
+ * - Right Inspector omitted from DOM & Local Graph mount/query gated until opened via Inspector (N) toggle
+ * - Properties collapsed by default into a quiet 1-line metadata chip row beneath a single deduplicated 28px H1 title
+ * - Crisp Reading View default with working Edit -> Live Preview (or Source for .base/.canvas), Save/Done
+ *   (preserving 412 Conflict handling), hidden Edit on read-only _agent/_handoff (preserving Clone to Human Note),
+ *   and '⋯' page menu (Source Mode / Open in Obsidian / Copy Path / Delete Page)
+ * - Non-blocking background preloadEditor() strictly once on first Knowledge tab open
  */
 
 import {
@@ -19,6 +21,10 @@ import {
 } from '../markdown-preview.js';
 import { renderIcon } from './icons.js';
 import { mountObsidianEditor, loadCodeMirror } from './obsidian-editor.js';
+import {
+  applyMarkdownFormat,
+  CONFLUENCE_FORMAT_TOOLBAR_GROUPS,
+} from './markdown-format.js';
 import { mountGraphExplorer, renderGraphExplorerHtml } from './graph-explorer.js';
 import {
   mountObsidianBaseViewer,
@@ -28,6 +34,36 @@ import {
   renderObsidianBaseViewerHtml,
   renderJsonCanvasViewerHtml,
 } from './obsidian-views.js';
+import {
+  normalizeKnowledgePath,
+  inferZoneFromPath,
+  isReadOnlyKnowledgeZone,
+  isSpecialKnowledgeFile,
+  isNoteStale,
+  resolveNewPagePath,
+  buildObsidianUri,
+  getDailyNotePath,
+  buildDailyNoteTemplate,
+  buildCloneHumanNotePath,
+  buildQuickSwitcherCandidates,
+  renderQuickSwitcherListHtml,
+  buildVaultTreeModel,
+  buildConfluencePageTreeModel,
+  buildNoteBreadcrumbSegments,
+  renderConfluenceSidebarHtml,
+} from './knowledge-tree.js';
+
+export {
+  isReadOnlyKnowledgeZone,
+  isNoteStale,
+  buildObsidianUri,
+  getDailyNotePath,
+  buildDailyNoteTemplate,
+  buildCloneHumanNotePath,
+  buildQuickSwitcherCandidates,
+  renderQuickSwitcherListHtml,
+  buildVaultTreeModel,
+};
 
 const KNOWLEDGE_TYPE_OPTIONS = Object.freeze([
   '',
@@ -48,15 +84,6 @@ const KNOWLEDGE_STATUS_OPTIONS = Object.freeze([
   'verified',
   'stale',
   'archived',
-]);
-
-const ZONE_META = Object.freeze([
-  { id: 'daily', prefix: '_daily/', label: '_daily/', title: 'Daily Notes', readOnly: false },
-  { id: 'shared', prefix: '_shared/', label: '_shared/', title: 'Shared Knowledge', readOnly: false },
-  { id: 'project', prefix: 'projects/', label: 'projects/', title: 'Project Notes', readOnly: false },
-  { id: 'agent', prefix: '_agent/', label: '_agent/', title: 'Agent Wiki (Read-Only)', readOnly: true },
-  { id: 'handoff', prefix: '_handoff/', label: '_handoff/', title: 'Handoff Projections (Read-Only)', readOnly: true },
-  { id: 'other', prefix: '', label: 'other', title: 'Root & Other Notes', readOnly: false },
 ]);
 
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -80,12 +107,17 @@ export function createKnowledgeState() {
     viewMode: 'reading', // 'live' | 'source' | 'reading'
     centerMode: 'note', // 'note' | 'global-graph'
     editorFallback: false,
+    inspectorOpen: false,
+    mobilePagesOpen: false,
     inspectorTab: 'backlinks', // 'backlinks' | 'outline' | 'graph'
     localGraphDepth: 2,
     localGraph: { seedId: '', depth: 2, nodes: [], edges: [], loading: false, error: '' },
     globalGraph: { nodes: [], edges: [], loading: false, error: '' },
-    propertiesCollapsed: false,
+    propertiesCollapsed: true,
+    pageMenuOpen: false,
+    agentViewsOpen: false,
     collapsedZones: new Set(),
+    collapsedFolders: new Set(),
     searchQuery: '',
     searchResults: null, // null when inactive, or array from /api/knowledge/query
     searching: false,
@@ -93,6 +125,10 @@ export function createKnowledgeState() {
     staleOnly: false,
     conflict412: null, // { notePath, expectedRevSha, currentRevSha, message }
     creatingNewNote: false,
+    newNoteTitleInput: '',
+    newNoteParentDir: '',
+    newNoteZone: 'project',
+    newNoteCustomPathOpen: false,
     newNotePathInput: '',
     switcherOpen: false,
     switcherQuery: '',
@@ -100,52 +136,6 @@ export function createKnowledgeState() {
     switcherCodeNodes: [],
     seq: 0,
   };
-}
-
-function normalizeKnowledgePath(rawPath) {
-  return String(rawPath ?? '')
-    .trim()
-    .replace(/\\/g, '/')
-    .replace(/\/+/g, '/')
-    .replace(/^\.\//, '')
-    .replace(/^\/+/, '');
-}
-
-function inferZoneFromPath(rawPath) {
-  const clean = normalizeKnowledgePath(rawPath);
-  if (!clean) return 'other';
-  const root = clean.split('/')[0].toLowerCase();
-  if (root === '_daily') return 'daily';
-  if (root === '_shared') return 'shared';
-  if (root === 'projects') return 'project';
-  if (root === '_agent') return 'agent';
-  if (root === '_handoff') return 'handoff';
-  return 'other';
-}
-
-export function isReadOnlyKnowledgeZone(zoneOrPath) {
-  const raw = String(zoneOrPath || '').trim();
-  if (!raw) return false;
-  const lower = raw.toLowerCase();
-  if (lower === 'agent' || lower === 'handoff') return true;
-  const inferred = inferZoneFromPath(raw);
-  return inferred === 'agent' || inferred === 'handoff';
-}
-
-/**
- * Strictly URI-encoded Obsidian deep link (`obsidian://open?vault=...&file=...`).
- * Prevents URI injection with spaces, `#`, `&`, `?`, quotes, and Unicode.
- */
-export function buildObsidianUri({ vaultName = '', notePath = '' } = {}) {
-  const cleanPath = normalizeKnowledgePath(notePath);
-  if (!cleanPath) return '';
-  const params = [];
-  const cleanVault = String(vaultName || '').trim();
-  if (cleanVault) {
-    params.push(`vault=${encodeURIComponent(cleanVault)}`);
-  }
-  params.push(`file=${encodeURIComponent(cleanPath)}`);
-  return `obsidian://open?${params.join('&')}`;
 }
 
 function resolveVaultDisplayName(settings = null) {
@@ -158,62 +148,6 @@ function resolveVaultDisplayName(settings = null) {
   }
   const vid = String(s.vaultId || '').trim();
   return vid && vid !== 'default' ? vid : 'handoff-vault';
-}
-
-export function getDailyNotePath(date = new Date()) {
-  const d = date instanceof Date && !Number.isNaN(date.getTime()) ? date : new Date();
-  const yyyy = String(d.getFullYear());
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  return `_daily/${yyyy}-${mm}-${dd}.md`;
-}
-
-export function buildDailyNoteTemplate(dateStr) {
-  const cleanDate = String(dateStr || '').trim() || getDailyNotePath().replace(/^_daily\/|\.md$/g, '');
-  return [
-    '---',
-    'type: daily',
-    'status: active',
-    `date: "${cleanDate}"`,
-    'tags: [daily]',
-    '---',
-    `# ${cleanDate}`,
-    '',
-    '## Focus',
-    '- [ ] ',
-    '',
-    '## Notes',
-    '',
-  ].join('\n');
-}
-
-export function buildCloneHumanNotePath(sourcePath, existingPaths = []) {
-  const clean = normalizeKnowledgePath(sourcePath);
-  const existingSet = new Set(
-    (Array.isArray(existingPaths) ? existingPaths : []).map((p) => normalizeKnowledgePath(p).toLowerCase())
-  );
-  const parts = clean.split('/').filter(Boolean);
-  let candidate = '';
-  if ((parts[0] === '_agent' || parts[0] === '_handoff') && parts.length >= 3) {
-    candidate = `projects/${parts.slice(1).join('/')}`;
-  } else if ((parts[0] === '_agent' || parts[0] === '_handoff') && parts.length === 2) {
-    candidate = `_shared/${parts[1]}`;
-  } else {
-    candidate = `_shared/${parts[parts.length - 1] || 'cloned-note.md'}`;
-  }
-  if (!/\.[a-z0-9]+$/i.test(candidate)) {
-    candidate = `${candidate}.md`;
-  }
-  if (!existingSet.has(candidate.toLowerCase())) return candidate;
-
-  const dotIdx = candidate.lastIndexOf('.');
-  const base = dotIdx > 0 ? candidate.slice(0, dotIdx) : candidate;
-  const ext = dotIdx > 0 ? candidate.slice(dotIdx) : '.md';
-  for (let i = 1; i <= 50; i += 1) {
-    const suffixed = i === 1 ? `${base}-copy${ext}` : `${base}-copy-${i}${ext}`;
-    if (!existingSet.has(suffixed.toLowerCase())) return suffixed;
-  }
-  return `${base}-${Date.now()}${ext}`;
 }
 
 function unquoteYamlScalar(raw) {
@@ -407,6 +341,61 @@ function normalizeFrontmatterArray(val) {
 }
 
 /**
+ * Resolve the single canonical Confluence page display title from frontmatter, leading H1, or note metadata.
+ */
+export function resolvePageDisplayTitle(activeNote, frontmatter = {}, body = '') {
+  const fmTitle = String(frontmatter?.title || '').trim();
+  if (fmTitle) return fmTitle;
+
+  const lines = String(body ?? '').replace(/\r\n?/g, '\n').split('\n');
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const h1 = trimmed.match(/^#\s+(.+?)\s*#*\s*$/);
+    if (h1 && h1[1].trim()) return h1[1].trim();
+    break;
+  }
+
+  const noteTitle = String(activeNote?.title || '').trim();
+  if (noteTitle) return noteTitle;
+
+  const cleanPath = normalizeKnowledgePath(activeNote?.path || '');
+  const base = cleanPath.split('/').pop() || cleanPath;
+  return base.replace(/\.md$/i, '') || 'Untitled';
+}
+
+/**
+ * Suppress a duplicate leading `# H1` line in Reading View when it matches the rendered page title.
+ */
+export function stripDuplicateLeadingH1(markdownBody, displayTitle) {
+  const normalized = String(markdownBody ?? '').replace(/\r\n?/g, '\n');
+  const titleNorm = String(displayTitle || '').trim();
+  if (!normalized || !titleNorm) return normalized;
+
+  const lines = normalized.split('\n');
+  let firstIdx = 0;
+  while (firstIdx < lines.length && !lines[firstIdx].trim()) {
+    firstIdx += 1;
+  }
+  if (firstIdx >= lines.length) return normalized;
+
+  const h1 = lines[firstIdx].trim().match(/^#\s+(.+?)\s*#*\s*$/);
+  if (!h1) return normalized;
+
+  const h1Text = h1[1].trim();
+  const matches =
+    h1Text.toLowerCase() === titleNorm.toLowerCase() ||
+    slugifyHeading(h1Text) === slugifyHeading(titleNorm);
+  if (!matches) return normalized;
+
+  let nextIdx = firstIdx + 1;
+  if (nextIdx < lines.length && !lines[nextIdx].trim()) {
+    nextIdx += 1;
+  }
+  return lines.slice(nextIdx).join('\n');
+}
+
+/**
  * Toggle the N-th markdown task checkbox (`- [ ]` <-> `- [x]`) outside frontmatter and fenced code blocks.
  */
 export function toggleMarkdownTaskCheckbox(markdown, targetIndex, nextChecked) {
@@ -519,149 +508,6 @@ export function extractMarkdownOutline(markdown) {
   }
 
   return outline;
-}
-
-export function isNoteStale(note, syncState = null) {
-  if (!note || typeof note !== 'object') return { stale: false, reason: '' };
-  const fm = note.frontmatter && typeof note.frontmatter === 'object' ? note.frontmatter : {};
-  const fmStatus = String(fm.status || '').trim().toLowerCase();
-  if (fmStatus === 'stale' || fmStatus === 'deprecated') {
-    return { stale: true, reason: `status: ${fmStatus}` };
-  }
-  const verifiedCommit = String(
-    note.last_verified_commit || fm.last_verified_commit || ''
-  ).trim();
-  const project = String(note.project || fm.project || '').trim();
-  const repoShas =
-    syncState?.repo_head_shas && typeof syncState.repo_head_shas === 'object'
-      ? syncState.repo_head_shas
-      : {};
-  const headSha = project && typeof repoShas[project] === 'string' ? repoShas[project].trim() : '';
-  if (verifiedCommit && headSha && !headSha.startsWith(verifiedCommit) && !verifiedCommit.startsWith(headSha)) {
-    return {
-      stale: true,
-      reason: `verified at ${verifiedCommit.slice(0, 7)} (HEAD ${headSha.slice(0, 7)})`,
-    };
-  }
-  return { stale: false, reason: '' };
-}
-
-function extractNoteTags(note) {
-  const tags = new Set();
-  const fmTags = normalizeFrontmatterArray(note?.frontmatter?.tags);
-  for (const t of fmTags) {
-    const clean = t.replace(/^#/, '').trim().toLowerCase();
-    if (clean) tags.add(clean);
-  }
-  const body = String(note?.body || '');
-  if (body) {
-    const re = /(?:^|[\s([{\-,;:])#([A-Za-z][A-Za-z0-9/_-]*)/g;
-    let m;
-    while ((m = re.exec(body)) !== null) {
-      const candidate = m[1].toLowerCase();
-      if (!/^[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(candidate)) {
-        tags.add(candidate);
-      }
-    }
-  }
-  return tags;
-}
-
-export function buildVaultTreeModel(
-  notes = [],
-  { activeProject = 'all', tagFilter = '', staleOnly = false, syncState = null, searchQuery = '' } = {}
-) {
-  const scope = String(activeProject || 'all').trim();
-  const normTag = String(tagFilter || '').trim().replace(/^#/, '').toLowerCase();
-  const q = String(searchQuery || '').trim().toLowerCase();
-
-  const tagCounts = new Map();
-  const specialFiles = [];
-  const zoneMap = new Map(ZONE_META.map((z) => [z.id, { ...z, notes: [] }]));
-
-  let staleCount = 0;
-  let scopedTotal = 0;
-  let visibleCount = 0;
-
-  for (const note of Array.isArray(notes) ? notes : []) {
-    if (!note || !note.path) continue;
-    const notePath = normalizeKnowledgePath(note.path);
-    const zone = note.zone || inferZoneFromPath(notePath);
-    const noteProj = String(note.project || note.frontmatter?.project || '').trim();
-
-    // When a specific project is selected, show shared/daily notes + that project's notes
-    if (scope && scope !== 'all' && scope !== 'general') {
-      if (zone !== 'daily' && zone !== 'shared' && noteProj && noteProj !== scope) {
-        continue;
-      }
-    }
-
-    scopedTotal += 1;
-    const staleInfo = isNoteStale(note, syncState);
-    if (staleInfo.stale) staleCount += 1;
-
-    const noteTags = extractNoteTags(note);
-    for (const t of noteTags) {
-      tagCounts.set(t, (tagCounts.get(t) || 0) + 1);
-    }
-
-    const lowerPath = notePath.toLowerCase();
-    if (lowerPath.endsWith('.base') || lowerPath.endsWith('.canvas')) {
-      specialFiles.push({
-        path: notePath,
-        name: notePath.split('/').pop() || notePath,
-        ext: lowerPath.endsWith('.base') ? 'base' : 'canvas',
-        zone,
-        project: noteProj,
-      });
-    }
-
-    if (staleOnly && !staleInfo.stale) continue;
-    if (normTag && !noteTags.has(normTag)) continue;
-    if (q) {
-      const hay = `${notePath} ${note.title || ''} ${Array.from(noteTags).join(' ')}`.toLowerCase();
-      if (!hay.includes(q)) continue;
-    }
-
-    visibleCount += 1;
-    const bucket = zoneMap.get(zone) || zoneMap.get('other');
-    const relPath =
-      bucket.prefix && notePath.startsWith(bucket.prefix)
-        ? notePath.slice(bucket.prefix.length)
-        : notePath;
-    bucket.notes.push({
-      ...note,
-      path: notePath,
-      zone,
-      relPath,
-      stale: staleInfo.stale,
-      staleReason: staleInfo.reason,
-      tags: Array.from(noteTags),
-    });
-  }
-
-  for (const bucket of zoneMap.values()) {
-    bucket.notes.sort((a, b) => a.path.localeCompare(b.path));
-  }
-
-  const zones = ZONE_META.map((z) => zoneMap.get(z.id)).filter(
-    (z) => z.id !== 'other' || z.notes.length > 0
-  );
-
-  const tags = Array.from(tagCounts.entries())
-    .map(([tag, count]) => ({ tag, count }))
-    .sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
-
-  specialFiles.sort((a, b) => a.path.localeCompare(b.path));
-
-  return {
-    zones,
-    tags,
-    specialFiles,
-    staleCount,
-    totalCount: scopedTotal,
-    visibleCount,
-  };
 }
 
 const PROTECTED_INLINE_SPAN_RE = /`+[^`]*`+|!?\[\[[^\]]+\]\]|\[[^\]]*\]\([^)]*\)/g;
@@ -828,132 +674,17 @@ export function findUnlinkedMentions(targetNote, allNotes = [], inboundEdges = [
   return results;
 }
 
-function fuzzyScore(text, query) {
-  const hay = String(text || '').toLowerCase();
-  const needle = String(query || '').trim().toLowerCase();
-  if (!needle) return 1;
-  if (hay === needle) return 100;
-  if (hay.startsWith(needle)) return 80;
-  const idx = hay.indexOf(needle);
-  if (idx >= 0) return 60 - Math.min(idx, 30);
-
-  // Subsequence fuzzy match
-  let ni = 0;
-  let gaps = 0;
-  for (let hi = 0; hi < hay.length && ni < needle.length; hi += 1) {
-    if (hay[hi] === needle[ni]) {
-      ni += 1;
-    } else if (ni > 0) {
-      gaps += 1;
-    }
-  }
-  if (ni === needle.length) {
-    return Math.max(10, 40 - gaps);
-  }
-  return 0;
-}
-
-/**
- * Fuzzy-rank notes, Handoff tickets, and code files for the Cmd/Ctrl+O Quick Switcher.
- */
-export function buildQuickSwitcherCandidates({
-  query = '',
-  notes = [],
-  items = [],
-  codeNodes = [],
-  activeProject = 'all',
-  limit = 30,
-} = {}) {
-  const q = String(query || '').trim();
-  const scope = String(activeProject || 'all').trim();
-  const candidates = [];
-
-  for (const note of Array.isArray(notes) ? notes : []) {
-    if (!note?.path) continue;
-    const label = note.title || note.path.split('/').pop() || note.path;
-    const score = Math.max(fuzzyScore(label, q), fuzzyScore(note.path, q));
-    if (score <= 0) continue;
-    const projBonus = scope && scope !== 'all' && note.project === scope ? 5 : 0;
-    candidates.push({
-      kind: 'note',
-      id: note.path,
-      label,
-      subtitle: note.path,
-      badge: note.zone || inferZoneFromPath(note.path),
-      score: score + projBonus + 2,
-    });
-  }
-
-  for (const item of Array.isArray(items) ? items : []) {
-    if (!item?.id || item.type === 'agent' || item.type === 'qa_agent') continue;
-    const score = Math.max(fuzzyScore(item.id, q), fuzzyScore(item.title || '', q));
-    if (score <= 0) continue;
-    const projBonus = scope && scope !== 'all' && item.project === scope ? 5 : 0;
-    candidates.push({
-      kind: 'item',
-      id: item.id,
-      label: `${item.id} · ${item.title || ''}`,
-      subtitle: `${item.project || 'general'} · ${item.status || 'todo'}`,
-      badge: item.type === 'bug' ? 'bug' : 'feature',
-      score: score + projBonus,
-    });
-  }
-
-  for (const cn of Array.isArray(codeNodes) ? codeNodes : []) {
-    const codePath = String(cn?.path || cn?.title || cn?.id || '').trim();
-    if (!codePath) continue;
-    const score = Math.max(fuzzyScore(cn.title || '', q), fuzzyScore(codePath, q));
-    if (score <= 0) continue;
-    candidates.push({
-      kind: 'code',
-      id: codePath,
-      label: cn.title || codePath,
-      subtitle: cn.project ? `${cn.project} · ${codePath}` : codePath,
-      badge: 'code',
-      score,
-    });
-  }
-
-  candidates.sort((a, b) => b.score - a.score || a.label.localeCompare(b.label));
-  return candidates.slice(0, Math.max(1, Number(limit) || 30));
-}
-
-export function renderQuickSwitcherListHtml(candidates = [], activeIndex = 0) {
-  if (!Array.isArray(candidates) || candidates.length === 0) {
-    return '<div class="chat-switcher-empty muted small">No matching notes, tickets, or code files.</div>';
-  }
-  return candidates
-    .map((c, idx) => {
-      const isActive = idx === activeIndex;
-      const kindCls = `is-${c.kind}`;
-      return `
-        <button
-          type="button"
-          class="chat-switcher-row kn-switcher-row ${kindCls}${isActive ? ' active' : ''}"
-          role="option"
-          aria-selected="${isActive ? 'true' : 'false'}"
-          data-kn-switch-kind="${escapeHtml(c.kind)}"
-          data-kn-switch-id="${escapeHtml(c.id)}"
-          data-kn-switch-index="${idx}"
-        >
-          <span class="kn-switcher-badge ${kindCls}">${escapeHtml(c.badge)}</span>
-          <span class="kn-switcher-main">
-            <span class="kn-switcher-label">${escapeHtml(c.label)}</span>
-            <span class="kn-switcher-sub muted small">${escapeHtml(c.subtitle)}</span>
-          </span>
-        </button>
-      `;
-    })
-    .join('');
-}
-
-function renderPropertiesEditorHtml(frontmatter = {}, { readOnly = false, collapsed = false, projects = [] } = {}) {
+function renderConfluencePropertiesHtml(
+  frontmatter = {},
+  { readOnly = false, collapsed = true, projects = [], staleInfo = null } = {}
+) {
   const fm = frontmatter && typeof frontmatter === 'object' ? frontmatter : {};
   const disabledAttr = readOnly ? ' disabled' : '';
 
   const typeVal = String(fm.type || '').trim();
   const statusVal = String(fm.status || '').trim();
   const projectVal = String(fm.project || '').trim();
+  const tagsList = normalizeFrontmatterArray(fm.tags);
 
   const typeOptions = KNOWLEDGE_TYPE_OPTIONS.includes(typeVal)
     ? KNOWLEDGE_TYPE_OPTIONS
@@ -962,8 +693,43 @@ function renderPropertiesEditorHtml(frontmatter = {}, { readOnly = false, collap
     ? KNOWLEDGE_STATUS_OPTIONS
     : [...KNOWLEDGE_STATUS_OPTIONS, statusVal];
   const projectSlugs = Array.from(
-    new Set(['', ...projects.map((p) => p?.slug).filter(Boolean), ...(projectVal ? [projectVal] : [])])
+    new Set([
+      '',
+      ...projects.map((p) => p?.slug).filter(Boolean),
+      ...(projectVal ? [projectVal] : []),
+    ])
   );
+
+  // Quiet 1-line Confluence metadata chip row (Type · Status · #tags · Properties ▾)
+  const metaParts = [];
+  if (typeVal) {
+    metaParts.push(`<span class="kn-meta-chip is-type">${escapeHtml(typeVal)}</span>`);
+  }
+  if (statusVal) {
+    metaParts.push(
+      `<span class="kn-meta-chip is-status is-status-${escapeHtml(statusVal.toLowerCase())}">${escapeHtml(statusVal)}</span>`
+    );
+  }
+  if (staleInfo?.stale && statusVal.toLowerCase() !== 'stale') {
+    metaParts.push(
+      `<span class="kn-meta-chip is-stale" title="${escapeHtml(staleInfo.reason || 'Stale')}">stale</span>`
+    );
+  }
+  for (const tag of tagsList.slice(0, 6)) {
+    const cleanTag = tag.replace(/^#/, '').toLowerCase();
+    if (!cleanTag) continue;
+    metaParts.push(
+      `<button type="button" class="kn-meta-tag" data-kn-filter-tag="${escapeHtml(cleanTag)}">#${escapeHtml(cleanTag)}</button>`
+    );
+  }
+  if (tagsList.length > 6) {
+    metaParts.push(`<span class="kn-meta-more muted small">+${tagsList.length - 6}</span>`);
+  }
+
+  const stripMetaHtml =
+    metaParts.length > 0
+      ? metaParts.join('<span class="kn-meta-sep" aria-hidden="true">·</span>')
+      : '';
 
   const chipRow = (key, label, placeholder) => {
     const vals = normalizeFrontmatterArray(fm[key]);
@@ -995,17 +761,10 @@ function renderPropertiesEditorHtml(frontmatter = {}, { readOnly = false, collap
     `;
   };
 
-  return `
-    <section class="kn-properties-card${collapsed ? ' is-collapsed' : ''}" aria-label="Note Properties">
-      <button type="button" class="kn-properties-toggle" data-kn-action="toggle-properties" aria-expanded="${collapsed ? 'false' : 'true'}">
-        <span class="kn-properties-chevron" aria-hidden="true">${renderIcon(collapsed ? 'chevron-right' : 'chevron-down', { size: 13 })}</span>
-        <span>Properties</span>
-        <span class="muted small">YAML Frontmatter</span>
-      </button>
-      ${
-        collapsed
-          ? ''
-          : `
+  const expandedBodyHtml = collapsed
+    ? ''
+    : `
+      <div class="kn-properties-card" data-kn-properties-drawer="1">
         <div class="kn-properties-body">
           <div class="kn-prop-scalars">
             <label class="kn-prop-scalar">
@@ -1043,12 +802,29 @@ function renderPropertiesEditorHtml(frontmatter = {}, { readOnly = false, collap
             </label>
           </div>
           ${chipRow('tags', 'tags', '+ tag (Enter)')}
-          ${chipRow('items', 'items', '+ FEAT-118')}
+          ${chipRow('items', 'items', '+ FEAT-121')}
           ${chipRow('code_paths', 'code_paths', '+ src/routes/knowledge.js')}
           ${chipRow('supersedes', 'supersedes', '+ path/to/old-note.md')}
         </div>
-      `
-      }
+      </div>
+    `;
+
+  return `
+    <section class="kn-properties-wrap${collapsed ? ' is-collapsed' : ' is-expanded'}" aria-label="Page Properties">
+      <div class="kn-meta-strip" data-kn-meta-strip="1">
+        ${stripMetaHtml}
+        ${stripMetaHtml ? '<span class="kn-meta-sep" aria-hidden="true">·</span>' : ''}
+        <button
+          type="button"
+          class="kn-properties-strip-toggle"
+          data-kn-action="toggle-properties"
+          aria-expanded="${collapsed ? 'false' : 'true'}"
+        >
+          <span>Properties</span>
+          <span class="kn-properties-chevron" aria-hidden="true">${renderIcon(collapsed ? 'chevron-down' : 'chevron-up', { size: 12 })}</span>
+        </button>
+      </div>
+      ${expandedBodyHtml}
     </section>
   `;
 }
@@ -1096,6 +872,47 @@ function createSyncNoteResolver(notes = [], noteCache = new Map()) {
   };
 }
 
+export function shouldShowFormatToolbar({
+  viewMode = 'reading',
+  isReadOnly = false,
+  isSpecialFile = false,
+} = {}) {
+  const isEdit = viewMode === 'live' || viewMode === 'source';
+  return Boolean(isEdit && !isReadOnly && !isSpecialFile);
+}
+
+export function renderConfluenceFormatToolbarHtml() {
+  const groupsHtml = CONFLUENCE_FORMAT_TOOLBAR_GROUPS.map((group) => {
+    const buttonsHtml = group
+      .map((btn) => {
+        const extraCls = btn.styleClass ? ` ${btn.styleClass}` : '';
+        return `<button type="button" class="kn-format-btn${extraCls}" data-kn-format-cmd="${escapeHtml(btn.cmd)}" title="${escapeHtml(btn.title)}" aria-label="${escapeHtml(btn.title)}">${escapeHtml(btn.label)}</button>`;
+      })
+      .join('');
+    return `<div class="kn-format-group" role="group">${buttonsHtml}</div>`;
+  }).join('<span class="kn-format-sep" role="separator" aria-orientation="vertical"></span>');
+
+  return `
+    <div class="kn-format-toolbar" data-kn-format-toolbar="1" role="toolbar" aria-label="Markdown formatting">
+      ${groupsHtml}
+    </div>
+  `;
+}
+
+function renderMobilePagesButtonHtml(knState) {
+  const open = Boolean(knState.mobilePagesOpen);
+  return `
+    <button
+      type="button"
+      class="btn btn-ghost btn-xs kn-mobile-pages-btn${open ? ' active' : ''}"
+      data-kn-action="toggle-mobile-pages"
+      aria-expanded="${open ? 'true' : 'false'}"
+      aria-controls="knowledgeLeftRail"
+      title="Browse pages"
+    >${renderIcon('panel-left', { size: 13 })}<span>Pages</span></button>
+  `;
+}
+
 export function renderKnowledgeWorkbenchHtml(
   knState,
   { projects = [], activeProject = 'all' } = {}
@@ -1130,7 +947,7 @@ export function renderKnowledgeWorkbenchHtml(
     `;
   }
 
-  const tree = buildVaultTreeModel(knState.notes, {
+  const tree = buildConfluencePageTreeModel(knState.notes, {
     activeProject,
     tagFilter: knState.tagFilter,
     staleOnly: knState.staleOnly,
@@ -1138,169 +955,33 @@ export function renderKnowledgeWorkbenchHtml(
     searchQuery: knState.searchResults ? '' : knState.searchQuery,
   });
 
-  // ---- Left Rail ----
-  const searchResultsHtml =
-    Array.isArray(knState.searchResults) && knState.searchQuery.trim()
-      ? `
-        <div class="kn-search-results">
-          <div class="kn-section-head">
-            <span>Search Results (${knState.searchResults.length})</span>
-            <button type="button" class="btn btn-ghost btn-xs" data-kn-action="clear-search">Clear</button>
-          </div>
-          ${
-            knState.searchResults.length === 0
-              ? '<div class="muted small kn-pad-sm">No FTS/graph matches found.</div>'
-              : knState.searchResults
-                  .map((r) => {
-                    const isNote = r.kind === 'note' && r.path;
-                    const isItem = r.kind === 'item';
-                    const itemId = isItem ? String(r.id || '').replace(/^item:/, '') : '';
-                    const attr = isNote
-                      ? `data-kn-open-note="${escapeHtml(r.path)}"`
-                      : isItem && itemId
-                        ? `data-open-item="${escapeHtml(itemId)}"`
-                        : '';
-                    return `
-                      <button type="button" class="kn-search-hit${r.path === knState.selectedPath ? ' active' : ''}" ${attr}>
-                        <div class="kn-search-hit-title">
-                          <span class="kn-kind-pill is-${escapeHtml(r.kind || 'note')}">${escapeHtml(r.kind || 'note')}</span>
-                          <span>${escapeHtml(r.title || r.path || r.id)}</span>
-                        </div>
-                        ${r.body_excerpt ? `<div class="kn-search-hit-excerpt muted small">${escapeHtml(String(r.body_excerpt).slice(0, 100))}</div>` : ''}
-                      </button>
-                    `;
-                  })
-                  .join('')
-          }
-        </div>
-      `
-      : '';
+  const sidebarHtml = renderConfluenceSidebarHtml(knState, tree, { activeProject });
 
-  const newNoteFormHtml = knState.creatingNewNote
-    ? `
-      <form class="kn-new-note-form" data-kn-new-note-form="1">
-        <input
-          type="text"
-          class="kn-new-note-input"
-          data-kn-new-note-path="1"
-          value="${escapeHtml(knState.newNotePathInput)}"
-          placeholder="projects/handoff/my-note.md"
-          aria-label="New note path"
-          required
-        />
-        <div class="kn-new-note-actions">
-          <button type="submit" class="btn btn-primary btn-xs">Create</button>
-          <button type="button" class="btn btn-ghost btn-xs" data-kn-action="cancel-new-note">Cancel</button>
-        </div>
-      </form>
-    `
-    : '';
-
-  const zonesHtml = tree.zones
-    .map((zone) => {
-      const collapsed = knState.collapsedZones.has(zone.id);
-      const notesHtml = collapsed
-        ? ''
-        : zone.notes.length === 0
-          ? '<div class="kn-tree-empty muted small">No notes</div>'
-          : zone.notes
-              .map((n) => {
-                const isActive = n.path === knState.selectedPath;
-                const displayName = n.title || n.relPath.replace(/\.md$/i, '');
-                return `
-                  <button
-                    type="button"
-                    class="kn-tree-item${isActive ? ' active' : ''}${n.stale ? ' is-stale' : ''}"
-                    data-kn-open-note="${escapeHtml(n.path)}"
-                    title="${escapeHtml(n.path)}"
-                  >
-                    <span class="kn-tree-item-label">${escapeHtml(displayName)}</span>
-                    ${n.stale ? `<span class="kn-stale-dot" title="${escapeHtml(n.staleReason || 'Stale')}">stale</span>` : ''}
-                  </button>
-                `;
-              })
-              .join('');
-
-      return `
-        <div class="kn-zone-group" data-kn-zone="${escapeHtml(zone.id)}">
-          <button
-            type="button"
-            class="kn-zone-header"
-            data-kn-toggle-zone="${escapeHtml(zone.id)}"
-            aria-expanded="${collapsed ? 'false' : 'true'}"
-            title="${escapeHtml(zone.title)}"
-          >
-            <span class="kn-zone-chevron" aria-hidden="true">${renderIcon(collapsed ? 'chevron-right' : 'chevron-down', { size: 12 })}</span>
-            <span class="kn-zone-label">${escapeHtml(zone.label)}</span>
-            ${zone.readOnly ? '<span class="kn-ro-badge">RO</span>' : ''}
-            <span class="kn-zone-count">${zone.notes.length}</span>
-          </button>
-          <div class="kn-zone-items">${notesHtml}</div>
-        </div>
-      `;
-    })
-    .join('');
-
-  const tagsHtml =
-    tree.tags.length > 0
-      ? `
-        <div class="kn-rail-section">
-          <div class="kn-section-head">
-            <span>Tags (${tree.tags.length})</span>
-            ${knState.tagFilter ? '<button type="button" class="btn btn-ghost btn-xs" data-kn-action="clear-tag">Clear</button>' : ''}
-          </div>
-          <div class="kn-tag-cloud">
-            ${tree.tags
-              .slice(0, 40)
-              .map(
-                (t) =>
-                  `<button type="button" class="kn-tag-chip${knState.tagFilter === t.tag ? ' active' : ''}" data-kn-filter-tag="${escapeHtml(t.tag)}">#${escapeHtml(t.tag)} <span class="kn-tag-count">${t.count}</span></button>`
-              )
-              .join('')}
-          </div>
-        </div>
-      `
-      : '';
-
-  const specialFilesHtml =
-    tree.specialFiles.length > 0
-      ? `
-        <div class="kn-rail-section">
-          <div class="kn-section-head"><span>.base &amp; .canvas (${tree.specialFiles.length})</span></div>
-          <div class="kn-special-list">
-            ${tree.specialFiles
-              .map(
-                (f) => `
-                  <button type="button" class="kn-tree-item${f.path === knState.selectedPath ? ' active' : ''}" data-kn-open-note="${escapeHtml(f.path)}" title="${escapeHtml(f.path)}">
-                    <span class="kn-ext-pill is-${escapeHtml(f.ext)}">.${escapeHtml(f.ext)}</span>
-                    <span class="kn-tree-item-label">${escapeHtml(f.name)}</span>
-                  </button>
-                `
-              )
-              .join('')}
-          </div>
-        </div>
-      `
-      : '';
+  const activeNote = knState.activeNote;
+  const inbound = Array.isArray(knState.inboundEdges) ? knState.inboundEdges : [];
+  const inspectorOpen = Boolean(knState.inspectorOpen);
+  const mobilePagesOpen = Boolean(knState.mobilePagesOpen);
+  const mobilePagesBtnHtml = renderMobilePagesButtonHtml(knState);
 
   // ---- Center Pane ----
   let centerHtml = '';
-  const activeNote = knState.activeNote;
 
   if (knState.centerMode === 'global-graph') {
     const gg = knState.globalGraph || { nodes: [], edges: [], loading: false, error: '' };
     centerHtml = `
       <div class="kn-note-toolbar">
         <div class="kn-note-breadcrumb">
-          <span class="kn-zone-pill is-shared">graph</span>
-          <strong class="kn-note-path">Global Knowledge Graph</strong>
+          ${mobilePagesBtnHtml}
+          <span class="kn-crumb-section">Agent Maps &amp; Views</span>
+          <span class="kn-crumb-sep" aria-hidden="true">/</span>
+          <strong class="kn-crumb-current">Global Knowledge Graph</strong>
         </div>
         <div class="kn-note-actions">
           <button type="button" class="btn btn-ghost btn-xs" data-kn-action="refresh-global-graph">${renderIcon('refresh-cw', { size: 12 })} Refresh</button>
-          <button type="button" class="btn btn-primary btn-xs" data-kn-action="close-global-graph">Back to Note</button>
+          <button type="button" class="btn btn-primary btn-xs" data-kn-action="close-global-graph">Back to Page</button>
         </div>
       </div>
-      <div class="kn-global-graph-host" data-knowledge-global-graph="1">
+      <div class="kn-global-graph-host is-full-bleed" data-knowledge-global-graph="1">
         ${renderGraphExplorerHtml({
           nodes: gg.nodes,
           edges: gg.edges,
@@ -1315,13 +996,19 @@ export function renderKnowledgeWorkbenchHtml(
     `;
   } else if (!activeNote) {
     centerHtml = `
+      <div class="kn-note-toolbar kn-empty-mobile-bar">
+        <div class="kn-note-breadcrumb">
+          ${mobilePagesBtnHtml}
+          <strong class="kn-crumb-current">Knowledge Pages</strong>
+        </div>
+      </div>
       <div class="kn-center-empty">
         <div class="kn-empty-icon" aria-hidden="true">${renderIcon('map', { size: 28 })}</div>
-        <h3>Select a Note or Capture Something New</h3>
-        <p class="muted small">Browse the vault tree, press <kbd>⌘O</kbd> / <kbd>Ctrl+O</kbd> for Quick Switcher, or create today's Daily Note.</p>
+        <h3>Select a Page or Start Writing</h3>
+        <p class="muted small">Browse the page tree, press <kbd>⌘O</kbd> / <kbd>Ctrl+O</kbd> for Quick Switcher, or create a new page.</p>
         <div class="kn-empty-actions">
-          <button type="button" class="btn btn-primary btn-sm" data-kn-action="daily-note">+ Daily Note</button>
-          <button type="button" class="btn btn-ghost btn-sm" data-kn-action="new-note">+ New Note</button>
+          <button type="button" class="btn btn-primary btn-sm" data-kn-action="new-note">+ New Page</button>
+          <button type="button" class="btn btn-ghost btn-sm" data-kn-action="daily-note">+ Daily Entry</button>
           <button type="button" class="btn btn-ghost btn-sm" data-kn-action="open-switcher">Quick Switcher (⌘O)</button>
         </div>
       </div>
@@ -1330,11 +1017,109 @@ export function renderKnowledgeWorkbenchHtml(
     const notePath = normalizeKnowledgePath(activeNote.path);
     const zone = activeNote.zone || inferZoneFromPath(notePath);
     const isReadOnly = isReadOnlyKnowledgeZone(zone);
+    const isSpecialFile = isSpecialKnowledgeFile(notePath);
     const staleInfo = isNoteStale(activeNote, syncState);
     const vaultName = resolveVaultDisplayName(settings);
     const obsidianUri = buildObsidianUri({ vaultName, notePath });
     const parsedDraft = parseNoteFrontmatterAndBody(knState.draftContent);
+    const pageTitle = resolvePageDisplayTitle(
+      activeNote,
+      parsedDraft.frontmatter,
+      parsedDraft.body
+    );
+    const titleSlug = slugifyHeading(pageTitle);
     const resolver = createSyncNoteResolver(knState.notes, knState.noteCache);
+    const activeViewMode =
+      knState.viewMode === 'live' || knState.viewMode === 'source' ? knState.viewMode : 'reading';
+    const isEditMode = activeViewMode === 'live' || activeViewMode === 'source';
+    const breadcrumbs = buildNoteBreadcrumbSegments(notePath, {
+      activeProject,
+      title: pageTitle,
+    });
+
+    const breadcrumbHtml = breadcrumbs
+      .map((c, idx) => {
+        const sep = idx > 0 ? '<span class="kn-crumb-sep" aria-hidden="true">/</span>' : '';
+        const cls = c.isCurrent ? 'kn-crumb-current' : c.isSection ? 'kn-crumb-section' : 'kn-crumb-part';
+        return `${sep}<span class="${cls}">${escapeHtml(c.label)}</span>`;
+      })
+      .join('');
+
+    const statusBadgeHtml = isReadOnly
+      ? '<span class="kn-save-status is-readonly">Read-only</span>'
+      : knState.saving
+        ? '<span class="kn-save-status is-saving">Saving…</span>'
+        : knState.dirty
+          ? '<span class="kn-save-status is-unsaved kn-dirty-dot" title="Unsaved changes">● Unsaved</span>'
+          : '<span class="kn-save-status is-saved">Saved</span>';
+
+    const primaryActionHtml = isEditMode
+      ? `
+        ${
+          !isReadOnly
+            ? `<button type="button" class="btn btn-ghost btn-xs" data-kn-action="save-note"${knState.saving || !knState.dirty ? ' disabled' : ''}>${knState.saving ? 'Saving…' : 'Save'}</button>`
+            : ''
+        }
+        <button type="button" class="btn btn-primary btn-xs" data-kn-action="done-editing"${knState.saving ? ' disabled' : ''}>Done</button>
+      `
+      : !isReadOnly
+        ? `
+          ${
+            knState.dirty || knState.saving
+              ? `<button type="button" class="btn btn-primary btn-xs" data-kn-action="save-note"${knState.saving ? ' disabled' : ''}>${knState.saving ? 'Saving…' : 'Save'}</button>`
+              : ''
+          }
+          <button type="button" class="btn ${knState.dirty || knState.saving ? 'btn-ghost' : 'btn-primary'} btn-xs" data-kn-action="enter-edit">${renderIcon('pencil', { size: 12 })} Edit</button>
+        `
+        : '';
+
+    const menuModeItemsHtml =
+      activeViewMode === 'source'
+        ? `
+          ${
+            !isSpecialFile && !isReadOnly
+              ? '<button type="button" role="menuitem" class="kn-menu-item" data-kn-view-mode="live">Live Preview</button>'
+              : ''
+          }
+          <button type="button" role="menuitem" class="kn-menu-item" data-kn-view-mode="reading">Reading View</button>
+        `
+        : '<button type="button" role="menuitem" class="kn-menu-item" data-kn-view-mode="source">Source Mode</button>';
+
+    const pageMenuHtml = `
+      <div class="kn-page-menu-wrap">
+        <button
+          type="button"
+          class="btn btn-ghost btn-xs kn-page-menu-trigger${knState.pageMenuOpen ? ' active' : ''}"
+          data-kn-action="toggle-page-menu"
+          aria-haspopup="menu"
+          aria-expanded="${knState.pageMenuOpen ? 'true' : 'false'}"
+          aria-label="More page actions"
+          title="More page actions"
+        >${renderIcon('more-horizontal', { size: 14 })}</button>
+        <div
+          class="kn-page-menu${knState.pageMenuOpen ? ' is-open' : ''}"
+          role="menu"
+          data-kn-page-menu="1"
+          ${knState.pageMenuOpen ? '' : 'hidden'}
+        >
+          ${menuModeItemsHtml}
+          ${
+            obsidianUri
+              ? `<a role="menuitem" class="kn-menu-item kn-obsidian-link" href="${escapeHtml(obsidianUri)}" title="Open in Obsidian desktop app">Open in Obsidian ↗</a>`
+              : ''
+          }
+          <button type="button" role="menuitem" class="kn-menu-item" data-kn-action="copy-path">Copy Path</button>
+          ${
+            isReadOnly
+              ? '<button type="button" role="menuitem" class="kn-menu-item" data-kn-action="clone-human">Clone to Human Note</button>'
+              : `
+                <div class="kn-menu-sep" role="separator"></div>
+                <button type="button" role="menuitem" class="kn-menu-item is-danger" data-kn-action="delete-note">Delete Page</button>
+              `
+          }
+        </div>
+      </div>
+    `;
 
     const readOnlyBannerHtml = isReadOnly
       ? `
@@ -1373,12 +1158,11 @@ export function renderKnowledgeWorkbenchHtml(
       `
       : '';
 
-    const isSpecialFile = /\.(?:base|canvas)$/i.test(notePath);
-    const activeViewMode =
-      knState.viewMode === 'live' || knState.viewMode === 'source' ? knState.viewMode : 'reading';
-    let bodyStageHtml = '';
-    if (activeViewMode === 'live' || activeViewMode === 'source') {
-      bodyStageHtml = `
+    let stageContentHtml = '';
+    const isFullBleed = isSpecialFile;
+
+    if (isEditMode) {
+      const editorHtml = `
         <div
           class="kn-editor-host"
           data-knowledge-editor-host="1"
@@ -1396,19 +1180,43 @@ export function renderKnowledgeWorkbenchHtml(
           >${escapeHtml(knState.draftContent)}</textarea>
         </div>
       `;
+
+      if (isSpecialFile) {
+        stageContentHtml = editorHtml;
+      } else {
+        const formatToolbarHtml = shouldShowFormatToolbar({
+          viewMode: activeViewMode,
+          isReadOnly,
+          isSpecialFile,
+        })
+          ? renderConfluenceFormatToolbarHtml()
+          : '';
+        stageContentHtml = `
+          <div class="kn-page-canvas" data-kn-page-canvas="1">
+            ${renderConfluencePropertiesHtml(parsedDraft.frontmatter, {
+              readOnly: isReadOnly,
+              collapsed: knState.propertiesCollapsed,
+              projects,
+              staleInfo,
+            })}
+            ${formatToolbarHtml}
+            ${editorHtml}
+          </div>
+        `;
+      }
     } else if (isSpecialFile) {
       const lowerNote = notePath.toLowerCase();
       if (lowerNote.endsWith('.base')) {
         const baseSpec = parseObsidianBaseYaml(knState.draftContent);
-        bodyStageHtml = `
-          <div class="kn-special-viewer-host" id="knowledgeBaseHost" data-knowledge-base-host="1">
+        stageContentHtml = `
+          <div class="kn-special-viewer-host is-full-bleed" id="knowledgeBaseHost" data-knowledge-base-host="1">
             ${renderObsidianBaseViewerHtml({ baseSpec, notes: knState.notes })}
           </div>
         `;
       } else {
         const canvas = parseJsonCanvas(knState.draftContent);
-        bodyStageHtml = `
-          <div class="kn-special-viewer-host" id="knowledgeCanvasHost" data-knowledge-canvas-host="1">
+        stageContentHtml = `
+          <div class="kn-special-viewer-host is-full-bleed" id="knowledgeCanvasHost" data-knowledge-canvas-host="1">
             ${renderJsonCanvasViewerHtml({
               canvas,
               notes: knState.notes,
@@ -1426,235 +1234,190 @@ export function renderKnowledgeWorkbenchHtml(
         `;
       }
     } else {
-      const renderedMd = renderMarkdown(knState.draftContent, {
+      const dedupedBody = stripDuplicateLeadingH1(parsedDraft.body, pageTitle);
+      const renderedMd = renderMarkdown(dedupedBody, {
         obsidian: {
           resolveEmbed: resolver.resolveEmbed,
           hasNote: resolver.hasNote,
           maxEmbedDepth: 2,
           currentPath: notePath,
-          stripFrontmatter: true,
+          stripFrontmatter: false,
           readOnly: isReadOnly,
         },
       });
-      bodyStageHtml = `
-        <div class="kn-reading-view md-preview" id="knowledgeReadingView" data-knowledge-reading-view="1">
-          ${renderedMd}
-        </div>
+      stageContentHtml = `
+        <article class="kn-page-canvas" data-kn-page-canvas="1">
+          <header class="kn-page-header">
+            <h1 class="kn-page-title" id="md-h-${escapeHtml(titleSlug)}" data-heading-slug="${escapeHtml(titleSlug)}">${escapeHtml(pageTitle)}</h1>
+            ${renderConfluencePropertiesHtml(parsedDraft.frontmatter, {
+              readOnly: isReadOnly,
+              collapsed: knState.propertiesCollapsed,
+              projects,
+              staleInfo,
+            })}
+          </header>
+          <div class="kn-reading-view md-preview" id="knowledgeReadingView" data-knowledge-reading-view="1">
+            ${renderedMd}
+          </div>
+        </article>
       `;
     }
 
     centerHtml = `
       <div class="kn-note-toolbar">
-        <div class="kn-note-breadcrumb">
-          <span class="kn-zone-pill is-${escapeHtml(zone)}">${escapeHtml(zone)}</span>
-          <code class="kn-note-path" title="${escapeHtml(notePath)}">${escapeHtml(notePath)}</code>
+        <div class="kn-note-breadcrumb" title="${escapeHtml(notePath)}">
+          ${mobilePagesBtnHtml}
+          ${breadcrumbHtml}
           ${staleInfo.stale ? `<span class="kn-stale-badge" title="${escapeHtml(staleInfo.reason)}">Stale</span>` : ''}
-          ${knState.dirty ? '<span class="kn-dirty-dot" title="Unsaved changes">● Unsaved</span>' : ''}
+          ${statusBadgeHtml}
         </div>
         <div class="kn-note-actions">
-          <div class="segmented kn-mode-toggle" role="group" aria-label="Note view mode">
-            <button type="button" class="seg-btn${activeViewMode === 'live' ? ' active' : ''}" data-kn-view-mode="live" aria-pressed="${activeViewMode === 'live' ? 'true' : 'false'}">Live Preview</button>
-            <button type="button" class="seg-btn${activeViewMode === 'source' ? ' active' : ''}" data-kn-view-mode="source" aria-pressed="${activeViewMode === 'source' ? 'true' : 'false'}">Source</button>
-            <button type="button" class="seg-btn${activeViewMode === 'reading' ? ' active' : ''}" data-kn-view-mode="reading" aria-pressed="${activeViewMode === 'reading' ? 'true' : 'false'}">Reading</button>
-          </div>
-          ${
-            obsidianUri
-              ? `<a class="btn btn-ghost btn-xs kn-obsidian-link" href="${escapeHtml(obsidianUri)}" title="Open in Obsidian desktop app">Open in Obsidian ↗</a>`
-              : ''
-          }
-          ${
-            !isReadOnly
-              ? `<button type="button" class="btn btn-primary btn-xs" data-kn-action="save-note"${knState.saving || !knState.dirty ? ' disabled' : ''}>${knState.saving ? 'Saving…' : 'Save'}</button>
-                 <button type="button" class="btn btn-danger-ghost btn-xs" data-kn-action="delete-note" title="Delete note">Delete</button>`
-              : ''
-          }
+          ${primaryActionHtml}
+          <button
+            type="button"
+            class="btn btn-ghost btn-xs kn-inspector-toggle${inspectorOpen ? ' active' : ''}"
+            data-kn-action="toggle-inspector"
+            aria-pressed="${inspectorOpen ? 'true' : 'false'}"
+            aria-label="Inspector (${inbound.length})"
+            title="Toggle Inspector (Backlinks, Outline, Local Graph)"
+          >${renderIcon('panel-right', { size: 13 })}<span class="kn-inspector-btn-label"> Inspector</span> (${inbound.length})</button>
+          ${pageMenuHtml}
         </div>
       </div>
       ${readOnlyBannerHtml}
       ${conflictBannerHtml}
       ${knState.error ? `<div class="kn-error-banner" role="alert">${escapeHtml(knState.error)}</div>` : ''}
-      <div class="kn-center-scroll">
-        ${
-          !isSpecialFile
-            ? renderPropertiesEditorHtml(parsedDraft.frontmatter, {
-                readOnly: isReadOnly,
-                collapsed: knState.propertiesCollapsed,
-                projects,
-              })
-            : ''
-        }
-        ${bodyStageHtml}
+      <div class="kn-center-scroll${isFullBleed ? ' is-full-bleed' : ''}">
+        ${stageContentHtml}
       </div>
     `;
   }
 
-  // ---- Right Inspector ----
-  const outline = activeNote ? extractMarkdownOutline(knState.draftContent) : [];
-  const unlinked = activeNote
-    ? findUnlinkedMentions(activeNote, knState.notes, knState.inboundEdges)
-    : [];
-  const inbound = Array.isArray(knState.inboundEdges) ? knState.inboundEdges : [];
+  // ---- Right Inspector (strictly omitted from DOM while closed) ----
+  let rightInspectorHtml = '';
+  if (inspectorOpen) {
+    const outline = activeNote ? extractMarkdownOutline(knState.draftContent) : [];
+    const unlinked = activeNote
+      ? findUnlinkedMentions(activeNote, knState.notes, inbound)
+      : [];
 
-  const backlinksTabHtml = !activeNote
-    ? '<div class="muted small kn-pad-sm">Open a note to inspect backlinks and unlinked mentions.</div>'
-    : `
-      <div class="kn-inspector-section">
-        <div class="kn-section-head"><span>Linked Mentions (${inbound.length})</span></div>
-        ${
-          inbound.length === 0
-            ? '<div class="muted small kn-pad-xs">No backlinks yet.</div>'
-            : inbound
-                .map((e) => {
-                  const src = String(e.src_id || '');
-                  const isNote = src.startsWith('note:');
-                  const isItem = src.startsWith('item:');
-                  const targetVal = isNote ? src.slice(5) : isItem ? src.slice(5) : src;
-                  const attr = isNote
-                    ? `data-kn-open-note="${escapeHtml(targetVal)}"`
-                    : isItem
-                      ? `data-open-item="${escapeHtml(targetVal)}"`
-                      : '';
-                  return `
-                    <button type="button" class="kn-backlink-row" ${attr}>
-                      <span class="kn-backlink-target">${escapeHtml(targetVal)}</span>
-                      <span class="kn-rel-pill">${escapeHtml(e.rel_type || 'wikilink')}</span>
-                    </button>
-                  `;
-                })
-                .join('')
-        }
-      </div>
-      <div class="kn-inspector-section">
-        <div class="kn-section-head"><span>Unlinked Mentions (${unlinked.length})</span></div>
-        ${
-          unlinked.length === 0
-            ? '<div class="muted small kn-pad-xs">No unlinked mentions detected.</div>'
-            : unlinked
-                .map(
-                  (u) => `
-                    <div class="kn-unlinked-row">
-                      <button type="button" class="kn-unlinked-open" data-kn-open-note="${escapeHtml(u.path)}">
-                        <strong>${escapeHtml(u.title)}</strong>
-                        <span class="muted small">${escapeHtml(u.snippet)}</span>
-                      </button>
-                      ${
-                        !isReadOnlyKnowledgeZone(u.zone)
-                          ? `<button type="button" class="btn btn-ghost btn-xs" data-kn-link-mention="${escapeHtml(u.path)}" data-kn-mention-term="${escapeHtml(u.matchedTerm)}" title="Convert mention to [[wikilink]]">Link</button>`
-                          : ''
-                      }
-                    </div>
-                  `
-                )
-                .join('')
-        }
-      </div>
-    `;
-
-  const outlineTabHtml = !activeNote
-    ? '<div class="muted small kn-pad-sm">Open a note to view its document outline.</div>'
-    : outline.length === 0
-      ? '<div class="muted small kn-pad-xs">No headings in this note.</div>'
+    const backlinksTabHtml = !activeNote
+      ? '<div class="muted small kn-pad-sm">Open a page to inspect backlinks and unlinked mentions.</div>'
       : `
-        <nav class="kn-outline-list" aria-label="Document Outline">
-          ${outline
-            .map(
-              (h) => `
-                <button
-                  type="button"
-                  class="kn-outline-item is-h${Math.min(6, Math.max(1, h.level))}"
-                  data-kn-outline-slug="${escapeHtml(h.slug)}"
-                  data-kn-outline-line="${h.line}"
-                  title="Jump to ${escapeHtml(h.text)}"
-                >${escapeHtml(h.text)}</button>
-              `
-            )
-            .join('')}
-        </nav>
+        <div class="kn-inspector-section">
+          <div class="kn-section-head"><span>Linked Mentions (${inbound.length})</span></div>
+          ${
+            inbound.length === 0
+              ? '<div class="muted small kn-pad-xs">No backlinks yet.</div>'
+              : inbound
+                  .map((e) => {
+                    const src = String(e.src_id || '');
+                    const isNote = src.startsWith('note:');
+                    const isItem = src.startsWith('item:');
+                    const targetVal = isNote ? src.slice(5) : isItem ? src.slice(5) : src;
+                    const attr = isNote
+                      ? `data-kn-open-note="${escapeHtml(targetVal)}"`
+                      : isItem
+                        ? `data-open-item="${escapeHtml(targetVal)}"`
+                        : '';
+                    return `
+                      <button type="button" class="kn-backlink-row" ${attr}>
+                        <span class="kn-backlink-target">${escapeHtml(targetVal)}</span>
+                        <span class="kn-rel-pill">${escapeHtml(e.rel_type || 'wikilink')}</span>
+                      </button>
+                    `;
+                  })
+                  .join('')
+          }
+        </div>
+        <div class="kn-inspector-section">
+          <div class="kn-section-head"><span>Unlinked Mentions (${unlinked.length})</span></div>
+          ${
+            unlinked.length === 0
+              ? '<div class="muted small kn-pad-xs">No unlinked mentions detected.</div>'
+              : unlinked
+                  .map(
+                    (u) => `
+                      <div class="kn-unlinked-row">
+                        <button type="button" class="kn-unlinked-open" data-kn-open-note="${escapeHtml(u.path)}">
+                          <strong>${escapeHtml(u.title)}</strong>
+                          <span class="muted small">${escapeHtml(u.snippet)}</span>
+                        </button>
+                        ${
+                          !isReadOnlyKnowledgeZone(u.zone)
+                            ? `<button type="button" class="btn btn-ghost btn-xs" data-kn-link-mention="${escapeHtml(u.path)}" data-kn-mention-term="${escapeHtml(u.matchedTerm)}" title="Convert mention to [[wikilink]]">Link</button>`
+                            : ''
+                        }
+                      </div>
+                    `
+                  )
+                  .join('')
+          }
+        </div>
       `;
 
-  const localGraphTabHtml = !activeNote
-    ? '<div class="muted small kn-pad-sm">Open a note to explore its 1–3 hop local graph.</div>'
-    : `
-      <div class="kn-local-graph-host" data-knowledge-local-graph="1">
-        ${renderGraphExplorerHtml({
-          nodes: knState.localGraph?.nodes || [],
-          edges: knState.localGraph?.edges || [],
-          mode: 'local',
-          seedId: `note:${normalizeKnowledgePath(activeNote.path)}`,
-          depth: knState.localGraphDepth || 2,
-          loading: Boolean(knState.localGraph?.loading),
-          error: knState.localGraph?.error || '',
-          title: 'Local Graph',
-          compact: true,
-          showGlobalToggle: true,
-          width: 340,
-          height: 300,
-        })}
-      </div>
-    `;
+    const outlineTabHtml = !activeNote
+      ? '<div class="muted small kn-pad-sm">Open a page to view its document outline.</div>'
+      : outline.length === 0
+        ? '<div class="muted small kn-pad-xs">No headings in this page.</div>'
+        : `
+          <nav class="kn-outline-list" aria-label="Document Outline">
+            ${outline
+              .map(
+                (h) => `
+                  <button
+                    type="button"
+                    class="kn-outline-item is-h${Math.min(6, Math.max(1, h.level))}"
+                    data-kn-outline-slug="${escapeHtml(h.slug)}"
+                    data-kn-outline-line="${h.line}"
+                    title="Jump to ${escapeHtml(h.text)}"
+                  >${escapeHtml(h.text)}</button>
+                `
+              )
+              .join('')}
+          </nav>
+        `;
 
-  const activeInspectorTab =
-    knState.inspectorTab === 'outline'
-      ? 'outline'
-      : knState.inspectorTab === 'graph'
-        ? 'graph'
-        : 'backlinks';
-
-  return `
-    <div class="kn-workbench" id="knowledgeWorkbench" data-knowledge-workbench="1">
-      <aside class="kn-left-rail" aria-label="Vault Explorer">
-        <div class="kn-rail-top">
-          <div class="kn-search-box">
-            <input
-              type="search"
-              class="kn-search-input"
-              id="knowledgeSearchInput"
-              data-kn-search-input="1"
-              value="${escapeHtml(knState.searchQuery)}"
-              placeholder="Search vault (FTS)…"
-              aria-label="Search knowledge vault"
-            />
-            <button type="button" class="kn-kbd-btn" data-kn-action="open-switcher" title="Quick Switcher (⌘O / Ctrl+O)">⌘O</button>
-          </div>
-          <div class="kn-rail-quick-actions">
-            <button type="button" class="btn btn-primary btn-xs" data-kn-action="daily-note" title="Open or create today's Daily Note">+ Daily Note</button>
-            <button type="button" class="btn btn-ghost btn-xs" data-kn-action="new-note" title="Create a new human note">+ Note</button>
-            <button
-              type="button"
-              class="btn btn-ghost btn-xs kn-global-graph-btn${knState.centerMode === 'global-graph' ? ' active' : ''}"
-              data-kn-action="toggle-global-graph"
-              aria-pressed="${knState.centerMode === 'global-graph' ? 'true' : 'false'}"
-              title="Toggle Global Knowledge Graph Explorer"
-            >Graph</button>
-            <button
-              type="button"
-              class="btn btn-ghost btn-xs kn-stale-filter-btn${knState.staleOnly ? ' active' : ''}"
-              data-kn-action="toggle-stale"
-              aria-pressed="${knState.staleOnly ? 'true' : 'false'}"
-              title="Show only stale notes"
-            >Stale${tree.staleCount > 0 ? ` (${tree.staleCount})` : ''}</button>
-          </div>
-          ${newNoteFormHtml}
+    const localGraphTabHtml = !activeNote
+      ? '<div class="muted small kn-pad-sm">Open a page to explore its 1–3 hop local graph.</div>'
+      : `
+        <div class="kn-local-graph-host" data-knowledge-local-graph="1">
+          ${renderGraphExplorerHtml({
+            nodes: knState.localGraph?.nodes || [],
+            edges: knState.localGraph?.edges || [],
+            mode: 'local',
+            seedId: `note:${normalizeKnowledgePath(activeNote.path)}`,
+            depth: knState.localGraphDepth || 2,
+            loading: Boolean(knState.localGraph?.loading),
+            error: knState.localGraph?.error || '',
+            title: 'Local Graph',
+            compact: true,
+            showGlobalToggle: true,
+            width: 340,
+            height: 300,
+          })}
         </div>
-        <div class="kn-rail-scroll">
-          ${searchResultsHtml}
-          <div class="kn-tree-section">
-            <div class="kn-section-head">
-              <span>Vault (${tree.visibleCount}/${tree.totalCount})</span>
-              <button type="button" class="btn btn-ghost btn-xs" data-kn-action="refresh" title="Refresh vault">${renderIcon('refresh-cw', { size: 12 })}</button>
-            </div>
-            ${zonesHtml}
-          </div>
-          ${tagsHtml}
-          ${specialFilesHtml}
-        </div>
-      </aside>
+      `;
 
-      <section class="kn-center-pane" aria-label="Note Workbench">
-        ${centerHtml}
-      </section>
+    const activeInspectorTab =
+      knState.inspectorTab === 'outline'
+        ? 'outline'
+        : knState.inspectorTab === 'graph'
+          ? 'graph'
+          : 'backlinks';
 
+    rightInspectorHtml = `
       <aside class="kn-right-inspector" aria-label="Knowledge Inspector" data-knowledge-inspector-host="1">
+        <div class="kn-inspector-mobile-head">
+          <span class="kn-mobile-drawer-title">Inspector</span>
+          <button
+            type="button"
+            class="icon-btn kn-mobile-drawer-close"
+            data-kn-action="close-inspector"
+            aria-label="Close inspector"
+            title="Close (Esc)"
+          >${renderIcon('x', { size: 15 })}</button>
+        </div>
         <div class="kn-inspector-tabs" role="tablist" aria-label="Inspector tabs">
           <button
             type="button"
@@ -1688,6 +1451,22 @@ export function renderKnowledgeWorkbenchHtml(
           }
         </div>
       </aside>
+    `;
+  }
+
+  return `
+    <div class="kn-workbench${inspectorOpen ? ' is-inspector-open' : ''}${mobilePagesOpen ? ' is-mobile-pages-open' : ''}" id="knowledgeWorkbench" data-knowledge-workbench="1">
+      <div
+        class="kn-mobile-backdrop${mobilePagesOpen || inspectorOpen ? ' is-visible' : ''}"
+        data-kn-mobile-backdrop="1"
+        data-kn-action="dismiss-mobile-drawers"
+        aria-hidden="true"
+      ></div>
+      ${sidebarHtml}
+      <section class="kn-center-pane" aria-label="Page Workbench">
+        ${centerHtml}
+      </section>
+      ${rightInspectorHtml}
     </div>
   `;
 }
@@ -1704,6 +1483,7 @@ export function createKnowledgeWorkbenchController({
   clipboard = null,
   mountEditor = mountObsidianEditor,
   preloadEditor = loadCodeMirror,
+  mountGraph = mountGraphExplorer,
 } = {}) {
   let searchDebounce = null;
   let switcherDebounce = null;
@@ -1711,6 +1491,7 @@ export function createKnowledgeWorkbenchController({
   let activeEditor = null;
   let activeEditorPath = '';
   let editorMountSeq = 0;
+  let pendingEditorScrollLine = 0;
   let cm6Preloaded = false;
   let activeLocalGraph = null;
   let activeGlobalGraph = null;
@@ -1766,19 +1547,61 @@ export function createKnowledgeWorkbenchController({
     const kn = getKn();
     const saveBtn = container.querySelector('[data-kn-action="save-note"]');
     if (saveBtn) saveBtn.disabled = !kn.dirty || kn.saving;
-    const breadcrumb = container.querySelector('.kn-note-breadcrumb');
-    if (breadcrumb && typeof document !== 'undefined') {
-      const existingDot = breadcrumb.querySelector('.kn-dirty-dot');
-      if (kn.dirty && !existingDot) {
-        const dot = document.createElement('span');
-        dot.className = 'kn-dirty-dot';
-        dot.title = 'Unsaved changes';
-        dot.textContent = '● Unsaved';
-        breadcrumb.appendChild(dot);
-      } else if (!kn.dirty && existingDot) {
-        existingDot.remove();
+    const statusEl = container.querySelector('.kn-save-status');
+    if (statusEl && !statusEl.classList?.contains('is-readonly')) {
+      if (kn.saving) {
+        statusEl.className = 'kn-save-status is-saving';
+        statusEl.textContent = 'Saving…';
+      } else if (kn.dirty) {
+        statusEl.className = 'kn-save-status is-unsaved kn-dirty-dot';
+        statusEl.title = 'Unsaved changes';
+        statusEl.textContent = '● Unsaved';
+      } else {
+        statusEl.className = 'kn-save-status is-saved';
+        statusEl.title = '';
+        statusEl.textContent = 'Saved';
       }
     }
+  }
+
+  function syncPageMenuDom(container, open) {
+    const kn = getKn();
+    kn.pageMenuOpen = Boolean(open);
+    if (!container) return;
+    const trigger = container.querySelector('[data-kn-action="toggle-page-menu"]');
+    const menu = container.querySelector('[data-kn-page-menu]');
+    if (trigger) {
+      trigger.setAttribute?.('aria-expanded', kn.pageMenuOpen ? 'true' : 'false');
+      trigger.classList?.toggle('active', kn.pageMenuOpen);
+    }
+    if (menu) {
+      menu.classList?.toggle('is-open', kn.pageMenuOpen);
+      if (kn.pageMenuOpen) {
+        menu.removeAttribute?.('hidden');
+        menu.hidden = false;
+      } else {
+        menu.setAttribute?.('hidden', '');
+        menu.hidden = true;
+      }
+    }
+  }
+
+  function syncNewPagePreviewDom(container) {
+    if (!container) return;
+    const kn = getKn();
+    const previewEl = container.querySelector('[data-kn-new-page-preview]');
+    if (!previewEl) return;
+    const resolved = resolveNewPagePath({
+      title: kn.newNoteTitleInput || 'page-title',
+      zone: kn.newNoteZone || 'project',
+      parentDir: kn.newNoteParentDir || '',
+      activeProject: getState().project || 'all',
+      existingPaths: (kn.notes || []).map((n) => n.path),
+      customPath: kn.newNotePathInput || '',
+    });
+    previewEl.innerHTML = resolved.ok
+      ? `→ <code>${escapeHtml(resolved.path)}</code>`
+      : `<span class="kn-preview-err">${escapeHtml(resolved.error)}</span>`;
   }
 
   function handleOpenWikilink(target, heading) {
@@ -1798,20 +1621,22 @@ export function createKnowledgeWorkbenchController({
       openNote(found.path, { heading });
       return;
     }
-    // If target looks like a repository code file path, jump to FTS/graph search instead of creating a .md note
     if (/\.(?:js|mjs|cjs|ts|tsx|jsx|py|go|rs|sql|json|css|html|sh|yml|yaml)$/i.test(cleanTarget)) {
       kn.searchQuery = cleanTarget;
       runFtsSearch(cleanTarget);
       render();
       return;
     }
-    const activeProj = getState().project;
-    const prefix =
-      activeProj && activeProj !== 'all' && activeProj !== 'general'
-        ? `projects/${activeProj}/`
-        : '_shared/';
-    const targetPath = cleanTarget.includes('/') ? cleanTarget : `${prefix}${cleanTarget}`;
-    createHumanNote(targetPath);
+    const resolved = resolveNewPagePath({
+      title: cleanTarget.includes('/') ? cleanTarget.split('/').pop() : cleanTarget,
+      customPath: cleanTarget.includes('/') ? cleanTarget : '',
+      zone: 'project',
+      activeProject: getState().project || 'all',
+      existingPaths: (kn.notes || []).map((n) => n.path),
+    });
+    if (resolved.ok) {
+      createHumanNote(resolved.path, '', { title: resolved.title });
+    }
   }
 
   function render() {
@@ -1820,7 +1645,7 @@ export function createKnowledgeWorkbenchController({
     destroyActiveEditor();
     const appState = getState();
     const kn = getKn();
-    // Lazy-load self-hosted CodeMirror 6 strictly on first Knowledge tab open
+    // Non-blocking background preload of self-hosted CM6 strictly once on first Knowledge tab open
     if (!cm6Preloaded && typeof preloadEditor === 'function') {
       cm6Preloaded = true;
       Promise.resolve()
@@ -1879,7 +1704,6 @@ export function createKnowledgeWorkbenchController({
       kn.loading = false;
       kn.error = '';
 
-      // If a note is selected and still exists, reload it cleanly when not dirty
       if (kn.selectedPath) {
         const stillExists = kn.notes.some((n) => n.path === kn.selectedPath);
         if (stillExists && !kn.dirty) {
@@ -1888,8 +1712,9 @@ export function createKnowledgeWorkbenchController({
         }
       } else if (kn.notes.length > 0 && !kn.activeNote) {
         const preferred =
+          kn.notes.find((n) => n.zone === 'project' && !isSpecialKnowledgeFile(n.path)) ||
           kn.notes.find((n) => n.path === '_shared/INDEX.md') ||
-          kn.notes.find((n) => n.zone === 'project') ||
+          kn.notes.find((n) => !isSpecialKnowledgeFile(n.path)) ||
           kn.notes[0];
         if (preferred) {
           await openNote(preferred.path, { silent: true });
@@ -1930,7 +1755,13 @@ export function createKnowledgeWorkbenchController({
 
     kn.selectedPath = cleanPath;
     kn.centerMode = 'note';
-    if (/\.(?:base|canvas)$/i.test(cleanPath) && kn.viewMode === 'live') {
+    kn.pageMenuOpen = false;
+    kn.mobilePagesOpen = false;
+    pendingEditorScrollLine = 0;
+    if (
+      isReadOnlyKnowledgeZone(cleanPath) ||
+      (isSpecialKnowledgeFile(cleanPath) && kn.viewMode === 'live')
+    ) {
       kn.viewMode = 'reading';
     }
     kn.conflict412 = null;
@@ -1953,14 +1784,18 @@ export function createKnowledgeWorkbenchController({
       }
       if (kn.selectedPath !== cleanPath) return;
       kn.activeNote = noteRes.note || null;
+      if (isReadOnlyKnowledgeZone(kn.activeNote?.zone || cleanPath)) {
+        kn.viewMode = 'reading';
+      }
       kn.inboundEdges = Array.isArray(noteRes.inboundEdges) ? noteRes.inboundEdges : [];
       kn.outboundEdges = Array.isArray(noteRes.outboundEdges) ? noteRes.outboundEdges : [];
+      const shouldLoadLocalGraph = Boolean(kn.inspectorOpen && kn.inspectorTab === 'graph');
       kn.localGraph = {
         seedId: '',
         depth: kn.localGraphDepth || 2,
         nodes: [],
         edges: [],
-        loading: kn.inspectorTab === 'graph',
+        loading: shouldLoadLocalGraph,
         error: '',
       };
       kn.draftContent = String(noteRes.note?.body ?? '');
@@ -1976,7 +1811,7 @@ export function createKnowledgeWorkbenchController({
         if (heading) {
           scrollToHeading(slugifyHeading(heading));
         }
-        if (kn.inspectorTab === 'graph') {
+        if (shouldLoadLocalGraph) {
           loadLocalGraph({ force: true });
         }
       }
@@ -1996,7 +1831,11 @@ export function createKnowledgeWorkbenchController({
               .catch(() => {})
           )
         ).then(() => {
-          if (kn.selectedPath === cleanPath && getState().view === 'knowledge' && kn.viewMode === 'reading') {
+          if (
+            kn.selectedPath === cleanPath &&
+            getState().view === 'knowledge' &&
+            kn.viewMode === 'reading'
+          ) {
             render();
           }
         });
@@ -2012,11 +1851,11 @@ export function createKnowledgeWorkbenchController({
 
   async function saveActiveNote({ overwriteRevSha = '' } = {}) {
     const kn = getKn();
-    if (!kn.activeNote || kn.saving) return;
+    if (!kn.activeNote || kn.saving) return false;
     const notePath = normalizeKnowledgePath(kn.activeNote.path);
     if (isReadOnlyKnowledgeZone(kn.activeNote.zone || notePath)) {
       showToast('Read-only zone — clone to a human note to edit.', 'error');
-      return;
+      return false;
     }
 
     const revSha = String(overwriteRevSha || kn.activeNote.rev_sha || '').trim();
@@ -2043,6 +1882,7 @@ export function createKnowledgeWorkbenchController({
       }
       showToast(`Saved ${notePath}`, 'success');
       if (getState().view === 'knowledge') render();
+      return true;
     } catch (err) {
       kn.saving = false;
       if (err?.status === 412 || err?.code === 'PRECONDITION_FAILED') {
@@ -2058,7 +1898,108 @@ export function createKnowledgeWorkbenchController({
         showToast(kn.error, 'error');
       }
       if (getState().view === 'knowledge') render();
+      return false;
     }
+  }
+
+  function applyFormat(cmd) {
+    const kn = getKn();
+    if (!kn.activeNote) return false;
+    const notePath = normalizeKnowledgePath(kn.activeNote.path);
+    const isReadOnly = isReadOnlyKnowledgeZone(kn.activeNote.zone || notePath);
+    const isSpecialFile = isSpecialKnowledgeFile(notePath);
+    if (!shouldShowFormatToolbar({ viewMode: kn.viewMode, isReadOnly, isSpecialFile })) {
+      return false;
+    }
+    if (activeEditor && typeof activeEditor.applyFormat === 'function') {
+      return Boolean(activeEditor.applyFormat(cmd));
+    }
+    const container = getContainer?.();
+    const textarea = container?.querySelector?.('[data-kn-source-editor]');
+    if (!textarea || textarea.readOnly) return false;
+    const curDoc = String(textarea.value ?? kn.draftContent ?? '');
+    const from = Number.isFinite(textarea.selectionStart) ? textarea.selectionStart : curDoc.length;
+    const to = Number.isFinite(textarea.selectionEnd) ? textarea.selectionEnd : from;
+    const res = applyMarkdownFormat(curDoc, { from, to }, cmd);
+    if (res.text === curDoc) {
+      textarea.focus?.();
+      return false;
+    }
+    textarea.value = res.text;
+    textarea.focus?.();
+    if (typeof textarea.setSelectionRange === 'function') {
+      textarea.setSelectionRange(res.selection.anchor, res.selection.head);
+    }
+    textarea.selectionStart = res.selection.anchor;
+    textarea.selectionEnd = res.selection.head;
+    kn.draftContent = res.text;
+    const nextDirty = kn.draftContent !== String(kn.activeNote?.body ?? '');
+    if (nextDirty !== kn.dirty) {
+      kn.dirty = nextDirty;
+      syncToolbarDirtyState(container);
+    }
+    return true;
+  }
+
+  function isOverlayInspectorViewport() {
+    return typeof window === 'undefined' || typeof window.matchMedia !== 'function'
+      ? true
+      : window.matchMedia('(max-width: 1120px)').matches;
+  }
+
+  function handleEscape({ overlayOnly = false } = {}) {
+    const kn = getKn();
+    const container = getContainer?.();
+    if (kn.pageMenuOpen) {
+      syncPageMenuDom(container, false);
+      container?.querySelector?.('[data-kn-action="toggle-page-menu"]')?.focus?.();
+      return true;
+    }
+    if (kn.mobilePagesOpen) {
+      kn.mobilePagesOpen = false;
+      render();
+      getContainer?.()?.querySelector?.('[data-kn-action="toggle-mobile-pages"]')?.focus?.();
+      return true;
+    }
+    if (kn.inspectorOpen && (!overlayOnly || isOverlayInspectorViewport())) {
+      kn.inspectorOpen = false;
+      render();
+      getContainer?.()?.querySelector?.('[data-kn-action="toggle-inspector"]')?.focus?.();
+      return true;
+    }
+    return false;
+  }
+
+  function enterEditMode() {
+    const kn = getKn();
+    if (!kn.activeNote) return;
+    const notePath = normalizeKnowledgePath(kn.activeNote.path);
+    if (isReadOnlyKnowledgeZone(kn.activeNote.zone || notePath)) {
+      showToast('Read-only zone — clone to a human note to edit.', 'error');
+      return;
+    }
+    kn.pageMenuOpen = false;
+    kn.viewMode = isSpecialKnowledgeFile(notePath) ? 'source' : 'live';
+    if (getState().view === 'knowledge') render();
+  }
+
+  async function finishEditing() {
+    const kn = getKn();
+    kn.pageMenuOpen = false;
+    if (
+      kn.activeNote &&
+      !isReadOnlyKnowledgeZone(kn.activeNote.zone || kn.activeNote.path) &&
+      kn.dirty
+    ) {
+      const ok = await saveActiveNote();
+      if (!ok || kn.conflict412 || kn.dirty) {
+        // Stay in Edit mode so the user can resolve 412 Conflict or save error without losing draft
+        return false;
+      }
+    }
+    kn.viewMode = 'reading';
+    if (getState().view === 'knowledge') render();
+    return true;
   }
 
   async function deleteActiveNote() {
@@ -2066,6 +2007,7 @@ export function createKnowledgeWorkbenchController({
     if (!kn.activeNote) return;
     const notePath = normalizeKnowledgePath(kn.activeNote.path);
     if (isReadOnlyKnowledgeZone(kn.activeNote.zone || notePath)) return;
+    kn.pageMenuOpen = false;
     if (typeof confirm === 'function' && !confirm(`Delete knowledge note "${notePath}"?`)) {
       return;
     }
@@ -2079,6 +2021,7 @@ export function createKnowledgeWorkbenchController({
       kn.draftContent = '';
       kn.dirty = false;
       kn.conflict412 = null;
+      kn.viewMode = 'reading';
       showToast(`Deleted ${notePath}`, 'info');
       render();
     } catch (err) {
@@ -2126,13 +2069,19 @@ export function createKnowledgeWorkbenchController({
     }
   }
 
-  async function createHumanNote(rawPath, content = '') {
+  async function createHumanNote(rawPath, content = '', { title = '' } = {}) {
     const kn = getKn();
     let notePath = normalizeKnowledgePath(rawPath);
     if (!notePath) return;
     if (!/\.[a-z0-9]+$/i.test(notePath)) notePath = `${notePath}.md`;
+    if (isReadOnlyKnowledgeZone(notePath)) {
+      showToast('Cannot create pages in read-only _agent/ or _handoff/ zones.', 'error');
+      return;
+    }
     const activeProj = getState().project;
-    const defaultTitle = (notePath.split('/').pop() || notePath).replace(/\.md$/i, '');
+    const defaultTitle =
+      String(title || '').trim() ||
+      (notePath.split('/').pop() || notePath).replace(/\.md$/i, '');
     const initialContent =
       content ||
       serializeNoteFrontmatterAndBody(
@@ -2154,8 +2103,11 @@ export function createKnowledgeWorkbenchController({
         kn.noteCache.set(res.note.path, res.note);
       }
       kn.creatingNewNote = false;
+      kn.newNoteTitleInput = '';
+      kn.newNoteParentDir = '';
+      kn.newNoteCustomPathOpen = false;
       kn.newNotePathInput = '';
-      kn.viewMode = 'live';
+      kn.viewMode = isSpecialKnowledgeFile(notePath) ? 'source' : 'live';
       showToast(`Created ${notePath}`, 'success');
       await openNote(notePath);
     } catch (err) {
@@ -2166,6 +2118,7 @@ export function createKnowledgeWorkbenchController({
   async function cloneActiveToHumanNote() {
     const kn = getKn();
     if (!kn.activeNote) return;
+    kn.pageMenuOpen = false;
     const destPath = buildCloneHumanNotePath(
       kn.activeNote.path,
       kn.notes.map((n) => n.path)
@@ -2215,7 +2168,11 @@ export function createKnowledgeWorkbenchController({
   function scrollToHeading(slug) {
     const container = getContainer?.();
     if (!container || !slug) return;
-    const el = container.querySelector(`[data-heading-slug="${CSS.escape(slug)}"]`);
+    const selector =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? `[data-heading-slug="${CSS.escape(slug)}"]`
+        : `[data-heading-slug="${String(slug).replace(/"/g, '\\"')}"]`;
+    const el = container.querySelector(selector);
     if (el && typeof el.scrollIntoView === 'function') {
       el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
@@ -2283,7 +2240,8 @@ export function createKnowledgeWorkbenchController({
 
   async function loadLocalGraph({ force = false, depth = undefined } = {}) {
     const kn = getKn();
-    if (!kn.activeNote?.path) return;
+    // Gate local graph queries strictly on inspectorOpen
+    if (!kn.inspectorOpen || !kn.activeNote?.path) return;
     const seedId = `note:${normalizeKnowledgePath(kn.activeNote.path)}`;
     const nextDepth = Math.max(1, Math.min(3, Number(depth ?? kn.localGraphDepth) || 2));
     kn.localGraphDepth = nextDepth;
@@ -2332,7 +2290,7 @@ export function createKnowledgeWorkbenchController({
           loading: false,
           error: '',
         });
-      } else if (getState().view === 'knowledge' && kn.inspectorTab === 'graph') {
+      } else if (getState().view === 'knowledge' && kn.inspectorOpen && kn.inspectorTab === 'graph') {
         render();
       }
     } catch (err) {
@@ -2405,9 +2363,9 @@ export function createKnowledgeWorkbenchController({
 
     // Mount interactive Global Graph Explorer when in global-graph center mode
     const globalGraphHost = container.querySelector('[data-knowledge-global-graph]');
-    if (globalGraphHost) {
+    if (globalGraphHost && typeof mountGraph === 'function') {
       const gg = kn.globalGraph || { nodes: [], edges: [], loading: false, error: '' };
-      activeGlobalGraph = mountGraphExplorer(globalGraphHost, {
+      activeGlobalGraph = mountGraph(globalGraphHost, {
         nodes: gg.nodes,
         edges: gg.edges,
         mode: 'global',
@@ -2434,46 +2392,48 @@ export function createKnowledgeWorkbenchController({
       });
     }
 
-    // Mount interactive Local Graph Explorer in Right Inspector
-    const localGraphHost = container.querySelector('[data-knowledge-local-graph]');
-    if (localGraphHost && kn.activeNote?.path) {
-      const seedId = `note:${normalizeKnowledgePath(kn.activeNote.path)}`;
-      const lg = kn.localGraph || { nodes: [], edges: [], loading: false, error: '' };
-      activeLocalGraph = mountGraphExplorer(localGraphHost, {
-        nodes: lg.nodes,
-        edges: lg.edges,
-        mode: 'local',
-        seedId,
-        depth: kn.localGraphDepth || 2,
-        loading: lg.loading,
-        error: lg.error,
-        title: 'Local Graph',
-        compact: true,
-        showGlobalToggle: true,
-        width: 340,
-        height: 300,
-        onDepthChange: (nextDepth) => {
-          loadLocalGraph({ force: true, depth: nextDepth });
-        },
-        onOpenNote: (p) => openNote(p),
-        onOpenItem: (id) => onOpenItem(id),
-        onSelectTag: (tag) => {
-          kn.tagFilter = String(tag || '').toLowerCase();
-          render();
-        },
-        onSelectNode: (node) => {
-          if (node?.path) {
-            kn.searchQuery = node.path;
-            runFtsSearch(node.path);
+    // Mount interactive Local Graph Explorer strictly gated on kn.inspectorOpen
+    if (kn.inspectorOpen && kn.activeNote?.path && typeof mountGraph === 'function') {
+      const localGraphHost = container.querySelector('[data-knowledge-local-graph]');
+      if (localGraphHost) {
+        const seedId = `note:${normalizeKnowledgePath(kn.activeNote.path)}`;
+        const lg = kn.localGraph || { nodes: [], edges: [], loading: false, error: '' };
+        activeLocalGraph = mountGraph(localGraphHost, {
+          nodes: lg.nodes,
+          edges: lg.edges,
+          mode: 'local',
+          seedId,
+          depth: kn.localGraphDepth || 2,
+          loading: lg.loading,
+          error: lg.error,
+          title: 'Local Graph',
+          compact: true,
+          showGlobalToggle: true,
+          width: 340,
+          height: 300,
+          onDepthChange: (nextDepth) => {
+            loadLocalGraph({ force: true, depth: nextDepth });
+          },
+          onOpenNote: (p) => openNote(p),
+          onOpenItem: (id) => onOpenItem(id),
+          onSelectTag: (tag) => {
+            kn.tagFilter = String(tag || '').toLowerCase();
             render();
-          }
-        },
-        onOpenGlobal: () => {
-          kn.centerMode = 'global-graph';
-          render();
-          loadGlobalGraph({ force: true });
-        },
-      });
+          },
+          onSelectNode: (node) => {
+            if (node?.path) {
+              kn.searchQuery = node.path;
+              runFtsSearch(node.path);
+              render();
+            }
+          },
+          onOpenGlobal: () => {
+            kn.centerMode = 'global-graph';
+            render();
+            loadGlobalGraph({ force: true });
+          },
+        });
+      }
     }
 
     // Mount native .base viewer in reading mode
@@ -2533,6 +2493,11 @@ export function createKnowledgeWorkbenchController({
     const searchInput = container.querySelector('[data-kn-search-input]');
     searchInput?.addEventListener('input', (e) => runFtsSearch(e.target.value));
 
+    const agentViewsDetails = container.querySelector('[data-kn-agent-views]');
+    agentViewsDetails?.addEventListener('toggle', () => {
+      kn.agentViewsOpen = Boolean(agentViewsDetails.open);
+    });
+
     const sourceEditor = container.querySelector('[data-kn-source-editor]');
     sourceEditor?.addEventListener('input', (e) => {
       kn.draftContent = e.target.value;
@@ -2559,7 +2524,7 @@ export function createKnowledgeWorkbenchController({
     ) {
       const notePath = normalizeKnowledgePath(kn.activeNote.path);
       const isReadOnly = isReadOnlyKnowledgeZone(kn.activeNote.zone || notePath);
-      const isSpecialFile = /\.(?:base|canvas)$/i.test(notePath);
+      const isSpecialFile = isSpecialKnowledgeFile(notePath);
       const resolver = createSyncNoteResolver(kn.notes, kn.noteCache);
       const mountSeq = ++editorMountSeq;
 
@@ -2620,6 +2585,11 @@ export function createKnowledgeWorkbenchController({
           if (instance.backend === 'codemirror') {
             kn.editorFallback = false;
           }
+          if (pendingEditorScrollLine > 0) {
+            const lineNo = pendingEditorScrollLine;
+            pendingEditorScrollLine = 0;
+            instance.scrollToLine?.(lineNo);
+          }
         })
         .catch(() => {
           kn.editorFallback = true;
@@ -2667,23 +2637,118 @@ export function createKnowledgeWorkbenchController({
       inp.addEventListener('blur', commit);
     });
 
-    // New note form
+    // Title-first "+ New Page" form & live path preview
     const newNoteForm = container.querySelector('[data-kn-new-note-form]');
-    newNoteForm?.addEventListener('submit', (e) => {
-      e.preventDefault();
-      const inp = newNoteForm.querySelector('[data-kn-new-note-path]');
-      const val = String(inp?.value || '').trim();
-      if (val) createHumanNote(val);
+    if (newNoteForm) {
+      const titleInput = newNoteForm.querySelector('[data-kn-new-page-title]');
+      const customPathInput = newNoteForm.querySelector('[data-kn-new-note-path]');
+      const customDisclosure = newNoteForm.querySelector('.kn-custom-path-disclosure');
+
+      titleInput?.addEventListener('input', (e) => {
+        kn.newNoteTitleInput = e.target.value;
+        syncNewPagePreviewDom(container);
+      });
+      customPathInput?.addEventListener('input', (e) => {
+        kn.newNotePathInput = e.target.value;
+        syncNewPagePreviewDom(container);
+      });
+      customDisclosure?.addEventListener('toggle', () => {
+        kn.newNoteCustomPathOpen = Boolean(customDisclosure.open);
+      });
+
+      newNoteForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const titleVal = String(titleInput?.value ?? kn.newNoteTitleInput ?? '').trim();
+        const customVal = String(customPathInput?.value ?? kn.newNotePathInput ?? '').trim();
+        if (!titleVal && !customVal) {
+          showToast('Enter a page title or custom path.', 'error');
+          titleInput?.focus?.();
+          return;
+        }
+        const resolved = resolveNewPagePath({
+          title: titleVal,
+          zone: kn.newNoteZone || 'project',
+          parentDir: kn.newNoteParentDir || '',
+          activeProject: getState().project || 'all',
+          existingPaths: (kn.notes || []).map((n) => n.path),
+          customPath: customVal,
+        });
+        if (!resolved.ok) {
+          showToast(resolved.error || 'Invalid page path.', 'error');
+          return;
+        }
+        createHumanNote(resolved.path, '', { title: resolved.title });
+      });
+    }
+
+    // Delegated click & keyboard handler on workbench
+    const root = container.querySelector('[data-knowledge-workbench]');
+    root?.addEventListener('mousedown', (e) => {
+      if (e.target?.closest?.('[data-kn-format-cmd]')) {
+        e.preventDefault();
+      }
     });
 
-    // Delegated click handler on workbench
-    const root = container.querySelector('[data-knowledge-workbench]');
+    root?.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        const insideInspector = Boolean(e.target?.closest?.('.kn-right-inspector'));
+        if (handleEscape({ overlayOnly: !insideInspector })) {
+          e.preventDefault();
+          e.stopPropagation?.();
+        }
+      }
+    });
+
     root?.addEventListener('click', async (e) => {
       const target = e.target;
+
+      // Close page menu on outside click or Obsidian URI click
+      if (kn.pageMenuOpen && (!target.closest?.('.kn-page-menu-wrap') || target.closest?.('.kn-obsidian-link'))) {
+        syncPageMenuDom(container, false);
+      }
+
+      const formatBtnEl = target.closest('[data-kn-format-cmd]');
+      if (formatBtnEl) {
+        applyFormat(formatBtnEl.dataset.knFormatCmd);
+        return;
+      }
 
       const openItemEl = target.closest('[data-open-item]');
       if (openItemEl) {
         onOpenItem(openItemEl.dataset.openItem);
+        return;
+      }
+
+      const newChildEl = target.closest('[data-kn-new-child-parent]');
+      if (newChildEl) {
+        e.stopPropagation?.();
+        kn.creatingNewNote = true;
+        kn.newNoteParentDir = String(newChildEl.dataset.knNewChildParent || '').trim();
+        kn.newNoteTitleInput = '';
+        kn.newNotePathInput = '';
+        kn.newNoteCustomPathOpen = false;
+        render();
+        container.querySelector('[data-kn-new-page-title]')?.focus?.();
+        return;
+      }
+
+      const newPageZoneEl = target.closest('[data-kn-new-page-zone]');
+      if (newPageZoneEl) {
+        const z = String(newPageZoneEl.dataset.knNewPageZone || 'project');
+        kn.newNoteZone = z === 'daily' || z === 'shared' ? z : 'project';
+        render();
+        container.querySelector('[data-kn-new-page-title]')?.focus?.();
+        return;
+      }
+
+      const toggleFolderEl = target.closest('[data-kn-toggle-folder]');
+      if (toggleFolderEl) {
+        const key = String(toggleFolderEl.dataset.knToggleFolder || '');
+        if (key) {
+          if (kn.collapsedFolders.has(key)) kn.collapsedFolders.delete(key);
+          else kn.collapsedFolders.add(key);
+          render();
+        }
         return;
       }
 
@@ -2713,9 +2778,14 @@ export function createKnowledgeWorkbenchController({
       const viewModeEl = target.closest('[data-kn-view-mode]');
       if (viewModeEl) {
         const requested = String(viewModeEl.dataset.knViewMode || 'reading');
-        const nextMode =
+        let nextMode =
           requested === 'live' || requested === 'source' ? requested : 'reading';
+        const notePath = normalizeKnowledgePath(kn.activeNote?.path || '');
+        if (isSpecialKnowledgeFile(notePath) && nextMode === 'live') {
+          nextMode = 'source';
+        }
         const prevMode = kn.viewMode;
+        kn.pageMenuOpen = false;
         kn.viewMode = nextMode;
         // Live Preview <-> Source toggle reconfigures active CM6 in-place (preserves cursor & undo history)
         if (
@@ -2726,11 +2796,14 @@ export function createKnowledgeWorkbenchController({
           typeof activeEditor.setMode === 'function'
         ) {
           activeEditor.setMode(nextMode);
-          container.querySelectorAll('[data-kn-view-mode]').forEach((btn) => {
-            const active = btn.dataset.knViewMode === nextMode;
-            btn.classList?.toggle('active', active);
-            btn.setAttribute?.('aria-pressed', active ? 'true' : 'false');
-          });
+          if (nextMode === 'source') {
+            viewModeEl.dataset.knViewMode = 'live';
+            viewModeEl.textContent = 'Live Preview';
+          } else {
+            viewModeEl.dataset.knViewMode = 'source';
+            viewModeEl.textContent = 'Source Mode';
+          }
+          syncPageMenuDom(container, false);
           const host = container.querySelector('[data-knowledge-editor-host]');
           if (host?.dataset) host.dataset.editorMode = nextMode;
           return;
@@ -2745,7 +2818,7 @@ export function createKnowledgeWorkbenchController({
         kn.inspectorTab =
           nextTab === 'outline' ? 'outline' : nextTab === 'graph' ? 'graph' : 'backlinks';
         render();
-        if (kn.inspectorTab === 'graph') {
+        if (kn.inspectorOpen && kn.inspectorTab === 'graph') {
           loadLocalGraph();
         }
         return;
@@ -2753,15 +2826,23 @@ export function createKnowledgeWorkbenchController({
 
       const outlineEl = target.closest('[data-kn-outline-slug]');
       if (outlineEl) {
-        if ((kn.viewMode === 'live' || kn.viewMode === 'source') && activeEditor) {
+        const shouldCloseOverlay = Boolean(kn.inspectorOpen && isOverlayInspectorViewport());
+        if (kn.viewMode === 'live' || kn.viewMode === 'source') {
           const lineNo = Number(outlineEl.dataset.knOutlineLine);
           if (Number.isFinite(lineNo) && lineNo > 0) {
-            activeEditor.scrollToLine?.(lineNo);
+            if (shouldCloseOverlay) {
+              kn.inspectorOpen = false;
+              pendingEditorScrollLine = lineNo;
+              render();
+            } else {
+              activeEditor?.scrollToLine?.(lineNo);
+            }
             return;
           }
         }
-        if (kn.viewMode !== 'reading') {
-          kn.viewMode = 'reading';
+        if (kn.viewMode !== 'reading' || shouldCloseOverlay) {
+          if (kn.viewMode !== 'reading') kn.viewMode = 'reading';
+          if (shouldCloseOverlay) kn.inspectorOpen = false;
           render();
         }
         scrollToHeading(outlineEl.dataset.knOutlineSlug);
@@ -2797,22 +2878,31 @@ export function createKnowledgeWorkbenchController({
       } else if (action === 'new-note') {
         const proj = getState().project;
         kn.creatingNewNote = true;
-        kn.newNotePathInput =
-          proj && proj !== 'all' && proj !== 'general' ? `projects/${proj}/` : '_shared/';
+        kn.newNoteParentDir = '';
+        kn.newNoteZone = proj && proj !== 'all' && proj !== 'general' ? 'project' : 'shared';
+        kn.newNoteTitleInput = '';
+        kn.newNotePathInput = '';
+        kn.newNoteCustomPathOpen = false;
         render();
-        const inp = container.querySelector('[data-kn-new-note-path]');
-        if (inp) {
-          inp.focus();
-          inp.setSelectionRange?.(inp.value.length, inp.value.length);
-        }
+        container.querySelector('[data-kn-new-page-title]')?.focus?.();
+      } else if (action === 'clear-new-page-parent') {
+        kn.newNoteParentDir = '';
+        render();
+        container.querySelector('[data-kn-new-page-title]')?.focus?.();
       } else if (action === 'cancel-new-note') {
         kn.creatingNewNote = false;
+        kn.newNoteTitleInput = '';
+        kn.newNoteParentDir = '';
+        kn.newNotePathInput = '';
+        kn.newNoteCustomPathOpen = false;
         render();
       } else if (action === 'toggle-stale') {
         kn.staleOnly = !kn.staleOnly;
         render();
       } else if (action === 'toggle-global-graph') {
         kn.centerMode = kn.centerMode === 'global-graph' ? 'note' : 'global-graph';
+        kn.pageMenuOpen = false;
+        kn.mobilePagesOpen = false;
         render();
         if (kn.centerMode === 'global-graph') {
           loadGlobalGraph({ force: true });
@@ -2822,6 +2912,48 @@ export function createKnowledgeWorkbenchController({
         render();
       } else if (action === 'refresh-global-graph') {
         loadGlobalGraph({ force: true });
+      } else if (action === 'toggle-mobile-pages') {
+        kn.mobilePagesOpen = !kn.mobilePagesOpen;
+        if (kn.mobilePagesOpen) {
+          kn.inspectorOpen = false;
+          kn.pageMenuOpen = false;
+        }
+        render();
+      } else if (action === 'close-mobile-pages') {
+        kn.mobilePagesOpen = false;
+        render();
+      } else if (action === 'close-inspector') {
+        kn.inspectorOpen = false;
+        render();
+      } else if (action === 'dismiss-mobile-drawers') {
+        kn.mobilePagesOpen = false;
+        kn.inspectorOpen = false;
+        kn.pageMenuOpen = false;
+        render();
+      } else if (action === 'toggle-inspector') {
+        kn.inspectorOpen = !kn.inspectorOpen;
+        kn.pageMenuOpen = false;
+        if (kn.inspectorOpen) kn.mobilePagesOpen = false;
+        render();
+        if (kn.inspectorOpen && kn.inspectorTab === 'graph') {
+          loadLocalGraph();
+        }
+      } else if (action === 'toggle-page-menu') {
+        e.stopPropagation?.();
+        syncPageMenuDom(container, !kn.pageMenuOpen);
+      } else if (action === 'enter-edit') {
+        enterEditMode();
+      } else if (action === 'done-editing') {
+        await finishEditing();
+      } else if (action === 'copy-path') {
+        syncPageMenuDom(container, false);
+        const notePath = normalizeKnowledgePath(kn.activeNote?.path || '');
+        if (!notePath) return;
+        const clip = clipboard || (typeof navigator !== 'undefined' ? navigator.clipboard : null);
+        if (clip && typeof clip.writeText === 'function') {
+          await clip.writeText(notePath).catch(() => {});
+          showToast(`Copied path: ${notePath}`, 'info');
+        }
       } else if (action === 'clear-tag') {
         kn.tagFilter = '';
         render();
@@ -2835,11 +2967,11 @@ export function createKnowledgeWorkbenchController({
         kn.propertiesCollapsed = !kn.propertiesCollapsed;
         render();
       } else if (action === 'save-note') {
-        saveActiveNote();
+        await saveActiveNote();
       } else if (action === 'delete-note') {
-        deleteActiveNote();
+        await deleteActiveNote();
       } else if (action === 'clone-human') {
-        cloneActiveToHumanNote();
+        await cloneActiveToHumanNote();
       } else if (action === 'open-switcher') {
         openQuickSwitcher();
       } else if (action === 'conflict-reload') {
@@ -2848,7 +2980,7 @@ export function createKnowledgeWorkbenchController({
         if (kn.selectedPath) openNote(kn.selectedPath);
       } else if (action === 'conflict-overwrite') {
         const latestSha = kn.conflict412?.currentRevSha || '';
-        saveActiveNote({ overwriteRevSha: latestSha });
+        await saveActiveNote({ overwriteRevSha: latestSha });
       } else if (action === 'conflict-copy') {
         const clip = clipboard || (typeof navigator !== 'undefined' ? navigator.clipboard : null);
         if (clip && typeof clip.writeText === 'function') {
@@ -2981,6 +3113,12 @@ export function createKnowledgeWorkbenchController({
     const { modalEl, inputEl } = getSwitcherRefs();
     if (!modalEl || !inputEl) return;
     const kn = getKn();
+    const closeOverlayInspector = Boolean(kn.inspectorOpen && isOverlayInspectorViewport());
+    if (kn.mobilePagesOpen || closeOverlayInspector) {
+      kn.mobilePagesOpen = false;
+      if (closeOverlayInspector) kn.inspectorOpen = false;
+      render();
+    }
     kn.switcherOpen = true;
     kn.switcherQuery = '';
     kn.switcherIndex = 0;
@@ -3017,6 +3155,10 @@ export function createKnowledgeWorkbenchController({
     refreshView,
     openNote,
     saveActiveNote,
+    enterEditMode,
+    finishEditing,
+    applyFormat,
+    handleEscape,
     openOrCreateDailyNote,
     openQuickSwitcher,
     closeQuickSwitcher,

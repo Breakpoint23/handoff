@@ -29,6 +29,7 @@
           "public/js/api.js",
           "public/js/modules/workspace-nav.js",
           "public/js/modules/sidebar-menu.js",
+          "public/js/modules/topbar-more-menu.js",
           "public/js/modules/onboarding.js",
           "public/js/modules/minimal-views.js"
         ],
@@ -45,7 +46,8 @@
               "public/index.html",
               "public/js/app.js",
               "public/js/api.js",
-              "public/js/modules/workspace-nav.js"
+              "public/js/modules/workspace-nav.js",
+              "public/js/modules/topbar-more-menu.js"
             ],
             "testRefs": [
               "test/v2-workspace-nav.test.js",
@@ -505,6 +507,8 @@
         "risk": "high",
         "codePaths": [
           "public/js/modules/knowledge-ui.js",
+          "public/js/modules/knowledge-tree.js",
+          "public/js/modules/markdown-format.js",
           "public/js/modules/obsidian-editor.js",
           "public/js/modules/graph-explorer.js",
           "public/js/modules/obsidian-views.js",
@@ -519,8 +523,14 @@
             "description": "knowledge view backed by knowledge-ui with 4-zone + _handoff/ folder tree, FTS search, stale-doc filter, Tag Explorer, .base/.canvas list, YAML Properties chip editor, If-Match/412 conflict banner, read-only _agent/_handoff clone banner, Backlinks/Unlinked Mentions & Outline inspector, and 1-click Initialize Unified Vault Layout / + Daily Note.",
             "surface": "ui",
             "route": "/",
-            "codePaths": ["public/js/modules/knowledge-ui.js"],
-            "testRefs": ["test/v2-knowledge-workbench-ui.test.js"],
+            "codePaths": [
+              "public/js/modules/knowledge-ui.js",
+              "public/js/modules/knowledge-tree.js"
+            ],
+            "testRefs": [
+              "test/v2-knowledge-workbench-ui.test.js",
+              "test/v2-knowledge-tree.test.js"
+            ],
             "risk": "high",
             "behaviors": [
               {
@@ -561,7 +571,10 @@
             "description": "Lazy-loaded vendored CodeMirror 6 ESM editor with Live Preview / Source / Reading toggle, CSP nonce hook, inline headings/formatting/checkbox/callout/wikilink decorations revealing raw syntax on active cursor line, [[ / # / / autocomplete popovers, read-only _agent/_handoff lock, and graceful textarea + renderMarkdown fallback.",
             "surface": "ui",
             "route": "/",
-            "codePaths": ["public/js/modules/obsidian-editor.js"],
+            "codePaths": [
+              "public/js/modules/obsidian-editor.js",
+              "public/js/modules/markdown-format.js"
+            ],
             "testRefs": ["test/v2-obsidian-editor.test.js"],
             "risk": "high",
             "behaviors": [

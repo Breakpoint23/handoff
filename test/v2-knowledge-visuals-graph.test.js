@@ -688,7 +688,7 @@ test('FEAT-120 renderKnowledgeWorkbenchHtml integrates Local Graph tab, Global G
     },
   ];
 
-  // 1. .base native viewer in reading mode
+  // 1. .base native viewer in reading mode (2-pane default omits right inspector DOM until opened, retains global graph toggle)
   kn.selectedPath = '_handoff/workspace.base';
   kn.activeNote = kn.notes[0];
   kn.draftContent = kn.notes[0].body;
@@ -696,7 +696,9 @@ test('FEAT-120 renderKnowledgeWorkbenchHtml integrates Local Graph tab, Global G
   const baseHtml = renderKnowledgeWorkbenchHtml(kn);
   assert.ok(baseHtml.includes('data-knowledge-base-host="1"'));
   assert.ok(baseHtml.includes('data-obsidian-base-viewer="1"'));
-  assert.ok(baseHtml.includes('data-kn-inspector-tab="graph"'));
+  assert.ok(baseHtml.includes('is-full-bleed'));
+  assert.equal(baseHtml.includes('data-knowledge-inspector-host="1"'), false, 'Inspector DOM must be omitted while inspectorOpen is false');
+  assert.equal(baseHtml.includes('data-kn-inspector-tab="graph"'), false);
   assert.ok(baseHtml.includes('data-kn-action="toggle-global-graph"'));
 
   // 2. .canvas native viewer in reading mode
@@ -706,8 +708,10 @@ test('FEAT-120 renderKnowledgeWorkbenchHtml integrates Local Graph tab, Global G
   const canvasHtml = renderKnowledgeWorkbenchHtml(kn);
   assert.ok(canvasHtml.includes('data-knowledge-canvas-host="1"'));
   assert.ok(canvasHtml.includes('data-obsidian-canvas-viewer="1"'));
+  assert.ok(canvasHtml.includes('is-full-bleed'));
 
-  // 3. Right inspector Local Graph tab
+  // 3. Right inspector Local Graph tab (rendered strictly once inspectorOpen is true)
+  kn.inspectorOpen = true;
   kn.inspectorTab = 'graph';
   kn.localGraph = {
     seedId: 'note:_handoff/workspace.canvas',
@@ -718,6 +722,8 @@ test('FEAT-120 renderKnowledgeWorkbenchHtml integrates Local Graph tab, Global G
     error: '',
   };
   const localGraphHtml = renderKnowledgeWorkbenchHtml(kn);
+  assert.ok(localGraphHtml.includes('data-knowledge-inspector-host="1"'));
+  assert.ok(localGraphHtml.includes('data-kn-inspector-tab="graph"'));
   assert.ok(localGraphHtml.includes('data-knowledge-local-graph="1"'));
   assert.ok(localGraphHtml.includes('data-graph-depth="1"'));
 

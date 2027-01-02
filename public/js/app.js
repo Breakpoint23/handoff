@@ -213,6 +213,10 @@ import {
 } from './modules/chat-pane.js';
 import { createSidebarMenuController } from './modules/sidebar-menu.js';
 import {
+  createTopbarMoreMenuController,
+  resolvePrimaryTabRovingView,
+} from './modules/topbar-more-menu.js';
+import {
   THEME_STORAGE_KEY,
   resolveTheme,
   getNextToggleThemeId,
@@ -426,6 +430,8 @@ let terminalController = null;
 let runnerPairingController = null;
 let modelSettingsController = null;
 let sidebarMenuController = null;
+let topbarMoreMenuController = null;
+let lastPrimaryTabView = 'inbox';
 let liveSyncTimer = null;
 let refreshRunnersInFlight = null;
 let refreshRunnersQueued = false;
@@ -885,6 +891,7 @@ function getAttentionCount(scope = 'all') {
 
 function closeMobileSidebar() {
   sidebarMenuController?.close();
+  topbarMoreMenuController?.close();
   $('sidebar')?.classList.remove('open');
   $('sidebarBackdrop')?.classList.add('hidden');
 }
@@ -997,6 +1004,7 @@ function isAnyPopoverOpen() {
     modeOpen ||
       harnessOpen ||
       sidebarMenuController?.isOpen?.() ||
+      topbarMoreMenuController?.isOpen?.() ||
       terminalController?.isSearchOpen?.() ||
       terminalController?.hasOpenPopover?.() ||
       state.mobileFiltersOpen
@@ -2033,6 +2041,22 @@ function renderSidebar() {
   $('btnLogout')?.classList.toggle('hidden', hideAuthControls);
   $('sidebarMenuLogoutDivider')?.classList.toggle('hidden', hideAuthControls);
   $('btnSheetLogout')?.classList.toggle('hidden', hideAuthControls);
+  syncTopbarMoreMenu();
+}
+
+function syncTopbarMoreMenu() {
+  if (!topbarMoreMenuController) return;
+  const runnersList = state.runners?.runners || [];
+  const runnerRestarting = runnersList.filter((r) =>
+    ['pending', 'draining', 'restarting'].includes(r.restartState?.status)
+  ).length;
+  topbarMoreMenuController.syncState({
+    activeView: state.view,
+    runnerOnline: state.runners?.onlineRunners || 0,
+    runnerRestarting,
+    activeRunners: state.runners?.active?.length || 0,
+    quotaAlerts: getQuotaHealthBadgeCount(state.quota),
+  });
 }
 
 function renderTopbar() {
@@ -2054,15 +2078,28 @@ function renderTopbar() {
 
   const viewTabs = $('viewTabs');
   if (viewTabs) {
-    viewTabs.querySelectorAll('[role="tab"]').forEach((tab) => {
+    const primaryTabs = Array.from(viewTabs.querySelectorAll('[role="tab"]'));
+    const primaryViews = primaryTabs.map((tab) => tab.dataset.view).filter(Boolean);
+    primaryTabs.forEach((tab) => {
       const isActive =
         tab.dataset.view === state.view ||
         (tab.dataset.view === 'board' && state.view === 'list');
       tab.classList.toggle('active', isActive);
       tab.setAttribute('aria-selected', isActive ? 'true' : 'false');
-      tab.setAttribute('tabindex', isActive ? '0' : '-1');
+      if (isActive && tab.dataset.view) {
+        lastPrimaryTabView = tab.dataset.view;
+      }
+    });
+    const rovingView = resolvePrimaryTabRovingView({
+      activeView: state.view,
+      primaryViews,
+      lastPrimaryView: lastPrimaryTabView,
+    });
+    primaryTabs.forEach((tab) => {
+      tab.setAttribute('tabindex', tab.dataset.view === rovingView ? '0' : '-1');
     });
   }
+  syncTopbarMoreMenu();
 
   const isTasksView = state.view === 'board' || state.view === 'list';
   $('tasksViewModeBar')?.classList.toggle('hidden', !isTasksView);
@@ -6747,6 +6784,7 @@ function startGlobalEvents() {
 
 function openModal(id) {
   sidebarMenuController?.close();
+  topbarMoreMenuController?.close();
   $(id).classList.remove('hidden');
 }
 function closeModal(id) {
@@ -6990,6 +7028,7 @@ function openChatSwitcher() {
   const loginVisible = $('loginScreen') && !$('loginScreen').classList.contains('hidden');
   if (loginVisible) return;
   sidebarMenuController?.close();
+  topbarMoreMenuController?.close();
   closeComposerPopovers();
   openModal('chatSwitcherModal');
   $('chatSwitcherModal')?.setAttribute('aria-hidden', 'false');
@@ -7105,6 +7144,17 @@ function bindEvents() {
     },
   });
   sidebarMenuController.bindEvents();
+
+  // Topbar More ▾ Secondary Views Dropdown (Activity & Usage — BUG-025)
+  topbarMoreMenuController = createTopbarMoreMenuController({
+    triggerEl: $('btnTopbarMore'),
+    menuEl: $('topbarMoreMenu'),
+    labelEl: $('topbarMoreLabel'),
+    statusDotEl: $('topbarMoreStatusDot'),
+    badgeEl: $('topbarMoreBadge'),
+  });
+  topbarMoreMenuController.bindEvents();
+  syncTopbarMoreMenu();
 
   // Navigation (desktop sidebar + topbar tabs + mobile bottom bar)
   applySidebarCollapsedState();
@@ -7506,6 +7556,7 @@ function bindEvents() {
 
   $('btnMobileFilters').addEventListener('click', (e) => {
     e.stopPropagation();
+    topbarMoreMenuController?.close();
     state.mobileFiltersOpen = !state.mobileFiltersOpen;
     renderTopbar();
     if (state.mobileFiltersOpen) $('searchInput')?.focus();
@@ -8488,6 +8539,7 @@ function bindEvents() {
       if (!loginVisible && !isAnyModalOpen()) {
         e.preventDefault();
         sidebarMenuController?.close();
+        topbarMoreMenuController?.close();
         terminalController?.toggle({ project: state.project !== 'all' ? state.project : '' });
       }
       return;
@@ -8514,6 +8566,10 @@ function bindEvents() {
         sidebarMenuController.close({ returnFocus: true });
         return;
       }
+      if (topbarMoreMenuController?.isOpen?.()) {
+        topbarMoreMenuController.close({ returnFocus: true });
+        return;
+      }
       if (state.mobileFiltersOpen) {
         const wasInsideFilters = Boolean(document.activeElement?.closest?.('#topbarFilterAnchor'));
         state.mobileFiltersOpen = false;
@@ -8538,6 +8594,14 @@ function bindEvents() {
       }
       if (state.activeItemId && !isChatDrawerDocked()) {
         closeItemDrawer();
+        return;
+      }
+      if (
+        !e.defaultPrevented &&
+        state.view === 'knowledge' &&
+        knowledgeWorkbenchController?.handleEscape?.({ overlayOnly: true })
+      ) {
+        e.preventDefault();
       }
       return;
     }

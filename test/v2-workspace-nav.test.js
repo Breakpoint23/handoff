@@ -22,6 +22,13 @@ import {
   groupInboxItemsByProject,
 } from '../public/js/modules/workspace-nav.js';
 import { createSidebarMenuController } from '../public/js/modules/sidebar-menu.js';
+import {
+  TOPBAR_MORE_VIEWS,
+  isTopbarMoreView,
+  computeTopbarMoreRollup,
+  resolvePrimaryTabRovingView,
+  createTopbarMoreMenuController,
+} from '../public/js/modules/topbar-more-menu.js';
 import { DbStore } from '../src/core/db-store.js';
 import { MemoryDbStore, startTestServer } from './helpers/memory-db-store.js';
 
@@ -1438,4 +1445,384 @@ test('FEAT-056 static architecture checks: top-level body mount, z-index 48, ARI
   assert.match(appJs, /localStorage\.getItem\('handoff_theme'\)[\s\S]{0,160}syncThemeIndicators\(/);
   assert.match(appJs, /\$\('sidebarMenuLogoutDivider'\)\?\.classList\.toggle\('hidden'/);
   assert.match(appJs, /sidebarMenuController\?\.isOpen\?\.\(\)/);
+});
+
+test('BUG-025 computeTopbarMoreRollup and resolvePrimaryTabRovingView handle active sub-views, alert rollup, and roving tabindex', () => {
+  assert.deepEqual(TOPBAR_MORE_VIEWS, { runners: 'Activity', usage: 'Usage' });
+  assert.equal(isTopbarMoreView('runners'), true);
+  assert.equal(isTopbarMoreView('usage'), true);
+  assert.equal(isTopbarMoreView('inbox'), false);
+  assert.equal(isTopbarMoreView(''), false);
+
+  // 1. Primary view active, runners offline, no alerts
+  const idle = computeTopbarMoreRollup({
+    activeView: 'inbox',
+    runnerOnline: 0,
+    runnerRestarting: 0,
+    activeRunners: 0,
+    quotaAlerts: 0,
+  });
+  assert.equal(idle.isActiveView, false);
+  assert.equal(idle.activeViewKey, '');
+  assert.equal(idle.triggerLabel, 'More');
+  assert.equal(idle.runnerDotState, 'offline');
+  assert.equal(idle.showBadge, false);
+  assert.equal(idle.badgeVariant, 'none');
+  assert.equal(idle.hasAlert, false);
+  assert.equal(idle.triggerAriaLabel, 'More views');
+
+  // 2. Activity active, runner online with 2 active sessions
+  const activeRunners = computeTopbarMoreRollup({
+    activeView: 'runners',
+    runnerOnline: 2,
+    runnerRestarting: 0,
+    activeRunners: 2,
+    quotaAlerts: 0,
+  });
+  assert.equal(activeRunners.isActiveView, true);
+  assert.equal(activeRunners.activeViewKey, 'runners');
+  assert.equal(activeRunners.triggerLabel, 'Activity');
+  assert.equal(activeRunners.runnerDotState, 'online');
+  assert.equal(activeRunners.showBadge, true);
+  assert.equal(activeRunners.badgeCount, 2);
+  assert.equal(activeRunners.badgeVariant, 'accent');
+  assert.equal(activeRunners.hasAlert, false);
+  assert.equal(activeRunners.triggerAriaLabel, 'More views (Activity active)');
+
+  // 3. Usage active, runner restarting + quota alert -> warn takes priority and counts roll up
+  const warnState = computeTopbarMoreRollup({
+    activeView: 'usage',
+    runnerOnline: 1,
+    runnerRestarting: 1,
+    activeRunners: 1,
+    quotaAlerts: 2,
+  });
+  assert.equal(warnState.isActiveView, true);
+  assert.equal(warnState.activeViewKey, 'usage');
+  assert.equal(warnState.triggerLabel, 'Usage');
+  assert.equal(warnState.runnerDotState, 'warn');
+  assert.equal(warnState.showBadge, true);
+  assert.equal(warnState.badgeCount, 3);
+  assert.equal(warnState.badgeVariant, 'warn');
+  assert.equal(warnState.hasAlert, true);
+  assert.equal(warnState.triggerAriaLabel, 'More views (Usage active)');
+  assert.match(warnState.triggerTitle, /quota alerts/i);
+
+  // 4. Roving tabindex target preservation when runners/usage is active
+  const primaryViews = ['inbox', 'board', 'proposals', 'qa', 'knowledge'];
+  assert.equal(
+    resolvePrimaryTabRovingView({ activeView: 'qa', primaryViews, lastPrimaryView: 'inbox' }),
+    'qa'
+  );
+  assert.equal(
+    resolvePrimaryTabRovingView({ activeView: 'list', primaryViews, lastPrimaryView: 'inbox' }),
+    'board'
+  );
+  assert.equal(
+    resolvePrimaryTabRovingView({ activeView: 'runners', primaryViews, lastPrimaryView: 'knowledge' }),
+    'knowledge'
+  );
+  assert.equal(
+    resolvePrimaryTabRovingView({ activeView: 'usage', primaryViews, lastPrimaryView: 'list' }),
+    'board'
+  );
+  assert.equal(
+    resolvePrimaryTabRovingView({ activeView: 'usage', primaryViews, lastPrimaryView: 'unknown' }),
+    'inbox'
+  );
+});
+
+test('BUG-025 createTopbarMoreMenuController manages WAI-ARIA disclosure, keyboard nav, outside click, resize, active label highlight, and alert rollup', () => {
+  const docEmitter = createMockEmitter();
+  const winEmitter = createMockEmitter();
+  const triggerEmitter = createMockEmitter();
+  const menuEmitter = createMockEmitter();
+
+  const mockDocument = {
+    ...docEmitter,
+    activeElement: null,
+  };
+  const mockWindow = {
+    ...winEmitter,
+  };
+
+  let triggerFocusCount = 0;
+  const labelEl = { textContent: 'More' };
+  const statusDotEl = { classList: createMockClassList(['dot', 'offline', 'topbar-more-dot']) };
+  const badgeEl = {
+    textContent: '0',
+    classList: createMockClassList(['badge', 'badge-accent', 'hidden', 'topbar-more-badge']),
+  };
+
+  const triggerEl = {
+    ...triggerEmitter,
+    classList: createMockClassList(['topbar-more-btn']),
+    title: '',
+    attrs: { 'aria-expanded': 'false', 'aria-haspopup': 'menu', 'aria-controls': 'topbarMoreMenu' },
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+    },
+    getAttribute(k) {
+      return this.attrs[k] ?? null;
+    },
+    contains: (target) => target === triggerEl,
+    focus() {
+      triggerFocusCount += 1;
+      mockDocument.activeElement = triggerEl;
+    },
+  };
+
+  const makeMenuItem = (id, view, { hidden = false, disabled = false } = {}) => {
+    const item = {
+      id,
+      disabled,
+      dataset: { view },
+      classList: createMockClassList(hidden ? ['hidden'] : []),
+      attrs: { role: 'menuitemradio', 'aria-checked': 'false', 'data-view': view },
+      setAttribute(k, v) {
+        this.attrs[k] = String(v);
+      },
+      getAttribute(k) {
+        return this.attrs[k] ?? null;
+      },
+      closest(selector) {
+        if (selector.includes('menuitemradio') || selector === 'button') return item;
+        if (selector === '.hidden') return item.classList.contains('hidden') ? item : null;
+        return null;
+      },
+      focus() {
+        mockDocument.activeElement = item;
+      },
+    };
+    return item;
+  };
+
+  const navRunners = makeMenuItem('navRunners', 'runners');
+  const navDisabled = makeMenuItem('navDisabled', 'disabled', { disabled: true });
+  const navUsage = makeMenuItem('navUsage', 'usage');
+  const allItems = [navRunners, navDisabled, navUsage];
+
+  const menuEl = {
+    ...menuEmitter,
+    classList: createMockClassList(['topbar-more-menu', 'hidden']),
+    querySelectorAll: () => allItems,
+    contains: (target) => target === menuEl || allItems.includes(target),
+  };
+
+  const selectedViews = [];
+  const controller = createTopbarMoreMenuController({
+    triggerEl,
+    menuEl,
+    labelEl,
+    statusDotEl,
+    badgeEl,
+    onSelectView: (v) => selectedViews.push(v),
+    documentRef: mockDocument,
+    windowRef: mockWindow,
+  });
+  controller.bindEvents();
+
+  // 1. Enter on closed trigger opens menu and focuses first enabled item (#navRunners)
+  let enterPrevented = false;
+  triggerEl.emit('keydown', {
+    key: 'Enter',
+    preventDefault() {
+      enterPrevented = true;
+    },
+  });
+  assert.equal(enterPrevented, true);
+  assert.equal(controller.isOpen(), true);
+  assert.equal(triggerEl.getAttribute('aria-expanded'), 'true');
+  assert.equal(menuEl.classList.contains('hidden'), false);
+  assert.equal(mockDocument.activeElement, navRunners);
+
+  // 2. ArrowDown / ArrowUp cycle through enabled items (skipping disabled) and wrap around
+  menuEl.emit('keydown', { key: 'ArrowDown', preventDefault() {} });
+  assert.equal(mockDocument.activeElement, navUsage);
+  menuEl.emit('keydown', { key: 'ArrowDown', preventDefault() {} });
+  assert.equal(mockDocument.activeElement, navRunners);
+  menuEl.emit('keydown', { key: 'ArrowUp', preventDefault() {} });
+  assert.equal(mockDocument.activeElement, navUsage);
+  menuEl.emit('keydown', { key: 'Home', preventDefault() {} });
+  assert.equal(mockDocument.activeElement, navRunners);
+  menuEl.emit('keydown', { key: 'End', preventDefault() {} });
+  assert.equal(mockDocument.activeElement, navUsage);
+
+  // 3. Escape inside menu closes and returns focus to #btnTopbarMore
+  let escStopped = false;
+  menuEl.emit('keydown', {
+    key: 'Escape',
+    preventDefault() {},
+    stopPropagation() {
+      escStopped = true;
+    },
+  });
+  assert.equal(escStopped, true);
+  assert.equal(controller.isOpen(), false);
+  assert.equal(triggerEl.getAttribute('aria-expanded'), 'false');
+  assert.equal(mockDocument.activeElement, triggerEl);
+  assert.equal(triggerFocusCount, 1);
+
+  // 4. Space on closed trigger opens and focuses first item; ArrowUp opens and focuses last item
+  triggerEl.emit('keydown', { key: ' ', preventDefault() {} });
+  assert.equal(controller.isOpen(), true);
+  assert.equal(mockDocument.activeElement, navRunners);
+  controller.close();
+
+  triggerEl.emit('keydown', { key: 'ArrowUp', preventDefault() {} });
+  assert.equal(controller.isOpen(), true);
+  assert.equal(mockDocument.activeElement, navUsage);
+
+  // 5. Clicking a menu item (or child span inside it) closes menu and selects view
+  const childSpan = {
+    closest: (sel) => (sel.includes('menuitemradio') ? navUsage : null),
+  };
+  menuEl.emit('click', { target: childSpan });
+  assert.equal(controller.isOpen(), false);
+  assert.deepEqual(selectedViews, ['usage']);
+
+  // 6. Outside click and window resize dismiss without stealing focus
+  const prevFocusCount = triggerFocusCount;
+  triggerEl.emit('click', { stopPropagation() {} });
+  assert.equal(controller.isOpen(), true);
+  mockDocument.emit('click', { target: { outside: true } });
+  assert.equal(controller.isOpen(), false);
+  assert.equal(triggerFocusCount, prevFocusCount);
+
+  controller.open();
+  mockWindow.emit('resize');
+  assert.equal(controller.isOpen(), false);
+
+  // 7. syncState updates active sub-view label highlight, aria-checked, status dot, and badge rollup
+  controller.syncState({
+    activeView: 'runners',
+    runnerOnline: 1,
+    runnerRestarting: 0,
+    activeRunners: 2,
+    quotaAlerts: 0,
+  });
+  assert.equal(triggerEl.classList.contains('active'), true);
+  assert.equal(labelEl.textContent, 'Activity');
+  assert.equal(statusDotEl.classList.contains('offline'), false);
+  assert.equal(statusDotEl.classList.contains('warn'), false);
+  assert.equal(badgeEl.classList.contains('hidden'), false);
+  assert.equal(badgeEl.classList.contains('badge-accent'), true);
+  assert.equal(badgeEl.textContent, '2');
+  assert.equal(navRunners.getAttribute('aria-checked'), 'true');
+  assert.equal(navUsage.getAttribute('aria-checked'), 'false');
+
+  controller.syncState({
+    activeView: 'usage',
+    runnerOnline: 0,
+    runnerRestarting: 1,
+    activeRunners: 0,
+    quotaAlerts: 1,
+  });
+  assert.equal(triggerEl.classList.contains('active'), true);
+  assert.equal(triggerEl.classList.contains('has-alert'), true);
+  assert.equal(labelEl.textContent, 'Usage');
+  assert.equal(statusDotEl.classList.contains('warn'), true);
+  assert.equal(badgeEl.classList.contains('badge-warn'), true);
+  assert.equal(badgeEl.textContent, '1');
+  assert.equal(navRunners.getAttribute('aria-checked'), 'false');
+  assert.equal(navUsage.getAttribute('aria-checked'), 'true');
+
+  controller.syncState({
+    activeView: 'knowledge',
+    runnerOnline: 0,
+    runnerRestarting: 0,
+    activeRunners: 0,
+    quotaAlerts: 0,
+  });
+  assert.equal(triggerEl.classList.contains('active'), false);
+  assert.equal(labelEl.textContent, 'More');
+  assert.equal(statusDotEl.classList.contains('offline'), true);
+  assert.equal(badgeEl.classList.contains('hidden'), true);
+  assert.equal(navRunners.getAttribute('aria-checked'), 'false');
+  assert.equal(navUsage.getAttribute('aria-checked'), 'false');
+
+  // 8. destroy() removes event listeners
+  controller.destroy();
+  triggerEl.emit('click', { stopPropagation() {} });
+  assert.equal(controller.isOpen(), false);
+});
+
+test('BUG-025 static checks: 5 primary WAI-ARIA tabs + sibling More dropdown, shrink-safe CSS, <=768px hiding, and roving tabindex wiring', () => {
+  const indexHtml = fs.readFileSync(path.resolve('public/index.html'), 'utf8');
+  const appJs = fs.readFileSync(path.resolve('public/js/app.js'), 'utf8');
+  const moreJs = fs.readFileSync(path.resolve('public/js/modules/topbar-more-menu.js'), 'utf8');
+  const rawCss = fs.readFileSync(path.resolve('public/styles.css'), 'utf8');
+  const css = rawCss.replace(/\/\*[\s\S]*?\*\//g, '');
+
+  // Strict CSP: zero inline on* handlers
+  assert.equal(/\son[a-z]+\s*=/i.test(indexHtml), false, 'public/index.html must have zero inline on* handlers');
+  assert.equal(/<[^>]*\son[a-z]+\s*=\s*['"]/i.test(moreJs), false, 'topbar-more-menu.js must have zero inline HTML on* handlers');
+
+  // #viewTabs contains exactly 5 primary role="tab" buttons
+  const viewTabsMatch = /<div[^>]*id="viewTabs"[^>]*>([\s\S]*?)<\/div>/.exec(indexHtml);
+  assert.ok(viewTabsMatch, 'Expected #viewTabs container');
+  const viewTabsHtml = viewTabsMatch[1];
+  const primaryTabIds = [...viewTabsHtml.matchAll(/role="tab"[\s\S]*?id="(nav[A-Za-z]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(primaryTabIds, ['navInbox', 'navBoard', 'navProposals', 'navQa', 'navKnowledge']);
+
+  // Sibling #btnTopbarMore + #topbarMoreMenu[role="menu"] outside #viewTabs
+  assert.match(
+    indexHtml,
+    /id="btnTopbarMore"[\s\S]*?aria-haspopup="menu"[\s\S]*?aria-expanded="false"[\s\S]*?aria-controls="topbarMoreMenu"/
+  );
+  const moreMenuMatch = /<div[^>]*id="topbarMoreMenu"[^>]*role="menu"[^>]*>([\s\S]*?)<\/div>/.exec(indexHtml);
+  assert.ok(moreMenuMatch, 'Expected #topbarMoreMenu[role="menu"]');
+  assert.ok(
+    moreMenuMatch.index > viewTabsMatch.index + viewTabsMatch[0].length,
+    '#topbarMoreMenu must be placed outside #viewTabs[role="tablist"]'
+  );
+  const moreMenuHtml = moreMenuMatch[1];
+  assert.match(moreMenuHtml, /role="menuitemradio"[\s\S]*?data-view="runners"[\s\S]*?id="navRunners"/);
+  assert.match(moreMenuHtml, /role="menuitemradio"[\s\S]*?data-view="usage"[\s\S]*?id="navUsage"/);
+  for (const id of ['runnerStatusDot', 'runnerActiveBadge', 'quotaAlertBadge']) {
+    assert.ok(moreMenuHtml.includes(`id="${id}"`), `#topbarMoreMenu must preserve id="${id}"`);
+  }
+
+  // CSS: .topbar-view-tabs is shrink-safe (min-width: 0, overflow-x: auto, not flex-shrink: 0)
+  const viewTabsCss = /(?:^|\n)\s*\.topbar-view-tabs\s*\{([^}]*)\}/.exec(css);
+  assert.ok(viewTabsCss, 'Expected .topbar-view-tabs CSS rule');
+  assert.match(viewTabsCss[1], /min-width\s*:\s*0\b/);
+  assert.match(viewTabsCss[1], /overflow-x\s*:\s*auto\b/);
+  assert.equal(/flex-shrink\s*:\s*0\b/.test(viewTabsCss[1]), false, '.topbar-view-tabs must be shrink-safe');
+
+  // CSS: @media (max-width: 768px) hides #btnTopbarMore and #topbarMoreMenu alongside .topbar-view-tabs
+  const mediaMatches = [...css.matchAll(/@media\s*\(\s*max-width\s*:\s*768px\s*\)\s*\{/g)];
+  let hidesMoreOnMobile = false;
+  for (const m of mediaMatches) {
+    const openIdx = m.index + m[0].length - 1;
+    let depth = 0;
+    let closeIdx = -1;
+    for (let i = openIdx; i < css.length; i += 1) {
+      if (css[i] === '{') depth += 1;
+      else if (css[i] === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          closeIdx = i;
+          break;
+        }
+      }
+    }
+    const body = css.slice(openIdx + 1, closeIdx);
+    if (
+      body.includes('.topbar-view-tabs') &&
+      body.includes('#btnTopbarMore') &&
+      body.includes('#topbarMoreMenu') &&
+      /display\s*:\s*none\b/.test(body)
+    ) {
+      hidesMoreOnMobile = true;
+      break;
+    }
+  }
+  assert.equal(hidesMoreOnMobile, true, '@media (max-width: 768px) must hide #btnTopbarMore and #topbarMoreMenu');
+
+  // app.js wiring: imports, Escape handler, popover tracking, and roving tabindex preservation
+  assert.match(appJs, /from\s*'\.\/modules\/topbar-more-menu\.js'/);
+  assert.match(appJs, /createTopbarMoreMenuController\s*\(/);
+  assert.match(appJs, /resolvePrimaryTabRovingView\s*\(/);
+  assert.match(appJs, /topbarMoreMenuController\?\.isOpen\?\.\(\)/);
 });
