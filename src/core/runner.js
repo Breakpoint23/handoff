@@ -40,6 +40,11 @@ import {
   createRunnerDoctorJob,
 } from './utility-scheduler.js';
 import {
+  DEFAULT_VAULT_SYNC_INTERVAL_MS,
+  VAULT_SYNC_JOB_ID,
+  createKnowledgeVaultSyncJob,
+} from './knowledge/vault-sync.js';
+import {
   collectLocalGitSnapshot,
   collectWorkspaceGitSnapshots,
   findCommonWorkspaceRoot,
@@ -182,6 +187,8 @@ export async function startRunnerLoop({
   listPrunableBranchesFn = listPrunableBranches,
   runDoctorFn = runDoctor,
   doctorIntervalMs,
+  vaultDir = null,
+  vaultSyncIntervalMs,
   utilityJobs = [],
   autoTriageCooldownMs,
   nowFn = () => Date.now(),
@@ -285,6 +292,15 @@ export async function startRunnerLoop({
         DEFAULT_DOCTOR_INTERVAL_MS
     )
   );
+  const rawVaultSyncIntervalMs = Number(
+    vaultSyncIntervalMs ??
+      config.runner?.vaultSyncIntervalMs ??
+      process.env.HANDOFF_VAULT_SYNC_INTERVAL_MS
+  );
+  const effectiveVaultSyncIntervalMs =
+    Number.isFinite(rawVaultSyncIntervalMs) && rawVaultSyncIntervalMs > 0
+      ? Math.max(1000, Math.floor(rawVaultSyncIntervalMs))
+      : DEFAULT_VAULT_SYNC_INTERVAL_MS;
   const effectiveAutoTriageCooldownMs = parseNonNegativeNumber(
     autoTriageCooldownMs !== undefined
       ? autoTriageCooldownMs
@@ -438,6 +454,29 @@ export async function startRunnerLoop({
       })
     ),
   });
+  utilityScheduler.registerJob({
+    id: VAULT_SYNC_JOB_ID,
+    intervalMs: effectiveVaultSyncIntervalMs,
+    minDelayMs: Math.min(5000, Math.floor(effectiveVaultSyncIntervalMs * 0.1)),
+    run: guardUtilityRun(
+      createKnowledgeVaultSyncJob({
+        client,
+        runnerId,
+        getVaultDir: () =>
+          String(
+            vaultDir ||
+              getLiveConfig()?.runner?.vaultPath ||
+              process.env.HANDOFF_VAULT_PATH ||
+              ''
+          ).trim(),
+        getCwdByProject: () => ({ ...latestCwdByProject }),
+        getProjects: () => latestProjects,
+        isEnabled: () => !dryRun && serverFeatures?.knowledgeVault !== false,
+        nowFn,
+        logger,
+      })
+    ),
+  });
   if (Array.isArray(utilityJobs)) {
     for (const jobDef of utilityJobs) {
       if (jobDef && typeof jobDef === 'object' && jobDef.id && typeof jobDef.run === 'function') {
@@ -446,20 +485,40 @@ export async function startRunnerLoop({
     }
   }
 
+  const isMockedAgentTransport = Boolean(spawnFn || acpSpawnFn !== spawnAcpAgent);
+
   async function refreshHarnessDetection() {
     try {
-      const detected = detectHarnessesFn
-        ? await detectHarnessesFn({
-            registry,
-            overrides: harnessOverrides,
-            defaultHarness: configuredDefaultHarness,
-            modelCachePath,
-          })
-        : await registry.detectAll({
-            overrides: harnessOverrides,
-            defaultHarness: configuredDefaultHarness,
-            modelCachePath,
-          });
+      let detected;
+      if (detectHarnessesFn) {
+        detected = await detectHarnessesFn({
+          registry,
+          overrides: harnessOverrides,
+          defaultHarness: configuredDefaultHarness,
+          modelCachePath,
+        });
+      } else if (!harnessRegistry && isMockedAgentTransport) {
+        // Test harnesses injecting mocked spawnFn / acpSpawnFn without detectHarnessesFn
+        // must not spawn live external harness CLIs (e.g. `agy`, `claude`, `codex`), which
+        // can add 5+ seconds of startup latency and time out short test polling loops.
+        const staticCatalog = registry.getStaticCatalog().map((h) =>
+          h.id === configuredDefaultHarness
+            ? { ...h, installed: true, authenticated: true }
+            : h
+        );
+        detected = {
+          defaultHarness: configuredDefaultHarness,
+          harnesses: staticCatalog,
+          installedIds: [configuredDefaultHarness],
+          probedAt: new Date().toISOString(),
+        };
+      } else {
+        detected = await registry.detectAll({
+          overrides: harnessOverrides,
+          defaultHarness: configuredDefaultHarness,
+          modelCachePath,
+        });
+      }
       const harnessesList = Array.isArray(detected?.harnesses)
         ? detected.harnesses
         : registry.getStaticCatalog();
@@ -554,9 +613,19 @@ export async function startRunnerLoop({
         runtimeSignals: runtimeQuotaSignals,
         intervalMs: quotaIntervalMs,
       };
-      quotaProbeCache = probeQuotasFn
-        ? await probeQuotasFn(args)
-        : await probeAllHarnessQuotas(args);
+      if (probeQuotasFn) {
+        quotaProbeCache = await probeQuotasFn(args);
+      } else if (isMockedAgentTransport) {
+        // Test harnesses injecting mocked spawnFn / acpSpawnFn without probeQuotasFn
+        // must not execute live external quota CLI/HTTP probes (e.g. `agy usage --json`).
+        quotaProbeCache = {
+          checkedAt: new Date().toISOString(),
+          intervalMs: quotaIntervalMs,
+          harnesses: {},
+        };
+      } else {
+        quotaProbeCache = await probeAllHarnessQuotas(args);
+      }
     } catch (err) {
       logger.error(`[runner] Quota probe failed: ${err.message}`);
     }
@@ -2846,10 +2915,14 @@ export async function startRunnerLoop({
     await utilityScheduler.runJob('git-hygiene', { reason: 'startup' });
   }
 
-  try {
-    ghStatusCache = await detectGhFn();
-  } catch {
+  if (detectGhFn === detectGhCli && isMockedAgentTransport) {
     ghStatusCache = { installed: false, authenticated: false, version: '' };
+  } else {
+    try {
+      ghStatusCache = await detectGhFn();
+    } catch {
+      ghStatusCache = { installed: false, authenticated: false, version: '' };
+    }
   }
 
   await refreshHarnessDetection();

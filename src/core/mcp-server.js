@@ -26,6 +26,10 @@ import {
   proposeDispatch,
   proposeMerge,
   dispatchItem,
+  queryKnowledgeGraph,
+  readKnowledgeNote,
+  getKnowledgeImpact,
+  proposeNoteUpdate,
 } from './handoff-ops.js';
 import {
   runBusNotifyCli,
@@ -396,6 +400,117 @@ export const MCP_TOOLS = Object.freeze([
       additionalProperties: false,
     },
   }),
+  Object.freeze({
+    name: 'handoff_graph_query',
+    description:
+      'Query the unified Knowledge Graph using FTS + 2-hop Personalized PageRank and return a token-budgeted context pack (default <= 6 KB, max 8 KB) (read-only).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        q: { type: 'string', description: 'Free-text search query to seed FTS + PPR ranking.' },
+        query: { type: 'string', description: 'Alias for q.' },
+        project: { type: 'string', description: 'Optional project slug filter.' },
+        kind: {
+          type: 'string',
+          enum: ['note', 'item', 'tag', 'code', 'project', 'unresolved'],
+          description: 'Optional graph node kind filter.',
+        },
+        seedIds: {
+          oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }],
+          description: 'Optional explicit seed node IDs (e.g., note:..., item:FEAT-117, code:handoff:src/server.js).',
+        },
+        maxDepth: {
+          type: 'number',
+          description: 'Bounded k-hop depth (default 2, max 3).',
+        },
+        maxBytes: {
+          type: 'number',
+          description: 'Packed context budget in UTF-8 bytes (default 6144, max 8192).',
+        },
+        limit: {
+          type: 'number',
+          description: 'Max ranked nodes to return (default 20, max 100).',
+        },
+      },
+      additionalProperties: false,
+    },
+  }),
+  Object.freeze({
+    name: 'handoff_note_read',
+    description:
+      'Read a specific Knowledge Vault note including YAML frontmatter, revision SHA, inbound backlinks, and outbound links (read-only).',
+    inputSchema: {
+      type: 'object',
+      required: ['path'],
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Vault-relative note path (e.g., projects/handoff/adr-001.md or _agent/handoff/repo-map.md).',
+        },
+      },
+      additionalProperties: false,
+    },
+  }),
+  Object.freeze({
+    name: 'handoff_graph_impact',
+    description:
+      'Inspect blast-radius impact from a Handoff item ID (FEAT-*/BUG-*) or repository code path across imports, QA features, and ADR notes (read-only).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target: {
+          type: 'string',
+          description: 'Target item ID (e.g., FEAT-117), repository code path (e.g., src/server.js), note path, or node ID.',
+        },
+        itemId: { type: 'string', description: 'Alias for target (Handoff item ID).' },
+        item_id: { type: 'string', description: 'Alias for target (Handoff item ID).' },
+        codePath: { type: 'string', description: 'Alias for target (repository code path).' },
+        code_path: { type: 'string', description: 'Alias for target (repository code path).' },
+        project: { type: 'string', description: 'Optional project slug to scope code path lookup.' },
+        maxDepth: { type: 'number', description: 'Traversal depth (default 2, max 3).' },
+        maxNodes: { type: 'number', description: 'Max nodes in impact subgraph (max 500).' },
+        maxEdges: { type: 'number', description: 'Max edges in impact subgraph (max 2000).' },
+      },
+      additionalProperties: false,
+    },
+  }),
+  Object.freeze({
+    name: 'handoff_propose_note_update',
+    description:
+      'Submit an approval-gated mode="note_update" Approval Card proposing a create or edit to a human-zone Knowledge Vault note (projects/, _shared/, _daily/). Rejects _handoff/, _agent/, path traversal, and raw secrets.',
+    inputSchema: {
+      type: 'object',
+      required: ['notePath'],
+      properties: {
+        notePath: {
+          type: 'string',
+          description: 'Vault-relative human-zone note path (e.g., projects/handoff/decisions.md).',
+        },
+        expectedRevSha: {
+          type: 'string',
+          description: 'Expected current rev_sha for optimistic concurrency (empty string for new notes).',
+        },
+        content: {
+          type: 'string',
+          description: 'Full replacement Markdown note content (mutually exclusive with patch).',
+        },
+        patch: {
+          type: 'string',
+          description: 'Unified diff patch to apply against the current note content.',
+        },
+        diffSummary: {
+          type: 'string',
+          description: 'Concise summary of the proposed note change.',
+        },
+        title: { type: 'string', description: 'Optional approval card title.' },
+        project: { type: 'string', description: 'Optional project slug override.' },
+        fromItemId: { type: 'string', description: 'Optional Handoff item/agent ID where the card is posted.' },
+        itemId: { type: 'string', description: 'Alias for fromItemId.' },
+        author: { type: 'string', description: 'Author label (default: agent).' },
+      },
+      additionalProperties: false,
+    },
+  }),
 ]);
 
 const MCP_TOOLS_BY_NAME = new Map(MCP_TOOLS.map((t) => [t.name, t]));
@@ -620,6 +735,47 @@ export function createHandoffMcpServer({
           targetItemId: args.targetItemId ?? args.itemId,
           goal: args.goal,
           sourceSessionId: injectedSessionId || '',
+        });
+
+      case 'handoff_graph_query':
+        return queryKnowledgeGraph(api, {
+          q: args.q ?? args.query,
+          project: args.project,
+          kind: args.kind,
+          seedIds: args.seedIds ?? args.seed_ids,
+          maxDepth: args.maxDepth ?? args.max_depth,
+          maxBytes: args.maxBytes ?? args.max_bytes,
+          limit: args.limit,
+        });
+
+      case 'handoff_note_read':
+        return readKnowledgeNote(api, {
+          path: args.path ?? args.notePath ?? args.note_path,
+        });
+
+      case 'handoff_graph_impact':
+        return getKnowledgeImpact(api, {
+          target: args.target,
+          itemId: args.itemId ?? args.item_id,
+          codePath: args.codePath ?? args.code_path,
+          project: args.project,
+          maxDepth: args.maxDepth ?? args.max_depth,
+          maxNodes: args.maxNodes ?? args.max_nodes,
+          maxEdges: args.maxEdges ?? args.max_edges,
+        });
+
+      case 'handoff_propose_note_update':
+        return proposeNoteUpdate(api, {
+          notePath: args.notePath ?? args.note_path ?? args.path,
+          expectedRevSha: args.expectedRevSha ?? args.expected_rev_sha,
+          content: args.content,
+          patch: args.patch,
+          diffSummary: args.diffSummary ?? args.diff_summary ?? args.summary,
+          title: args.title,
+          project: args.project,
+          fromItemId: args.fromItemId || args.itemId || injectedItemId || null,
+          author: args.author || 'agent',
+          sessionId: injectedSessionId,
         });
 
       default:

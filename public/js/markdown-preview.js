@@ -51,6 +51,142 @@ const CALLOUT_META = {
   },
 };
 
+const OBSIDIAN_CALLOUT_ALIASES = Object.freeze({
+  note: 'note',
+  abstract: 'note',
+  summary: 'note',
+  tldr: 'note',
+  info: 'note',
+  todo: 'note',
+  example: 'note',
+  quote: 'note',
+  cite: 'note',
+  tip: 'tip',
+  hint: 'tip',
+  success: 'tip',
+  check: 'tip',
+  done: 'tip',
+  important: 'important',
+  question: 'important',
+  help: 'important',
+  faq: 'important',
+  warning: 'warning',
+  attention: 'warning',
+  caution: 'caution',
+  failure: 'caution',
+  fail: 'caution',
+  missing: 'caution',
+  danger: 'caution',
+  error: 'caution',
+  bug: 'caution',
+});
+
+export function slugifyHeading(text) {
+  const clean = unescapeBasicEntities(String(text ?? ''))
+    .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, '$2')
+    .replace(/\[\[([^\]]+)\]\]/g, '$1')
+    .replace(/[`*_~]/g, '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+  return clean || 'section';
+}
+
+function isHexColorTag(tag) {
+  const clean = String(tag || '').trim();
+  if (!clean) return true;
+  if (/^[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(clean)) return true;
+  if (/^(?=[0-9a-f]{3,4}$)(?=.*\d)[0-9a-f]{3,4}$/i.test(clean)) return true;
+  if (/^(?:fff|eee|ddd|ccc|bbb|aaa)$/i.test(clean)) return true;
+  return false;
+}
+
+function normalizeObsidianTargetKey(target) {
+  return String(target ?? '')
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/^\/+/, '')
+    .replace(/\.md$/i, '')
+    .toLowerCase();
+}
+
+function parseWikilinkSpec(rawInner) {
+  const decoded = unescapeBasicEntities(String(rawInner ?? '')).trim();
+  const pipeIdx = decoded.indexOf('|');
+  const linkPart = (pipeIdx >= 0 ? decoded.slice(0, pipeIdx) : decoded).trim();
+  const alias = pipeIdx >= 0 ? decoded.slice(pipeIdx + 1).trim() : '';
+  const hashIdx = linkPart.indexOf('#');
+  const target = (hashIdx >= 0 ? linkPart.slice(0, hashIdx) : linkPart).trim();
+  const heading = hashIdx >= 0 ? linkPart.slice(hashIdx + 1).trim() : '';
+  const displayLabel = alias || (heading ? (target ? `${target} › ${heading}` : heading) : target);
+  return { target, heading, alias, displayLabel };
+}
+
+function stripLeadingFrontmatter(normalized) {
+  const lines = normalized.split('\n');
+  if (lines.length < 3 || lines[0].trim() !== '---') return normalized;
+  let endIdx = -1;
+  for (let i = 1; i < lines.length; i += 1) {
+    const t = lines[i].trim();
+    if (t === '---' || t === '...') {
+      endIdx = i;
+      break;
+    }
+    if (!t || t.startsWith('#') || /^[A-Za-z0-9_.-]+\s*:/.test(t) || /^\s+-\s/.test(lines[i]) || /^\s+[A-Za-z0-9_.-]+/.test(lines[i]) || /^-\s/.test(t)) {
+      continue;
+    }
+    return normalized;
+  }
+  if (endIdx < 1) return normalized;
+  return lines.slice(endIdx + 1).join('\n');
+}
+
+function extractHeadingSection(md, heading) {
+  const targetSlug = slugifyHeading(heading);
+  if (!targetSlug) return md;
+  const lines = String(md || '').replace(/\r\n?/g, '\n').split('\n');
+  let inFence = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let startIdx = -1;
+  let startLevel = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!inFence) {
+      const opener = parseOpeningFence(line);
+      if (opener) {
+        inFence = true;
+        fenceChar = opener.fenceChar;
+        fenceLen = opener.fenceLen;
+        continue;
+      }
+      const hm = line.match(/^(#{1,6})\s+(.*)$/);
+      if (hm) {
+        const level = hm[1].length;
+        if (startIdx >= 0 && level <= startLevel) {
+          return lines.slice(startIdx, i).join('\n');
+        }
+        if (startIdx < 0 && slugifyHeading(hm[2]) === targetSlug) {
+          startIdx = i;
+          startLevel = level;
+        }
+      }
+    } else if (isClosingFence(line, fenceChar, fenceLen)) {
+      inFence = false;
+    }
+  }
+
+  if (startIdx >= 0) {
+    return lines.slice(startIdx).join('\n');
+  }
+  return md;
+}
+
 const FILE_PILL_ICON_SVG =
   '<svg class="md-file-pill-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2.2h5.2L12.8 5.8v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1Z"/><path d="M9.2 2.2v3.6h3.6"/></svg>';
 
@@ -566,7 +702,77 @@ function replaceInlineCodeSpans(line, stash) {
   return out.join('');
 }
 
-function renderInline(line) {
+function renderObsidianEmbedHtml(rawInner, obsidianCtx, { inline = false } = {}) {
+  const { target, heading, displayLabel } = parseWikilinkSpec(rawInner);
+  const tag = inline ? 'span' : 'div';
+  if (!target) {
+    return `<${tag} class="md-embed md-embed-unresolved">${escapeHtml(rawInner)}</${tag}>`;
+  }
+
+  const targetKey = normalizeObsidianTargetKey(target);
+  const depth = Number(obsidianCtx._depth || 0);
+  const maxDepth = Number.isInteger(obsidianCtx.maxEmbedDepth) ? obsidianCtx.maxEmbedDepth : 2;
+  const visited = obsidianCtx._visited instanceof Set ? obsidianCtx._visited : new Set();
+
+  if (visited.has(targetKey)) {
+    return `<${tag} class="md-embed md-embed-cycle" data-embed-target="${escapeHtml(target)}"><span class="md-embed-meta">Embed cycle detected:</span> <button type="button" class="md-wikilink is-resolved" data-md-wikilink="${escapeHtml(target)}"${heading ? ` data-md-wikilink-heading="${escapeHtml(heading)}"` : ''}>${escapeHtml(displayLabel)}</button></${tag}>`;
+  }
+
+  if (depth >= maxDepth) {
+    return `<${tag} class="md-embed md-embed-limit" data-embed-target="${escapeHtml(target)}"><span class="md-embed-meta">Embed depth limit (${maxDepth}) reached:</span> <button type="button" class="md-wikilink is-resolved" data-md-wikilink="${escapeHtml(target)}"${heading ? ` data-md-wikilink-heading="${escapeHtml(heading)}"` : ''}>${escapeHtml(displayLabel)}</button></${tag}>`;
+  }
+
+  let resolved = null;
+  if (typeof obsidianCtx.resolveEmbed === 'function') {
+    try {
+      resolved = obsidianCtx.resolveEmbed(target, heading);
+    } catch {
+      resolved = null;
+    }
+  }
+
+  if (!resolved || (typeof resolved === 'object' && resolved.missing)) {
+    const exists = typeof obsidianCtx.hasNote === 'function' ? Boolean(obsidianCtx.hasNote(target)) : false;
+    return `<${tag} class="md-embed md-embed-unresolved" data-embed-target="${escapeHtml(target)}"><button type="button" class="md-wikilink ${exists ? 'is-resolved' : 'is-unresolved'}" data-md-wikilink="${escapeHtml(target)}"${heading ? ` data-md-wikilink-heading="${escapeHtml(heading)}"` : ''}>!${escapeHtml(displayLabel)}</button></${tag}>`;
+  }
+
+  const rawContent =
+    typeof resolved === 'string'
+      ? resolved
+      : String(resolved.content ?? resolved.body ?? '');
+  const resolvedPath =
+    typeof resolved === 'object' && resolved.path ? String(resolved.path) : target;
+  const resolvedTitle =
+    typeof resolved === 'object' && resolved.title ? String(resolved.title) : displayLabel;
+
+  let embedMd = rawContent;
+  if (obsidianCtx.stripFrontmatter !== false) {
+    embedMd = stripLeadingFrontmatter(embedMd.replace(/\r\n?/g, '\n'));
+  }
+  if (heading && !(typeof resolved === 'object' && resolved.sliced === true)) {
+    embedMd = extractHeadingSection(embedMd, heading);
+  }
+
+  const nextVisited = new Set(visited);
+  nextVisited.add(targetKey);
+  if (resolvedPath) nextVisited.add(normalizeObsidianTargetKey(resolvedPath));
+
+  const nestedHtml = embedMd.trim()
+    ? renderMarkdown(embedMd, {
+        obsidian: {
+          ...obsidianCtx,
+          currentPath: resolvedPath,
+          readOnly: true,
+          _depth: depth + 1,
+          _visited: nextVisited,
+        },
+      })
+    : '<p class="muted">Empty embedded note.</p>';
+
+  return `<${tag} class="md-embed${inline ? ' is-inline' : ''}" data-embed-depth="${depth + 1}" data-embed-target="${escapeHtml(resolvedPath)}"><${tag} class="md-embed-header"><button type="button" class="md-wikilink is-resolved" data-md-wikilink="${escapeHtml(resolvedPath)}"${heading ? ` data-md-wikilink-heading="${escapeHtml(heading)}"` : ''}>${escapeHtml(heading ? `${resolvedTitle} › ${heading}` : resolvedTitle)}</button></${tag}><${tag} class="md-embed-body">${nestedHtml}</${tag}></${tag}>`;
+}
+
+function renderInline(line, obsidianCtx = null) {
   const tokSentinel = makeUniqueSentinel(line, 'MDTOK');
   const tokens = [];
   const stash = (html) => {
@@ -595,12 +801,49 @@ function renderInline(line) {
     stash(`<a href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`)
   );
 
+  // 4b. Opt-in Obsidian inline embeds ![[note#heading]] and [[wikilinks]]
+  if (obsidianCtx) {
+    s = s.replace(/!\[\[([^\]\r\n]+)\]\]/g, (_, inner) =>
+      stash(renderObsidianEmbedHtml(inner, obsidianCtx, { inline: true }))
+    );
+
+    s = s.replace(/(?<!!)\[\[([^\]\r\n]+)\]\]/g, (_, inner) => {
+      const { target, heading, displayLabel } = parseWikilinkSpec(inner);
+      if (!target && !heading) return `[[${inner}]]`;
+      const resolved =
+        !target ||
+        typeof obsidianCtx.hasNote !== 'function' ||
+        Boolean(obsidianCtx.hasNote(target));
+      const statusCls = resolved ? 'is-resolved' : 'is-unresolved';
+      const titleText = resolved
+        ? heading
+          ? `Open ${target || 'heading'} › ${heading}`
+          : `Open ${target}`
+        : `Unresolved note: ${target} (click to create)`;
+      const headingAttr = heading ? ` data-md-wikilink-heading="${escapeHtml(heading)}"` : '';
+      return stash(
+        `<button type="button" class="md-wikilink ${statusCls}" data-md-wikilink="${escapeHtml(target)}"${headingAttr} title="${escapeHtml(titleText)}">${escapeHtml(displayLabel)}</button>`
+      );
+    });
+  }
+
   // 5. Inline emphasis formatting
   s = s
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(/__([^_]+)__/g, '<strong>$1</strong>')
     .replace(/~~([^~]+)~~/g, '<del>$1</del>')
     .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+
+  // 5b. Opt-in Obsidian non-numeric/non-hex #tag pills (strictly opt-in; never touches #123 or #6366f1)
+  if (obsidianCtx) {
+    s = s.replace(/(^|[\s([{\-,;:])#([A-Za-z][A-Za-z0-9/_-]*)/g, (full, lead, tag) => {
+      if (isHexColorTag(tag)) return full;
+      const escapedTag = escapeHtml(tag);
+      return `${lead}${stash(
+        `<button type="button" class="md-tag-pill" data-md-tag="${escapedTag}" title="Filter by #${escapedTag}">#${escapedTag}</button>`
+      )}`;
+    });
+  }
 
   // 6. Clickable Handoff item ID pills (e.g. FEAT-027, BUG-001)
   s = s.replace(/(?<![A-Za-z0-9_/-])((?:FEAT|BUG)-\d+)(?![A-Za-z0-9_-])/g, (_, itemId) => {
@@ -639,13 +882,33 @@ function measureIndent(line) {
   return count;
 }
 
-function parseListLine(line) {
+function parseListLine(line, { obsidian = false } = {}) {
   const ul = line.match(/^([ \t]*)[-*+]\s+(.*)$/);
   if (ul) {
+    if (obsidian) {
+      const taskMatch = ul[2].match(/^\[([ xX])\]\s*(.*)$/);
+      if (taskMatch) {
+        return {
+          type: 'ul',
+          indent: measureIndent(ul[1]),
+          startNum: 1,
+          task: { checked: taskMatch[1].toLowerCase() === 'x' },
+          text: taskMatch[2],
+        };
+      }
+      return {
+        type: 'ul',
+        indent: measureIndent(ul[1]),
+        startNum: 1,
+        task: null,
+        text: ul[2],
+      };
+    }
     return {
       type: 'ul',
       indent: measureIndent(ul[1]),
       startNum: 1,
+      task: null,
       text: ul[2].replace(/^\[x\]\s*/i, '☑ ').replace(/^\[\s\]\s*/, '☐ '),
     };
   }
@@ -655,6 +918,7 @@ function parseListLine(line) {
       type: 'ol',
       indent: measureIndent(ol[1]),
       startNum: Math.max(1, Number(ol[2]) || 1),
+      task: null,
       text: ol[3],
     };
   }
@@ -758,10 +1022,41 @@ function extractFencedCodeBlocks(normalized, codeSentinel) {
   return { text: outLines.join('\n'), codeBlocks };
 }
 
-export function renderMarkdown(md) {
+function normalizeObsidianOptions(options) {
+  const raw = options && typeof options === 'object' ? options.obsidian : null;
+  if (!raw) return null;
+  const cfg = raw === true ? {} : typeof raw === 'object' ? raw : null;
+  if (!cfg) return null;
+  const depth = Number.isInteger(cfg._depth) && cfg._depth >= 0 ? cfg._depth : 0;
+  const maxEmbedDepth = Number.isInteger(cfg.maxEmbedDepth)
+    ? Math.max(0, Math.min(5, cfg.maxEmbedDepth))
+    : 2;
+  const visited =
+    cfg._visited instanceof Set ? new Set(cfg._visited) : new Set();
+  if (cfg.currentPath) {
+    visited.add(normalizeObsidianTargetKey(cfg.currentPath));
+  }
+  return {
+    resolveEmbed: typeof cfg.resolveEmbed === 'function' ? cfg.resolveEmbed : null,
+    hasNote: typeof cfg.hasNote === 'function' ? cfg.hasNote : null,
+    maxEmbedDepth,
+    currentPath: String(cfg.currentPath || ''),
+    stripFrontmatter: cfg.stripFrontmatter !== false,
+    readOnly: Boolean(cfg.readOnly) || depth > 0,
+    _depth: depth,
+    _visited: visited,
+  };
+}
+
+export function renderMarkdown(md, options = null) {
   if (!md || !md.trim()) return '<p class="muted">No description yet.</p>';
 
-  const normalized = String(md).replace(/\r\n?/g, '\n');
+  const obsidianCtx = normalizeObsidianOptions(options);
+  let normalized = String(md).replace(/\r\n?/g, '\n');
+  if (obsidianCtx && obsidianCtx.stripFrontmatter) {
+    normalized = stripLeadingFrontmatter(normalized);
+    if (!normalized.trim()) return '<p class="muted">Empty note body.</p>';
+  }
   const codeSentinel = makeUniqueSentinel(normalized, 'HCB');
 
   // Extract fenced code blocks from raw text before HTML-escaping so token & diff highlighters
@@ -772,7 +1067,9 @@ export function renderMarkdown(md) {
   const lines = escaped.split('\n');
   const out = [];
   const listStack = []; // Array<{ type: 'ul' | 'ol', indent: number, hasOpenLi: boolean }>
-  let blockquoteMode = null; // null | 'quote' | 'callout'
+  const headingSlugCounts = new Map();
+  let taskCounter = 0;
+  let blockquoteMode = null; // null | 'quote' | 'callout' | 'callout-fold'
 
   const closeTopList = () => {
     const frame = listStack.pop();
@@ -784,7 +1081,10 @@ export function renderMarkdown(md) {
     while (listStack.length > 0) closeTopList();
   };
   const closeBlockquote = () => {
-    if (blockquoteMode === 'callout') {
+    if (blockquoteMode === 'callout-fold') {
+      out.push('</div>\n</details>');
+      blockquoteMode = null;
+    } else if (blockquoteMode === 'callout') {
       out.push('</div>\n</div>');
       blockquoteMode = null;
     } else if (blockquoteMode === 'quote') {
@@ -797,13 +1097,35 @@ export function renderMarkdown(md) {
     out.push(openTag);
     listStack.push({ type, indent, hasOpenLi: false });
   };
-  const openCallout = (typeKey, inlineText) => {
+  const openCallout = (rawTypeKey, inlineText, foldMarker = '') => {
+    const typeKey = obsidianCtx
+      ? OBSIDIAN_CALLOUT_ALIASES[rawTypeKey] || 'note'
+      : rawTypeKey;
     const meta = CALLOUT_META[typeKey] || CALLOUT_META.note;
+    if (obsidianCtx && foldMarker) {
+      const titleHtml =
+        inlineText && inlineText.trim()
+          ? renderInline(inlineText.trim(), obsidianCtx)
+          : escapeHtml(meta.label);
+      out.push(
+        `<details class="md-callout md-callout-${typeKey} is-foldable"${foldMarker === '+' ? ' open' : ''}>`
+      );
+      out.push(`<summary class="md-callout-title">${meta.iconSvg}<span>${titleHtml}</span></summary>`);
+      out.push('<div class="md-callout-body">');
+      blockquoteMode = 'callout-fold';
+      return;
+    }
+    const customTitle =
+      obsidianCtx && inlineText && inlineText.trim()
+        ? renderInline(inlineText.trim(), obsidianCtx)
+        : '';
     out.push(`<div class="md-callout md-callout-${typeKey}" role="note">`);
-    out.push(`<div class="md-callout-title">${meta.iconSvg}<span>${meta.label}</span></div>`);
+    out.push(
+      `<div class="md-callout-title">${meta.iconSvg}<span>${customTitle || meta.label}</span></div>`
+    );
     out.push('<div class="md-callout-body">');
-    if (inlineText && inlineText.trim()) {
-      out.push(`<p>${renderInline(inlineText.trim())}</p>`);
+    if (!obsidianCtx && inlineText && inlineText.trim()) {
+      out.push(`<p>${renderInline(inlineText.trim(), obsidianCtx)}</p>`);
     }
     blockquoteMode = 'callout';
   };
@@ -835,7 +1157,7 @@ export function renderMarkdown(md) {
         while (nextIdx < lines.length && !lines[nextIdx].trim()) nextIdx++;
         const nextLine = nextIdx < lines.length ? lines[nextIdx] : '';
         const top = listStack[listStack.length - 1];
-        const nextList = nextLine ? parseListLine(nextLine) : null;
+        const nextList = nextLine ? parseListLine(nextLine, { obsidian: Boolean(obsidianCtx) }) : null;
         const nextIsIndentedContinuation = Boolean(
           nextLine && top && top.hasOpenLi && measureIndent(nextLine) > top.indent
         );
@@ -844,6 +1166,17 @@ export function renderMarkdown(md) {
         }
       }
       continue;
+    }
+
+    // Standalone Obsidian block embed ![[note#heading]]
+    if (obsidianCtx) {
+      const blockEmbedMatch = trimmed.match(/^!\[\[([^\]\r\n]+)\]\]$/);
+      if (blockEmbedMatch) {
+        closeList();
+        closeBlockquote();
+        out.push(renderObsidianEmbedHtml(blockEmbedMatch[1], obsidianCtx, { inline: false }));
+        continue;
+      }
     }
 
     // Horizontal rule
@@ -865,12 +1198,12 @@ export function renderMarkdown(md) {
         i += 1;
         bodyRows.push(parseTableCells(lines[i]));
       }
-      const thead = `<thead><tr>${headers.map((h) => `<th>${renderInline(h)}</th>`).join('')}</tr></thead>`;
+      const thead = `<thead><tr>${headers.map((h) => `<th>${renderInline(h, obsidianCtx)}</th>`).join('')}</tr></thead>`;
       const tbody = bodyRows.length
         ? `<tbody>${bodyRows
             .map(
               (row) =>
-                `<tr>${headers.map((_, idx) => `<td>${renderInline(row[idx] || '')}</td>`).join('')}</tr>`
+                `<tr>${headers.map((_, idx) => `<td>${renderInline(row[idx] || '', obsidianCtx)}</td>`).join('')}</tr>`
             )
             .join('')}</tbody>`
         : '';
@@ -884,40 +1217,62 @@ export function renderMarkdown(md) {
       closeList();
       closeBlockquote();
       const level = heading[1].length;
-      out.push(`<h${level}>${renderInline(heading[2])}</h${level}>`);
+      if (obsidianCtx) {
+        const baseSlug = slugifyHeading(heading[2]);
+        const seen = headingSlugCounts.get(baseSlug) || 0;
+        headingSlugCounts.set(baseSlug, seen + 1);
+        const slug = seen === 0 ? baseSlug : `${baseSlug}-${seen + 1}`;
+        out.push(
+          `<h${level} id="md-h-${escapeHtml(slug)}" data-heading-slug="${escapeHtml(slug)}">${renderInline(heading[2], obsidianCtx)}</h${level}>`
+        );
+      } else {
+        out.push(`<h${level}>${renderInline(heading[2], obsidianCtx)}</h${level}>`);
+      }
       continue;
     }
 
-    // Blockquote & GitHub-style alert callouts (escaped '>' becomes '&gt;')
+    // Blockquote & GitHub-style / Obsidian alert callouts (escaped '>' becomes '&gt;')
     const bq = line.match(/^\s*&gt;\s?(.*)$/);
     if (bq) {
       closeList();
       const bqText = bq[1];
-      const calloutMatch = bqText.trim().match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s+(.*))?$/i);
-      if (calloutMatch && (!blockquoteMode || blockquoteMode === 'callout')) {
-        if (blockquoteMode === 'callout') {
-          closeBlockquote();
+      const calloutRe = obsidianCtx
+        ? /^\[!([A-Za-z]+)\]([+-])?(?:\s+(.*))?$/
+        : /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s+(.*))?$/i;
+      const calloutMatch = bqText.trim().match(calloutRe);
+      if (
+        calloutMatch &&
+        (!blockquoteMode || blockquoteMode === 'callout' || blockquoteMode === 'callout-fold')
+      ) {
+        const rawKey = calloutMatch[1].toLowerCase();
+        const isKnown = obsidianCtx ? Boolean(OBSIDIAN_CALLOUT_ALIASES[rawKey]) : true;
+        if (isKnown) {
+          if (blockquoteMode === 'callout' || blockquoteMode === 'callout-fold') {
+            closeBlockquote();
+          }
+          const fold = obsidianCtx ? calloutMatch[2] || '' : '';
+          const rest = obsidianCtx ? calloutMatch[3] || '' : calloutMatch[2] || '';
+          openCallout(rawKey, rest, fold);
+          continue;
         }
-        openCallout(calloutMatch[1].toLowerCase(), calloutMatch[2] || '');
-        continue;
       }
       if (!blockquoteMode) {
         out.push('<blockquote>');
         blockquoteMode = 'quote';
       }
-      if (blockquoteMode === 'callout') {
+      if (blockquoteMode === 'callout' || blockquoteMode === 'callout-fold') {
         if (bqText.trim()) {
-          out.push(`<p>${renderInline(bqText)}</p>`);
+          out.push(`<p>${renderInline(bqText, obsidianCtx)}</p>`);
         }
       } else {
-        out.push(`<p>${renderInline(bqText)}</p>`);
+        out.push(`<p>${renderInline(bqText, obsidianCtx)}</p>`);
       }
       continue;
     }
     closeBlockquote();
 
     // Unordered or ordered list item (supports nested lists and preserves <ol start="N">)
-    const listItem = parseListLine(line);
+    const listItem = parseListLine(line, { obsidian: Boolean(obsidianCtx) });
     if (listItem) {
       while (listStack.length > 0 && listStack[listStack.length - 1].indent > listItem.indent) {
         closeTopList();
@@ -934,7 +1289,22 @@ export function renderMarkdown(md) {
         out.push('</li>');
         top.hasOpenLi = false;
       }
-      out.push(`<li>${renderInline(listItem.text)}`);
+      if (obsidianCtx && listItem.task) {
+        const isEmbedded = Number(obsidianCtx._depth || 0) > 0;
+        const checkedAttr = listItem.task.checked ? ' checked' : '';
+        const disabledAttr = obsidianCtx.readOnly || isEmbedded ? ' disabled' : '';
+        let indexAttr = '';
+        if (!isEmbedded) {
+          const idx = taskCounter;
+          taskCounter += 1;
+          indexAttr = ` data-md-task-index="${idx}"`;
+        }
+        out.push(
+          `<li class="md-task-li${listItem.task.checked ? ' is-checked' : ''}"><label class="md-task-item"><input type="checkbox" class="md-task-checkbox"${indexAttr}${checkedAttr}${disabledAttr} /><span>${renderInline(listItem.text, obsidianCtx)}</span></label>`
+        );
+      } else {
+        out.push(`<li>${renderInline(listItem.text, obsidianCtx)}`);
+      }
       top.hasOpenLi = true;
       continue;
     }
@@ -942,12 +1312,12 @@ export function renderMarkdown(md) {
     // Indented continuation line inside an open list item
     const top = listStack[listStack.length - 1];
     if (top && top.hasOpenLi && measureIndent(line) > top.indent) {
-      out.push(`<p>${renderInline(trimmed)}</p>`);
+      out.push(`<p>${renderInline(trimmed, obsidianCtx)}</p>`);
       continue;
     }
 
     closeList();
-    out.push(`<p>${renderInline(line)}</p>`);
+    out.push(`<p>${renderInline(line, obsidianCtx)}</p>`);
   }
 
   closeList();
@@ -1009,6 +1379,9 @@ export function bindMarkdownEvents(
   container,
   {
     onOpenItem = null,
+    onOpenWikilink = null,
+    onClickTag = null,
+    onToggleTask = null,
     onCopy = null,
     onJumpToDiffFile = null,
     clipboard = null,
@@ -1019,13 +1392,37 @@ export function bindMarkdownEvents(
 ) {
   if (!container || typeof container.addEventListener !== 'function') return;
 
-  const opts = { onOpenItem, onCopy, onJumpToDiffFile, clipboard, resetDelayMs, theme, mermaidLoader };
+  const opts = {
+    onOpenItem,
+    onOpenWikilink,
+    onClickTag,
+    onToggleTask,
+    onCopy,
+    onJumpToDiffFile,
+    clipboard,
+    resetDelayMs,
+    theme,
+    mermaidLoader,
+  };
   if (boundMarkdownContainers.has(container)) {
     boundMarkdownContainers.set(container, opts);
     return;
   }
 
   boundMarkdownContainers.set(container, opts);
+
+  container.addEventListener('change', (event) => {
+    const currentOpts = boundMarkdownContainers.get(container) || opts;
+    const target = event?.target;
+    if (!target || typeof target.closest !== 'function') return;
+    const checkbox = target.closest('.md-task-checkbox[data-md-task-index]');
+    if (checkbox && typeof currentOpts.onToggleTask === 'function') {
+      const idx = Number(checkbox.dataset?.mdTaskIndex);
+      if (Number.isInteger(idx) && idx >= 0) {
+        currentOpts.onToggleTask(idx, Boolean(checkbox.checked));
+      }
+    }
+  });
 
   container.addEventListener('click', async (event) => {
     const currentOpts = boundMarkdownContainers.get(container) || opts;
@@ -1073,6 +1470,29 @@ export function bindMarkdownEvents(
       const itemId = itemPill.dataset?.mdOpenItem || '';
       if (itemId && typeof currentOpts.onOpenItem === 'function') {
         currentOpts.onOpenItem(itemId);
+      }
+      return;
+    }
+
+    const wikilinkBtn = target.closest('.md-wikilink[data-md-wikilink]');
+    if (wikilinkBtn) {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      const wlTarget = wikilinkBtn.dataset?.mdWikilink || '';
+      const wlHeading = wikilinkBtn.dataset?.mdWikilinkHeading || '';
+      if ((wlTarget || wlHeading) && typeof currentOpts.onOpenWikilink === 'function') {
+        currentOpts.onOpenWikilink(wlTarget, wlHeading);
+      }
+      return;
+    }
+
+    const tagBtn = target.closest('.md-tag-pill[data-md-tag]');
+    if (tagBtn) {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      const tag = tagBtn.dataset?.mdTag || '';
+      if (tag && typeof currentOpts.onClickTag === 'function') {
+        currentOpts.onClickTag(tag);
       }
       return;
     }

@@ -48,6 +48,7 @@ import { createProposalHandlers } from './routes/proposals.js';
 import { createRunnerApiHandlers } from './routes/runner-api.js';
 import { createQaHandlers } from './routes/qa.js';
 import { createWorktreeHandlers } from './routes/worktrees.js';
+import { createKnowledgeHandlers } from './routes/knowledge.js';
 import { computeDiscoveredReposCatalog } from './core/repo-discovery.js';
 import {
   reconcileStaleRunnerSessions,
@@ -654,6 +655,16 @@ export function createAppServer({
     resolveConfig,
     getAuthState,
   });
+  const knowledgeHandlers = createKnowledgeHandlers({
+    store,
+    hub,
+    sendJson,
+    readJsonBody,
+    resolveConfig,
+    getAuthState,
+    auditLogger,
+    nowFn,
+  });
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -851,6 +862,17 @@ export function createAppServer({
         ) {
           return;
         }
+        if (
+          await knowledgeHandlers.handleKnowledgeRoutes(req, res, {
+            method,
+            pathname,
+            urlObj,
+            cfg,
+            authState,
+          })
+        ) {
+          return;
+        }
 
         // ---- Web Terminal Status & Audit Log ----
         if (method === 'GET' && pathname === '/api/terminal/status') {
@@ -971,6 +993,9 @@ export function createAppServer({
           return sendJson(res, status, {
             error: err.message || 'Unexpected error',
             ...(err.code ? { code: err.code } : {}),
+            ...(err.note_path !== undefined ? { note_path: err.note_path } : {}),
+            ...(err.expected_rev_sha !== undefined ? { expected_rev_sha: err.expected_rev_sha } : {}),
+            ...(err.current_rev_sha !== undefined ? { current_rev_sha: err.current_rev_sha } : {}),
           });
         }
         return;

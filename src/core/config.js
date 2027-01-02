@@ -21,6 +21,12 @@ function normalizeCookieSameSite(value, fallback = 'Lax') {
   return fallback === 'Strict' ? 'Strict' : 'Lax';
 }
 
+function parsePositiveIntervalMs(raw, fallback) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
 function parseSessionTtlHours(value, fallback = DEFAULT_SESSION_TTL_HOURS) {
   if (value === undefined || value === null || String(value).trim() === '') {
     return fallback;
@@ -203,6 +209,8 @@ export function getDefaultConfig({ env = process.env, profileOverride = '' } = {
         DEFAULT_LOG_MAX_FILES,
         { integer: true }
       ),
+      vaultPath: env.HANDOFF_VAULT_PATH || '',
+      vaultSyncIntervalMs: parsePositiveIntervalMs(env.HANDOFF_VAULT_SYNC_INTERVAL_MS, 60000),
       harnesses: {},
       orchestration: {
         engine: env.HANDOFF_ORCHESTRATE_ENGINE || 'runner',
@@ -437,6 +445,15 @@ export function loadConfig() {
       process.env.HANDOFF_LOG_MAX_FILES,
       DEFAULT_LOG_MAX_FILES,
       { integer: true }
+    );
+  }
+  if (process.env.HANDOFF_VAULT_PATH !== undefined) {
+    merged.runner.vaultPath = process.env.HANDOFF_VAULT_PATH;
+  }
+  if (process.env.HANDOFF_VAULT_SYNC_INTERVAL_MS !== undefined) {
+    merged.runner.vaultSyncIntervalMs = parsePositiveIntervalMs(
+      process.env.HANDOFF_VAULT_SYNC_INTERVAL_MS,
+      merged.runner.vaultSyncIntervalMs || 60000
     );
   }
   if (

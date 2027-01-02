@@ -2,10 +2,47 @@ import crypto from 'node:crypto';
 import {
   applyPayloadToItem,
   resolveAcpPermissionOption,
+  VALID_PROPOSAL_MODES,
   CLOSED_ITEM_STATUSES,
   AUTO_SUPERSEDE_PROPOSAL_MODES,
   AUTO_SUPERSEDE_DISPATCH_ACTIONS,
 } from './db-store.js';
+import {
+  createKnowledgeMemoryState,
+  memUpsertKnowledgeNote,
+  memGetKnowledgeNote,
+  memListKnowledgeNotes,
+  memDeleteKnowledgeNote,
+  memUpsertGraphNode,
+  memReplaceGraphEdgesForSource,
+  memIndexKnowledgeNote,
+  memSearchGraphNodes,
+  memGetGraphNeighborhood,
+  memGetKnowledgeSyncState,
+  memAcquireKnowledgeSyncLease,
+  memReleaseKnowledgeSyncLease,
+  memUpdateKnowledgeSyncState,
+  memEnqueueKnowledgePendingWrite,
+  memListKnowledgePendingWrites,
+  memClaimKnowledgePendingWrites,
+  memCompleteKnowledgePendingWrite,
+  memApproveNoteUpdateProposal,
+  memGetKnowledgeNotesByPaths,
+  memGetGraphNode,
+  memListGraphNodes,
+  memListGraphEdgesForNode,
+  memIngestProjectCodeGraph,
+  memGetKnowledgeStats,
+} from './knowledge/knowledge-memory-store.js';
+import {
+  KNOWLEDGE_VAULT_SETTINGS_KEY,
+  normalizeKnowledgeVaultSettings,
+} from './knowledge/knowledge-db-store.js';
+import {
+  inferVaultZoneAndProject,
+  normalizeVaultPath,
+} from './knowledge/markdown-graph.js';
+import { validateHumanNoteUpdateProposal } from './handoff-ops.js';
 import {
   ITEM_AGENT_TYPE,
   ITEM_QA_AGENT_TYPE,
@@ -124,6 +161,7 @@ export class MemoryDbStore {
     this.qaRuns = new Map();
     this.qaFindings = new Map();
     this.qaTreeComments = new Map();
+    this.knowledge = createKnowledgeMemoryState(now);
     this.agentPolicy = { defaultDispatchPolicy: 'approval', byProject: {} };
     this._ensureAgentSync('general');
   }
@@ -1807,10 +1845,11 @@ export class MemoryDbStore {
     postChatMessage = true,
     allowInternalClarify = false,
   }) {
+    const safeMode = VALID_PROPOSAL_MODES.includes(mode) ? mode : 'update';
     let normalizedPayload = { ...payload };
     let resolvedItem = itemId ? await this.getItem(itemId) : null;
 
-    if (mode === 'dispatch') {
+    if (safeMode === 'dispatch') {
       const targetId = normalizedPayload.target_item_id || normalizedPayload.targetItemId || itemId;
       const targetItem = await this.getItem(targetId);
       if (!targetItem) throw new Error(`Target item "${targetId}" not found.`);
@@ -1879,7 +1918,7 @@ export class MemoryDbStore {
       delete normalizedPayload.deliveryPolicy;
       delete normalizedPayload.batchItems;
       resolvedItem = (itemId && (await this.getItem(itemId))) || targetItem;
-    } else if (mode === 'merge') {
+    } else if (safeMode === 'merge') {
       if (!itemId) throw new Error('itemId is required for merge proposals.');
       resolvedItem = await this.getItem(itemId);
       if (!resolvedItem) throw new Error(`Item "${itemId}" not found.`);
@@ -1955,17 +1994,35 @@ export class MemoryDbStore {
         rawItem.updated_at = new Date().toISOString();
         resolvedItem = await this.getItem(rawItem.id);
       }
+    } else if (safeMode === 'note_update') {
+      const validated = validateHumanNoteUpdateProposal(normalizedPayload);
+      normalizedPayload = {
+        ...normalizedPayload,
+        note_path: validated.notePath,
+        expected_rev_sha: validated.expectedRevSha,
+        ...(validated.hasContent ? { content: validated.content } : {}),
+        ...(validated.hasPatch ? { patch: validated.patch } : {}),
+        ...(validated.diffSummary ? { diff_summary: validated.diffSummary } : {}),
+        project: validated.project,
+        zone: validated.zone,
+      };
+      delete normalizedPayload.notePath;
+      delete normalizedPayload.expectedRevSha;
+      delete normalizedPayload.diffSummary;
+      if (itemId && !resolvedItem) {
+        throw new Error(`Item "${itemId}" not found.`);
+      }
     }
 
     const allowClarifyPayload =
       allowInternalClarify === true &&
-      mode === 'approval' &&
+      safeMode === 'approval' &&
       resolvedItem?.type === ITEM_AGENT_TYPE;
     normalizedPayload = stripReservedProposalKeys(normalizedPayload, {
       preserveInternalClarify: allowClarifyPayload,
     });
 
-    if (mode === 'plan') {
+    if (safeMode === 'plan') {
       const rawPlanScope = String(
         normalizedPayload.plan_scope ?? normalizedPayload.planScope ?? ''
       )
@@ -1987,24 +2044,28 @@ export class MemoryDbStore {
     const id = crypto.randomUUID();
     const finalTitle =
       title ||
-      (mode === 'dispatch'
+      (safeMode === 'dispatch'
         ? `Dispatch ${normalizedPayload.target_item_id} (${normalizedPayload.action}): ${normalizedPayload.target_item_title}`
-        : mode === 'merge'
+        : safeMode === 'merge'
           ? normalizedPayload.code_branch
             ? `Merge ${resolvedItem.id}: ${normalizedPayload.code_branch} → ${normalizedPayload.target_branch}`
             : `Merge Approval for ${resolvedItem.id} → ${normalizedPayload.target_branch}`
-          : mode === 'plan' && resolvedItem?.type === ITEM_AGENT_TYPE
-            ? resolvedItem.project === 'general'
-              ? 'Workspace Research & Plan'
-              : `Research & Plan for ${resolvedItem.project}`
-            : `Proposal for ${resolvedItem?.id || 'new'}`);
+          : safeMode === 'note_update'
+            ? `Update note: ${normalizedPayload.note_path}`
+            : safeMode === 'plan' && resolvedItem?.type === ITEM_AGENT_TYPE
+              ? resolvedItem.project === 'general'
+                ? 'Workspace Research & Plan'
+                : `Research & Plan for ${resolvedItem.project}`
+              : `Proposal for ${resolvedItem?.id || 'new'}`);
 
     let message = null;
     if (postChatMessage && resolvedItem) {
       const defaultContent =
-        mode === 'merge'
+        safeMode === 'merge'
           ? `Ready to merge \`${normalizedPayload.code_branch || 'feature branch'}\` into \`${normalizedPayload.target_branch}\`${normalizedPayload.code_pr ? ` (${normalizedPayload.code_pr})` : ''}.`
-          : finalTitle;
+          : safeMode === 'note_update'
+            ? `Proposed update to \`${normalizedPayload.note_path}\`${normalizedPayload.diff_summary ? `\n\n${normalizedPayload.diff_summary}` : ''}`
+            : finalTitle;
       message = await this.addMessage({
         itemId: resolvedItem.id,
         sessionId,
@@ -2012,15 +2073,16 @@ export class MemoryDbStore {
         senderName: author || 'agent',
         kind: 'approval_request',
         content: summary || defaultContent,
-        metadata: { proposal_id: id, mode, title: finalTitle, payload: normalizedPayload, status: 'pending' },
+        metadata: { proposal_id: id, mode: safeMode, title: finalTitle, payload: normalizedPayload, status: 'pending' },
       });
     }
 
     const itemDiffs =
       resolvedItem &&
-      mode !== 'dispatch' &&
-      mode !== 'merge' &&
-      mode !== 'create' &&
+      safeMode !== 'dispatch' &&
+      safeMode !== 'merge' &&
+      safeMode !== 'create' &&
+      safeMode !== 'note_update' &&
       normalizedPayload.kind !== 'acp_permission' &&
       normalizedPayload.clarify !== true
         ? [diffItems(resolvedItem, applyPayloadToItem(resolvedItem, normalizedPayload))]
@@ -2031,7 +2093,7 @@ export class MemoryDbStore {
       item_id: resolvedItem ? resolvedItem.id : null,
       session_id: sessionId || null,
       message_id: message ? message.id : null,
-      mode,
+      mode: safeMode,
       title: finalTitle,
       summary: summary || '',
       author: author || 'agent',
@@ -2265,6 +2327,8 @@ export class MemoryDbStore {
     let dispatchedSession = null;
     let dispatchedMessage = null;
     let followUp = null;
+    let knowledgeNote = null;
+    let pendingWrite = null;
     const supersededProposals = [];
     let resolution = null;
     let session = null;
@@ -2492,6 +2556,13 @@ export class MemoryDbStore {
         decidedAt: new Date().toISOString(),
       };
       prop.payload = { ...prop.payload, resolution };
+    } else if (prop.mode === 'note_update') {
+      const noteRes = memApproveNoteUpdateProposal(this.knowledge, prop, { author });
+      knowledgeNote = noteRes.knowledgeNote;
+      pendingWrite = noteRes.pendingWrite;
+      resolution = noteRes.resolution;
+      prop.payload = { ...prop.payload, resolution };
+      resultItem = sourceItem;
     } else if (isClarifyApproval) {
       resultItem = sourceItem;
     } else {
@@ -2833,6 +2904,8 @@ export class MemoryDbStore {
       sysContent = `Permission granted (${resolution.optionName}): ${prop.title}`;
     } else if (prop.mode === 'merge' && targetItem && dispatchedSession) {
       sysContent = `Merge approved — dispatched merge agent on **${targetItem.id}** (${resolution?.code_branch || 'feature branch'} → ${resolution?.target_branch || 'default'})${resolution?.code_pr ? ` · ${resolution.code_pr}` : ''}.${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
+    } else if (prop.mode === 'note_update' && resolution?.note_path) {
+      sysContent = `Updated note \`${resolution.note_path}\` (queued for vault sync).${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
     } else if (prop.mode === 'plan' && resolution?.outcome === 'tickets_requested' && resultItem) {
       sysContent = `Plan approved — Advisor creating ticket proposals in **${resultItem.id}**.${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
     } else if (prop.mode === 'plan' && resolution?.outcome === 'pipeline_dispatched' && resultItem) {
@@ -2876,6 +2949,8 @@ export class MemoryDbStore {
       supersededProposals,
       message,
       session,
+      ...(knowledgeNote ? { knowledgeNote } : {}),
+      ...(pendingWrite ? { pendingWrite } : {}),
     };
   }
 
@@ -4352,5 +4427,181 @@ export class MemoryDbStore {
       message: dispatched?.message || null,
       comments: targetComments.map((c) => structuredClone(c)),
     };
+  }
+
+  // ---- Unified Knowledge Graph & Vault Sync (FEAT-115) ----
+
+  async upsertKnowledgeNote(note) {
+    return memUpsertKnowledgeNote(this.knowledge, note);
+  }
+
+  async getKnowledgeNote(notePath) {
+    return memGetKnowledgeNote(this.knowledge, notePath);
+  }
+
+  async listKnowledgeNotes(opts) {
+    return memListKnowledgeNotes(this.knowledge, opts);
+  }
+
+  async deleteKnowledgeNote(notePath) {
+    return memDeleteKnowledgeNote(this.knowledge, notePath);
+  }
+
+  async upsertGraphNode(node, opts) {
+    return memUpsertGraphNode(this.knowledge, node, opts);
+  }
+
+  async replaceGraphEdgesForSource(srcId, edges, opts) {
+    return memReplaceGraphEdgesForSource(this.knowledge, srcId, edges, opts);
+  }
+
+  async indexKnowledgeNote(opts) {
+    return memIndexKnowledgeNote(this.knowledge, opts);
+  }
+
+  async searchGraphNodes(opts) {
+    return memSearchGraphNodes(this.knowledge, opts);
+  }
+
+  async getGraphNeighborhood(opts) {
+    return memGetGraphNeighborhood(this.knowledge, opts);
+  }
+
+  async getKnowledgeSyncState(vaultId) {
+    return memGetKnowledgeSyncState(this.knowledge, vaultId);
+  }
+
+  async acquireKnowledgeSyncLease(opts) {
+    return memAcquireKnowledgeSyncLease(this.knowledge, opts);
+  }
+
+  async releaseKnowledgeSyncLease(opts) {
+    return memReleaseKnowledgeSyncLease(this.knowledge, opts);
+  }
+
+  async updateKnowledgeSyncState(opts) {
+    return memUpdateKnowledgeSyncState(this.knowledge, opts);
+  }
+
+  async enqueueKnowledgePendingWrite(opts) {
+    return memEnqueueKnowledgePendingWrite(this.knowledge, opts);
+  }
+
+  async listKnowledgePendingWrites(opts) {
+    return memListKnowledgePendingWrites(this.knowledge, opts);
+  }
+
+  async claimKnowledgePendingWrites(opts) {
+    return memClaimKnowledgePendingWrites(this.knowledge, opts);
+  }
+
+  async completeKnowledgePendingWrite(id, opts) {
+    return memCompleteKnowledgePendingWrite(this.knowledge, id, opts);
+  }
+
+  async getKnowledgeVaultSettings() {
+    const raw = (await this.getSetting(KNOWLEDGE_VAULT_SETTINGS_KEY, null)) || {};
+    return normalizeKnowledgeVaultSettings(raw);
+  }
+
+  async saveKnowledgeVaultSettings(patch = {}) {
+    const current = await this.getKnowledgeVaultSettings();
+    const next = normalizeKnowledgeVaultSettings({
+      ...current,
+      ...(patch && typeof patch === 'object' ? patch : {}),
+    });
+    await this.setSetting(KNOWLEDGE_VAULT_SETTINGS_KEY, next);
+    return next;
+  }
+
+  async getKnowledgeNotesByPaths(paths) {
+    return memGetKnowledgeNotesByPaths(this.knowledge, paths);
+  }
+
+  async getGraphNode(id) {
+    return memGetGraphNode(this.knowledge, id);
+  }
+
+  async listGraphNodes(opts) {
+    return memListGraphNodes(this.knowledge, opts);
+  }
+
+  async listGraphEdgesForNode(nodeId) {
+    return memListGraphEdgesForNode(this.knowledge, nodeId);
+  }
+
+  async ingestProjectCodeGraph(opts = {}) {
+    const cleanProject = String(opts?.project || '').trim();
+    const qaState = cleanProject ? this.qaProjectStates.get(cleanProject) || null : null;
+    return memIngestProjectCodeGraph(this.knowledge, {
+      ...opts,
+      treeSnapshot: qaState?.tree_snapshot || null,
+    });
+  }
+
+  async getKnowledgeHandoffExport() {
+    const projects = Array.from(this.projects.values())
+      .map((p) => ({
+        slug: p.slug,
+        name: p.name,
+        description: p.description || '',
+        repo: p.repo || '',
+        default_branch: p.default_branch || 'main',
+        color: p.color || '#6366f1',
+      }))
+      .sort((a, b) => {
+        if (a.slug === 'general' && b.slug !== 'general') return -1;
+        if (b.slug === 'general' && a.slug !== 'general') return 1;
+        return a.slug.localeCompare(b.slug);
+      });
+
+    const items = Array.from(this.items.values())
+      .filter((i) => !isSystemChannelItem(i))
+      .map((i) => ({
+        id: i.id,
+        project: i.project,
+        type: i.type,
+        title: i.title,
+        status: i.status,
+        priority: i.priority,
+        labels: Array.isArray(i.labels) ? [...i.labels] : [],
+        code_branch: i.code_branch || '',
+        code_pr: i.code_pr || '',
+        body: i.body || '',
+        created_at: i.created_at || null,
+        updated_at: i.updated_at || null,
+      }))
+      .sort((a, b) => {
+        if (a.project !== b.project) return a.project.localeCompare(b.project);
+        if ((b.updated_at || '') !== (a.updated_at || '')) {
+          return String(b.updated_at || '').localeCompare(String(a.updated_at || ''));
+        }
+        return a.id.localeCompare(b.id);
+      })
+      .slice(0, 2000);
+
+    const plans = Array.from(this.proposals.values())
+      .filter((p) => p.mode === 'plan' && ['pending', 'approved'].includes(p.status))
+      .map((p) => {
+        const item = p.item_id ? this.items.get(p.item_id) : null;
+        return {
+          id: p.id,
+          item_id: p.item_id || '',
+          project: item?.project || p.payload?.project || 'general',
+          title: p.title || '',
+          summary: p.summary || '',
+          status: p.status,
+          plan_markdown: String(p.payload?.plan || p.payload?.body || p.summary || ''),
+          created_at: p.created_at || null,
+        };
+      })
+      .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
+      .slice(0, 300);
+
+    return { projects, items, plans };
+  }
+
+  async getKnowledgeStats() {
+    return memGetKnowledgeStats(this.knowledge);
   }
 }

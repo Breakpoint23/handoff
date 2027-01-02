@@ -1012,6 +1012,35 @@ export function createRunnerApiHandlers({
             reason: 'item_auto_closed',
           });
         }
+        // Optionally accelerate `_agent/` wiki refresh on the vault-owner runner after verified merge
+        if (
+          closedProjects.size > 0 &&
+          isFeatureEnabled(effectiveCfg, 'knowledgeVault') &&
+          typeof store.updateKnowledgeSyncState === 'function'
+        ) {
+          try {
+            const requestedProjects = {};
+            const requestedAt = new Date(nowFn()).toISOString();
+            const mergeCommitSha = String(body.autoClose?.mergeCommitSha || '').trim();
+            for (const projectSlug of closedProjects) {
+              requestedProjects[projectSlug] = {
+                requestedAt,
+                mergeCommitSha,
+                reason: 'verified_merge',
+              };
+            }
+            await store.updateKnowledgeSyncState({
+              vaultId: 'default',
+              repoHeadShas: {
+                _agent_refresh: { requestedProjects },
+              },
+            });
+          } catch (err) {
+            auditLogger?.(
+              `[runner-api] Failed to flag _agent/ wiki refresh after verified merge (non-fatal): ${err?.message || String(err)}`
+            );
+          }
+        }
       }
 
       notifyPermissionWaiters(null, session.id);

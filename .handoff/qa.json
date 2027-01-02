@@ -497,6 +497,145 @@
         ]
       },
       {
+        "id": "ui-knowledge-workbench",
+        "name": "Obsidian Knowledge Workbench, Reading View & note_update Cards",
+        "description": "Top-nav knowledge view with 3-pane Obsidian workbench (vault tree, Tag Explorer, .base/.canvas, stale filter, Properties chip editor, Reading/Source, Open in Obsidian URI, If-Match/412 banner, _agent/_handoff clone, Backlinks & Outline, Daily Note), knowledgeSwitcherModal, and note_update Approval Cards.",
+        "domain": "frontend-ui",
+        "surface": "ui",
+        "risk": "high",
+        "codePaths": [
+          "public/js/modules/knowledge-ui.js",
+          "public/js/modules/obsidian-editor.js",
+          "public/js/modules/graph-explorer.js",
+          "public/js/modules/obsidian-views.js",
+          "public/js/modules/linked-context-strip.js"
+        ],
+        "routes": ["/"],
+        "lenses": ["ui-theme-console-csp", "fresh-first-run-explorer"],
+        "features": [
+          {
+            "id": "knowledge-3pane-workbench",
+            "name": "3-Pane Obsidian Knowledge Workbench & Properties Editor",
+            "description": "knowledge view backed by knowledge-ui with 4-zone + _handoff/ folder tree, FTS search, stale-doc filter, Tag Explorer, .base/.canvas list, YAML Properties chip editor, If-Match/412 conflict banner, read-only _agent/_handoff clone banner, Backlinks/Unlinked Mentions & Outline inspector, and 1-click Initialize Unified Vault Layout / + Daily Note.",
+            "surface": "ui",
+            "route": "/",
+            "codePaths": ["public/js/modules/knowledge-ui.js"],
+            "testRefs": ["test/v2-knowledge-workbench-ui.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "knowledge-view-browsing-properties-and-if-match-412",
+                "title": "knowledge view supports vault browsing, FTS search, Daily Note, Properties chip editing, and If-Match/412 conflict recovery without losing local drafts",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "testRefs": ["test/v2-knowledge-workbench-ui.test.js"]
+              },
+              {
+                "id": "knowledge-quick-switcher-modal",
+                "title": "knowledgeSwitcherModal opens on Cmd/Ctrl+O, fuzzy-ranks notes, tickets, and code files, and jumps directly to the selected entry",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "route": "/",
+                "testRefs": ["test/v2-knowledge-workbench-ui.test.js"]
+              },
+              {
+                "id": "obsidian-reading-view-and-note-update-cards",
+                "title": "Opt-in renderMarkdown({ obsidian }) leaves #123/#6366f1 untouched in normal views, caps ![[embeds]] at depth 2 with cycle detection, and mode=note_update Approval Cards display note_path, unified diff, Apply Note Update, and 409 Conflict drift banners",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "testRefs": ["test/v2-knowledge-workbench-ui.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "obsidian-cm6-live-preview-editor",
+            "name": "Self-Hosted CodeMirror 6 Live Preview Editor & Autocomplete",
+            "description": "Lazy-loaded vendored CodeMirror 6 ESM editor with Live Preview / Source / Reading toggle, CSP nonce hook, inline headings/formatting/checkbox/callout/wikilink decorations revealing raw syntax on active cursor line, [[ / # / / autocomplete popovers, read-only _agent/_handoff lock, and graceful textarea + renderMarkdown fallback.",
+            "surface": "ui",
+            "route": "/",
+            "codePaths": ["public/js/modules/obsidian-editor.js"],
+            "testRefs": ["test/v2-obsidian-editor.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "obsidian-cm6-lazy-load-csp-and-live-preview",
+                "title": "CodeMirror 6 lazy-loads strictly from self-hosted public/vendor/codemirror/ with zero CSP violations, inline Live Preview decorations, and active-line raw syntax reveal",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "testRefs": ["test/v2-obsidian-editor.test.js"]
+              },
+              {
+                "id": "obsidian-cm6-autocomplete-and-fallback",
+                "title": "Custom [[, #, and / autocomplete sources suggest notes/items/code, vault tags, and snippets, and mountObsidianEditor cleanly falls back to textarea + renderMarkdown if CM6 fails to load",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "testRefs": ["test/v2-obsidian-editor.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "knowledge-graph-explorer-and-native-views",
+            "name": "Interactive Local/Global Graph Explorer, Native .base/.canvas Viewers & Linked Context Strip",
+            "description": "Force-directed pan/zoom Local (1-3 hop) & Global Graph Explorer with node-kind legend and edge filters, native Obsidian .base Table/Cards/List/Kanban & JSON Canvas 1.0 .canvas viewers with strict URL sanitization, knowledge-graph Canvas Side-Sheet kind, and Ticket/Chat Linked Context Strip.",
+            "surface": "ui",
+            "route": "/",
+            "codePaths": [
+              "public/js/modules/graph-explorer.js",
+              "public/js/modules/obsidian-views.js",
+              "public/js/modules/linked-context-strip.js"
+            ],
+            "testRefs": ["test/v2-knowledge-visuals-graph.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "knowledge-local-and-global-graph-explorer",
+                "title": "Local (1-3 hop) and Global Graph Explorers render deterministic force-directed SVG pan/zoom graphs with 6-kind legend filters, edge filters, hover neighbor highlight, and click navigation",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "testRefs": ["test/v2-knowledge-visuals-graph.test.js"]
+              },
+              {
+                "id": "obsidian-base-and-canvas-native-viewers",
+                "title": ".base files render as sortable Table/Cards/List/Kanban views over Postgres frontmatter and .canvas files render pan/zoom JSON Canvas 1.0 boards sanitizing link URLs via sanitizeExternalUrl under strict CSP",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "testRefs": ["test/v2-knowledge-visuals-graph.test.js"]
+              },
+              {
+                "id": "ticket-chat-linked-context-strip-and-canvas-docking",
+                "title": "Ticket and Agent Chat Linked Context Strip shows [[note]]/ADR pills, links notes via + Link Note with If-Match, and docks 2-hop neighborhood graph into canvas-sheet.js as knowledge-graph",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/",
+                "testRefs": ["test/v2-knowledge-visuals-graph.test.js"]
+              }
+            ]
+          }
+        ]
+      },
+      {
         "id": "ui-settings-themes-quota",
         "name": "Themes, Icons, Settings & Quota Dashboard",
         "description": "Theme switcher, Studio Lucide SVG icons, model/harness/security settings modals, runner pairing UI, and quota dashboard.",
@@ -1856,6 +1995,7 @@
           "src/core/design-rubric.js",
           "src/core/agent-tools-prompt.js",
           "src/core/failure-triage.js",
+          "src/core/secret-redaction.js",
           "src/core/orphan-recovery.js",
           "src/core/stall-recovery.js",
           "src/core/turn-recovery.js",
@@ -1942,6 +2082,7 @@
             "surface": "engine",
             "codePaths": [
               "src/core/failure-triage.js",
+              "src/core/secret-redaction.js",
               "src/core/orphan-recovery.js",
               "src/core/stall-recovery.js",
               "src/core/turn-recovery.js",
@@ -1984,6 +2125,18 @@
                 "testRefs": [
                   "test/v2-failure-triage.test.js",
                   "test/v2-utility-scheduler.test.js"
+                ]
+              },
+              {
+                "id": "secret-redaction-scrubs-tokens-and-keys",
+                "title": "secret-redaction provides pure linear-time REDACT_RULES, redactSecrets, and containsSecrets shared across failure-triage, handoff-ops, vault-sync, and agent-wiki",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": [
+                  "test/v2-failure-triage.test.js",
+                  "test/v2-knowledge-mcp-wiki.test.js"
                 ]
               }
             ]
@@ -2590,10 +2743,13 @@
           {
             "id": "handoff-mcp-tools",
             "name": "Handoff Workbench MCP Tools",
-            "description": "Read, proposal, dispatch, and inter-agent bus tools exposed by bin/handoff-mcp.js and src/core/mcp-server.js.",
+            "description": "Read, proposal, dispatch, inter-agent bus, and knowledge graph tools exposed by bin/handoff-mcp.js and src/core/mcp-server.js.",
             "surface": "mcp",
             "codePaths": ["bin/handoff-mcp.js", "src/core/mcp-server.js"],
-            "testRefs": ["test/v2-mcp-server.test.js"],
+            "testRefs": [
+              "test/v2-mcp-server.test.js",
+              "test/v2-knowledge-mcp-wiki.test.js"
+            ],
             "risk": "high",
             "behaviors": [
               {
@@ -2622,6 +2778,15 @@
                 "severity": "blocker",
                 "risk": "high",
                 "testRefs": ["test/v2-mcp-server.test.js"]
+              },
+              {
+                "id": "mcp-knowledge-graph-tools",
+                "title": "MCP tools handoff_graph_query, handoff_note_read, handoff_graph_impact, and handoff_propose_note_update enforce read-only vs triage policy, human-zone checks, and redactSecrets validation",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-knowledge-mcp-wiki.test.js"]
               }
             ]
           },
@@ -2651,6 +2816,273 @@
                 "severity": "blocker",
                 "risk": "high",
                 "testRefs": ["test/v2-qa-mcp.test.js"]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "engine-knowledge-graph",
+        "name": "Unified Knowledge Graph, Markdown Parser, Vault Sync & Code Indexer",
+        "description": "Zero-dependency Markdown frontmatter/wikilink/embed/tag/typed-relation parser, cycle-safe bounded k-hop Personalized PageRank engine, leader-gated Git vault syncer with _handoff/ projections and secret scanning, static JS/ESM code-symbol indexer joined with qa_project_state, and PostgreSQL/in-memory knowledge store.",
+        "domain": "agent-engine",
+        "surface": "engine",
+        "risk": "high",
+        "codePaths": [
+          "src/core/knowledge/knowledge-db-store.js",
+          "src/core/knowledge/knowledge-memory-store.js",
+          "src/core/knowledge/markdown-graph.js",
+          "src/core/knowledge/ppr.js",
+          "src/core/knowledge/vault-sync.js",
+          "src/core/knowledge/code-graph.js",
+          "src/core/knowledge/agent-wiki.js"
+        ],
+        "routes": [],
+        "lenses": ["api-auth-sse-fuzzer"],
+        "features": [
+          {
+            "id": "knowledge-markdown-parser-ppr",
+            "name": "Markdown Graph Parser & Bounded PPR Engine",
+            "description": "Pure-ESM YAML frontmatter, wikilink, embed, non-numeric tag, item mention, and typed relation extraction paired with cycle-safe k-hop PPR and 4-8 KB context packing.",
+            "surface": "engine",
+            "codePaths": [
+              "src/core/knowledge/markdown-graph.js",
+              "src/core/knowledge/ppr.js"
+            ],
+            "testRefs": ["test/v2-knowledge-graph.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "markdown-graph-extracts-links-tags-relations",
+                "title": "parseMarkdownNote extracts YAML frontmatter, wikilinks, embeds, non-numeric tags, FEAT/BUG mentions, and typed relations while ignoring code blocks",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-knowledge-graph.test.js"]
+              },
+              {
+                "id": "ppr-bounded-cycle-safe-fast",
+                "title": "runPersonalizedPageRank enforces maxDepth<=3, <=500 nodes, <=2000 edges, mass conservation, <50ms p95 latency, and <=8KB context packing",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-knowledge-graph.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "knowledge-store-and-note-update-proposals",
+            "name": "Knowledge Graph Persistence & note_update Approval Lifecycle",
+            "description": "PostgreSQL and MemoryDbStore parity for notes, FTS graph search, WITH RECURSIVE CYCLE neighborhoods, single-leader sync lease, pending writes, and 409-guarded note_update proposals.",
+            "surface": "engine",
+            "codePaths": [
+              "src/core/knowledge/knowledge-db-store.js",
+              "src/core/knowledge/knowledge-memory-store.js"
+            ],
+            "testRefs": ["test/v2-knowledge-graph.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "note-update-approve-409-and-no-ticket-mutation",
+                "title": "approveProposal handles mode=note_update before item_id fallback, returning 409 on rev_sha drift, enqueueing pending writes, and never mutating items",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-knowledge-graph.test.js"]
+              },
+              {
+                "id": "knowledge-sync-lease-and-outbox",
+                "title": "acquireKnowledgeSyncLease and claimKnowledgePendingWrites enforce single-leader vault sync leases and SKIP LOCKED outbox draining",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "medium",
+                "testRefs": ["test/v2-knowledge-graph.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "knowledge-vault-sync-and-code-graph",
+            "name": "Leader-Gated Git Vault Syncer, _handoff/ Projections & Code-Symbol Indexer",
+            "description": "UtilityScheduler single-flight Git vault syncer with pull --rebase --autostash, deterministic .conflict-<ts>.md preservation, pre-git-add secret scanning, _handoff/ .base/.canvas emission, and static JS/ESM code-symbol indexing joined with qa_project_state.tree_snapshot.",
+            "surface": "engine",
+            "codePaths": [
+              "src/core/knowledge/vault-sync.js",
+              "src/core/knowledge/code-graph.js"
+            ],
+            "testRefs": ["test/v2-knowledge-routes-sync-codegraph.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "vault-sync-leader-conflict-and-secret-guard",
+                "title": "runVaultSyncOnce enforces leader lease, preserves human edits with deterministic .conflict-<ts>.md copies on divergence, emits _handoff/ .base/.canvas, and blocks/redacts secrets before git add",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-knowledge-routes-sync-codegraph.test.js"]
+              },
+              {
+                "id": "code-graph-joins-qa-tree-snapshot",
+                "title": "buildRepoCodeGraph and ingestProjectCodeGraph extract JS/ESM imports/exports and join with persisted qa_project_state.tree_snapshot to emit qa_covers_code edges",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-knowledge-routes-sync-codegraph.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "knowledge-agent-wiki-refresher",
+            "name": "HEAD-SHA Change-Gated _agent/ Wiki & Repo Map Refresher",
+            "description": "Vault-owner UtilityScheduler job refreshing _agent/<slug>/repo-map.md, wiki-index.md, architecture.canvas, and _agent/cross-project.base on default-branch HEAD SHA changes or verified-merge Postgres flag with strict canonical _agent/ path-jail and redactSecrets enforcement.",
+            "surface": "engine",
+            "codePaths": ["src/core/knowledge/agent-wiki.js"],
+            "testRefs": ["test/v2-knowledge-mcp-wiki.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "agent-wiki-path-jail-redact-and-head-sha-gating",
+                "title": "refreshAgentWiki enforces canonical _agent/ path-jail (incl. symlinks), runs redactSecrets before git add, ranks modules with PageRank, and refreshes on default-branch HEAD SHA drift or verified merge flag",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-knowledge-mcp-wiki.test.js"]
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "id": "api-knowledge-vault",
+        "name": "Auth-Partitioned Knowledge Graph & Vault API",
+        "description": "Three-tier HTTP API gated by knowledgeVault feature flag: runner-authenticated /api/runner/knowledge/* sync routes, operator-only human note mutations & vault init with RFC 9110 If-Match/412, and read-only /api/knowledge/* FTS/PPR/impact/autocomplete queries.",
+        "domain": "backend-api",
+        "surface": "api",
+        "risk": "high",
+        "codePaths": [
+          "src/routes/knowledge.js"
+        ],
+        "routes": [
+          "/api/runner/knowledge",
+          "/api/runner/knowledge/lease",
+          "/api/runner/knowledge/lease/release",
+          "/api/runner/knowledge/sync-state",
+          "/api/runner/knowledge/handoff-export",
+          "/api/runner/knowledge/ingest",
+          "/api/runner/knowledge/code-graph",
+          "/api/runner/knowledge/pending-writes/claim",
+          "/api/knowledge",
+          "/api/knowledge/vault/init",
+          "/api/knowledge/vault/settings",
+          "/api/knowledge/vault/status",
+          "/api/knowledge/status",
+          "/api/knowledge/notes",
+          "/api/knowledge/note",
+          "/api/knowledge/query",
+          "/api/knowledge/impact",
+          "/api/knowledge/autocomplete"
+        ],
+        "lenses": ["api-auth-sse-fuzzer"],
+        "features": [
+          {
+            "id": "knowledge-auth-partition-and-if-match",
+            "name": "Operator-Only Note Mutations, Vault Init & RFC 9110 If-Match",
+            "description": "Enforces knowledgeVault feature flag, returns HTTP 403 FORBIDDEN_RUNNER_SCOPE for runner bearer tokens on note mutations and vault init, blocks _handoff/ edits, and enforces RFC 9110 If-Match/412 against rev_sha.",
+            "surface": "api",
+            "route": "/api/knowledge/notes",
+            "routes": [
+              "/api/knowledge",
+              "/api/knowledge/vault/init",
+              "/api/knowledge/vault/settings",
+              "/api/knowledge/notes"
+            ],
+            "codePaths": ["src/routes/knowledge.js"],
+            "testRefs": ["test/v2-knowledge-routes-sync-codegraph.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "runner-token-blocked-on-human-note-mutations",
+                "title": "Runner bearer tokens receive HTTP 403 FORBIDDEN_RUNNER_SCOPE on POST/PUT/DELETE /api/knowledge/notes*, vault init, and vault settings",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/knowledge/notes",
+                "testRefs": ["test/v2-knowledge-routes-sync-codegraph.test.js"]
+              },
+              {
+                "id": "if-match-returns-412-on-stale-write",
+                "title": "PUT and DELETE /api/knowledge/notes/* enforce RFC 9110 If-Match against rev_sha and return HTTP 412 Precondition Failed with current ETag on stale writes",
+                "kind": "assertion",
+                "partition": "error",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/knowledge/notes",
+                "testRefs": ["test/v2-knowledge-routes-sync-codegraph.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "knowledge-runner-sync-and-readonly-queries",
+            "name": "Runner Sync Endpoints & Read-Only Knowledge Queries",
+            "description": "Runner-authenticated /api/runner/knowledge/* lease, ingest, code-graph, handoff-export, and pending-writes endpoints plus read-only FTS/PPR query, impact, autocomplete, and vault status routes.",
+            "surface": "api",
+            "route": "/api/knowledge/query",
+            "routes": [
+              "/api/runner/knowledge",
+              "/api/runner/knowledge/lease",
+              "/api/runner/knowledge/lease/release",
+              "/api/runner/knowledge/sync-state",
+              "/api/runner/knowledge/handoff-export",
+              "/api/runner/knowledge/ingest",
+              "/api/runner/knowledge/code-graph",
+              "/api/runner/knowledge/pending-writes/claim",
+              "/api/knowledge/vault/status",
+              "/api/knowledge/status",
+              "/api/knowledge/note",
+              "/api/knowledge/query",
+              "/api/knowledge/impact",
+              "/api/knowledge/autocomplete"
+            ],
+            "codePaths": ["src/routes/knowledge.js"],
+            "testRefs": ["test/v2-knowledge-routes-sync-codegraph.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "knowledge-readonly-query-impact-autocomplete",
+                "title": "GET /api/knowledge/query, /impact, /autocomplete, and /vault/status serve operator sessions and runner/MCP clients while enforcing knowledgeVault feature gate",
+                "kind": "assertion",
+                "partition": "happy",
+                "severity": "blocker",
+                "risk": "high",
+                "route": "/api/knowledge/query",
+                "testRefs": ["test/v2-knowledge-routes-sync-codegraph.test.js"]
+              }
+            ]
+          },
+          {
+            "id": "knowledge-agent-wiki-refresher",
+            "name": "HEAD-SHA Change-Gated _agent/ Wiki & Repo Map Refresher",
+            "description": "Vault-owner UtilityScheduler job refreshing _agent/<slug>/repo-map.md, wiki-index.md, architecture.canvas, and _agent/cross-project.base on default-branch HEAD SHA changes or verified-merge Postgres flag with strict canonical _agent/ path-jail and redactSecrets enforcement.",
+            "surface": "engine",
+            "codePaths": ["src/core/knowledge/agent-wiki.js"],
+            "testRefs": ["test/v2-knowledge-mcp-wiki.test.js"],
+            "risk": "high",
+            "behaviors": [
+              {
+                "id": "agent-wiki-path-jail-redact-and-head-sha-gating",
+                "title": "refreshAgentWiki enforces canonical _agent/ path-jail (incl. symlinks), runs redactSecrets before git add, ranks modules with PageRank, and refreshes on default-branch HEAD SHA drift or verified merge flag",
+                "kind": "assertion",
+                "partition": "auth",
+                "severity": "blocker",
+                "risk": "high",
+                "testRefs": ["test/v2-knowledge-mcp-wiki.test.js"]
               }
             ]
           }

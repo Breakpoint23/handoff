@@ -2680,8 +2680,8 @@ test('FEAT-059: shared evaluateHandoffOperationPolicy covers all 5 categories an
   }
 });
 
-test('FEAT-049: qualified Handoff MCP permission gate mirrors CLI policy across all 13 tools and modes', () => {
-  assert.equal(Object.keys(HANDOFF_MCP_TOOL_OPERATIONS).length, 13);
+test('FEAT-049: qualified Handoff MCP permission gate mirrors CLI policy across all 17 tools and modes', () => {
+  assert.equal(Object.keys(HANDOFF_MCP_TOOL_OPERATIONS).length, 17);
 
   // matchQualifiedHandoffMcpTool only accepts exact handoff__ or mcp__handoff__ prefixes
   assert.equal(matchQualifiedHandoffMcpTool('handoff__handoff_list')?.toolName, 'handoff_list');
@@ -2709,6 +2709,9 @@ test('FEAT-049: qualified Handoff MCP permission gate mirrors CLI policy across 
     'handoff_status',
     'handoff_projects',
     'handoff_proposals',
+    'handoff_graph_query',
+    'handoff_note_read',
+    'handoff_graph_impact',
   ];
   const allModes = [
     { isAgent: true, action: 'message', sandbox: true, dispatchPolicy: 'approval', handoffMcpEnabled: true },
@@ -2734,6 +2737,12 @@ test('FEAT-049: qualified Handoff MCP permission gate mirrors CLI policy across 
     // Triage proposals
     ['handoff__handoff_propose_create', { isAgent: true, action: 'message', sandbox: true, handoffMcpEnabled: true }, 'allow', 'agent_handoff_triage'],
     ['mcp__handoff__handoff_propose_update', { isAgent: true, action: 'plan', sandbox: true, handoffMcpEnabled: true }, 'deny', 'agent_plan_deny_handoff_triage'],
+    ['handoff__handoff_propose_note_update', { isAgent: true, action: 'message', sandbox: true, handoffMcpEnabled: true }, 'allow', 'agent_handoff_triage'],
+    ['mcp__handoff__handoff_propose_note_update', { isAgent: true, action: 'plan', sandbox: true, handoffMcpEnabled: true }, 'deny', 'agent_plan_deny_handoff_triage'],
+    ['handoff__handoff_propose_note_update', { isAgent: true, isEphemeralAsk: true, handoffMcpEnabled: true }, 'deny', 'ephemeral_ask_deny_handoff_triage'],
+    ['handoff__handoff_propose_note_update', { isQaAgent: true, handoffMcpEnabled: true }, 'deny', 'qa_context_deny_handoff_triage'],
+    ['handoff__handoff_propose_note_update', { isAgent: false, action: 'plan', sandbox: true, handoffMcpEnabled: true }, 'deny', 'plan_deny_handoff_cli'],
+    ['mcp__handoff__handoff_propose_note_update', { isAgent: false, action: 'work', sandbox: false, handoffMcpEnabled: true }, 'ask', 'writable_ask_handoff_cli'],
     ['handoff__handoff_propose_dispatch', { isAgent: true, isEphemeralAsk: true, handoffMcpEnabled: true }, 'deny', 'ephemeral_ask_deny_handoff_triage'],
     ['handoff__handoff_propose_merge', { isAgent: false, action: 'plan', sandbox: true, handoffMcpEnabled: true }, 'deny', 'plan_deny_handoff_cli'],
     ['mcp__handoff__handoff_propose_merge', { isAgent: false, action: 'work', sandbox: false, handoffMcpEnabled: true }, 'ask', 'writable_ask_handoff_cli'],

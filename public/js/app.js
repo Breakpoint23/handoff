@@ -99,13 +99,22 @@ import {
   renderPlanReviewWarningHtml,
   isAcpPermissionProposal,
   isClarifyProposal,
+  isNoteUpdateProposal,
   getDispatchButtonLabel,
   partitionProposals,
   classifyInboxItemAttention,
   renderMergeProposalMetaHtml,
+  renderNoteUpdateProposalMetaHtml,
+  renderNoteUpdateConflictBannerHtml,
   renderProposalActionButtonsHtml,
   renderApprovalsSectionsHtml,
 } from './modules/approvals.js';
+import {
+  createKnowledgeState,
+  createKnowledgeWorkbenchController,
+} from './modules/knowledge-ui.js';
+import { mountGraphExplorer } from './modules/graph-explorer.js';
+import { createLinkedContextStripController } from './modules/linked-context-strip.js';
 import {
   CLARIFY_OTHER_OPTION_ID,
   getClarifySpec,
@@ -406,6 +415,7 @@ const state = {
   chatActivityExpandState: createActivityExpandState(),
   approvalModal: createApprovalModalState(),
   qa: createQaWorkbenchState(),
+  knowledge: createKnowledgeState(),
 };
 
 let globalStream = null;
@@ -452,6 +462,211 @@ const qaWorkbenchController = createQaWorkbenchController({
   onRunnersChanged: () => refreshRunners(),
   showToast,
 });
+
+const knowledgeWorkbenchController = createKnowledgeWorkbenchController({
+  api,
+  getState: () => state,
+  getContainer: () => $('mainContent'),
+  getSwitcherRefs: () => ({
+    modalEl: $('knowledgeSwitcherModal'),
+    inputEl: $('knowledgeSwitcherInput'),
+    listEl: $('knowledgeSwitcherList'),
+  }),
+  showToast,
+  onOpenItem: (itemId) => openItemFromView(itemId, { fromView: 'knowledge', initialPane: 'chat' }),
+  onSwitchToKnowledge: () => {
+    if (state.view !== 'knowledge') {
+      state.view = 'knowledge';
+      state.returnOrigin = null;
+      syncChatReturnOriginPill();
+      closeMobileSidebar();
+      closeModal('projectSheetModal');
+      renderMain();
+    }
+  },
+  onTopbarUpdate: () => {
+    if (state.view === 'knowledge') renderTopbar();
+  },
+});
+
+let activeCanvasGraphInstance = null;
+let canvasGraphFetchSeq = 0;
+
+function destroyCanvasGraphInstance() {
+  canvasGraphFetchSeq += 1;
+  if (activeCanvasGraphInstance) {
+    try {
+      activeCanvasGraphInstance.destroy?.();
+    } catch {
+      // Ignore cleanup error
+    }
+    activeCanvasGraphInstance = null;
+  }
+}
+
+async function fetchCanvasKnowledgeGraphData(artifact, { depth = undefined } = {}) {
+  const g = artifact?.graph;
+  if (!g) return;
+  const seq = ++canvasGraphFetchSeq;
+  const nextDepth = Math.max(1, Math.min(3, Number(depth ?? g.depth) || 2));
+  g.depth = nextDepth;
+  g.loading = true;
+  g.error = '';
+  activeCanvasGraphInstance?.update?.({ loading: true, depth: nextDepth, error: '' });
+
+  try {
+    const queryOpts = g.seedId
+      ? { seedIds: g.seedId, maxDepth: nextDepth, maxNodes: 120, maxEdges: 400 }
+      : {
+          project: g.project && g.project !== 'general' ? g.project : '',
+          maxDepth: nextDepth,
+          maxNodes: 140,
+          maxEdges: 450,
+          limit: 60,
+        };
+    const res = await api.queryKnowledge(queryOpts);
+    if (seq !== canvasGraphFetchSeq) return;
+    g.nodes = Array.isArray(res?.nodes) ? res.nodes : [];
+    g.edges = Array.isArray(res?.edges) ? res.edges : [];
+    g.loading = false;
+    g.error = '';
+    activeCanvasGraphInstance?.update?.({
+      nodes: g.nodes,
+      edges: g.edges,
+      depth: nextDepth,
+      loading: false,
+      error: '',
+    });
+  } catch (err) {
+    if (seq !== canvasGraphFetchSeq) return;
+    g.loading = false;
+    g.error = err?.message || 'Failed to load knowledge graph.';
+    activeCanvasGraphInstance?.update?.({ loading: false, error: g.error });
+  }
+}
+
+function mountCanvasKnowledgeGraphIn(container, artifact) {
+  destroyCanvasGraphInstance();
+  if (!container || artifact?.kind !== 'knowledge-graph' || !artifact.graph) return;
+  const host = container.querySelector('[data-canvas-knowledge-graph]');
+  if (!host) return;
+  const g = artifact.graph;
+  activeCanvasGraphInstance = mountGraphExplorer(host, {
+    nodes: g.nodes || [],
+    edges: g.edges || [],
+    mode: g.mode || 'local',
+    seedId: g.seedId || '',
+    depth: g.depth || 2,
+    loading: Boolean(g.loading),
+    error: g.error || '',
+    title: artifact.title || 'Knowledge Graph',
+    compact: true,
+    width: 480,
+    height: 360,
+    onDepthChange: (nextDepth) => {
+      fetchCanvasKnowledgeGraphData(artifact, { depth: nextDepth });
+    },
+    onOpenNote: (notePath) => {
+      closeClarifyExpandedOverlay();
+      knowledgeWorkbenchController.openNote(notePath, { switchView: true }).catch(() => {});
+    },
+    onOpenItem: (targetItemId) => {
+      closeClarifyExpandedOverlay();
+      openItemDrawer(targetItemId, 'chat');
+    },
+    onSelectTag: (tag) => {
+      closeClarifyExpandedOverlay();
+      state.knowledge.tagFilter = String(tag || '').toLowerCase();
+      if (state.view !== 'knowledge') {
+        state.view = 'knowledge';
+        renderMain();
+      } else {
+        knowledgeWorkbenchController.render();
+      }
+    },
+  });
+}
+
+function openItemKnowledgeGraph(item) {
+  if (!item || !item.id) return;
+  const isAgent = isAgentChannel(item);
+  const seedId = isAgent ? '' : `item:${String(item.id).toUpperCase()}`;
+  const label = isAgent
+    ? item.project === 'general'
+      ? 'Workspace'
+      : item.project || item.id
+    : item.id;
+  const artifact = {
+    kind: 'knowledge-graph',
+    title: `Knowledge Graph · ${label}`,
+    graph: {
+      mode: isAgent ? 'global' : 'local',
+      seedId,
+      seedLabel: label,
+      project: item.project || '',
+      depth: 2,
+      nodes: [],
+      edges: [],
+      loading: true,
+      error: '',
+    },
+  };
+
+  const docked = isCanvasSheetEligibleNow() ? openCanvasArtifact(artifact) : false;
+  if (!docked) {
+    openClarifyExpandedOverlay(artifact);
+  }
+  const activeArt = docked && state.canvasSheet.artifact?.kind === 'knowledge-graph'
+    ? state.canvasSheet.artifact
+    : artifact;
+  fetchCanvasKnowledgeGraphData(activeArt);
+}
+
+const linkedContextStripController = createLinkedContextStripController({
+  api,
+  getHostEl: () => $('chatLinkedContextStrip'),
+  getKnowledgeNotes: () => state.knowledge?.notes || [],
+  isKnowledgeDisabled: () => Boolean(state.knowledge?.featureDisabled),
+  showToast,
+  onOpenNote: (notePath) => {
+    knowledgeWorkbenchController.openNote(notePath, { switchView: true }).catch(() => {});
+  },
+  onOpenGraph: (item) => openItemKnowledgeGraph(item),
+  onNoteLinked: async () => {
+    await knowledgeWorkbenchController.refreshView({ silent: true }).catch(() => {});
+  },
+});
+
+let knowledgeNotesHydrationPromise = null;
+
+function ensureKnowledgeNotesHydratedForContextStrip() {
+  if (state.knowledge.featureDisabled) return Promise.resolve();
+  if ((state.knowledge.notes || []).length > 0 || state.knowledge.loading) {
+    return Promise.resolve();
+  }
+  if (knowledgeNotesHydrationPromise) return knowledgeNotesHydrationPromise;
+  knowledgeNotesHydrationPromise = api
+    .listKnowledgeNotes({ limit: 500 })
+    .then((res) => {
+      if (Array.isArray(res?.notes)) {
+        state.knowledge.notes = res.notes;
+        for (const n of res.notes) {
+          if (n?.path) state.knowledge.noteCache.set(n.path, n);
+        }
+        linkedContextStripController.refresh().catch(() => {});
+      }
+    })
+    .catch((err) => {
+      if (err?.status === 403 && err?.code === 'FEATURE_DISABLED') {
+        state.knowledge.featureDisabled = true;
+        linkedContextStripController.render();
+      }
+    })
+    .finally(() => {
+      knowledgeNotesHydrationPromise = null;
+    });
+  return knowledgeNotesHydrationPromise;
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -1018,10 +1233,16 @@ function getCanvasSheetRefs() {
 function renderCanvasArtifactSlot() {
   const slot = $('chatCanvasArtifactSlot');
   if (!slot) return;
+  destroyCanvasGraphInstance();
   const artifact = state.canvasSheet.artifact;
   slot.innerHTML = renderCanvasArtifactHtml(artifact, { renderMarkdown });
   slot.scrollTop = 0;
   if (!artifact) return;
+
+  if (artifact.kind === 'knowledge-graph') {
+    mountCanvasKnowledgeGraphIn(slot, artifact);
+    return;
+  }
 
   const visualBlock = slot.querySelector('.md-visual-block');
   if (visualBlock) {
@@ -1083,6 +1304,7 @@ function openCanvasArtifact(artifact) {
 }
 
 function closeCanvasSheet({ closeApproval = false, keepArtifact = false } = {}) {
+  if (!keepArtifact) destroyCanvasGraphInstance();
   state.canvasSheet = closeCanvasSheetState(state.canvasSheet, { keepArtifact });
   if (closeApproval && state.approvalModal.open) {
     state.approvalModal = createApprovalModalState();
@@ -1970,6 +2192,10 @@ function renderTopbar() {
       const modCount = projQa?.state?.tree_snapshot?.modules?.length || 0;
       countEl.textContent = `${modCount} module${modCount === 1 ? '' : 's'} · ${qaCounts.blockers} blocker${qaCounts.blockers === 1 ? '' : 's'}`;
     }
+  } else if (state.view === 'knowledge') {
+    titleEl.textContent = activeProj ? `${activeProj.name} · Knowledge` : 'All Projects · Knowledge';
+    const noteCount = state.knowledge?.notes?.length || 0;
+    countEl.textContent = `${noteCount} ${noteCount === 1 ? 'note' : 'notes'}`;
   } else if (state.view === 'inbox') {
     titleEl.textContent = activeProj ? activeProj.name : 'All Projects';
     const items = getFilteredItems();
@@ -2665,6 +2891,7 @@ function renderProposalsView() {
     const isAcp = isAcpPermissionProposal(p);
     const isClarify = isClarifyProposal(p);
     const isMerge = p.mode === 'merge';
+    const isNoteUpdate = isNoteUpdateProposal(p);
     const isPlan = p.mode === 'plan';
     const modeLabel = isAcp
       ? 'permission'
@@ -2672,8 +2899,11 @@ function renderProposalsView() {
         ? 'clarify'
         : isMerge
           ? 'merge approval'
-          : p.mode;
+          : isNoteUpdate
+            ? 'note update'
+            : p.mode;
     const mergeMetaHtml = isMerge ? renderMergeProposalMetaHtml(p) : '';
+    const noteUpdateMetaHtml = isNoteUpdate ? renderNoteUpdateProposalMetaHtml(p) : '';
     const planWarningHtml = isPlan ? renderPlanReviewWarningHtml(p) : '';
     const planLedgerPillsHtml = isPlan ? renderDecisionLedgerSummaryPillsHtml(p) : '';
     const summaryRenderedHtml = p.summary
@@ -2722,6 +2952,7 @@ function renderProposalsView() {
         </div>
         ${planWarningHtml}
         ${mergeMetaHtml}
+        ${noteUpdateMetaHtml}
         ${summaryRenderedHtml ? `<div class="md-preview">${summaryRenderedHtml}</div>` : ''}
         ${diffsHtml}
       </article>
@@ -3296,12 +3527,16 @@ function renderMain({ skipAutoOpenThread = false } = {}) {
   if (state.view !== 'qa') {
     qaWorkbenchController.disconnectStream();
   }
+  if (state.view !== 'knowledge') {
+    knowledgeWorkbenchController.destroyEditor();
+  }
   if (state.view === 'inbox') renderInboxView({ skipAutoOpenThread });
   else if (state.view === 'board') renderBoardView();
   else if (state.view === 'list') renderListView();
   else if (state.view === 'proposals') renderProposalsView();
   else if (state.view === 'runners') renderRunnersView();
   else if (state.view === 'qa') qaWorkbenchController.render();
+  else if (state.view === 'knowledge') knowledgeWorkbenchController.render();
   else if (state.view === 'usage') renderUsageView();
 }
 
@@ -3480,6 +3715,16 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
       modelEl.value = nextModel;
     });
   });
+  container.querySelectorAll('[data-open-knowledge-note]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const notePath = btn.dataset.openKnowledgeNote;
+      if (!notePath) return;
+      if (state.approvalModal?.open) closeApprovalDetailModal();
+      knowledgeWorkbenchController.openNote(notePath, { switchView: true }).catch(() => {});
+    });
+  });
   container.querySelectorAll('[data-approve]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const propId = btn.dataset.approve;
@@ -3495,13 +3740,44 @@ function bindProposalActionButtons(container, { staleProposalIds = null } = {}) 
               ? 'Research plan saved'
               : kind === 'plan'
                 ? 'Plan saved to ticket'
-                : 'Changes applied';
+                : kind === 'note_update'
+                  ? 'Note update applied'
+                  : 'Changes applied';
         showToast(toastMsg, 'success');
         await refreshData();
         await reloadOpenChatsAfterMutation();
+        if (kind === 'note_update') {
+          knowledgeWorkbenchController.refreshView({ silent: true }).catch(() => {});
+        }
       } catch (err) {
         setGroupDisabled(btn, false);
-        showToast(err.message, 'error');
+        if (kind === 'note_update' && (err?.status === 409 || err?.code === 'NOTE_REV_SHA_CONFLICT')) {
+          const conflictHtml = renderNoteUpdateConflictBannerHtml({
+            message: err.message,
+            note_path: err.note_path || err.data?.note_path || '',
+            expected_rev_sha: err.expected_rev_sha || err.data?.expected_rev_sha || '',
+            current_rev_sha: err.current_rev_sha || err.data?.current_rev_sha || '',
+          });
+          document
+            .querySelectorAll(`[data-note-update-conflict="${CSS.escape(propId)}"]`)
+            .forEach((slot) => {
+              slot.innerHTML = conflictHtml;
+              slot.classList.remove('hidden');
+              slot.querySelectorAll('[data-open-knowledge-note]').forEach((openBtn) => {
+                openBtn.addEventListener('click', (ev) => {
+                  ev.preventDefault();
+                  ev.stopPropagation();
+                  if (state.approvalModal?.open) closeApprovalDetailModal();
+                  knowledgeWorkbenchController
+                    .openNote(openBtn.dataset.openKnowledgeNote, { switchView: true })
+                    .catch(() => {});
+                });
+              });
+            });
+          showToast(`409 Conflict: ${err.message}`, 'error');
+        } else {
+          showToast(err.message, 'error');
+        }
       }
     });
   });
@@ -4072,9 +4348,12 @@ function isClarifyExpandedOverlayOpen() {
 function closeClarifyExpandedOverlay() {
   const overlay = document.getElementById('clarifyExpandOverlay');
   if (!overlay) return;
+  const body = overlay.querySelector('.vp-expand-body');
+  if (body?.querySelector?.('[data-canvas-knowledge-graph]')) {
+    destroyCanvasGraphInstance();
+  }
   overlay.classList.add('hidden');
   overlay.setAttribute('aria-hidden', 'true');
-  const body = overlay.querySelector('.vp-expand-body');
   if (body) body.innerHTML = '';
 }
 
@@ -4164,7 +4443,11 @@ function openClarifyExpandedOverlay(artifact) {
   if (titleEl) titleEl.textContent = artifact.title || 'Visual Option';
   if (bodyEl) {
     bodyEl.innerHTML = renderCanvasArtifactHtml(artifact, { renderMarkdown });
-    hydrateVisualPreviews(bodyEl).catch(() => {});
+    if (artifact.kind === 'knowledge-graph') {
+      mountCanvasKnowledgeGraphIn(bodyEl, artifact);
+    } else {
+      hydrateVisualPreviews(bodyEl).catch(() => {});
+    }
   }
   overlay.classList.remove('hidden');
   overlay.setAttribute('aria-hidden', 'false');
@@ -6068,6 +6351,7 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
     state.splitChat.itemId = null;
   }
   closeApprovalDetailModal();
+  destroyCanvasGraphInstance();
   state.canvasSheet = closeCanvasSheetState(state.canvasSheet);
   const cached =
     state.items.find((i) => i.id === itemId) || state.agents.find((a) => a.id === itemId);
@@ -6159,7 +6443,13 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
     pane2Controller?.refreshPicker();
   }
 
-  if (cached) populateDrawerFields(cached);
+  if (cached) {
+    populateDrawerFields(cached);
+    linkedContextStripController.loadForItem(cached).catch(() => {});
+    ensureKnowledgeNotesHydratedForContextStrip();
+  } else {
+    linkedContextStripController.clear();
+  }
 
   // Connect SSE stream before fetching initial chat so events emitted mid-fetch are never missed
   syncActiveChatStream();
@@ -6167,6 +6457,10 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
   try {
     await loadItemChat(itemId, { forceScroll: true });
     if (openSeq !== itemOpenSeq || state.activeItemId !== itemId) return;
+    if (state.activeItem) {
+      linkedContextStripController.loadForItem(state.activeItem).catch(() => {});
+      ensureKnowledgeNotesHydratedForContextStrip();
+    }
   } catch (err) {
     if (openSeq === itemOpenSeq && state.activeItemId === itemId) {
       syncActiveChatStream({ excludePane1: true });
@@ -6176,8 +6470,11 @@ async function openItemDrawer(itemId, initialPane = 'chat') {
 }
 
 function closeItemDrawer() {
+  destroyCanvasGraphInstance();
+  linkedContextStripController.clear();
   closeSplitChat({ restoreSidebar: true });
   closeApprovalDetailModal();
+  destroyCanvasGraphInstance();
   state.canvasSheet = closeCanvasSheetState(state.canvasSheet);
   undockCanvasSheet({
     ...getCanvasSheetRefs(),
@@ -6373,6 +6670,8 @@ async function refreshData() {
     refreshQuotaAndUsage().catch(() => {});
   } else if (state.view === 'qa') {
     qaWorkbenchController.refreshView({ silent: true }).catch(() => {});
+  } else if (state.view === 'knowledge') {
+    knowledgeWorkbenchController.refreshView({ silent: true }).catch(() => {});
   } else {
     qaWorkbenchController.refreshOverview().catch(() => {});
   }
@@ -6435,6 +6734,12 @@ function startGlobalEvents() {
     terminal_updated: () => refreshRunners().catch(() => {}),
     quota_updated: () => refreshQuotaAndUsage().catch(() => {}),
     qa_updated: (ev) => qaWorkbenchController.handleQaUpdated(ev),
+    knowledge_updated: () => {
+      knowledgeWorkbenchController.handleKnowledgeUpdated();
+      if (state.activeItem) {
+        linkedContextStripController.refresh().catch(() => {});
+      }
+    },
   });
 }
 
@@ -6451,6 +6756,9 @@ function closeModal(id) {
   if (id === 'chatSwitcherModal') {
     el.setAttribute('aria-hidden', 'true');
     chatPickerController?.reset();
+  } else if (id === 'knowledgeSwitcherModal') {
+    el.setAttribute('aria-hidden', 'true');
+    state.knowledge.switcherOpen = false;
   }
 }
 
@@ -6732,6 +7040,8 @@ function bindEvents() {
       refreshQuotaAndUsage().catch(() => {});
     } else if (view === 'qa') {
       qaWorkbenchController.refreshView().catch(() => {});
+    } else if (view === 'knowledge') {
+      knowledgeWorkbenchController.refreshView().catch(() => {});
     }
     $('mainContent').scrollTop = 0;
   };
@@ -6977,6 +7287,8 @@ function bindEvents() {
       renderMain();
       if (state.view === 'qa') {
         qaWorkbenchController.refreshView().catch(() => {});
+      } else if (state.view === 'knowledge') {
+        knowledgeWorkbenchController.render();
       }
       scrollActiveMobileProjectChipIntoView();
     }
@@ -7011,6 +7323,8 @@ function bindEvents() {
     renderMain();
     if (state.view === 'qa') {
       qaWorkbenchController.refreshView().catch(() => {});
+    } else if (state.view === 'knowledge') {
+      knowledgeWorkbenchController.render();
     }
     scrollActiveMobileProjectChipIntoView();
   });
@@ -7087,6 +7401,7 @@ function bindEvents() {
     if (e.target === $('projectSheetModal')) closeModal('projectSheetModal');
   });
   $('btnSheetQaView')?.addEventListener('click', () => switchView('qa'));
+  $('btnSheetKnowledgeView')?.addEventListener('click', () => switchView('knowledge'));
   $('btnSheetUsageView')?.addEventListener('click', () => switchView('usage'));
   $('btnSheetListView').addEventListener('click', () => switchView('list'));
   $('mobileRunnerStatusPill')?.addEventListener('click', () => switchView('runners'));
@@ -7868,6 +8183,15 @@ function bindEvents() {
     const openItemBtn = e.target.closest('#approvalDetailBody [data-open-item]');
     if (openItemBtn) {
       openItemDrawer(openItemBtn.dataset.openItem, 'chat');
+      return;
+    }
+    const openKnNoteBtn = e.target.closest('[data-open-knowledge-note]');
+    if (openKnNoteBtn) {
+      const notePath = openKnNoteBtn.dataset.openKnowledgeNote;
+      if (notePath) {
+        closeApprovalDetailModal();
+        knowledgeWorkbenchController.openNote(notePath, { switchView: true }).catch(() => {});
+      }
     }
   });
 
@@ -8105,6 +8429,18 @@ function bindEvents() {
 
   // Keyboard shortcuts
   document.addEventListener('keydown', (e) => {
+    if ((e.metaKey || e.ctrlKey) && !e.altKey && String(e.key || '').toLowerCase() === 'o') {
+      const loginVisible = $('loginScreen') && !$('loginScreen').classList.contains('hidden');
+      if (!loginVisible && isFeatureEnabled('knowledgeVault')) {
+        e.preventDefault();
+        if (state.knowledge?.switcherOpen) {
+          knowledgeWorkbenchController.closeQuickSwitcher();
+        } else {
+          knowledgeWorkbenchController.openQuickSwitcher();
+        }
+      }
+      return;
+    }
     if ((e.metaKey || e.ctrlKey) && !e.altKey && String(e.key || '').toLowerCase() === 'k') {
       const loginVisible = $('loginScreen') && !$('loginScreen').classList.contains('hidden');
       if (!loginVisible) {

@@ -284,7 +284,7 @@ test('FEAT-049: all 13 MCP tools dispatch via handoff-ops & agent-bus, lock sess
     return res.result;
   };
 
-  assert.equal(MCP_TOOLS.length, 13);
+  assert.equal(MCP_TOOLS.length, 17);
 
   const rProjects = await callTool('handoff_projects');
   assert.equal(rProjects.isError, false);
@@ -383,22 +383,25 @@ test('FEAT-049: tools/list mode filtering & defense-in-depth tools/call blocking
     'handoff_status',
     'handoff_proposals',
     'handoff_ask',
+    'handoff_graph_query',
+    'handoff_note_read',
+    'handoff_graph_impact',
   ];
 
   const cases = [
     {
       label: 'Agent Advisor (approval)',
       env: { HANDOFF_MCP_IS_AGENT: '1', HANDOFF_MCP_ACTION: 'message', HANDOFF_MCP_SANDBOX: '1', HANDOFF_MCP_DISPATCH_POLICY: 'approval' },
-      expectedCount: 12,
+      expectedCount: 16,
       mustExclude: ['handoff_dispatch'],
-      mustInclude: ['handoff_propose_create', 'handoff_propose_dispatch', 'handoff_delegate', 'handoff_notify', 'handoff_ask'],
+      mustInclude: ['handoff_propose_create', 'handoff_propose_note_update', 'handoff_propose_dispatch', 'handoff_delegate', 'handoff_notify', 'handoff_ask', 'handoff_graph_query', 'handoff_note_read', 'handoff_graph_impact'],
     },
     {
       label: 'Agent Advisor/Hands-On (direct)',
       env: { HANDOFF_MCP_IS_AGENT: '1', HANDOFF_MCP_ACTION: 'message', HANDOFF_MCP_SANDBOX: '0', HANDOFF_MCP_DISPATCH_POLICY: 'direct' },
-      expectedCount: 13,
+      expectedCount: 17,
       mustExclude: [],
-      mustInclude: ['handoff_dispatch', 'handoff_delegate'],
+      mustInclude: ['handoff_dispatch', 'handoff_delegate', 'handoff_propose_note_update', 'handoff_graph_query'],
     },
     {
       label: 'Agent Research & Plan (even with direct dispatchPolicy)',
@@ -418,9 +421,9 @@ test('FEAT-049: tools/list mode filtering & defense-in-depth tools/call blocking
     {
       label: 'Ticket Writable (keeps ask-gated proposal/dispatch tools, strips handoff_delegate)',
       env: { HANDOFF_MCP_IS_AGENT: '0', HANDOFF_MCP_ACTION: 'work', HANDOFF_MCP_SANDBOX: '0', HANDOFF_MCP_READ_ONLY: '0' },
-      expectedCount: 12,
+      expectedCount: 16,
       mustExclude: ['handoff_delegate'],
-      mustInclude: ['handoff_propose_create', 'handoff_propose_update', 'handoff_propose_merge', 'handoff_dispatch', 'handoff_notify', 'handoff_ask'],
+      mustInclude: ['handoff_propose_create', 'handoff_propose_update', 'handoff_propose_note_update', 'handoff_propose_merge', 'handoff_dispatch', 'handoff_notify', 'handoff_ask', 'handoff_graph_query', 'handoff_note_read', 'handoff_graph_impact'],
     },
   ];
 
@@ -613,9 +616,9 @@ test('FEAT-049: spawned bin/handoff-mcp.js smoke test communicates cleanly over 
 
     const responses = stdoutLines.map((l) => JSON.parse(l));
     assert.equal(responses[0].result.protocolVersion, '2025-06-18');
-    // Approval mode agent exposes 12 tools (excludes handoff_dispatch)
+    // Approval mode agent exposes 16 tools (excludes handoff_dispatch)
     const listedNames = responses[1].result.tools.map((t) => t.name);
-    assert.equal(listedNames.length, 12);
+    assert.equal(listedNames.length, 16);
     assert.ok(!listedNames.includes('handoff_dispatch'));
 
     assert.equal(responses[2].result.isError, false);

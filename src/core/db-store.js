@@ -57,6 +57,7 @@ import {
   evaluateClaimCandidate,
   buildActiveSiblingsSnapshot,
 } from './worktree-policy.js';
+import { validateHumanNoteUpdateProposal } from './handoff-ops.js';
 import {
   dbGetQaProjectBaselines,
   dbUpsertQaProjectSnapshots,
@@ -75,8 +76,49 @@ import {
   dbTransitionCommentsOnItemStatus,
   dbRevertCommentsBeforeItemDelete,
 } from './qa/qa-db-store.js';
+import {
+  dbUpsertKnowledgeNote,
+  dbGetKnowledgeNote,
+  dbListKnowledgeNotes,
+  dbDeleteKnowledgeNote,
+  dbUpsertGraphNode,
+  dbReplaceGraphEdgesForSource,
+  dbIndexKnowledgeNote,
+  dbSearchGraphNodes,
+  dbGetGraphNeighborhood,
+  dbGetKnowledgeSyncState,
+  dbAcquireKnowledgeSyncLease,
+  dbReleaseKnowledgeSyncLease,
+  dbUpdateKnowledgeSyncState,
+  dbEnqueueKnowledgePendingWrite,
+  dbListKnowledgePendingWrites,
+  dbClaimKnowledgePendingWrites,
+  dbCompleteKnowledgePendingWrite,
+  dbApproveNoteUpdateProposal,
+  KNOWLEDGE_VAULT_SETTINGS_KEY,
+  normalizeKnowledgeVaultSettings,
+  dbGetKnowledgeNotesByPaths,
+  dbGetGraphNode,
+  dbListGraphNodes,
+  dbListGraphEdgesForNode,
+  dbIngestProjectCodeGraph,
+  dbGetKnowledgeHandoffExport,
+  dbGetKnowledgeStats,
+} from './knowledge/knowledge-db-store.js';
+import {
+  inferVaultZoneAndProject,
+  normalizeVaultPath,
+} from './knowledge/markdown-graph.js';
 
-const VALID_PROPOSAL_MODES = ['create', 'update', 'plan', 'approval', 'merge', 'dispatch'];
+export const VALID_PROPOSAL_MODES = [
+  'create',
+  'update',
+  'plan',
+  'approval',
+  'merge',
+  'dispatch',
+  'note_update',
+];
 export const CLOSED_ITEM_STATUSES = ['done', 'wont_fix'];
 export const AUTO_SUPERSEDE_PROPOSAL_MODES = ['plan', 'approval'];
 export const AUTO_SUPERSEDE_DISPATCH_ACTIONS = ['work', 'orchestrate', 'merge', 'message'];
@@ -309,7 +351,8 @@ function mapProposalRow(row, currentItem = null) {
     payload.kind !== 'acp_permission' &&
     payload.clarify !== true &&
     row.mode !== 'dispatch' &&
-    row.mode !== 'merge'
+    row.mode !== 'merge' &&
+    row.mode !== 'note_update'
   ) {
     const merged = applyPayloadToItem(currentItem, payload);
     itemDiff = diffItems(currentItem, merged);
@@ -3357,6 +3400,28 @@ export class DbStore {
           );
           if (updItemRes.rows[0]) resolvedItem = mapItemRow(updItemRes.rows[0]);
         }
+      } else if (safeMode === 'note_update') {
+        const validated = validateHumanNoteUpdateProposal(normalizedPayload);
+        normalizedPayload = {
+          ...normalizedPayload,
+          note_path: validated.notePath,
+          expected_rev_sha: validated.expectedRevSha,
+          ...(validated.hasContent ? { content: validated.content } : {}),
+          ...(validated.hasPatch ? { patch: validated.patch } : {}),
+          ...(validated.diffSummary ? { diff_summary: validated.diffSummary } : {}),
+          project: validated.project,
+          zone: validated.zone,
+        };
+        delete normalizedPayload.notePath;
+        delete normalizedPayload.expectedRevSha;
+        delete normalizedPayload.diffSummary;
+        if (itemId) {
+          const iRes = await client.query('SELECT * FROM items WHERE LOWER(id) = LOWER($1)', [
+            itemId,
+          ]);
+          if (!iRes.rows[0]) throw new Error(`Item "${itemId}" not found.`);
+          resolvedItem = mapItemRow(iRes.rows[0]);
+        }
       } else if (itemId) {
         const iRes = await client.query('SELECT * FROM items WHERE LOWER(id) = LOWER($1)', [itemId]);
         if (!iRes.rows[0]) throw new Error(`Item "${itemId}" not found.`);
@@ -3396,21 +3461,23 @@ export class DbStore {
         String(title || '').trim() ||
         (safeMode === 'create'
           ? `Propose ${normalizedPayload.type || 'bug'}: ${normalizedPayload.title || 'New item'}`
-          : safeMode === 'dispatch'
-            ? `Dispatch ${normalizedPayload.target_item_id} (${normalizedPayload.action}): ${normalizedPayload.target_item_title || ''}`
-            : safeMode === 'merge'
-              ? normalizedPayload.code_branch
-                ? `Merge ${resolvedItem.id}: ${normalizedPayload.code_branch} → ${normalizedPayload.target_branch}`
-                : `Merge Approval for ${resolvedItem.id} → ${normalizedPayload.target_branch}`
-              : safeMode === 'plan'
-                ? resolvedItem?.type === ITEM_AGENT_TYPE
-                  ? resolvedItem.project === 'general'
-                    ? 'Workspace Research & Plan'
-                    : `Research & Plan for ${resolvedItem.project}`
-                  : `Proposed Plan for ${resolvedItem.id}`
-                : safeMode === 'approval'
-                  ? `Approval Needed on ${resolvedItem.id}`
-                  : `Propose update to ${resolvedItem.id}`);
+          : safeMode === 'note_update'
+            ? `Update note: ${normalizedPayload.note_path}`
+            : safeMode === 'dispatch'
+              ? `Dispatch ${normalizedPayload.target_item_id} (${normalizedPayload.action}): ${normalizedPayload.target_item_title || ''}`
+              : safeMode === 'merge'
+                ? normalizedPayload.code_branch
+                  ? `Merge ${resolvedItem.id}: ${normalizedPayload.code_branch} → ${normalizedPayload.target_branch}`
+                  : `Merge Approval for ${resolvedItem.id} → ${normalizedPayload.target_branch}`
+                : safeMode === 'plan'
+                  ? resolvedItem?.type === ITEM_AGENT_TYPE
+                    ? resolvedItem.project === 'general'
+                      ? 'Workspace Research & Plan'
+                      : `Research & Plan for ${resolvedItem.project}`
+                    : `Proposed Plan for ${resolvedItem.id}`
+                  : safeMode === 'approval'
+                    ? `Approval Needed on ${resolvedItem.id}`
+                    : `Propose update to ${resolvedItem.id}`);
 
       const proposalId = crypto.randomUUID();
       let chatMsg = null;
@@ -3421,7 +3488,9 @@ export class DbStore {
             ? `Proposed **${normalizedPayload.action}** dispatch for **${normalizedPayload.target_item_id}** (${normalizedPayload.target_item_title || ''})${normalizedPayload.message ? `\n\n> ${normalizedPayload.message}` : ''}`
             : safeMode === 'merge'
               ? `Ready to merge \`${normalizedPayload.code_branch || 'feature branch'}\` into \`${normalizedPayload.target_branch}\`${normalizedPayload.code_pr ? ` (${normalizedPayload.code_pr})` : ''}.`
-              : summary || normalizedPayload.append_note || normalizedPayload.appendNote || finalTitle;
+              : safeMode === 'note_update'
+                ? `Proposed update to \`${normalizedPayload.note_path}\`${normalizedPayload.diff_summary ? `\n\n${normalizedPayload.diff_summary}` : ''}`
+                : summary || normalizedPayload.append_note || normalizedPayload.appendNote || finalTitle;
         chatMsg = await this.addMessage(
           {
             itemId: resolvedItem.id,
@@ -3722,6 +3791,8 @@ export class DbStore {
       let dispatchedSession = null;
       let dispatchedMessage = null;
       let followUp = null;
+      let knowledgeNote = null;
+      let pendingWrite = null;
       const supersededProposals = [];
       let nextPayload = payload;
       let resolution = null;
@@ -3979,6 +4050,17 @@ export class DbStore {
         nextPayload = { ...payload, resolution };
         if (prop.item_id) {
           sourceItem = await this.getItem(prop.item_id, client);
+        }
+      } else if (prop.mode === 'note_update') {
+        const noteRes = await dbApproveNoteUpdateProposal(client, prop, { author });
+        knowledgeNote = noteRes.knowledgeNote;
+        pendingWrite = noteRes.pendingWrite;
+        resolution = noteRes.resolution;
+        nextPayload = { ...payload, resolution };
+        if (prop.item_id) {
+          const iRes = await client.query('SELECT * FROM items WHERE id = $1', [prop.item_id]);
+          sourceItem = mapItemRow(iRes.rows[0]);
+          resultItem = sourceItem;
         }
       } else if (isClarifyApproval) {
         if (prop.item_id) {
@@ -4363,6 +4445,8 @@ export class DbStore {
           content = `Merge approved — dispatched merge agent on **${targetItem.id}** (${resolution?.code_branch || 'feature branch'} → ${resolution?.target_branch || 'default'})${resolution?.code_pr ? ` · ${resolution.code_pr}` : ''}.${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
         } else if (prop.mode === 'create' && resultItem) {
           content = `Created **${resultItem.id}**: ${resultItem.title}${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
+        } else if (prop.mode === 'note_update' && resolution?.note_path) {
+          content = `Updated note \`${resolution.note_path}\` (queued for vault sync).${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
         } else if (prop.mode === 'plan' && resolution?.outcome === 'tickets_requested' && resultItem) {
           content = `Plan approved — Advisor creating ticket proposals in **${resultItem.id}**.${trimmedNote ? `\n\nNote: ${trimmedNote}` : ''}`;
         } else if (prop.mode === 'plan' && resolution?.outcome === 'pipeline_dispatched' && resultItem) {
@@ -4412,6 +4496,8 @@ export class DbStore {
         supersededProposals,
         message: sysMsg,
         session: updatedSession,
+        ...(knowledgeNote ? { knowledgeNote } : {}),
+        ...(pendingWrite ? { pendingWrite } : {}),
       };
     });
   }
@@ -5461,5 +5547,118 @@ export class DbStore {
 
   async applyQaTreeChange(slug, opts) {
     return dbApplyQaTreeChange(this, slug, opts);
+  }
+
+  // ---- Unified Knowledge Graph & Vault Sync (FEAT-115) ----
+
+  async upsertKnowledgeNote(note) {
+    return dbUpsertKnowledgeNote(this.pool, note);
+  }
+
+  async getKnowledgeNote(notePath) {
+    return dbGetKnowledgeNote(this.pool, notePath);
+  }
+
+  async listKnowledgeNotes(opts) {
+    return dbListKnowledgeNotes(this.pool, opts);
+  }
+
+  async deleteKnowledgeNote(notePath) {
+    return dbDeleteKnowledgeNote(this.pool, notePath);
+  }
+
+  async upsertGraphNode(node, opts) {
+    return dbUpsertGraphNode(this.pool, node, opts);
+  }
+
+  async replaceGraphEdgesForSource(srcId, edges, opts) {
+    return dbReplaceGraphEdgesForSource(this.pool, srcId, edges, opts);
+  }
+
+  async indexKnowledgeNote(opts) {
+    return dbIndexKnowledgeNote(this.pool, opts);
+  }
+
+  async searchGraphNodes(opts) {
+    return dbSearchGraphNodes(this.pool, opts);
+  }
+
+  async getGraphNeighborhood(opts) {
+    return dbGetGraphNeighborhood(this.pool, opts);
+  }
+
+  async getKnowledgeSyncState(vaultId) {
+    return dbGetKnowledgeSyncState(this.pool, vaultId);
+  }
+
+  async acquireKnowledgeSyncLease(opts) {
+    return dbAcquireKnowledgeSyncLease(this.pool, opts);
+  }
+
+  async releaseKnowledgeSyncLease(opts) {
+    return dbReleaseKnowledgeSyncLease(this.pool, opts);
+  }
+
+  async updateKnowledgeSyncState(opts) {
+    return dbUpdateKnowledgeSyncState(this.pool, opts);
+  }
+
+  async enqueueKnowledgePendingWrite(opts) {
+    return dbEnqueueKnowledgePendingWrite(this.pool, opts);
+  }
+
+  async listKnowledgePendingWrites(opts) {
+    return dbListKnowledgePendingWrites(this.pool, opts);
+  }
+
+  async claimKnowledgePendingWrites(opts) {
+    return dbClaimKnowledgePendingWrites(this.pool, opts);
+  }
+
+  async completeKnowledgePendingWrite(id, opts) {
+    return dbCompleteKnowledgePendingWrite(this.pool, id, opts);
+  }
+
+  async getKnowledgeVaultSettings(client = this.pool) {
+    const raw = (await this.getSetting(KNOWLEDGE_VAULT_SETTINGS_KEY, null, client)) || {};
+    return normalizeKnowledgeVaultSettings(raw);
+  }
+
+  async saveKnowledgeVaultSettings(patch = {}, client = this.pool) {
+    const current = await this.getKnowledgeVaultSettings(client);
+    const next = normalizeKnowledgeVaultSettings({
+      ...current,
+      ...(patch && typeof patch === 'object' ? patch : {}),
+    });
+    await this.setSetting(KNOWLEDGE_VAULT_SETTINGS_KEY, next, client);
+    return next;
+  }
+
+  async getKnowledgeNotesByPaths(paths) {
+    return dbGetKnowledgeNotesByPaths(this.pool, paths);
+  }
+
+  async getGraphNode(id) {
+    return dbGetGraphNode(this.pool, id);
+  }
+
+  async listGraphNodes(opts) {
+    return dbListGraphNodes(this.pool, opts);
+  }
+
+  async listGraphEdgesForNode(nodeId) {
+    return dbListGraphEdgesForNode(this.pool, nodeId);
+  }
+
+  async ingestProjectCodeGraph(opts) {
+    return dbIngestProjectCodeGraph(this.pool, opts);
+  }
+
+  async getKnowledgeHandoffExport() {
+    return dbGetKnowledgeHandoffExport(this.pool);
+  }
+
+  async getKnowledgeStats() {
+    return dbGetKnowledgeStats(this.pool);
   }
 }

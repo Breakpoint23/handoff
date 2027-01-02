@@ -11,6 +11,7 @@
 
 import { escapeHtml } from './minimal-views.js';
 import { renderIcon } from './icons.js';
+import { highlightDiffCode } from '../markdown-preview.js';
 import { computePlanDrift, renderLayeredChangeMapHtml } from './change-map-ui.js';
 import {
   getSupportedEffortsForHarness,
@@ -178,6 +179,185 @@ export function isAcpPermissionProposal(prop) {
 
 export function isClarifyProposal(prop) {
   return Boolean(prop && prop.mode === 'approval' && prop.payload?.clarify === true);
+}
+
+export function isNoteUpdateProposal(prop) {
+  return Boolean(prop && String(prop.mode || '').toLowerCase() === 'note_update');
+}
+
+export function getApprovalCardBadge(prop) {
+  if (isAcpPermissionProposal(prop)) {
+    return {
+      key: 'acp_permission',
+      iconName: 'lock',
+      icon: renderIcon('lock', { size: 14 }),
+      label: 'Permission',
+      pillClass: 'is-blocker is-acp',
+      isBlocker: true,
+    };
+  }
+  if (isClarifyProposal(prop)) {
+    return {
+      key: 'clarify',
+      iconName: 'clipboard-list',
+      icon: renderIcon('clipboard-list', { size: 14 }),
+      label: 'Clarify',
+      pillClass: 'is-blocker is-clarify',
+      isBlocker: true,
+    };
+  }
+  const mode = String(prop?.mode || 'update').toLowerCase();
+  if (mode === 'note_update') {
+    return {
+      key: 'note_update',
+      iconName: 'pencil',
+      icon: renderIcon('pencil', { size: 14 }),
+      label: 'Note Update',
+      pillClass: 'is-note-update',
+      isBlocker: false,
+    };
+  }
+  if (mode === 'merge') {
+    return {
+      key: 'merge',
+      iconName: 'git-merge',
+      icon: renderIcon('git-merge', { size: 14 }),
+      label: 'Merge',
+      pillClass: 'is-merge is-blocker',
+      isBlocker: true,
+    };
+  }
+  if (mode === 'dispatch') {
+    return {
+      key: 'dispatch',
+      iconName: 'rocket',
+      icon: renderIcon('rocket', { size: 14 }),
+      label: 'Dispatch',
+      pillClass: 'is-dispatch',
+      isBlocker: false,
+    };
+  }
+  if (mode === 'plan') {
+    const isAgentPlan = isAgentPlanProposal(prop);
+    const iconName = isAgentPlan ? 'map' : 'clipboard-list';
+    return {
+      key: 'plan',
+      iconName,
+      icon: renderIcon(iconName, { size: 14 }),
+      label: isAgentPlan ? 'Agent Plan' : 'Ticket Plan',
+      pillClass: isAgentPlan ? 'is-plan is-agent-plan' : 'is-plan',
+      isBlocker: false,
+    };
+  }
+  if (mode === 'create') {
+    return {
+      key: 'create',
+      iconName: 'plus',
+      icon: renderIcon('plus', { size: 14 }),
+      label: 'New Ticket',
+      pillClass: 'is-create',
+      isBlocker: false,
+    };
+  }
+  if (mode === 'approval') {
+    return {
+      key: 'approval',
+      iconName: 'hand',
+      icon: renderIcon('hand', { size: 14 }),
+      label: 'Approval',
+      pillClass: 'is-blocker is-approval',
+      isBlocker: true,
+    };
+  }
+  return {
+    key: 'update',
+    iconName: 'pencil',
+    icon: renderIcon('pencil', { size: 14 }),
+    label: 'Update',
+    pillClass: 'is-update',
+    isBlocker: false,
+  };
+}
+
+export function renderNoteUpdateConflictBannerHtml(conflict, { notePath = '' } = {}) {
+  if (!conflict) return '';
+  const targetPath = String(conflict.note_path || notePath || '').trim();
+  const expected = String(conflict.expected_rev_sha || '').trim();
+  const current = String(conflict.current_rev_sha || '').trim();
+  const rawMessage = String(conflict.message || conflict.error || '').trim();
+  const revDetail =
+    expected || current
+      ? `<div class="note-update-conflict-shas"><span>Expected: <code>${escapeHtml(expected ? expected.slice(0, 12) : '(new)')}</code></span><span>Current: <code>${escapeHtml(current ? current.slice(0, 12) : '(missing)')}</code></span></div>`
+      : '';
+  const openBtn = targetPath
+    ? `<button type="button" class="btn btn-ghost btn-xs" data-open-knowledge-note="${escapeHtml(targetPath)}">Inspect Latest Note</button>`
+    : '';
+  return `
+    <div class="note-update-conflict-banner" role="alert">
+      <div class="note-update-conflict-head">
+        <span class="note-update-conflict-icon" aria-hidden="true">${renderIcon('alert-triangle', { size: 14 })}</span>
+        <strong>409 Conflict — Note Revision Drifted</strong>
+        ${openBtn}
+      </div>
+      <p class="note-update-conflict-copy">${escapeHtml(rawMessage || `The note${targetPath ? ` "${targetPath}"` : ''} changed since this proposal was generated. Dismiss this stale proposal or inspect the latest revision before re-proposing.`)}</p>
+      ${revDetail}
+    </div>
+  `;
+}
+
+export function renderNoteUpdateProposalMetaHtml(prop, { conflictError = null } = {}) {
+  if (!isNoteUpdateProposal(prop)) return '';
+  const payload = prop.payload || {};
+  const notePath = String(payload.note_path ?? payload.notePath ?? '').trim();
+  const expectedSha = String(payload.expected_rev_sha ?? payload.expectedRevSha ?? '').trim();
+  const diffSummary = String(payload.diff_summary ?? payload.diffSummary ?? '').trim();
+  const patch = typeof payload.patch === 'string' ? payload.patch.trim() : '';
+  const content = typeof payload.content === 'string' ? payload.content : '';
+  const activeConflict = conflictError || payload.conflict || null;
+
+  const pathPill = notePath
+    ? `<button type="button" class="note-update-path-pill" data-open-knowledge-note="${escapeHtml(notePath)}" title="Open ${escapeHtml(notePath)} in Knowledge">${renderIcon('map', { size: 12 })} <code>${escapeHtml(notePath)}</code></button>`
+    : '<span class="approval-meta-pill is-code">note_path missing</span>';
+  const shaPill = expectedSha
+    ? `<span class="approval-meta-pill is-code" title="Expected base revision SHA: ${escapeHtml(expectedSha)}">base: <code>${escapeHtml(expectedSha.slice(0, 8))}</code></span>`
+    : '<span class="approval-meta-pill">new note</span>';
+  const summaryHtml = diffSummary
+    ? `<div class="note-update-diff-summary muted small">${escapeHtml(diffSummary)}</div>`
+    : '';
+
+  let previewHtml = '';
+  if (patch) {
+    const truncatedPatch =
+      patch.length > 16_000 ? `${patch.slice(0, 16_000)}\n... (diff truncated)` : patch;
+    previewHtml = `
+      <div class="md-code-block is-diff note-update-diff-preview" data-lang="diff">
+        <div class="md-code-header"><span class="md-code-lang">unified diff</span></div>
+        <pre><code class="language-diff">${highlightDiffCode(truncatedPatch)}</code></pre>
+      </div>
+    `;
+  } else if (content) {
+    const truncatedContent =
+      content.length > 8_000 ? `${content.slice(0, 8_000)}\n... (content truncated)` : content;
+    previewHtml = `
+      <div class="md-code-block note-update-content-preview" data-lang="markdown">
+        <div class="md-code-header"><span class="md-code-lang">proposed note content</span></div>
+        <pre><code class="language-markdown">${escapeHtml(truncatedContent)}</code></pre>
+      </div>
+    `;
+  }
+
+  const conflictHtml = activeConflict
+    ? renderNoteUpdateConflictBannerHtml(activeConflict, { notePath })
+    : `<div class="note-update-conflict-slot hidden" data-note-update-conflict="${escapeHtml(prop.id || '')}"></div>`;
+
+  return `
+    <div class="note-update-proposal-meta">
+      <div class="note-update-proposal-pills">${pathPill}${shaPill}</div>
+      ${summaryHtml}
+      ${conflictHtml}
+      ${previewHtml}
+    </div>
+  `;
 }
 
 export function isAgentPlanProposal(prop) {
@@ -528,6 +708,14 @@ export function renderProposalActionButtonsHtml(
     return `${noteInputHtml}<button type="button" class="btn btn-primary ${sizeClass}" data-approve-continue="${propId}">Approve &amp; Continue</button><button type="button" class="btn btn-ghost ${sizeClass}" data-approve-note-only="${propId}">Approve Note Only</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-reject="${propId}">Reject</button>${openBtn}`;
   }
 
+  if (prop.mode === 'note_update') {
+    const notePath = String(payload.note_path ?? payload.notePath ?? '').trim();
+    const noteBtn = notePath
+      ? `<button type="button" class="btn btn-ghost ${sizeClass}" data-open-knowledge-note="${escapeHtml(notePath)}">Open Note</button>`
+      : '';
+    return `<button type="button" class="btn btn-primary ${sizeClass}" data-approve="${propId}" data-approve-kind="note_update">Apply Note Update</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-dismiss="${propId}">Dismiss</button>${noteBtn}${openBtn}`;
+  }
+
   if (prop.mode === 'create') {
     return `<button type="button" class="btn btn-primary ${sizeClass}" data-approve="${propId}" data-approve-kind="create">Create Ticket</button><button type="button" class="btn btn-danger-ghost ${sizeClass}" data-dismiss="${propId}">Dismiss</button>${openBtn}`;
   }
@@ -587,6 +775,11 @@ export function formatProposalStatusLabel(prop, msg = null) {
     if (resolution.model) parts.push(resolution.model);
     if (resolution.effort) parts.push(`effort:${resolution.effort}`);
     return `${parts.join(' · ')}${resolution.overridden ? ' (overridden)' : ''}`;
+  }
+  if (resolution?.outcome === 'note_updated' || (mode === 'note_update' && resolution?.note_path)) {
+    return resolution.note_path
+      ? `approved · updated ${resolution.note_path}`
+      : 'approved · note updated';
   }
   if (resolution?.created_item_id) {
     return `${status} · ${resolution.created_item_id}`;

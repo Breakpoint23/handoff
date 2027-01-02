@@ -287,7 +287,7 @@ export function buildProjectAgentPrompt({
       : `You are the **Project Agent** for **${project?.name || item.project}** (\`${item.project}\`, channel \`${item.id}\`, ephemeral ask session: ${session?.id || 'local'}) answering a strictly read-only Inter-Agent Bus query.`;
 
     const readOnlyToolsLine = mcpEnabled
-      ? '- Inspect files, git history/diffs, and Handoff board state using strictly read-only tools (`handoff_projects`, `handoff_list`, `handoff_show`, `handoff_status`, `handoff_proposals`, or CLI fallback `handoff list|show|status|projects|proposals`).'
+      ? '- Inspect files, git history/diffs, Knowledge Graph, and Handoff board state using strictly read-only tools (`handoff_projects`, `handoff_list`, `handoff_show`, `handoff_status`, `handoff_proposals`, `handoff_graph_query`, `handoff_note_read`, `handoff_graph_impact`, or CLI fallback `handoff list|show|status|projects|proposals`).'
       : '- Inspect files, git history/diffs, and Handoff board state using strictly read-only tools and `handoff list|show|status|projects`.';
 
     return `${ephemeralRole}

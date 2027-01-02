@@ -112,12 +112,13 @@ Prefer native Handoff MCP tools (\`handoff_*\`) when available; fall back to \`n
 
 1. **Inspect any item, project, or status (read-only):**
    - MCP: \`handoff_projects\`, \`handoff_list\`${isWorkspace ? '' : ` (project: \`${projectSlug}\`)`}, \`handoff_show\`, \`handoff_status\`, \`handoff_proposals\`
+   - Knowledge Graph (read-only): \`handoff_graph_query\` (FTS + 2-hop PPR context pack before broad repo scans), \`handoff_note_read\` (read vault note + frontmatter/backlinks), \`handoff_graph_impact\` (blast-radius from item ID or code path across imports, QA features & ADRs)
    - CLI fallback:
      - node ${ref} list ${isWorkspace ? '' : `--project ${projectSlug} `}--json
      - node ${ref} show <ITEM-ID>
      - node ${ref} status
 2. **No Premature Ticket Creation or Dispatch:**
-   - Do NOT call \`handoff_propose_create\`, \`handoff_propose_update\`, \`handoff_propose_dispatch\`, \`handoff_propose_merge\`, or \`handoff_dispatch\` (or CLI \`propose-create\`, \`propose-update\`, \`propose-dispatch\`, \`dispatch\`) during Research & Plan. Those commands are blocked until Independent Plan Review completes and the user approves **Create Tickets from Plan** on the Agent Plan Card.
+   - Do NOT call \`handoff_propose_create\`, \`handoff_propose_update\`, \`handoff_propose_note_update\`, \`handoff_propose_dispatch\`, \`handoff_propose_merge\`, or \`handoff_dispatch\` (or CLI \`propose-create\`, \`propose-update\`, \`propose-dispatch\`, \`dispatch\`) during Research & Plan. Those commands are blocked until Independent Plan Review completes and the user approves **Create Tickets from Plan** on the Agent Plan Card.
 
 ### Inter-Agent Bus (Read-Only Planning — MCP Preferred, CLI Fallback)
 - **ask (pull-on-ambiguity Q&A):** Stay zero-call when local context suffices; use \`handoff_ask\` (CLI fallback: \`node ${ref} ask <AGENT-ID> '<question>' [--timeout 90]\`) only when a cross-project fact is unclear.
@@ -152,8 +153,9 @@ Prefer native Handoff MCP tools (\`handoff_*\`) when available; fall back to \`n
         return `### Handoff Tools & Inter-Agent Bus (Read-Only Planning — MCP Preferred, CLI Fallback)
 Prefer native Handoff MCP read-only tools when available; fall back to \`node ${ref} ...\` only if an MCP tool is unavailable:
 - **Inspect:** \`handoff_projects\`, \`handoff_list\`, \`handoff_show\`, \`handoff_status\`, \`handoff_proposals\` (CLI fallback: \`node ${ref} list|show|status|proposals\`).
+- **Knowledge Graph (read-only):** \`handoff_graph_query\` (FTS + 2-hop PPR context pack before broad scans), \`handoff_note_read\` (read note + frontmatter/backlinks), \`handoff_graph_impact\` (blast-radius from item ID or code path across imports, QA features & ADRs).
 - **ask (pull-on-ambiguity Q&A):** Stay zero-call by default; use \`handoff_ask\` (CLI fallback: \`node ${ref} ask <AGENT-ID> '<question>' [--timeout 90]\`) only to resolve genuine cross-project or parent-plan ambiguity.
-- Mutating, proposal, dispatch, and bus-write tools (\`handoff_propose_create\`, \`handoff_propose_update\`, \`handoff_propose_dispatch\`, \`handoff_propose_merge\`, \`handoff_dispatch\`, \`handoff_notify\`, \`handoff_delegate\`) and their CLI equivalents are blocked during read-only planning.`;
+- Mutating, proposal, dispatch, and bus-write tools (\`handoff_propose_create\`, \`handoff_propose_update\`, \`handoff_propose_note_update\`, \`handoff_propose_dispatch\`, \`handoff_propose_merge\`, \`handoff_dispatch\`, \`handoff_notify\`, \`handoff_delegate\`) and their CLI equivalents are blocked during read-only planning.`;
       }
       return formatInterAgentBusGuidance({
         cliRef: ref,
@@ -170,6 +172,7 @@ Prefer native Handoff MCP read-only tools when available; fall back to \`node ${
       return `### Handoff Tools & Inter-Agent Bus (MCP Preferred, CLI Fallback)
 Prefer native Handoff MCP tools (\`handoff_*\`) when available; fall back to \`node ${ref} ...\` only if an MCP tool is unavailable:
 - **Inspect:** \`handoff_projects\`, \`handoff_list\`, \`handoff_show\`, \`handoff_status\`, \`handoff_proposals\` (CLI fallback: \`node ${ref} list|show|status|proposals\`).
+- **Knowledge Graph:** \`handoff_graph_query\` (FTS + 2-hop PPR context pack before broad scans), \`handoff_note_read\` (read note + frontmatter/backlinks), \`handoff_graph_impact\` (blast-radius from item ID or code path across imports, QA features & ADRs), and \`handoff_propose_note_update\` (submit approval-gated \`mode="note_update"\` edits for human notes in \`projects/\`, \`_shared/\`, or \`_daily/\` — never \`_handoff/\` or \`_agent/\`).
 - **Propose updates / merge cards:** \`handoff_propose_update\` (\`itemId: "${itemId}"\`${effectiveSourceBranch ? `, branch: "${effectiveSourceBranch}"` : ''}), \`handoff_propose_merge\` (CLI fallback: \`${proposeUpdateCli}\`).
 - **notify (async default):** Leave a non-blocking peer note without waking target agents via \`handoff_notify\` (CLI fallback: \`node ${ref} notify <TARGET-ID> '<note>'\`).
 - **ask (pull-on-ambiguity Q&A):** Query an \`AGENT-*\` channel read-only only when cross-project details are unclear via \`handoff_ask\` (CLI fallback: \`node ${ref} ask <AGENT-ID> '<question>' [--timeout 90]\`).
@@ -224,12 +227,13 @@ Prefer native Handoff MCP tools (\`handoff_*\`) when available; fall back to \`n
 
 1. **Inspect any item or project in detail:**
    - MCP: \`handoff_projects\`, \`handoff_list\`${isWorkspace ? '' : ` (project: \`${projectSlug}\`)`}, \`handoff_show\`, \`handoff_status\`, \`handoff_proposals\`
+   - Knowledge Graph (read-only): \`handoff_graph_query\` (FTS + 2-hop PPR context pack before broad scans), \`handoff_note_read\` (read note + frontmatter/backlinks), \`handoff_graph_impact\` (blast-radius from item ID or code path across imports, QA features & ADRs)
    - CLI fallback:
      - node ${ref} list ${isWorkspace ? '' : `--project ${projectSlug} `}--json
      - node ${ref} show <ITEM-ID>
      - node ${ref} status
 2. **Triage ideas into new Bugs/Features & propose updates (posts inline approval card in this chat):**
-   - MCP: \`handoff_propose_create\` (\`project: "${isWorkspace ? '<project-slug>' : projectSlug}"\`, \`fromItemId: "${itemId}"\`, \`author: "agent:project"\`), \`handoff_propose_update\`, \`handoff_propose_merge\`
+   - MCP: \`handoff_propose_create\` (\`project: "${isWorkspace ? '<project-slug>' : projectSlug}"\`, \`fromItemId: "${itemId}"\`, \`author: "agent:project"\`), \`handoff_propose_update\`, \`handoff_propose_note_update\` (propose human-zone note edits in \`projects/\`, \`_shared/\`, or \`_daily/\`), \`handoff_propose_merge\`
    - CLI fallback:
      - node ${ref} propose-create --project ${isWorkspace ? '<project-slug>' : projectSlug} --type bug|feature --title '<short title>' --priority low|medium|high|critical --status todo --from-item ${itemId} --body '<clear description>' --author agent:project
      - node ${ref} propose-update <ITEM-ID> --status <status> --priority <priority> --append-note '<note>' --author agent:project
